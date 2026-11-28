@@ -30,9 +30,9 @@
 //!   the wasm backend only returned as real code. [`Language::Wasm`] is handled by this
 //!   backend; [`LocalSandbox`] reports it unsupported.
 
+mod local;
 #[cfg(feature = "sandbox-wasm")]
 mod wasm;
-mod local;
 
 pub use local::LocalSandbox;
 

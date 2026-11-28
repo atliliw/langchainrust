@@ -20,34 +20,55 @@
 #[cfg(feature = "browser-cdp")]
 pub mod browser;
 mod calculator;
+pub mod connectors;
 mod datetime;
+pub mod email_tool;
 mod expr_eval;
 pub mod extended;
 pub mod hosted_search;
 mod math;
 mod python_filter;
 mod python_repl;
+pub mod s3_write;
+pub mod saas;
 pub mod sandbox;
 pub mod schema;
 mod search;
 mod skills;
 mod ssrf;
 mod url_fetch;
+pub mod webhooks;
 mod wikipedia;
 
 pub use calculator::{Calculator, CalculatorInput, CalculatorOutput};
+pub use connectors::{
+    gcs_object_url, GcsGetInput, GcsGetTool, GitFileEntry, GitFilesInput, GitFilesOutput,
+    GitFilesTool, ObjectOutput, S3GetInput, S3GetTool,
+};
 pub use datetime::{DateTimeInput, DateTimeOutput, DateTimeTool};
+pub use email_tool::{
+    parse_email, split_mbox, EmailMessage, EmailTool, EmailToolInput, EmailToolOutput,
+};
+pub use extended::computer::ScreenBackend;
 pub use extended::{
     ComputerMode, ComputerUseInput, ComputerUseOutput, ComputerUseTool, FileTool, HTTPTool,
 };
 pub use hosted_search::HostedSearchTool;
 pub use math::{MathInput, MathOutput, SimpleMathTool};
 pub use python_repl::{PythonREPLInput, PythonREPLOutput, PythonREPLTool};
+pub use s3_write::{
+    gcs_upload_url, sign_v4, GcsPutInput, GcsPutTool, S3PutInput, S3PutTool, SigV4Request,
+};
+pub use saas::{
+    parse_confluence_content, parse_notion_blocks, ConfluencePageInput, ConfluencePageTool,
+    NotionPageInput, NotionPageTool,
+};
 pub use sandbox::{CodeSandbox, Language, LocalSandbox, RunResult, SandboxError, SandboxTool};
 pub use schema::{parameters_from_schema, tool_parameters};
 pub use search::{DuckDuckGoSearchTool, SearchInput, SearchOutput};
 pub use skills::{Skill, SkillError, SkillFrontmatter};
 pub use url_fetch::{URLFetchInput, URLFetchOutput, URLFetchTool};
+pub use webhooks::{DiscordWebhookInput, DiscordWebhookTool, SlackWebhookInput, SlackWebhookTool};
 pub use wikipedia::{WikipediaInput, WikipediaOutput, WikipediaTool};
 
 // Re-export core tool types for convenience
