@@ -1,0 +1,54 @@
+# cargo-deny policy.
+#
+# Conservative defaults for a pre-1.0 library:
+#   - advisories: fail on vulnerable crates, warn on yanked ones; no per-crate
+#     suppressions here (keep this file free of pins).
+#   - licenses: permissive licenses only, with the common dual-license
+#     exceptions already covered by "MIT OR Apache-2.0".
+#   - bans: warn on duplicate versions, deny wildcard requirements.
+#   - sources: only crates.io, no unknown registries or git sources.
+#
+# Run with: cargo deny check
+
+[advisories]
+version = 2
+# "warn" instead of "deny": yanked crates are reported but do not fail the
+# build, because a yanked transitive dependency is often fixed only by a
+# release we cannot make yet (MSRV 1.85).
+yanked = "warn"
+ignore = []
+
+[licenses]
+version = 2
+# Permissive / notice-preserving licenses only. Copyleft licenses must be
+# reviewed before being added here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+# Accept the SPDX expression when the crate's license file is unambiguous.
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,63 @@
+# SDK workflow
+# Runs the Python and TypeScript client test suites on every push / pull request
+# that touches the SDKs (or this workflow itself). The clients are stdlib-only
+# and their tests spin up a local mock HTTP server, so no Rust build is needed.
+
+name: SDKs
+
+on:
+  push:
+    branches: [ main, master, develop ]
+    paths:
+      - "sdks/**"
+      - ".github/workflows/sdk.yml"
+  pull_request:
+    branches: [ main, master, develop ]
+    paths:
+      - "sdks/**"
+      - ".github/workflows/sdk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python client
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install the client (editable)
+        run: python -m pip install --upgrade pip && python -m pip install -e sdks/python
+
+      - name: Run unit tests
+        run: python -m unittest discover sdks/python/tests
+
+  node:
+    name: Node client
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["18", "20", "22"]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run tests
+        run: node --test sdks/typescript/test

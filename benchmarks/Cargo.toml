@@ -1,0 +1,19 @@
+[package]
+name = "langchainrust-benchmarks"
+version = "0.0.0"
+edition = "2021"
+publish = false
+rust-version = "1.85"
+description = "Framework-overhead harness: hand-written agent loop vs AgentExecutor (mock model, no network)."
+
+# `benchmarks/` is excluded from the root workspace (see the root Cargo.toml)
+# so `cargo test --workspace` never builds it. It is its own workspace root;
+# run it with `cargo run --release --manifest-path benchmarks/Cargo.toml`.
+[workspace]
+resolver = "3"
+
+[dependencies]
+lc-agents = { path = "../crates/lc-agents", version = "0.32.0" }
+lc-core = { path = "../crates/lc-core", version = "0.32.0" }
+async-trait = "0.1"
+tokio = { version = "1.0", features = ["rt", "macros"] }
