@@ -1,6 +1,6 @@
 [package]
 name = "lc-sessions"
-version = "0.31.0"
+version = "0.32.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Session management for langchainrust"
@@ -8,15 +8,19 @@ repository = "https://github.com/atliliw/langchainrust"
 rust-version.workspace = true
 
 [dependencies]
-lc-core = { path = "../lc-core", version = "0.31.0" }
-lc-schema = { path = "../lc-schema", version = "0.31.0" }
-lc-memory = { path = "../lc-memory", version = "0.31.0" }
+log = "0.4"
+lc-core = { path = "../lc-core", version = "0.32.0" }
+lc-schema = { path = "../lc-schema", version = "0.32.0" }
+lc-memory = { path = "../lc-memory", version = "0.32.0" }
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.10", features = ["v4", "v7", "serde"] }
+# C2: advisory OS file locks for cross-process safety of `FileEventStore`
+# (per-(session, branch) lock file). 1.x has MSRV 1.75, below the 1.85 floor.
+fs4 = "1.1"
 
 [dev-dependencies]
 futures-util = "0.3"

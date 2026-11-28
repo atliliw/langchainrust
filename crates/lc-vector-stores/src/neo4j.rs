@@ -855,11 +855,23 @@ mod tests {
     fn test_validate_cypher_identifier() {
         // Accept plain bare identifiers.
         for good in ["metadata", "embedding", "_x", "a1", "node_label"] {
-            assert!(validate_cypher_identifier(good).is_ok(), "{good:?} should be accepted");
+            assert!(
+                validate_cypher_identifier(good).is_ok(),
+                "{good:?} should be accepted"
+            );
         }
         // Reject anything that is not a bare identifier (injection surface when
         // interpolated verbatim into `node.{prop}` / `(n:{label})`).
-        for bad in ["", "1x", "meta data", "metadata] DETACH", "metadata}", "`meta`", "a-b", "a.b"] {
+        for bad in [
+            "",
+            "1x",
+            "meta data",
+            "metadata] DETACH",
+            "metadata}",
+            "`meta`",
+            "a-b",
+            "a.b",
+        ] {
             assert!(
                 validate_cypher_identifier(bad).is_err(),
                 "{bad:?} should be rejected"

@@ -5,12 +5,23 @@ use async_trait::async_trait;
 use lc_shared::splitter::{RecursiveCharacterSplitter, TextSplitter};
 use rusqlite::Connection;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
 use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+use crate::batch::DocumentStoreBatch;
 use crate::document_store::{ChunkDocument, ChunkedDocumentStoreTrait, DocumentStore};
-use crate::{Document, VectorStoreError};
+use crate::namespaced_document_store::NamespacedDocumentStore;
+use crate::{
+    namespaced_storage_key, validate_namespace, Document, VectorStoreError, NAMESPACE_SEPARATOR,
+};
+
+/// Strips a namespace prefix from a raw SQLite storage id.
+fn logical_storage_id(raw: &str) -> &str {
+    raw.split_once(NAMESPACE_SEPARATOR)
+        .map(|(_, id)| id)
+        .unwrap_or(raw)
+}
 
 /// Parses the metadata column; on corruption, logs and falls back to an empty map instead of silently swallowing the error.
 fn parse_metadata_or_default(raw: &str) -> std::collections::HashMap<String, serde_json::Value> {
@@ -72,13 +83,17 @@ struct PooledConn<'a> {
 impl Deref for PooledConn<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        self.conn.as_ref().expect("pooled connection is always present")
+        self.conn
+            .as_ref()
+            .expect("pooled connection is always present")
     }
 }
 
 impl DerefMut for PooledConn<'_> {
     fn deref_mut(&mut self) -> &mut Connection {
-        self.conn.as_mut().expect("pooled connection is always present")
+        self.conn
+            .as_mut()
+            .expect("pooled connection is always present")
     }
 }
 
@@ -93,8 +108,8 @@ impl Drop for PooledConn<'_> {
 /// Opens a fresh SQLite connection with WAL + a write busy timeout and the schema, so any lazily
 /// opened pool member is ready to use immediately.
 fn open_configured(db_path: &str) -> Result<Connection, VectorStoreError> {
-    let conn = Connection::open(db_path)
-        .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+    let conn =
+        Connection::open(db_path).map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA busy_timeout = 5000;
@@ -164,6 +179,112 @@ impl SQLiteDocumentStore {
     /// (aligned with Redis's `save_to_disk`).
     pub async fn save(&self) -> Result<(), VectorStoreError> {
         Ok(())
+    }
+
+    /// Starts an explicit SQLite transaction batch (RAG-02).
+    ///
+    /// Checkout is done up front and `BEGIN IMMEDIATE` takes the write lock
+    /// immediately, so lock contention surfaces at `begin_batch` instead of
+    /// halfway through a logical batch. The returned handle must be committed
+    /// or rolled back; dropping it rolls back.
+    pub async fn begin_batch(&self) -> Result<Box<dyn DocumentStoreBatch + '_>, VectorStoreError> {
+        let conn = self.checkout()?;
+        conn.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        Ok(Box::new(SqliteBatch {
+            conn: Some(conn),
+            store: self,
+            finished: false,
+        }))
+    }
+}
+
+/// Native [`DocumentStoreBatch`] over one SQLite connection/transaction.
+struct SqliteBatch<'a> {
+    conn: Option<Connection>,
+    store: &'a SQLiteDocumentStore,
+    finished: bool,
+}
+
+impl SqliteBatch<'_> {
+    fn conn(&self) -> Result<&Connection, VectorStoreError> {
+        self.conn.as_ref().ok_or_else(|| {
+            VectorStoreError::StorageError("batch transaction is already finished".to_string())
+        })
+    }
+}
+
+impl Drop for SqliteBatch<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(conn) = self.conn.take() {
+            // Best effort: a failure to roll back is not actionable at drop
+            // time, and the connection is closed rather than returned dirty.
+            let _ = conn.execute_batch("ROLLBACK");
+            self.store.release(conn);
+        }
+    }
+}
+
+#[async_trait]
+impl DocumentStoreBatch for SqliteBatch<'_> {
+    async fn add(&mut self, mut documents: Vec<Document>) -> Result<Vec<String>, VectorStoreError> {
+        let conn = self.conn()?;
+        let mut ids = Vec::with_capacity(documents.len());
+        for document in &mut documents {
+            let id = document
+                .id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            document.id = Some(id.clone());
+            let meta =
+                serde_json::to_string(&document.metadata).unwrap_or_else(|_| "{}".to_string());
+            conn.execute(
+                "INSERT OR REPLACE INTO documents (id, content, metadata) VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, document.content, meta],
+            )
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    async fn delete(&mut self, id: &str) -> Result<(), VectorStoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM chunks WHERE parent_id = ?1",
+            rusqlite::params![id],
+        )
+        .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        conn.execute("DELETE FROM documents WHERE id = ?1", rusqlite::params![id])
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn commit(mut self: Box<Self>) -> Result<(), VectorStoreError> {
+        let conn = self.conn.take().ok_or_else(|| {
+            VectorStoreError::StorageError("batch transaction is already finished".to_string())
+        })?;
+        let result = conn
+            .execute_batch("COMMIT")
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()));
+        self.finished = true;
+        self.store.release(conn);
+        result
+    }
+
+    async fn rollback(mut self: Box<Self>) -> Result<(), VectorStoreError> {
+        let conn = self.conn.take().ok_or_else(|| {
+            VectorStoreError::StorageError("batch transaction is already finished".to_string())
+        })?;
+        let result = conn
+            .execute_batch("ROLLBACK")
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()));
+        self.finished = true;
+        self.store.release(conn);
+        result
     }
 }
 
@@ -316,7 +437,7 @@ impl ChunkedDocumentStoreTrait for SQLiteDocumentStore {
 
         let mut chunk_ids = Vec::new();
         for (i, text) in chunks_text.iter().enumerate() {
-            let cid = crate::chunk_id(parent_id, i);
+            let cid = crate::chunk_id(&parent_id, i);
             tx.execute("INSERT OR REPLACE INTO chunks (chunk_id, parent_id, content, segment, metadata) VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![cid, parent_id, text, i, "{}"])
                 .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
@@ -445,8 +566,8 @@ impl ChunkedDocumentStoreTrait for SQLiteDocumentStore {
 
     async fn chunk_count(&self) -> usize {
         // Same checkout handling as `parent_count`: the `usize` return type forbids `?`,
-// so a failed pool checkout is logged and yields 0 rather than panicking or
-// invoking the `?` operator on a non-Result function.
+        // so a failed pool checkout is logged and yields 0 rather than panicking or
+        // invoking the `?` operator on a non-Result function.
         let conn = match self.pooled() {
             Ok(conn) => conn,
             Err(e) => {
@@ -536,7 +657,7 @@ impl ChunkedDocumentStoreTrait for SQLiteDocumentStore {
 
         let mut chunk_ids = Vec::new();
         for (i, text) in chunks_text.iter().enumerate() {
-            let cid = crate::chunk_id(parent_id, i);
+            let cid = crate::chunk_id(&parent_id, i);
             tx.execute("INSERT OR REPLACE INTO chunks (chunk_id, parent_id, content, segment, metadata) VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![cid, parent_id, text, i, "{}"])
                 .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
@@ -623,5 +744,112 @@ impl ChunkedDocumentStoreTrait for SQLiteDocumentStore {
             })
             .collect();
         Ok(chunks)
+    }
+}
+
+#[async_trait]
+impl NamespacedDocumentStore for SQLiteDocumentStore {
+    async fn add_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let mut conn = self.pooled()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        let mut ids = Vec::with_capacity(documents.len());
+        for doc in documents {
+            let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+            let storage_id = namespaced_storage_key(namespace, &id);
+            let meta = serde_json::to_string(&doc.metadata).unwrap_or_else(|_| "{}".to_string());
+            tx.execute(
+                "INSERT OR REPLACE INTO documents (id, content, metadata) VALUES (?1, ?2, ?3)",
+                rusqlite::params![storage_id, doc.content, meta],
+            )
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+            ids.push(id);
+        }
+        tx.commit()
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        Ok(ids)
+    }
+
+    async fn get_document_in_namespace(
+        &self,
+        id: &str,
+        namespace: &str,
+    ) -> Result<Option<Document>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let storage_id = namespaced_storage_key(namespace, id);
+        let conn = self.pooled()?;
+        let mut stmt = conn
+            .prepare("SELECT content, metadata FROM documents WHERE id = ?1")
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        let result = stmt.query_row(rusqlite::params![storage_id], |row| {
+            Ok(Document {
+                id: Some(id.to_string()),
+                content: row.get(0)?,
+                metadata: parse_metadata_or_default(&row.get::<_, String>(1)?),
+            })
+        });
+        match result {
+            Ok(doc) => Ok(Some(doc)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(VectorStoreError::StorageError(e.to_string())),
+        }
+    }
+
+    async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
+        validate_namespace(namespace)?;
+        let storage_id = namespaced_storage_key(namespace, id);
+        let conn = self.pooled()?;
+        conn.execute(
+            "DELETE FROM chunks WHERE parent_id = ?1",
+            rusqlite::params![storage_id],
+        )
+        .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        let affected = conn
+            .execute(
+                "DELETE FROM documents WHERE id = ?1",
+                rusqlite::params![storage_id],
+            )
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        if affected == 0 {
+            return Err(VectorStoreError::DocumentNotFound(format!(
+                "{id} (namespace '{namespace}')"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        let conn = self.pooled()?;
+        let mut stmt = conn
+            .prepare("SELECT id, content, metadata FROM documents ORDER BY id")
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        let docs = stmt
+            .query_map([], |row| {
+                let raw_id: String = row.get(0)?;
+                Ok(Document {
+                    id: Some(logical_storage_id(&raw_id).to_string()),
+                    content: row.get(1)?,
+                    metadata: parse_metadata_or_default(&row.get::<_, String>(2)?),
+                })
+            })
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?
+            .filter_map(|r| match r {
+                Ok(doc) => Some(doc),
+                Err(e) => {
+                    log::error!(
+                        "SQLite store: a row failed to deserialize and was dropped from the scan: {}",
+                        e
+                    );
+                    None
+                }
+            })
+            .collect();
+        Ok(docs)
     }
 }

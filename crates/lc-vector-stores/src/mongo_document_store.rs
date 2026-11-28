@@ -8,7 +8,17 @@
 //! - supports indexed queries
 
 use crate::document_store::{ChunkDocument, ChunkedDocumentStoreTrait};
-use crate::{Document, VectorStoreError};
+use crate::namespaced_document_store::NamespacedDocumentStore;
+use crate::{
+    namespaced_storage_key, validate_namespace, Document, VectorStoreError, NAMESPACE_SEPARATOR,
+};
+
+/// Strips a namespace prefix from a raw MongoDB `_id`.
+fn logical_storage_id(raw: &str) -> &str {
+    raw.split_once(NAMESPACE_SEPARATOR)
+        .map(|(_, id)| id)
+        .unwrap_or(raw)
+}
 use async_trait::async_trait;
 use lc_shared::splitter::{RecursiveCharacterSplitter, TextSplitter};
 use mongodb::{bson::doc, options::ClientOptions, Client, Collection};
@@ -21,6 +31,14 @@ struct MongoParentDoc {
     id: String,
     content: String,
     metadata: HashMap<String, serde_json::Value>,
+    /// Namespace this document belongs to (empty = default).
+    ///
+    /// The authoritative isolation key is the `_id` prefix
+    /// (`{namespace}{U+001F}{id}`); this field makes the namespace visible for
+    /// debugging and ad-hoc queries. Defaulted so documents written before
+    /// namespace support still deserialize.
+    #[serde(default)]
+    namespace: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +70,7 @@ impl From<Document> for MongoParentDoc {
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             content: d.content,
             metadata: d.metadata,
+            namespace: String::new(),
         }
     }
 }
@@ -188,6 +207,7 @@ impl ChunkedDocumentStoreTrait for MongoChunkedDocumentStore {
             id: parent_id.clone(),
             content: document.content.clone(),
             metadata: document.metadata.clone(),
+            namespace: String::new(),
         };
 
         // M-29: re-ingesting a document with an existing id used to fail with a duplicate-key
@@ -198,7 +218,11 @@ impl ChunkedDocumentStoreTrait for MongoChunkedDocumentStore {
             .upsert(true)
             .build();
         self.parent_collection
-            .replace_one(doc! { "_id": parent_id.clone() }, mongo_parent, upsert.clone())
+            .replace_one(
+                doc! { "_id": parent_id.clone() },
+                mongo_parent,
+                upsert.clone(),
+            )
             .await
             .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
 
@@ -208,7 +232,7 @@ impl ChunkedDocumentStoreTrait for MongoChunkedDocumentStore {
         let mut chunk_ids = Vec::new();
 
         for (segment, chunk_content) in chunks.into_iter().enumerate() {
-            let chunk_id = crate::chunk_id(parent_id, segment);
+            let chunk_id = crate::chunk_id(&parent_id, segment);
 
             let mongo_chunk = MongoChunkDoc {
                 chunk_id: chunk_id.clone(),
@@ -219,7 +243,11 @@ impl ChunkedDocumentStoreTrait for MongoChunkedDocumentStore {
             };
 
             self.chunk_collection
-                .replace_one(doc! { "_id": chunk_id.clone() }, mongo_chunk, upsert.clone())
+                .replace_one(
+                    doc! { "_id": chunk_id.clone() },
+                    mongo_chunk,
+                    upsert.clone(),
+                )
                 .await
                 .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
 
@@ -419,6 +447,103 @@ impl ChunkedDocumentStoreTrait for MongoChunkedDocumentStore {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(self.get_chunks_for_parent(parent_id))
         })
+    }
+}
+
+#[async_trait]
+impl NamespacedDocumentStore for MongoChunkedDocumentStore {
+    async fn add_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let upsert = mongodb::options::ReplaceOptions::builder()
+            .upsert(true)
+            .build();
+        let mut ids = Vec::with_capacity(documents.len());
+        for document in documents {
+            let id = document
+                .id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let mongo_parent = MongoParentDoc {
+                id: namespaced_storage_key(namespace, &id),
+                content: document.content,
+                metadata: document.metadata,
+                namespace: namespace.to_string(),
+            };
+            self.parent_collection
+                .replace_one(
+                    doc! { "_id": &mongo_parent.id },
+                    mongo_parent,
+                    upsert.clone(),
+                )
+                .await
+                .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    async fn get_document_in_namespace(
+        &self,
+        id: &str,
+        namespace: &str,
+    ) -> Result<Option<Document>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let result = self
+            .parent_collection
+            .find_one(doc! { "_id": namespaced_storage_key(namespace, id) }, None)
+            .await
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        Ok(result.map(|m| Document {
+            id: Some(logical_storage_id(&m.id).to_string()),
+            content: m.content,
+            metadata: m.metadata,
+        }))
+    }
+
+    async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
+        validate_namespace(namespace)?;
+        let result = self
+            .parent_collection
+            .delete_one(doc! { "_id": namespaced_storage_key(namespace, id) }, None)
+            .await
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        if result.deleted_count == 0 {
+            return Err(VectorStoreError::DocumentNotFound(format!(
+                "{id} (namespace '{namespace}')"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        let options = mongodb::options::FindOptions::builder()
+            .sort(doc! { "_id": 1 })
+            .build();
+        let mut cursor = self
+            .parent_collection
+            .find(doc! {}, options)
+            .await
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+        let mut documents = Vec::new();
+        while cursor
+            .advance()
+            .await
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?
+        {
+            let mongo = cursor
+                .deserialize_current()
+                .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+            documents.push(Document {
+                id: Some(logical_storage_id(&mongo.id).to_string()),
+                content: mongo.content,
+                metadata: mongo.metadata,
+            });
+        }
+        Ok(documents)
     }
 }
 

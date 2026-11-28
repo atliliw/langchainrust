@@ -20,6 +20,8 @@ pub struct PineconeStore {
     api_key: String,
     host: String,
     http: HttpClient,
+    /// Optional Pinecone namespace scoping every read/write.
+    namespace: Option<String>,
 }
 
 impl PineconeStore {
@@ -34,7 +36,32 @@ impl PineconeStore {
             api_key: api_key.into(),
             host: host.into(),
             http,
+            namespace: None,
         }
+    }
+
+    /// Scopes every operation to a Pinecone namespace.
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self
+    }
+
+    /// The configured namespace, if any.
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
+    }
+
+    /// Adds the namespace to a request body when configured.
+    fn apply_namespace(&self, mut body: serde_json::Value) -> serde_json::Value {
+        if let Some(namespace) = &self.namespace {
+            if let Some(map) = body.as_object_mut() {
+                map.insert(
+                    "namespace".to_string(),
+                    serde_json::Value::String(namespace.clone()),
+                );
+            }
+        }
+        body
     }
 
     /// Per-request options: Pinecone authenticates via the `Api-Key` header.
@@ -50,7 +77,8 @@ impl PineconeStore {
     /// non-2xx status body readable for diagnostics.
     fn map_http_error(prefix: &str, err: lc_core::http::HttpError) -> VectorStoreError {
         let msg = match err {
-            lc_core::http::HttpError::Status { status, body } => {
+            lc_core::http::HttpError::Status { status, body }
+            | lc_core::http::HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
                 format!("HTTP {status}: {body}")
             }
             other => other.to_string(),
@@ -146,9 +174,12 @@ impl PineconeStore {
             .map_err(|e| VectorStoreError::EmbeddingError(e.to_string()))?;
         let ids: Vec<String> = docs
             .iter()
-            .map(|d| d.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))
+            .map(|d| {
+                d.id.clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+            })
             .collect();
-        let body = Self::build_upsert_body(docs, &vectors, &ids)?;
+        let body = self.apply_namespace(Self::build_upsert_body(docs, &vectors, &ids)?);
         let url = format!("{}/vectors/upsert", self.host);
         self.http
             .post_json_with(&url, &body, self.request_options())
@@ -163,7 +194,7 @@ impl PineconeStore {
         query_vec: Vec<f32>,
         top_k: usize,
     ) -> Result<Vec<Document>, VectorStoreError> {
-        let body = Self::build_query_body(&query_vec, top_k);
+        let body = self.apply_namespace(Self::build_query_body(&query_vec, top_k));
         let url = format!("{}/query", self.host);
         let resp = self
             .http
@@ -200,7 +231,11 @@ impl PineconeStore {
         let url = format!("{}/describe_index_stats", self.host);
         let resp = self
             .http
-            .post_json_with(&url, &serde_json::json!({}), self.request_options())
+            .post_json_with(
+                &url,
+                &self.apply_namespace(serde_json::json!({})),
+                self.request_options(),
+            )
             .await
             .map_err(|e| Self::map_http_error("Pinecone describe_index_stats error", e))?;
         serde_json::from_str(&resp.body).map_err(|e| {
@@ -213,7 +248,7 @@ impl PineconeStore {
     /// Delete by IDs.
     pub async fn delete(&self, ids: &[String]) -> Result<(), VectorStoreError> {
         let url = format!("{}/vectors/delete", self.host);
-        let body = serde_json::json!({ "ids": ids });
+        let body = self.apply_namespace(serde_json::json!({ "ids": ids }));
         self.http
             .post_json_with(&url, &body, self.request_options())
             .await
@@ -227,6 +262,7 @@ impl PineconeStore {
         body: serde_json::Value,
     ) -> Result<Vec<SearchResult>, VectorStoreError> {
         let url = format!("{}/query", self.host);
+        let body = self.apply_namespace(body);
         let resp = self
             .http
             .post_json_with(&url, &body, self.request_options())
@@ -311,11 +347,11 @@ impl VectorStore for PineconeStore {
             .collect();
 
         // Build upsert body keyed by the SAME ids we return to the caller (B3/fix:
-// previously `build_upsert_body` regenerated a fresh UUID for id-less docs, so
-// the returned ids did not match the stored vectors and a later delete/get by
-// the returned id hit nothing). The 40 KiB metadata cap is enforced here
-// (content injection + serialization size check).
-        let body = Self::build_upsert_body(&documents, &embeddings, &ids)?;
+        // previously `build_upsert_body` regenerated a fresh UUID for id-less docs, so
+        // the returned ids did not match the stored vectors and a later delete/get by
+        // the returned id hit nothing). The 40 KiB metadata cap is enforced here
+        // (content injection + serialization size check).
+        let body = self.apply_namespace(Self::build_upsert_body(&documents, &embeddings, &ids)?);
         let url = format!("{}/vectors/upsert", self.host);
         self.http
             .post_json_with(&url, &body, self.request_options())
@@ -529,7 +565,8 @@ mod tests {
         let mut d = doc("1", "doc text");
         d.metadata
             .insert("content".to_string(), serde_json::json!("custom"));
-        let body = PineconeStore::build_upsert_body(&[d], &[vec![1.0]], &["1".to_string()]).unwrap();
+        let body =
+            PineconeStore::build_upsert_body(&[d], &[vec![1.0]], &["1".to_string()]).unwrap();
         assert_eq!(body["vectors"][0]["metadata"]["content"], "custom");
     }
 
@@ -679,5 +716,27 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("400"), "message: {msg}");
         assert!(msg.contains("quota exceeded"), "message: {msg}");
+    }
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::PineconeStore;
+
+    #[test]
+    fn namespace_is_applied_to_request_bodies() {
+        let store =
+            PineconeStore::new("key", "https://example.pinecone.io").with_namespace("tenant-a");
+        let body = store.apply_namespace(serde_json::json!({"topK": 3}));
+        assert_eq!(body["namespace"], "tenant-a");
+        assert_eq!(body["topK"], 3);
+        assert_eq!(store.namespace(), Some("tenant-a"));
+
+        let plain = PineconeStore::new("key", "https://example.pinecone.io");
+        assert_eq!(plain.namespace(), None);
+        assert!(plain
+            .apply_namespace(serde_json::json!({"topK": 1}))
+            .get("namespace")
+            .is_none());
     }
 }

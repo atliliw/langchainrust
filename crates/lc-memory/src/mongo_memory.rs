@@ -701,7 +701,11 @@ mod tests {
             let mut local = window.clone();
             stamp_missing_ids(&mut local);
             let (merged, _) = merge_memory_data(&persisted, &local, "");
-            assert_eq!(merged.len(), 3, "history must stay flat across repeated saves");
+            assert_eq!(
+                merged.len(),
+                3,
+                "history must stay flat across repeated saves"
+            );
             persisted = MemoryData::new("s".to_string()).with_messages(merged);
         }
     }

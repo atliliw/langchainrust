@@ -16,14 +16,53 @@
 //! ```
 
 use crate::{
-    cosine_similarity, Document, MetadataFilter, SearchResult, VectorDocument, VectorStore,
-    VectorStoreError,
+    cosine_similarity, namespaced_storage_key, validate_namespace, Document, MetadataFilter,
+    SearchResult, VectorDocument, VectorStore, VectorStoreError,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+/// Validates and inserts one batch into `data` under `namespace`.
+fn insert_batch(
+    data: &mut FileStoreData,
+    documents: Vec<Document>,
+    embeddings: Vec<Vec<f32>>,
+    namespace: &str,
+) -> Result<Vec<String>, VectorStoreError> {
+    if documents.len() != embeddings.len() {
+        return Err(VectorStoreError::StorageError(
+            "document count and embedding count mismatch".to_string(),
+        ));
+    }
+
+    let mut ids = Vec::new();
+    for (doc, embedding) in documents.into_iter().zip(embeddings) {
+        if !embedding.is_empty() && embedding.len() != data.dimension {
+            return Err(VectorStoreError::StorageError(format!(
+                "embedding dimension {} does not match storage dimension {}",
+                embedding.len(),
+                data.dimension
+            )));
+        }
+        let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+        data.documents.insert(
+            namespaced_storage_key(namespace, &id),
+            VectorDocument {
+                document: Document {
+                    id: Some(id.clone()),
+                    content: doc.content,
+                    metadata: doc.metadata,
+                },
+                embedding,
+            },
+        );
+        ids.push(id);
+    }
+    Ok(ids)
+}
 
 /// Persistent data structure (serialized as JSON)
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -122,17 +161,40 @@ impl VectorStore for FileVectorStore {
         documents: Vec<Document>,
         embeddings: Vec<Vec<f32>>,
     ) -> Result<Vec<String>, VectorStoreError> {
+        let mut data = self.data.write().await;
+        let ids = insert_batch(&mut data, documents, embeddings, "")?;
+        Self::persist(&data, &self.path).await?;
+        Ok(ids)
+    }
+
+    async fn add_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let mut data = self.data.write().await;
+        let ids = insert_batch(&mut data, documents, embeddings, namespace)?;
+        Self::persist(&data, &self.path).await?;
+        Ok(ids)
+    }
+
+    async fn upsert_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
         if documents.len() != embeddings.len() {
             return Err(VectorStoreError::StorageError(
                 "document count and embedding count mismatch".to_string(),
             ));
         }
-
         let mut data = self.data.write().await;
-        let mut ids = Vec::new();
-
-        for (doc, embedding) in documents.into_iter().zip(embeddings) {
-            // validate the dimension
+        // Validate every embedding before deleting the previous versions.
+        for embedding in &embeddings {
             if !embedding.is_empty() && embedding.len() != data.dimension {
                 return Err(VectorStoreError::StorageError(format!(
                     "embedding dimension {} does not match storage dimension {}",
@@ -140,20 +202,14 @@ impl VectorStore for FileVectorStore {
                     data.dimension
                 )));
             }
-
-            let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
-            let vector_doc = VectorDocument {
-                document: Document {
-                    id: Some(id.clone()),
-                    content: doc.content,
-                    metadata: doc.metadata,
-                },
-                embedding,
-            };
-            data.documents.insert(id.clone(), vector_doc);
-            ids.push(id);
         }
-
+        for document in &documents {
+            if let Some(id) = &document.id {
+                data.documents
+                    .remove(&namespaced_storage_key(namespace, id));
+            }
+        }
+        let ids = insert_batch(&mut data, documents, embeddings, namespace)?;
         Self::persist(&data, &self.path).await?;
         Ok(ids)
     }
@@ -215,6 +271,94 @@ impl VectorStore for FileVectorStore {
         });
 
         Ok(results.into_iter().take(k).collect())
+    }
+
+    async fn search_in_namespace(
+        &self,
+        query_embedding: &[f32],
+        k: usize,
+        namespace: &str,
+    ) -> Result<Vec<SearchResult>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let data = self.data.read().await;
+
+        let in_namespace = |key: &str| -> bool {
+            if namespace.is_empty() {
+                !key.contains(crate::NAMESPACE_SEPARATOR)
+            } else {
+                key.strip_prefix(namespace)
+                    .is_some_and(|rest| rest.starts_with(crate::NAMESPACE_SEPARATOR))
+            }
+        };
+
+        let mut results: Vec<SearchResult> = data
+            .documents
+            .iter()
+            .filter(|(key, _)| in_namespace(key))
+            .map(|(_, vd)| SearchResult {
+                document: vd.document.clone(),
+                score: cosine_similarity(query_embedding, &vd.embedding).unwrap_or(0.0),
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(results.into_iter().take(k).collect())
+    }
+
+    async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
+        validate_namespace(namespace)?;
+        let mut data = self.data.write().await;
+        let key = namespaced_storage_key(namespace, id);
+        if data.documents.remove(&key).is_none() {
+            return Err(VectorStoreError::DocumentNotFound(format!(
+                "{id} (namespace '{namespace}')"
+            )));
+        }
+        Self::persist(&data, &self.path).await?;
+        Ok(())
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        let data = self.data.read().await;
+        let mut entries: Vec<(&String, &VectorDocument)> = data.documents.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        Ok(entries
+            .into_iter()
+            .map(|(_, vd)| vd.document.clone())
+            .collect())
+    }
+
+    async fn scan_after(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Document>, Option<String>), VectorStoreError> {
+        if limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let data = self.data.read().await;
+        let mut entries: Vec<(&String, &VectorDocument)> = data.documents.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        let start = match cursor {
+            Some(cursor) => entries.partition_point(|(key, _)| key.as_str() <= cursor),
+            None => 0,
+        };
+        let end = start.saturating_add(limit).min(entries.len());
+        let page: Vec<Document> = entries[start..end]
+            .iter()
+            .map(|(_, vd)| vd.document.clone())
+            .collect();
+        let next = if end < entries.len() {
+            Some(entries[end - 1].0.clone())
+        } else {
+            None
+        };
+        Ok((page, next))
     }
 
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {

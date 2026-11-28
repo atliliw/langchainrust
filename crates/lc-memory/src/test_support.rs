@@ -84,6 +84,7 @@ impl Runnable<Vec<Message>, LLMResult> for MockLlm {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             }),
             Some(Err(reason)) => Err(MockLlmError(reason)),
             None => Ok(LLMResult {
@@ -92,6 +93,7 @@ impl Runnable<Vec<Message>, LLMResult> for MockLlm {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             }),
         }
     }

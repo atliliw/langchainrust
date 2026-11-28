@@ -10,7 +10,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 
-use crate::{Document, FilterOp, MetadataFilter, SearchResult, VectorStore, VectorStoreError};
+use crate::{
+    validate_namespace, Document, FilterOp, MetadataFilter, SearchResult, VectorStore,
+    VectorStoreError,
+};
+
+/// Reserved metadata key carrying a document's namespace.
+///
+/// Chroma has no native namespace/tenant concept, so namespaces are expressed
+/// as an ordinary metadata field and filtered through Chroma's `where` clause.
+/// User metadata with this key is overwritten on write and never returned to
+/// callers.
+const NAMESPACE_METADATA_KEY: &str = "__lc_namespace";
+
+/// Chroma `where` clause selecting one namespace.
+fn namespace_where(namespace: &str) -> serde_json::Value {
+    serde_json::json!({ NAMESPACE_METADATA_KEY: { "$eq": namespace } })
+}
 
 /// Number of IDs to fetch+delete per round of [`ChromaDBVectorStore::clear`].
 ///
@@ -166,7 +182,8 @@ impl ChromaDBVectorStore {
     /// puts real detail into) instead of a bare status code.
     fn map_http_error(prefix: &str, err: HttpError) -> VectorStoreError {
         match err {
-            HttpError::Status { status, body } => {
+            HttpError::Status { status, body }
+            | HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
                 VectorStoreError::StorageError(format!("{prefix}: HTTP {status}: {body}"))
             }
             other => VectorStoreError::ConnectionError(format!("{prefix}: {other}")),
@@ -270,6 +287,15 @@ impl ChromaDBVectorStore {
         k: usize,
         filter: Option<&MetadataFilter>,
     ) -> ChromaQueryRequest {
+        Self::query_request_with_where(query_embedding, k, filter.map(filter_to_chroma))
+    }
+
+    /// Builds a query request from an already-translated Chroma `where` clause.
+    fn query_request_with_where(
+        query_embedding: &[f32],
+        k: usize,
+        where_filter: Option<serde_json::Value>,
+    ) -> ChromaQueryRequest {
         ChromaQueryRequest {
             query_embeddings: vec![query_embedding.to_vec()],
             n_results: k,
@@ -278,8 +304,84 @@ impl ChromaDBVectorStore {
                 "distances".to_string(),
                 "metadatas".to_string(),
             ]),
-            where_filter: filter.map(filter_to_chroma),
+            where_filter,
         }
+    }
+
+    /// Writes a batch into one namespace via Chroma's `add` or `upsert`.
+    async fn write_documents_with_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+        endpoint: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        if documents.len() != embeddings.len() {
+            return Err(VectorStoreError::StorageError(
+                "document count and embedding count mismatch".to_string(),
+            ));
+        }
+
+        let count = documents.len();
+        let ids: Vec<String> = (0..count)
+            .map(|i| {
+                documents[i]
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+            })
+            .collect();
+        let contents: Vec<String> = documents.iter().map(|d| d.content.clone()).collect();
+        let metadatas: Vec<HashMap<String, serde_json::Value>> = documents
+            .iter()
+            .map(|d| {
+                let mut metadata = d.metadata.clone();
+                // The namespace field is owned by the store, not the caller.
+                metadata.insert(
+                    NAMESPACE_METADATA_KEY.to_string(),
+                    serde_json::Value::String(namespace.to_string()),
+                );
+                metadata
+            })
+            .collect();
+
+        let request = ChromaAddRequest {
+            ids: ids.clone(),
+            embeddings,
+            documents: contents,
+            metadatas: Some(metadatas),
+        };
+        let url = self.collection_url(endpoint)?;
+        let body = serde_json::to_value(&request).map_err(|e| {
+            VectorStoreError::StorageError(format!("failed to serialize add request: {e}"))
+        })?;
+        let _ = self.post_json(&url, &body, "ChromaDB add failed").await?;
+        Ok(ids)
+    }
+
+    /// Returns whether `id` exists in `namespace` (used before a namespaced delete).
+    async fn id_exists_in_namespace(
+        &self,
+        id: &str,
+        namespace: &str,
+    ) -> Result<bool, VectorStoreError> {
+        let url = self.collection_url("get")?;
+        let body = serde_json::json!({
+            "ids": [id],
+            "where": namespace_where(namespace),
+            "include": []
+        });
+        let response = self
+            .post_json(&url, &body, "ChromaDB namespace get failed")
+            .await?;
+        let page: ChromaClearPage = serde_json::from_str(&response.body).map_err(|e| {
+            VectorStoreError::StorageError(format!("failed to parse namespace get: {e}"))
+        })?;
+        Ok(page.ids.is_some_and(|ids| !ids.is_empty()))
     }
 
     /// POSTs to `/query` and parses the result (shared by plain and filtered retrieval).
@@ -318,11 +420,12 @@ impl ChromaDBVectorStore {
                 let score = dist_list.get(i).copied().unwrap_or(0.0);
                 // ChromaDB returns L2 distance; convert to a similarity score (1 / (1 + dist))
                 let similarity = 1.0 / (1.0 + score);
-                let metadata = meta_list
+                let mut metadata = meta_list
                     .get(i)
                     .unwrap_or(&None)
                     .clone()
                     .unwrap_or_default();
+                metadata.remove(NAMESPACE_METADATA_KEY);
                 let doc_id = id_list.get(i).cloned();
 
                 results.push(SearchResult {
@@ -373,38 +476,57 @@ impl VectorStore for ChromaDBVectorStore {
         documents: Vec<Document>,
         embeddings: Vec<Vec<f32>>,
     ) -> Result<Vec<String>, VectorStoreError> {
-        if documents.is_empty() {
-            return Ok(Vec::new());
+        self.write_documents_with_namespace(documents, embeddings, "", "add")
+            .await
+    }
+
+    async fn add_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        self.write_documents_with_namespace(documents, embeddings, namespace, "add")
+            .await
+    }
+
+    async fn upsert_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        self.write_documents_with_namespace(documents, embeddings, namespace, "upsert")
+            .await
+    }
+
+    async fn search_in_namespace(
+        &self,
+        query_embedding: &[f32],
+        k: usize,
+        namespace: &str,
+    ) -> Result<Vec<SearchResult>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let request =
+            Self::query_request_with_where(query_embedding, k, Some(namespace_where(namespace)));
+        self.query_impl(request).await
+    }
+
+    async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
+        validate_namespace(namespace)?;
+        // Chroma's delete endpoint takes either ids or a where clause, so first
+        // confirm the id belongs to the namespace, then delete it by id.
+        if !self.id_exists_in_namespace(id, namespace).await? {
+            return Err(VectorStoreError::DocumentNotFound(format!(
+                "{id} (namespace '{namespace}')"
+            )));
         }
-
-        let count = documents.len();
-        let ids: Vec<String> = (0..count)
-            .map(|i| {
-                documents[i]
-                    .id
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
-            })
-            .collect();
-
-        let contents: Vec<String> = documents.iter().map(|d| d.content.clone()).collect();
-        let metadatas: Vec<HashMap<String, serde_json::Value>> =
-            documents.iter().map(|d| d.metadata.clone()).collect();
-        let has_metadata = metadatas.iter().any(|m| !m.is_empty());
-
-        let request = ChromaAddRequest {
-            ids: ids.clone(),
-            embeddings,
-            documents: contents,
-            metadatas: if has_metadata { Some(metadatas) } else { None },
-        };
-
-        let url = self.collection_url("add")?;
-        let body = serde_json::to_value(&request).map_err(|e| {
-            VectorStoreError::StorageError(format!("failed to serialize add request: {e}"))
-        })?;
-        let _ = self.post_json(&url, &body, "ChromaDB add failed").await?;
-        Ok(ids)
+        let url = self.collection_url("delete")?;
+        let body = json!({ "ids": [id] });
+        let _ = self
+            .post_json(&url, &body, "ChromaDB namespace delete failed")
+            .await?;
+        Ok(())
     }
 
     async fn similarity_search(
@@ -440,7 +562,7 @@ impl VectorStore for ChromaDBVectorStore {
             .await;
         let response = match response {
             // A `not found` (e.g. 404) means no document — same as an empty result.
-            Err(HttpError::Status { .. }) => return Ok(None),
+            Err(HttpError::Status { .. } | HttpError::Api(_)) => return Ok(None),
             Err(e) => return Err(Self::map_http_error("ChromaDB get_document error", e)),
             Ok(r) => r,
         };
@@ -459,12 +581,13 @@ impl VectorStore for ChromaDBVectorStore {
             .next()
             .flatten()
             .unwrap_or_default();
-        let metadata = get_result
+        let mut metadata = get_result
             .metadatas
             .into_iter()
             .next()
             .flatten()
             .unwrap_or_default();
+        metadata.remove(NAMESPACE_METADATA_KEY);
 
         Ok(Some(Document {
             content,
@@ -486,7 +609,7 @@ impl VectorStore for ChromaDBVectorStore {
             .await;
         let response = match response {
             // A `not found` (e.g. 404) means no embedding — same as an empty result.
-            Err(HttpError::Status { .. }) => return Ok(None),
+            Err(HttpError::Status { .. } | HttpError::Api(_)) => return Ok(None),
             Err(e) => return Err(Self::map_http_error("ChromaDB get_embedding error", e)),
             Ok(r) => r,
         };

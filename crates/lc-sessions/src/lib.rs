@@ -36,7 +36,7 @@ pub mod session_runnable;
 pub mod store;
 
 pub use events::{
-    AutoCompaction, EventPayload, EventSessionManager, EventStore, FileCheckpoint,
+    AutoCompaction, EventPayload, EventSessionManager, EventStore, FileCheckpoint, FileEventStore,
     MemoryEventStore, NoopCheckpoint, ProjectedSession, SessionCheckpoint, SessionEvent, Turn,
 };
 #[allow(deprecated)]
