@@ -42,6 +42,11 @@ pub struct RAGPipeline {
     retrieve_k: usize,
     /// System prompt
     system_prompt: String,
+    /// Optional character budget for the concatenated context. When set,
+    /// sources are taken in retrieval order until the budget would be
+    /// exceeded (`context_editing::fit_to_budget`), preventing the prompt
+    /// from silently overflowing the model window.
+    max_context_chars: Option<usize>,
 }
 
 impl std::fmt::Debug for RAGPipeline {
@@ -50,6 +55,7 @@ impl std::fmt::Debug for RAGPipeline {
             .field("model_name", &self.llm.model_name())
             .field("retrieve_k", &self.retrieve_k)
             .field("system_prompt", &self.system_prompt)
+            .field("max_context_chars", &self.max_context_chars)
             .finish()
     }
 }
@@ -87,6 +93,16 @@ impl RAGPipeline {
             .await?;
 
         let sources: Vec<Document> = search_results.iter().map(|r| r.document.clone()).collect();
+        // Budget the context before concatenation: keeping retrieval order and
+        // dropping whole documents that would exceed the cap is deterministic,
+        // citation-preserving, and never splits a document mid-sentence.
+        let sources: Vec<Document> = match self.max_context_chars {
+            Some(max_chars) => crate::context_editing::fit_to_budget(&sources, Some(max_chars))
+                .into_iter()
+                .cloned()
+                .collect(),
+            None => sources,
+        };
 
         // 3. Build the context
         let context = if sources.is_empty() {
@@ -155,6 +171,7 @@ pub struct RAGPipelineBuilder {
     retriever: Option<Arc<dyn RetrieverTrait>>,
     retrieve_k: usize,
     system_prompt: Option<String>,
+    max_context_chars: Option<usize>,
 }
 
 impl RAGPipelineBuilder {
@@ -167,7 +184,19 @@ impl RAGPipelineBuilder {
             retriever: None,
             retrieve_k: 4,
             system_prompt: None,
+            max_context_chars: None,
         }
+    }
+
+    /// Caps the concatenated context at `max_chars` characters.
+    ///
+    /// Sources are kept in retrieval order; the first document that would
+    /// exceed the budget and every later one are dropped. This is a
+    /// deterministic guard against overflowing the model window, not a
+    /// semantic compressor.
+    pub fn max_context_chars(mut self, max_chars: usize) -> Self {
+        self.max_context_chars = Some(max_chars);
+        self
     }
 
     /// Sets the LLM (any type implementing `BaseChatModel`)
@@ -283,6 +312,7 @@ impl RAGPipelineBuilder {
             system_prompt: self.system_prompt.unwrap_or_else(|| {
                 "You are a helpful assistant that answers questions based on the provided context.".to_string()
             }),
+            max_context_chars: self.max_context_chars,
         })
     }
 }

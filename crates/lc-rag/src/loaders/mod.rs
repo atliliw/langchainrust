@@ -4,30 +4,53 @@
 //! Provides document loading from files in various formats, including PDF, CSV, Text, JSON,
 //! Markdown, HTML, etc. v0.4.1 added the WebScraper, Sitemap, and Docx loaders.
 
+mod connectors;
 mod csv;
 mod docx;
+mod email;
+mod epub;
+mod git_repo;
 mod html;
 mod json;
 mod markdown;
 mod pdf;
+mod pptx;
 mod sitemap;
+mod sql_dump;
 mod text;
 mod web_scraper;
+mod xlsx;
 
+pub use connectors::{
+    parse_confluence_content, parse_notion_blocks, ConfluenceLoader, GcsObjectLoader, NotionLoader,
+    S3ObjectLoader,
+};
 pub use csv::CSVLoader;
 pub use docx::DocxLoader;
+pub use email::{EmailFormat, EmailLoader};
+pub use epub::EpubLoader;
+pub use git_repo::GitRepoLoader;
 pub use html::HTMLLoader;
 pub use json::JSONLoader;
 pub use markdown::MarkdownLoader;
 pub use pdf::PDFLoader;
+pub use pptx::PptxLoader;
 pub use sitemap::SitemapLoader;
+pub use sql_dump::SqlDumpLoader;
 pub use text::TextLoader;
 pub use web_scraper::WebScraperLoader;
+pub use xlsx::XlsxLoader;
 
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use lc_vector_stores::Document;
+use regex::Regex;
+use std::io::Read;
+use std::pin::Pin;
+use std::sync::LazyLock;
 use std::time::Duration;
+
+use crate::retriever::RetrieverError;
 
 /// A5: cap the response body a URL-based loader will accept, so a hostile or
 /// misconfigured target cannot exhaust memory by streaming an unbounded body.
@@ -73,6 +96,133 @@ pub(crate) async fn bounded_read_utf8(
         }
     }
     String::from_utf8(buf).map_err(|e| LoaderError::Other(format!("file is not valid UTF-8: {e}")))
+}
+
+/// Bounded binary read for archive-based loaders (ZIP packages).
+pub(crate) async fn bounded_read_bytes(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, LoaderError> {
+    use tokio::io::AsyncReadExt;
+    let metadata = tokio::fs::metadata(path).await?;
+    if metadata.len() as usize > max_bytes {
+        return Err(LoaderError::Other(format!(
+            "file exceeds size bound of {max_bytes} bytes: {}",
+            path.display()
+        )));
+    }
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).await?;
+    if buf.len() > max_bytes {
+        return Err(LoaderError::Other(format!(
+            "file exceeds size bound of {max_bytes} bytes: {}",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Reads one ZIP entry as UTF-8, bounded by `max_bytes` (decompression-bomb guard).
+pub(crate) fn read_zip_entry_text(
+    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, LoaderError> {
+    let mut entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(error) => {
+            return Err(LoaderError::Other(format!(
+                "failed to open ZIP entry '{name}': {error}"
+            )))
+        }
+    };
+    let mut text = String::new();
+    (&mut entry)
+        .take((max_bytes + 1) as u64)
+        .read_to_string(&mut text)
+        .map_err(|error| {
+            LoaderError::Other(format!("failed to read ZIP entry '{name}': {error}"))
+        })?;
+    if text.len() > max_bytes {
+        return Err(LoaderError::Other(format!(
+            "decompressed ZIP entry '{name}' exceeds {max_bytes} bytes"
+        )));
+    }
+    Ok(Some(text))
+}
+
+/// Decodes XML/HTML entities (`&amp;`, `&#233;`, `&#xE9;`, common named entities).
+pub(crate) fn xml_unescape(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(index) = rest.find('&') {
+        output.push_str(&rest[..index]);
+        let after = &rest[index..];
+        let Some(end) = after.find(';') else {
+            output.push('&');
+            rest = &after[1..];
+            continue;
+        };
+        let entity = &after[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            "mdash" => Some('—'),
+            "ndash" => Some('–'),
+            "hellip" => Some('…'),
+            "rsquo" | "lsquo" => Some('\''),
+            "ldquo" | "rdquo" => Some('"'),
+            _ => {
+                let code = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .or_else(|| {
+                        entity
+                            .strip_prefix('#')
+                            .and_then(|dec| dec.parse::<u32>().ok())
+                    });
+                code.and_then(char::from_u32)
+            }
+        };
+        match decoded {
+            Some(ch) => {
+                output.push(ch);
+                rest = &after[end + 1..];
+            }
+            None => {
+                output.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+static SCRIPT_STYLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>")
+        .expect("static script/style regex must compile")
+});
+static HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<head\b[^>]*>.*?</head>").expect("static head regex must compile")
+});
+static TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<[^>]+>").expect("static tag regex must compile"));
+
+/// Strips head/scripts/styles/tags from HTML/XHTML and collapses whitespace.
+pub(crate) fn html_to_text(html: &str) -> String {
+    let without_head = HEAD_RE.replace_all(html, " ");
+    let without_blocks = SCRIPT_STYLE_RE.replace_all(&without_head, " ");
+    let without_tags = TAG_RE.replace_all(&without_blocks, " ");
+    let decoded = xml_unescape(&without_tags);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A5: shared SSRF-hardened HTTP fetch used by the URL-based loaders
@@ -173,6 +323,13 @@ impl From<pdf_extract::Error> for LoaderError {
     }
 }
 
+/// A lazily produced stream of documents (RAG-04 streaming ingestion).
+///
+/// Items use [`RetrieverError`] rather than [`LoaderError`] so a consumer can
+/// process loader output and retriever output through one error type. Loader
+/// failures are wrapped as [`RetrieverError::LoaderError`].
+pub type DocumentStream = Pin<Box<dyn Stream<Item = Result<Document, RetrieverError>> + Send>>;
+
 /// Document loader trait
 ///
 /// Defines the common interface for loading documents from a source.
@@ -183,6 +340,24 @@ pub trait DocumentLoader: Send + Sync {
     /// # Returns
     /// The loaded documents
     async fn load(&self) -> Result<Vec<Document>, LoaderError>;
+
+    /// Lazily loads documents as a stream.
+    ///
+    /// The default implementation calls [`Self::load`] and replays the result
+    /// one document at a time, so every loader supports streaming without
+    /// changes. Loaders whose source can be read incrementally should override
+    /// this method (see [`TextLoader`]).
+    async fn load_stream(&self) -> Result<DocumentStream, RetrieverError> {
+        let documents = self.load().await?;
+        Ok(Box::pin(futures_util::stream::iter(
+            documents.into_iter().map(Ok::<Document, RetrieverError>),
+        )))
+    }
+
+    /// Alias for [`Self::load_stream`] (LangChain-style naming).
+    async fn lazy_load(&self) -> Result<DocumentStream, RetrieverError> {
+        self.load_stream().await
+    }
 }
 
 #[cfg(test)]

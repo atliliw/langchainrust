@@ -3,10 +3,12 @@
 //!
 //! Stores entities, relations, and communities without any external graph crate.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 
 /// A named entity extracted from a document.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entity {
     /// Unique entity id.
     pub id: String,
@@ -19,7 +21,7 @@ pub struct Entity {
 }
 
 /// A directed relation between two entities.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Relation {
     /// Id of the source entity.
     pub source: String,
@@ -35,7 +37,7 @@ pub struct Relation {
 
 /// A community of entities detected by hierarchical Leiden community
 /// detection.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Community {
     /// Globally unique community id. Communities are stored level by level,
     /// so a community's id also indexes its summary in the parallel summary
@@ -54,7 +56,7 @@ pub struct Community {
 }
 
 /// In-memory graph store backed by adjacency lists.
-#[derive(Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphStore {
     entities: HashMap<String, Entity>,
     relations: Vec<Relation>,
@@ -92,6 +94,55 @@ impl GraphStore {
             .or_default()
             .push(idx);
         self.relations.push(relation);
+    }
+
+    /// Serializes the graph to JSON.
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| format!("graph serialization failed: {e}"))
+    }
+
+    /// Restores a graph from [`Self::to_json`] and rebuilds the adjacency lists.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let mut store: Self =
+            serde_json::from_str(json).map_err(|e| format!("graph deserialization failed: {e}"))?;
+        store.rebuild_adjacency();
+        Ok(store)
+    }
+
+    /// Saves the graph atomically (temp file + rename).
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        let json = self.to_json()?;
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, json).map_err(|e| format!("failed to write graph temp file: {e}"))?;
+        // Windows refuses to rename over an existing file.
+        if std::fs::rename(&temp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&temp, path)
+                .map_err(|e| format!("failed to replace graph file: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Loads a graph saved with [`Self::save_to_file`].
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let json = std::fs::read_to_string(path.as_ref())
+            .map_err(|e| format!("failed to read graph file: {e}"))?;
+        Self::from_json(&json)
+    }
+
+    fn rebuild_adjacency(&mut self) {
+        self.adjacency.clear();
+        for (index, relation) in self.relations.iter().enumerate() {
+            self.adjacency
+                .entry(relation.source.clone())
+                .or_default()
+                .push(index);
+            self.adjacency
+                .entry(relation.target.clone())
+                .or_default()
+                .push(index);
+        }
     }
 
     /// Returns a reference to an entity by id.
@@ -361,5 +412,64 @@ mod tests {
         assert_eq!(store.relation_count(), 0);
         assert!(store.communities().is_empty());
         assert!(store.community_summaries().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    fn sample() -> GraphStore {
+        let mut store = GraphStore::new();
+        store.add_entity(Entity {
+            id: "e1".into(),
+            name: "Rust".into(),
+            entity_type: "Language".into(),
+            description: "systems language".into(),
+        });
+        store.add_entity(Entity {
+            id: "e2".into(),
+            name: "Tokio".into(),
+            entity_type: "Runtime".into(),
+            description: "async runtime".into(),
+        });
+        store.add_relation(Relation {
+            source: "e1".into(),
+            target: "e2".into(),
+            relation_type: "has_runtime".into(),
+            description: "Rust uses Tokio".into(),
+            doc_id: Some("d1".into()),
+        });
+        store.set_communities(vec![Community {
+            id: 0,
+            entities: vec!["e1".into(), "e2".into()],
+            level: 0,
+            parent: None,
+        }]);
+        store.set_community_summaries(vec!["Rust async ecosystem".into()]);
+        store
+    }
+
+    #[test]
+    fn json_roundtrip_rebuilds_adjacency() {
+        let store = sample();
+        let restored = GraphStore::from_json(&store.to_json().unwrap()).unwrap();
+        assert_eq!(restored.entity_count(), 2);
+        assert_eq!(restored.relation_count(), 1);
+        assert_eq!(restored.neighbors("e1"), vec!["e2".to_string()]);
+        assert_eq!(restored.communities().len(), 1);
+        assert_eq!(restored.community_summaries(), &["Rust async ecosystem"]);
+    }
+
+    #[test]
+    fn file_roundtrip_replaces_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.json");
+        let store = sample();
+        store.save_to_file(&path).unwrap();
+        // Overwrite path with a different graph to exercise the replace branch.
+        store.save_to_file(&path).unwrap();
+        let restored = GraphStore::load_from_file(&path).unwrap();
+        assert_eq!(restored.entity_count(), 2);
     }
 }

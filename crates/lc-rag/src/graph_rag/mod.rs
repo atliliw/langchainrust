@@ -24,10 +24,17 @@ pub mod extractor;
 pub mod graph_store;
 pub mod leiden;
 pub mod matcher;
+pub mod persistence;
 pub mod query;
 
 pub use graph_store::{Community, Entity, GraphStore, Relation};
 pub use matcher::{EmbeddingMatcher, EntityMatcher, KeywordMatcher};
+#[cfg(feature = "graph-postgres")]
+pub use persistence::PostgresGraphPersistence;
+pub use persistence::{
+    parse_neo4j_snapshot, FileGraphPersistence, GraphPersistence, MemoryGraphPersistence,
+    Neo4jGraphPersistence,
+};
 pub use query::{GlobalLevel, GraphRAGResult, QueryMode};
 
 use lc_core::language_models::BaseChatModel;
@@ -53,6 +60,10 @@ pub enum GraphRAGError {
     /// An error during community detection or summarization.
     #[error("Community error: {0}")]
     CommunityError(String),
+
+    /// Graph snapshot save/load failed.
+    #[error("Persistence error: {0}")]
+    PersistenceError(String),
 }
 
 /// Configuration for GraphRAG.
@@ -77,6 +88,9 @@ pub struct GraphRAGConfig {
     /// Custom entity matcher for local/hybrid queries.
     /// When None, uses the default KeywordMatcher.
     pub entity_matcher: Option<Box<dyn EntityMatcher>>,
+    /// Additional extraction rounds that ask the model for entities/relations
+    /// it missed (GLiNER-style gleaning). `0` disables gleaning.
+    pub gleaning_rounds: usize,
 }
 
 impl Default for GraphRAGConfig {
@@ -89,6 +103,7 @@ impl Default for GraphRAGConfig {
             max_community_levels: community::DEFAULT_MAX_LEVELS,
             max_context_tokens: None,
             entity_matcher: None,
+            gleaning_rounds: 1,
         }
     }
 }
@@ -97,6 +112,12 @@ impl GraphRAGConfig {
     /// Creates a `GraphRAGConfig` with default values.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the number of gleaning rounds (0 disables).
+    pub fn with_gleaning_rounds(mut self, rounds: usize) -> Self {
+        self.gleaning_rounds = rounds;
+        self
     }
 
     /// Sets the maximum number of entities to extract per document.
@@ -175,15 +196,51 @@ impl<M: BaseChatModel> GraphRAG<M> {
         self
     }
 
+    /// Saves the current knowledge graph to `path` (atomic replace).
+    ///
+    /// Loading it in a fresh process restores entities, relations, communities,
+    /// and community summaries; the adjacency lists are rebuilt on load.
+    pub async fn save_graph(&self, path: impl AsRef<std::path::Path>) -> Result<(), GraphRAGError> {
+        let store = self.store.read().await;
+        store
+            .save_to_file(path)
+            .map_err(GraphRAGError::PersistenceError)
+    }
+
+    /// Saves the graph through any [`GraphPersistence`] backend.
+    pub async fn persist(&self, persistence: &dyn GraphPersistence) -> Result<(), GraphRAGError> {
+        let graph = self.store.read().await.clone();
+        persistence.save(&graph).await
+    }
+
+    /// Restores the graph from a backend; returns `false` when empty.
+    pub async fn restore(&self, persistence: &dyn GraphPersistence) -> Result<bool, GraphRAGError> {
+        match persistence.load().await? {
+            Some(graph) => {
+                *self.store.write().await = graph;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Replaces the in-memory graph with a saved snapshot.
+    pub async fn load_graph(&self, path: impl AsRef<std::path::Path>) -> Result<(), GraphRAGError> {
+        let store = GraphStore::load_from_file(path).map_err(GraphRAGError::PersistenceError)?;
+        *self.store.write().await = store;
+        Ok(())
+    }
+
     /// Adds documents to the knowledge graph by extracting entities and
     /// relations from each document via the LLM.
     pub async fn add_documents(&self, docs: &[Document]) -> Result<(), GraphRAGError> {
         for doc in docs {
-            let extraction = extractor::extract(
+            let extraction = extractor::extract_with_gleaning(
                 &self.llm,
                 &doc.content,
                 self.config.max_entities_per_doc,
                 self.config.max_relations_per_doc,
+                self.config.gleaning_rounds,
             )
             .await?;
 
@@ -522,6 +579,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
 
