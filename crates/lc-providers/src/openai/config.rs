@@ -32,8 +32,13 @@ pub const OPENAI_MODELS: [&str; 6] = [
 /// variants, without needing a crate upgrade. Non-reasoning ids (`gpt-*`,
 /// `gpt-4o*`, custom fine-tunes) are untouched and keep `max_tokens`.
 pub fn is_openai_reasoning_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
     let mut chars = model.chars();
+    // o-series (`o1`, `o3-mini`, `o4-*`, …) and the GPT-5 family are both
+    // reasoning families: they reject `max_tokens` and expect
+    // `max_completion_tokens`.
     matches!((chars.next(), chars.next()), (Some('o'), Some(c)) if c.is_ascii_digit())
+        || model.starts_with("gpt-5")
 }
 
 /// OpenAI configuration

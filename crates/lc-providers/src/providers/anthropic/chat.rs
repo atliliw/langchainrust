@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use lc_core::http::{HttpClient, RequestOptions};
 use lc_core::language_models::{LLMResult, TokenUsage};
 use lc_core::tools::{StructuredOutput, ToolCall, ToolDefinition};
 use lc_schema::Message;
@@ -29,13 +30,18 @@ use crate::ProviderError;
 /// Extracted to a named const (rather than an inline `SAFE_RETRY`) specifically
 /// so `tests::assert_billed_chat_uses_predispatch_only_retry` guarantees the
 /// call site cannot silently regress to [`crate::retry::DEFAULT_RETRY`].
+#[allow(dead_code)] // pins the policy now enforced by lc_core::http (asserted in tests)
 pub(crate) const CHAT_RETRY: crate::retry::RetryConfig = crate::retry::SAFE_RETRY;
 
 /// Anthropic Claude chat client.
 #[derive(Clone)]
 pub struct AnthropicChat {
     pub(crate) config: AnthropicConfig,
-    pub(crate) client: reqwest::Client,
+    /// Buffered client for non-streaming calls (unified HTTP layer: bounded
+    /// body, retriable status set, `Retry-After`, cancellation).
+    pub(crate) http_api: HttpClient,
+    /// SSE-profile client for streaming calls (establishment retries only).
+    pub(crate) http_sse: HttpClient,
 }
 
 impl AnthropicChat {
@@ -43,8 +49,41 @@ impl AnthropicChat {
     pub fn new(config: AnthropicConfig) -> Self {
         Self {
             config,
-            // 0.22.0 audit fix (H-P1): shared client with a connect timeout.
-            client: crate::retry::default_client(),
+            http_api: crate::provider_http::provider_api_client(),
+            http_sse: crate::provider_http::provider_sse_client(),
+        }
+    }
+
+    /// Per-request headers for the Messages API: `x-api-key` auth plus the
+    /// required `anthropic-version`.
+    fn request_options(&self) -> Result<RequestOptions, AnthropicError> {
+        crate::provider_http::ensure_provider_api_key(
+            self.config.api_key.expose_secret(),
+            "ANTHROPIC_API_KEY",
+        )
+        .map_err(AnthropicError::from)?;
+        let key = reqwest::header::HeaderValue::from_str(self.config.api_key.expose_secret())
+            .map_err(|e| {
+                AnthropicError::Api(format!("invalid ANTHROPIC_API_KEY header value: {e}"))
+            })?;
+        Ok(RequestOptions::new()
+            .header(reqwest::header::HeaderName::from_static("x-api-key"), key)
+            .header(
+                reqwest::header::HeaderName::from_static("anthropic-version"),
+                reqwest::header::HeaderValue::from_static("2023-06-01"),
+            ))
+    }
+
+    /// Maps the unified HTTP error onto the Anthropic error enum.
+    fn map_http_error(err: lc_core::http::HttpError) -> AnthropicError {
+        match err {
+            lc_core::http::HttpError::Api(e) => {
+                AnthropicError::Api(format!("HTTP {}: {}", e.status, e.body))
+            }
+            lc_core::http::HttpError::Status { status, body } => {
+                AnthropicError::Api(format!("HTTP {status}: {body}"))
+            }
+            other => AnthropicError::Http(other.to_string()),
         }
     }
 
@@ -76,7 +115,8 @@ impl AnthropicChat {
         };
         Self {
             config,
-            client: self.client.clone(),
+            http_api: self.http_api.clone(),
+            http_sse: self.http_sse.clone(),
         }
     }
 
@@ -115,7 +155,7 @@ impl AnthropicChat {
 
         AnthropicStructuredOutputMethod {
             config,
-            client: self.client.clone(),
+            http: self.http_api.clone(),
             _phantom: PhantomData,
         }
     }
@@ -144,6 +184,16 @@ impl AnthropicChat {
     pub(crate) fn message_to_anthropic_format(message: &Message) -> AnthropicMessage {
         match &message.message_type {
             lc_schema::MessageType::Human => {
+                // SCHEMA-01: ordered content parts are authoritative when they
+                // yield at least one wire block; otherwise fall back to the
+                // legacy path below.
+                let ordered = Self::content_parts_to_anthropic_blocks(&message.content_parts);
+                if !ordered.is_empty() {
+                    return AnthropicMessage {
+                        role: "user".to_string(),
+                        content: AnthropicMessageContent::Blocks(ordered),
+                    };
+                }
                 // B7: unified multimodal mapping over every attached medium.
                 // Images become base64 `image` blocks; PDF files become base64
                 // `document` blocks. The Messages API accepts neither audio/video
@@ -203,6 +253,17 @@ impl AnthropicChat {
                 }
             }
             lc_schema::MessageType::AI => {
+                // SCHEMA-01: ordered parts win when present. Assistant replay
+                // should carry ToolUse / Thinking parts explicitly; thinking
+                // blocks are emitted only with a signature (Anthropic rejects
+                // unsigned thinking blocks).
+                let ordered = Self::content_parts_to_anthropic_blocks(&message.content_parts);
+                if !ordered.is_empty() {
+                    return AnthropicMessage {
+                        role: "assistant".to_string(),
+                        content: AnthropicMessageContent::Blocks(ordered),
+                    };
+                }
                 let mut content_parts: Vec<AnthropicContentBlock> = vec![];
                 if let Some(tool_calls) = &message.tool_calls {
                     for tc in tool_calls {
@@ -254,6 +315,70 @@ impl AnthropicChat {
                 content: AnthropicMessageContent::Text(message.content.clone()),
             },
         }
+    }
+
+    /// Maps ordered [`lc_schema::ContentPart`]s onto Anthropic wire blocks,
+    /// preserving caller order (SCHEMA-01).
+    ///
+    /// Unsupported parts are skipped rather than failing the request:
+    /// audio/video have no Messages API block, hosted (non-data-URI) images are
+    /// dropped by [`Self::image_to_anthropic_source`], non-PDF files by
+    /// [`Self::file_to_anthropic_document`], and unsigned thinking blocks
+    /// cannot be replayed. Returns an empty vector when nothing maps, letting
+    /// callers fall back to the legacy fields.
+    fn content_parts_to_anthropic_blocks(
+        parts: &[lc_schema::ContentPart],
+    ) -> Vec<AnthropicContentBlock> {
+        use lc_schema::ContentPart;
+
+        let mut blocks = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                ContentPart::Text { text } => {
+                    blocks.push(AnthropicContentBlock::Text { text: text.clone() })
+                }
+                ContentPart::Image { image } => {
+                    if let Some(source) = Self::image_to_anthropic_source(image) {
+                        blocks.push(AnthropicContentBlock::Image { source });
+                    }
+                }
+                ContentPart::File { file } => {
+                    if let Some((source, filename)) = Self::file_to_anthropic_document(file) {
+                        blocks.push(AnthropicContentBlock::Document { source, filename });
+                    }
+                }
+                ContentPart::ToolUse { id, name, input } => {
+                    blocks.push(AnthropicContentBlock::ToolUse {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    });
+                }
+                ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } => blocks.push(AnthropicContentBlock::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    content: content.clone(),
+                }),
+                ContentPart::Thinking {
+                    text,
+                    signature: Some(signature),
+                } => blocks.push(AnthropicContentBlock::Thinking {
+                    thinking: text.clone(),
+                    signature: signature.clone(),
+                }),
+                ContentPart::Thinking {
+                    signature: None, ..
+                } => log::warn!(
+                    "Anthropic: dropping thinking part without a signature \
+                     (unsigned thinking blocks cannot be replayed)"
+                ),
+                // The Messages API has no audio/video block.
+                ContentPart::Audio { .. } | ContentPart::Video { .. } => {}
+            }
+        }
+        blocks
     }
 
     /// Converts an ImageContent to an AnthropicImageSource.
@@ -446,7 +571,10 @@ impl AnthropicChat {
         // so a stable conversation tail is cached across turns (agent loops).
         if self.caches_last_message() {
             if let Some(marker) = self.cache_breakpoint() {
-                if let Some(last) = body["messages"].as_array_mut().and_then(|arr| arr.last_mut()) {
+                if let Some(last) = body["messages"]
+                    .as_array_mut()
+                    .and_then(|arr| arr.last_mut())
+                {
                     Self::mark_content_block_cached(last, marker);
                 }
             }
@@ -498,10 +626,7 @@ impl AnthropicChat {
     /// `cache_control` breakpoint. A plain-string content is first promoted to
     /// a single `text` block (Anthropic only honors `cache_control` on
     /// content-block arrays).
-    fn mark_content_block_cached(
-        msg: &mut serde_json::Value,
-        marker: serde_json::Value,
-    ) {
+    fn mark_content_block_cached(msg: &mut serde_json::Value, marker: serde_json::Value) {
         let content = msg.get_mut("content").expect("message carries content");
         let array = match content.as_array_mut() {
             Some(array) => array,
@@ -524,8 +649,11 @@ impl AnthropicChat {
         // §4: fail fast on an empty key (covers manual `Config::new("")` /
         // post-construction mutation) instead of shipping a keyless `x-api-key`
         // header that 401s over the wire — mirrors `provider_request_options`.
-        crate::provider_http::ensure_provider_api_key(self.config.api_key.expose_secret(), "ANTHROPIC_API_KEY")
-            .map_err(AnthropicError::from)?;
+        crate::provider_http::ensure_provider_api_key(
+            self.config.api_key.expose_secret(),
+            "ANTHROPIC_API_KEY",
+        )
+        .map_err(AnthropicError::from)?;
         let url = format!("{}/messages", self.config.base_url);
         // B7: fetch inline-only media through the SSRF guard and reject
         // modalities the Messages API does not support (audio/video, non-PDF).
@@ -537,42 +665,17 @@ impl AnthropicChat {
 
         // 0.22.0 audit fix (H-P2): retry transient failures (429/5xx/network).
         // 0.26.0 P0-2 (fix of A14 deferral): this is a non-idempotent, billed
-        // POST. DEFAULT_RETRY replays a post-dispatch timeout/5xx and runs (and
-        // bills) the generation twice, discarding the first result. Route the
-        // call through the pinned `CHAT_RETRY` (= SAFE_RETRY) so only provably
-        // pre-dispatch transport failures are replayed — at-most-once billing.
-        let response = crate::retry::send_with_retry(
-            || {
-                self.client
-                    .post(&url)
-                    .header("x-api-key", self.config.api_key.expose_secret())
-                    .header("anthropic-version", "2023-06-01")
-                    .header("Content-Type", "application/json")
-                    .json(&body)
-            },
-            &CHAT_RETRY,
-        )
-        .await
-        .map_err(|e| AnthropicError::Http(e.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            // T1: don't swallow a failure to read the error body — surface it as
-            // its own state so the caller can see `failed to read error body`
-            // instead of an empty string alongside the status code.
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<failed to read error body: {e}>"));
-            return Err(AnthropicError::Api(format!(
-                "HTTP {}: {}",
-                status, error_text
-            )));
-        }
-
-        let anthropic_response: AnthropicResponse = response
-            .json()
+        // POST. The unified HTTP client's default POST retry mode is
+        // `PreDispatchOnly`, so only provably pre-dispatch transport failures
+        // are replayed — at-most-once billing. Retriable statuses are returned
+        // to the caller instead of being replayed.
+        let response = self
+            .http_api
+            .post_json_with(&url, &body, self.request_options()?)
             .await
+            .map_err(Self::map_http_error)?;
+
+        let anthropic_response: AnthropicResponse = serde_json::from_str(&response.body)
             .map_err(|e| AnthropicError::Parse(e.to_string()))?;
 
         let mut thinking_content = String::new();
@@ -647,9 +750,12 @@ impl AnthropicChat {
             } else {
                 Some(thinking_content)
             },
+            finish_reason: anthropic_response.stop_reason,
         })
     }
 
+    /// Internal streaming implementation without a cancellation token.
+    #[allow(dead_code)] // in-crate tests still call the no-token variant
     pub(crate) async fn stream_chat_internal(
         &self,
         messages: Vec<Message>,
@@ -657,9 +763,19 @@ impl AnthropicChat {
         Pin<Box<dyn Stream<Item = Result<AnthropicStreamToken, AnthropicError>> + Send>>,
         AnthropicError,
     > {
+        self.stream_chat_internal_with_cancel(messages, None).await
+    }
+
+    pub(crate) async fn stream_chat_internal_with_cancel(
+        &self,
+        messages: Vec<Message>,
+        cancel: Option<lc_core::runnables::CancellationToken>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<AnthropicStreamToken, AnthropicError>> + Send>>,
+        AnthropicError,
+    > {
         // §4: fail fast on an empty key, mirroring the non-streaming path.
-        crate::provider_http::ensure_provider_api_key(self.config.api_key.expose_secret(), "ANTHROPIC_API_KEY")
-            .map_err(AnthropicError::from)?;
+        let opts = self.request_options()?;
         let url = format!("{}/messages", self.config.base_url);
         // B7: same media resolution as the non-streaming path.
         let mut messages = messages;
@@ -668,31 +784,13 @@ impl AnthropicChat {
             .map_err(|e| AnthropicError::Api(e.to_string()))?;
         let body = self.build_request_body(messages, true);
 
-        let response = self
-            .client
-            .post(&url)
-            .header("x-api-key", self.config.api_key.expose_secret())
-            .header("anthropic-version", "2023-06-01")
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
+        // 0.25.0 unified HTTP layer: stream establishment retries, bounded
+        // framer, and a per-chunk idle guard live in `lc_core::http`.
+        let byte_stream = self
+            .http_sse
+            .open_sse(&url, Some(&body), opts)
             .await
-            .map_err(|e| AnthropicError::Http(e.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            // T1: surface a body-read failure as its own state, not a silent empty.
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<failed to read error body: {e}>"));
-            return Err(AnthropicError::Api(format!(
-                "HTTP {}: {}",
-                status, error_text
-            )));
-        }
-
-        let byte_stream = response.bytes_stream();
+            .map_err(Self::map_http_error)?;
         // 0.22.0 C1: byte-level framer — complete events are decoded to UTF-8,
         // so CJK characters split across TCP chunks are never lossy-torn.
         let sse_buffer = Arc::new(Mutex::new(SseByteFramer::new()));
@@ -705,6 +803,8 @@ impl AnthropicChat {
             use std::collections::HashMap;
 
             let mut byte_stream = byte_stream;
+            // CORE-05: honour caller cancellation by racing each read against
+            // `token.cancelled()`. Returning drops the response/connection.
             // 0.22.0 C2: accumulate streaming tool calls. `content_block_start`
             // (type=tool_use) opens a slot with id+name; `input_json_delta`
             // fragments append `partial_json`; `content_block_stop` flushes a
@@ -717,33 +817,17 @@ impl AnthropicChat {
             // track the marker and error after the loop instead of completing silently.
             let mut saw_message_stop = false;
             loop {
-                // 0.26.0 review 3.3: bare `bytes_stream()` has no idle guard. A
-                // peer that stops sending without closing would hang forever —
-                // wrap each read in PROVIDER_SSE_IDLE_TIMEOUT (resets per chunk)
-                // and surface the freeze as a StreamInterrupted, not a park.
-                let chunk = tokio::time::timeout(
-                    crate::provider_http::PROVIDER_SSE_IDLE_TIMEOUT,
-                    byte_stream.next(),
-                )
-                .await;
-                let chunk_result = match chunk {
-                    Ok(Some(cr)) => cr,
-                    Ok(None) => break,
-                    Err(_) => {
-                        // M2 (0.27.x): a 60s idle timeout firing AFTER the terminal
-                        // `message_stop` event is a clean end — treat it as such
-                        // instead of reporting an interruption. Only when no
-                        // message_stop was seen is the freeze a genuine truncation.
-                        if saw_message_stop {
-                            break;
-                        }
-                        let _ = tx
-                            .send(Err(AnthropicError::StreamInterrupted(
-                                "stream idle timeout (no data for 60s)".to_string(),
-                            )))
-                            .await;
-                        return;
+                let next = if let Some(token) = cancel.as_ref() {
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        next = byte_stream.next() => next,
                     }
+                } else {
+                    byte_stream.next().await
+                };
+                let chunk_result = match next {
+                    Some(cr) => cr,
+                    None => break,
                 };
                 if let Ok(bytes) = chunk_result {
                     // Extract complete SSE events from the byte-level framer
@@ -798,8 +882,23 @@ impl AnthropicChat {
                                         continue;
                                     }
                                     if event.type_field == "message_delta" {
-                                        // message_delta at the end of the stream carries usage; emit it as
-                                        // a standalone token so the streaming path also gets the full call usage.
+                                        // The terminal `message_delta` carries the stop
+                                        // reason and usage. Emit both as standalone
+                                        // tokens so the streaming path observes the
+                                        // same terminal facts as the buffered one.
+                                        if let Some(reason) =
+                                            event.delta.as_ref().and_then(|d| d.stop_reason.clone())
+                                        {
+                                            if tx
+                                                .send(Ok(AnthropicStreamToken::FinishReason(
+                                                    reason,
+                                                )))
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
                                         if let Some(usage) = event.usage {
                                             // B1 statistic: cache breakdown on the streaming path
                                             // (also exposed on `AnthropicUsage` itself).
@@ -943,7 +1042,7 @@ impl AnthropicChat {
 /// Method for structured output calls via Anthropic tool calling.
 pub struct AnthropicStructuredOutputMethod<T: DeserializeOwned + JsonSchema> {
     config: AnthropicConfig,
-    client: reqwest::Client,
+    http: HttpClient,
     _phantom: PhantomData<T>,
 }
 
@@ -952,7 +1051,8 @@ impl<T: DeserializeOwned + JsonSchema> AnthropicStructuredOutputMethod<T> {
     pub async fn invoke(&self, messages: Vec<Message>) -> Result<T, AnthropicError> {
         let chat = AnthropicChat {
             config: self.config.clone(),
-            client: self.client.clone(),
+            http_api: self.http.clone(),
+            http_sse: crate::provider_http::provider_sse_client(),
         };
 
         let result = chat.chat_internal(messages).await?;
@@ -1060,7 +1160,8 @@ mod tests {
         let method = chat.with_structured_output::<Out>();
         let inner = AnthropicChat {
             config: method.config.clone(),
-            client: chat.client.clone(),
+            http_api: chat.http_api.clone(),
+            http_sse: chat.http_sse.clone(),
         };
         let body = inner.build_request_body(vec![], false);
         assert_eq!(

@@ -69,6 +69,7 @@ mod tests_q3_q4 {
                 reasoning_tokens: None,
                 completion_tokens_details: None,
             }),
+            Some("stop".to_string()),
         );
 
         assert_eq!(result.content, "Hello");
@@ -87,7 +88,7 @@ mod tests_q3_q4 {
     fn test_llm_result_reasoning_does_not_leak_into_content() {
         // Q3: reasoning-only responses keep `content` empty — no fallback.
         let msg = message(Some(""), Some("reasoning only"));
-        let result = OpenAIChat::llm_result_from_message(&msg, "gpt-test".to_string(), None);
+        let result = OpenAIChat::llm_result_from_message(&msg, "gpt-test".to_string(), None, None);
 
         assert_eq!(result.content, "");
         assert_eq!(result.thinking_content.as_deref(), Some("reasoning only"));
@@ -96,7 +97,7 @@ mod tests_q3_q4 {
     #[test]
     fn test_llm_result_empty_content_no_thinking() {
         let msg = message(None, Some(""));
-        let result = OpenAIChat::llm_result_from_message(&msg, "gpt-test".to_string(), None);
+        let result = OpenAIChat::llm_result_from_message(&msg, "gpt-test".to_string(), None, None);
 
         assert_eq!(result.content, "");
         assert!(result.thinking_content.is_none());
@@ -112,7 +113,7 @@ mod tests_q3_q4 {
                 Ok(StreamChunk::new("world")),
             ]));
 
-        let (content, thinking, token_usage, tool_calls) =
+        let (content, thinking, token_usage, tool_calls, finish_reason) =
             OpenAIChat::aggregate_stream(stream).await.unwrap();
         assert_eq!(content, "Hello, world");
         assert!(thinking.is_none());
@@ -120,6 +121,7 @@ mod tests_q3_q4 {
         // usage / tool calls.
         assert!(token_usage.is_none());
         assert!(tool_calls.is_none());
+        assert!(finish_reason.is_none());
     }
 
     #[tokio::test]
@@ -133,11 +135,13 @@ mod tests_q3_q4 {
                 prompt_tokens: 3,
                 completion_tokens: 5,
                 total_tokens: 8,
-            ..TokenUsage::default()}),
+                ..TokenUsage::default()
+            }),
             tool_calls: Some(vec![lc_core::tools::ToolCall::builder("call_1")
                 .name("get_weather")
                 .arguments(r#"{"city":"beijing"}"#)
                 .build()]),
+            finish_reason: None,
         };
         let stream: Pin<Box<dyn Stream<Item = Result<StreamChunk, OpenAIError>> + Send>> =
             Box::pin(futures_util::stream::iter(vec![
@@ -146,6 +150,7 @@ mod tests_q3_q4 {
                     thinking_content: Some("think ".to_string()),
                     token_usage: None,
                     tool_calls: None,
+                    finish_reason: None,
                 }),
                 Ok(StreamChunk::new("Hello")),
                 Ok(StreamChunk {
@@ -153,12 +158,13 @@ mod tests_q3_q4 {
                     thinking_content: Some("twice".to_string()),
                     token_usage: None,
                     tool_calls: None,
+                    finish_reason: None,
                 }),
                 Ok(StreamChunk::new(" world")),
                 Ok(usage_chunk),
             ]));
 
-        let (content, thinking, token_usage, tool_calls) =
+        let (content, thinking, token_usage, tool_calls, finish_reason) =
             OpenAIChat::aggregate_stream(stream).await.unwrap();
         assert_eq!(content, "Hello world");
         assert_eq!(thinking.as_deref(), Some("think twice"));
@@ -167,6 +173,7 @@ mod tests_q3_q4 {
         let calls = tool_calls.expect("tool_calls carried through");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name(), "get_weather");
+        assert!(finish_reason.is_none());
     }
 
     #[tokio::test]
@@ -533,6 +540,18 @@ mod tests_response_format {
             "tool-based path must not set response_format"
         );
         assert_eq!(body["tools"][0]["function"]["strict"], true);
+        // Strict tool calling also requires the schema to be normalized.
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"]["additionalProperties"],
+            false
+        );
+        assert!(
+            body["tools"][0]["function"]["parameters"]["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|v| v == "name")),
+            "required must list schema properties: {}",
+            body["tools"][0]["function"]["parameters"]
+        );
         // M4 (0.27.x): the tool-based structured-output path must FORCE the
         // bound tool, not auto — otherwise the model can return free text and
         // fall back to fragile local JSON parsing.
@@ -553,13 +572,13 @@ mod tests_response_format {
                 "{model} should be treated as reasoning"
             );
         }
-        for model in [
-            "gpt-5",
-            "gpt-4o",
-            "gpt-4o-mini",
-            "my-finetune",
-            "text-embedding-3",
-        ] {
+        for model in ["gpt-5", "gpt-5-mini", "GPT-5.1"] {
+            assert!(
+                is_openai_reasoning_model(model),
+                "{model} belongs to the GPT-5 reasoning family"
+            );
+        }
+        for model in ["gpt-4o", "gpt-4o-mini", "my-finetune", "text-embedding-3"] {
             assert!(
                 !is_openai_reasoning_model(model),
                 "{model} should NOT be treated as reasoning"

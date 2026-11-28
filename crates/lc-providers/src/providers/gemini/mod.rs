@@ -29,14 +29,15 @@ use crate::openai::sse::SseByteFramer;
 use crate::sampling::SamplingOverride;
 use crate::ProviderError;
 use lc_callbacks::RunType;
+use lc_core::http::{HttpClient, RequestOptions};
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
 use lc_core::runnables::{run_tree_from_config, Runnable};
-use lc_core::SensitiveString;
 use lc_core::text::truncate_at_char_boundary;
 use lc_core::tools::{StructuredOutput, ToolDefinition};
 use lc_core::RunnableConfig;
+use lc_core::SensitiveString;
 use lc_schema::{Message, MessageType};
 
 /// 0.26.0 P0-2: the billed, non-idempotent Gemini `generateContent` POST must
@@ -44,6 +45,7 @@ use lc_schema::{Message, MessageType};
 /// timeout / 5xx that would run (and bill) the generation twice. Pins the chat
 /// call site to `SAFE_RETRY`'s mode so it cannot silently regress to
 /// `DEFAULT_RETRY`'s `AllTransportErrors` (which replays such timeouts).
+#[allow(dead_code)] // pins the policy now enforced by lc_core::http (asserted in tests)
 pub(crate) const CHAT_RETRY: crate::retry::RetryConfig = crate::retry::SAFE_RETRY;
 
 /// Gemini API base endpoint
@@ -185,7 +187,10 @@ impl GeminiConfig {
 #[derive(Clone, Debug)]
 pub struct GeminiChat {
     config: GeminiConfig,
-    client: reqwest::Client,
+    /// Buffered client for non-streaming calls (unified HTTP layer).
+    http_api: HttpClient,
+    /// SSE-profile client for streaming calls (establishment retries only).
+    http_sse: HttpClient,
 }
 
 /// Recover the bare function name from a synthesized Gemini tool-call id.
@@ -222,8 +227,38 @@ impl GeminiChat {
     pub fn new(config: GeminiConfig) -> Self {
         Self {
             config,
-            // 0.22.0 audit fix (H-P1): shared client with a connect timeout.
-            client: crate::retry::default_client(),
+            http_api: crate::provider_http::provider_api_client(),
+            http_sse: crate::provider_http::provider_sse_client(),
+        }
+    }
+
+    /// Per-request auth header (`x-goog-api-key`).
+    fn request_options(&self) -> Result<RequestOptions, GeminiError> {
+        crate::provider_http::ensure_provider_api_key(
+            self.config.api_key.expose_secret(),
+            "GEMINI_API_KEY",
+        )
+        .map_err(GeminiError::from)?;
+        let key = reqwest::header::HeaderValue::from_str(self.config.api_key.expose_secret())
+            .map_err(|e| {
+                GeminiError::ApiError(format!("invalid GEMINI_API_KEY header value: {e}"))
+            })?;
+        Ok(RequestOptions::new().header(
+            reqwest::header::HeaderName::from_static("x-goog-api-key"),
+            key,
+        ))
+    }
+
+    /// Maps the unified HTTP error onto the Gemini error enum.
+    fn map_http_error(err: lc_core::http::HttpError) -> GeminiError {
+        match err {
+            lc_core::http::HttpError::Api(e) => {
+                GeminiError::ApiError(format!("HTTP {}: {}", e.status, e.body))
+            }
+            lc_core::http::HttpError::Status { status, body } => {
+                GeminiError::ApiError(format!("HTTP {status}: {body}"))
+            }
+            other => GeminiError::HttpError(other.to_string()),
         }
     }
 
@@ -250,7 +285,8 @@ impl GeminiChat {
         };
         Self {
             config,
-            client: self.client.clone(),
+            http_api: self.http_api.clone(),
+            http_sse: self.http_sse.clone(),
         }
     }
 
@@ -289,7 +325,7 @@ impl GeminiChat {
 
         GeminiStructuredOutputMethod {
             config,
-            client: self.client.clone(),
+            http: self.http_api.clone(),
             _phantom: PhantomData,
         }
     }
@@ -302,16 +338,27 @@ impl GeminiChat {
         for msg in messages {
             match msg.message_type {
                 MessageType::System => {
-                    // M9 fix: concatenate system messages instead of overwriting
+                    // M9 fix: concatenate system messages instead of overwriting.
+                    // SCHEMA-01: system text comes from ordered parts when set
+                    // (non-text parts render as a deterministic fallback).
+                    let text = crate::media::message_text_projection(&msg);
                     system_prompt = Some(match system_prompt {
-                        Some(prev) => format!("{}\n{}", prev, msg.content),
-                        None => msg.content,
+                        Some(prev) => format!("{}\n{}", prev, text),
+                        None => text,
                     });
                 }
                 MessageType::Human => {
-                    // B7: text part first, then one media part per attached medium.
+                    // SCHEMA-01: ordered parts are authoritative when present.
                     // The async entries resolve every reference (fetch-to-inline
                     // for http(s), pass-through for gs://) before this runs.
+                    if !msg.content_parts.is_empty() {
+                        contents.push(GeminiContent {
+                            role: Some("user".to_string()),
+                            parts: Self::content_parts_to_gemini_parts(&msg.content_parts),
+                        });
+                        continue;
+                    }
+                    // B7: text part first, then one media part per attached medium.
                     let mut parts: Vec<GeminiPart> = Vec::new();
                     if !msg.content.is_empty() {
                         parts.push(GeminiPart {
@@ -346,6 +393,33 @@ impl GeminiChat {
                     });
                 }
                 MessageType::AI => {
+                    // SCHEMA-01: ordered parts win when present. ToolUse parts
+                    // replay as `functionCall`; Thinking parts replay as
+                    // `thought: true` text. If the parts carry no ToolUse, fall
+                    // back to the legacy `tool_calls` metadata so multi-round
+                    // dialogs keep working.
+                    if !msg.content_parts.is_empty() {
+                        let mut parts = Self::content_parts_to_gemini_parts(&msg.content_parts);
+                        let has_tool_use = msg
+                            .content_parts
+                            .iter()
+                            .any(|p| matches!(p, lc_schema::ContentPart::ToolUse { .. }));
+                        if !has_tool_use {
+                            if let Some(tool_calls) = &msg.tool_calls {
+                                for tc in tool_calls {
+                                    parts.push(Self::function_call_part(
+                                        tc.function.name.clone(),
+                                        serde_json::from_str(&tc.function.arguments).ok(),
+                                    ));
+                                }
+                            }
+                        }
+                        contents.push(GeminiContent {
+                            role: Some("model".to_string()),
+                            parts,
+                        });
+                        continue;
+                    }
                     // A11: replay an assistant turn's tool calls as `functionCall` parts,
                     // aligned with OpenAI/Anthropic/Ollama — otherwise multi-round tool
                     // dialogs break from the second round because the model never sees
@@ -383,6 +457,30 @@ impl GeminiChat {
                     });
                 }
                 MessageType::Tool { ref tool_call_id } => {
+                    // SCHEMA-01: a tool message's ordered ToolResult parts each
+                    // carry their own call id; emit one `functionResponse` per
+                    // result, preserving the tool_use/tool_result pairing. Fall
+                    // back to the legacy single result when no part is present.
+                    if !msg.content_parts.is_empty() {
+                        let parts: Vec<GeminiPart> = msg
+                            .content_parts
+                            .iter()
+                            .filter_map(|part| match part {
+                                lc_schema::ContentPart::ToolResult {
+                                    tool_use_id,
+                                    content,
+                                } => Some(Self::function_response_part(tool_use_id, content)),
+                                _ => None,
+                            })
+                            .collect();
+                        if !parts.is_empty() {
+                            contents.push(GeminiContent {
+                                role: Some("function".to_string()),
+                                parts,
+                            });
+                            continue;
+                        }
+                    }
                     // Gemini uses functionResponse format for tool results. The
                     // outgoing ToolCall id is built as `call_{name}` (see
                     // parse_response); recover the bare function name here.
@@ -460,6 +558,98 @@ impl GeminiChat {
             file_data,
             thought: None,
         })
+    }
+
+    /// Builds a plain text part.
+    fn text_part(text: impl Into<String>) -> GeminiPart {
+        GeminiPart {
+            text: Some(text.into()),
+            function_call: None,
+            function_response: None,
+            inline_data: None,
+            file_data: None,
+            thought: None,
+        }
+    }
+
+    /// Builds a `functionCall` part.
+    fn function_call_part(name: String, args: Option<serde_json::Value>) -> GeminiPart {
+        GeminiPart {
+            text: None,
+            function_call: Some(GeminiFunctionCall { name, args }),
+            function_response: None,
+            inline_data: None,
+            file_data: None,
+            thought: None,
+        }
+    }
+
+    /// Builds a `functionResponse` part for one tool result id.
+    fn function_response_part(tool_use_id: &str, content: &str) -> GeminiPart {
+        GeminiPart {
+            text: None,
+            function_call: None,
+            function_response: Some(GeminiFunctionResponse {
+                name: strip_synth_id_into_name(tool_use_id).to_string(),
+                response: json!({"result": content}),
+            }),
+            inline_data: None,
+            file_data: None,
+            thought: None,
+        }
+    }
+
+    /// Maps ordered [`lc_schema::ContentPart`]s onto Gemini parts (SCHEMA-01).
+    ///
+    /// Text / media / tool blocks keep caller order. A media reference that
+    /// cannot be expressed (e.g. an unsupported URI scheme) is rendered as a
+    /// deterministic text fallback instead of being silently dropped. Thinking
+    /// parts replay as `thought: true` text; the opaque signature has no
+    /// Gemini wire field and is not sent.
+    fn content_parts_to_gemini_parts(parts: &[lc_schema::ContentPart]) -> Vec<GeminiPart> {
+        use lc_schema::{ContentPart, MediaPart};
+
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                ContentPart::Text { text } => out.push(Self::text_part(text.clone())),
+                ContentPart::Image { image } => {
+                    out.push(Self::media_or_fallback(&MediaPart::Image(image), part))
+                }
+                ContentPart::Audio { audio } => {
+                    out.push(Self::media_or_fallback(&MediaPart::Audio(audio), part))
+                }
+                ContentPart::Video { video } => {
+                    out.push(Self::media_or_fallback(&MediaPart::Video(video), part))
+                }
+                ContentPart::File { file } => {
+                    out.push(Self::media_or_fallback(&MediaPart::File(file), part))
+                }
+                ContentPart::ToolUse { name, input, .. } => {
+                    out.push(Self::function_call_part(name.clone(), Some(input.clone())));
+                }
+                ContentPart::ToolResult {
+                    tool_use_id,
+                    content,
+                } => out.push(Self::function_response_part(tool_use_id, content)),
+                ContentPart::Thinking { text, .. } => {
+                    let mut part = Self::text_part(text.clone());
+                    part.thought = Some(true);
+                    out.push(part);
+                }
+            }
+        }
+        out
+    }
+
+    /// Maps one media part, falling back to deterministic text when Gemini
+    /// cannot express the reference (unsupported scheme / missing MIME).
+    fn media_or_fallback(
+        media: &lc_schema::MediaPart<'_>,
+        part: &lc_schema::ContentPart,
+    ) -> GeminiPart {
+        Self::media_to_part(media)
+            .unwrap_or_else(|| Self::text_part(crate::media::content_part_text_fallback(part)))
     }
 
     /// Builds the API request body
@@ -548,6 +738,7 @@ impl GeminiChat {
             .ok_or(GeminiError::NoResponse)?;
 
         let content = candidate.content.ok_or(GeminiError::NoResponse)?;
+        let finish_reason = candidate.finish_reason;
 
         let mut text_parts = String::new();
         let mut thinking = String::new();
@@ -586,7 +777,8 @@ impl GeminiChat {
             prompt_tokens: u.prompt_token_count.unwrap_or(0) as usize,
             completion_tokens: u.candidates_token_count.unwrap_or(0) as usize,
             total_tokens: u.total_token_count.unwrap_or(0) as usize,
-        ..TokenUsage::default()});
+            ..TokenUsage::default()
+        });
 
         Ok(LLMResult {
             content: text_parts,
@@ -602,6 +794,7 @@ impl GeminiChat {
             } else {
                 Some(thinking)
             },
+            finish_reason,
         })
     }
 
@@ -611,8 +804,11 @@ impl GeminiChat {
         // post-construction mutation) instead of shipping a keyless
         // `x-goog-api-key` header that 401s over the wire — mirrors the
         // OpenAI-family fail-fast in `provider_request_options`.
-        crate::provider_http::ensure_provider_api_key(self.config.api_key.expose_secret(), "GEMINI_API_KEY")
-            .map_err(GeminiError::from)?;
+        crate::provider_http::ensure_provider_api_key(
+            self.config.api_key.expose_secret(),
+            "GEMINI_API_KEY",
+        )
+        .map_err(GeminiError::from)?;
         let url = format!(
             "{}/models/{}:generateContent",
             self.config.base_url, self.config.model
@@ -624,59 +820,52 @@ impl GeminiChat {
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::Gemini)
             .await
             .map_err(|e| GeminiError::ApiError(e.to_string()))?;
-        let request_body = self.build_request(messages);
+        // The unified HTTP layer takes a `serde_json::Value`; serialize the
+        // typed request at the boundary.
+        let request_body = serde_json::to_value(self.build_request(messages)).map_err(|e| {
+            GeminiError::ParseError(format!("failed to serialize Gemini request: {e}"))
+        })?;
 
         // 0.22.0 audit fix (H-P2): retry transient failures (429/5xx/network).
-        // A14: non-idempotent POST — see retry::TransportRetryMode; use
-        // retry::SAFE_RETRY to forbid replaying a possibly-dispatched request.
-        let response = crate::retry::send_with_retry(
-            || {
-                self.client
-                    .post(&url)
-                    .header("x-goog-api-key", self.config.api_key.expose_secret())
-                    .header("Content-Type", "application/json")
-                    .json(&request_body)
-            },
-            &CHAT_RETRY,
-        )
-        .await
-        .map_err(|e| GeminiError::HttpError(e.to_string()))?;
-
-        let status = response.status();
-        let body = response
-            .text()
+        // A14: non-idempotent POST — the unified client's default
+        // `PreDispatchOnly` mode forbids replaying a possibly-dispatched
+        // request (at-most-once billing).
+        let response = self
+            .http_api
+            .post_json_with(&url, &request_body, self.request_options()?)
             .await
-            .map_err(|e| GeminiError::HttpError(e.to_string()))?;
+            .map_err(Self::map_http_error)?;
 
-        if !status.is_success() {
-            // 0.22.0 C6 fix: char-boundary truncation (byte slicing panicked on
-            // non-ASCII error bodies).
-            let preview: String = body.chars().take(500).collect();
-            return Err(GeminiError::ApiError(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                preview
-            )));
-        }
-
-        let gemini_response: GeminiResponse = serde_json::from_str(&body).map_err(|e| {
-            // 0.22.0 C6 fix: char-boundary truncation.
-            let preview: String = body.chars().take(200).collect();
-            GeminiError::ParseError(format!("{} - body: {}", e, preview))
-        })?;
+        let gemini_response: GeminiResponse =
+            serde_json::from_str(&response.body).map_err(|e| {
+                // 0.22.0 C6 fix: char-boundary truncation.
+                let preview: String = response.body.chars().take(200).collect();
+                GeminiError::ParseError(format!("{} - body: {}", e, preview))
+            })?;
 
         self.parse_response(gemini_response, &self.config.model)
     }
 
-    /// Streaming call
+    /// Streaming call (no cancellation token; the trait paths use
+    /// [`Self::stream_chat_internal_with_cancel`]).
+    #[allow(dead_code)] // in-crate tests still call the no-token variant
     async fn stream_chat_internal(
         &self,
         messages: Vec<Message>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GeminiError>> + Send>>, GeminiError>
     {
+        self.stream_chat_internal_with_cancel(messages, None).await
+    }
+
+    /// Streaming call
+    async fn stream_chat_internal_with_cancel(
+        &self,
+        messages: Vec<Message>,
+        cancel: Option<lc_core::runnables::CancellationToken>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GeminiError>> + Send>>, GeminiError>
+    {
         // §4: fail fast on an empty key, mirroring the non-streaming path.
-        crate::provider_http::ensure_provider_api_key(self.config.api_key.expose_secret(), "GEMINI_API_KEY")
-            .map_err(GeminiError::from)?;
+        let opts = self.request_options()?;
         // 0.25.0: the documented SSE media selector is `alt=sse`. The older
         // `alt=event-stream` value is not the public contract and some Gemini
         // endpoints answer it with the non-SSE JSON array framing, which the
@@ -691,29 +880,17 @@ impl GeminiChat {
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::Gemini)
             .await
             .map_err(|e| GeminiError::ApiError(e.to_string()))?;
-        let request_body = self.build_request(messages);
+        // The unified HTTP layer takes a `serde_json::Value`; serialize the
+        // typed request at the boundary.
+        let request_body = serde_json::to_value(self.build_request(messages)).map_err(|e| {
+            GeminiError::ParseError(format!("failed to serialize Gemini request: {e}"))
+        })?;
 
-        let response = self
-            .client
-            .post(&url)
-            .header("x-goog-api-key", self.config.api_key.expose_secret())
-            .header("Content-Type", "application/json")
-            .json(&request_body)
-            .send()
+        let byte_stream = self
+            .http_sse
+            .open_sse(&url, Some(&request_body), opts)
             .await
-            .map_err(|e| GeminiError::HttpError(e.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(GeminiError::ApiError(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                body
-            )));
-        }
-
-        let byte_stream = response.bytes_stream();
+            .map_err(Self::map_http_error)?;
         // 0.22.0 C1: byte-level framer — complete events are decoded to UTF-8,
         // so CJK characters split across TCP chunks are never lossy-torn.
         let sse_buffer = Arc::new(Mutex::new(SseByteFramer::new()));
@@ -724,6 +901,8 @@ impl GeminiChat {
             use futures_util::StreamExt;
 
             let mut byte_stream = byte_stream;
+            // CORE-05: race the read against caller cancellation; returning
+            // drops the response and closes the connection.
             // A10: mirror the OpenAI A12 terminal guard. Gemini terminates a
             // stream with a `usageMetadata` chunk (and a candidate `finishReason`).
             // If the connection closes first (proxy reset, server crash, timeout),
@@ -733,35 +912,22 @@ impl GeminiChat {
             // M5 (0.27.x): unique synthesized tool-call ids across the stream —
             // `call_{name}` alone collides when the same function is called twice.
             let mut call_index = 0usize;
+            // The finish reason arrives on the candidate chunk; hold it so the
+            // terminal usage chunk (or a dedicated trailing chunk) carries it.
+            let mut finish_reason: Option<String> = None;
+            let mut finish_reason_emitted = false;
             loop {
-                // 0.26.0 review 3.2: bare `bytes_stream()` has no idle guard. A
-                // peer that stops sending without closing would hang forever —
-                // wrap each read in PROVIDER_SSE_IDLE_TIMEOUT (resets per chunk)
-                // and surface the freeze as a StreamInterrupted, not a park.
-                let chunk = tokio::time::timeout(
-                    crate::provider_http::PROVIDER_SSE_IDLE_TIMEOUT,
-                    byte_stream.next(),
-                )
-                .await;
-                let chunk_result = match chunk {
-                    Ok(Some(cr)) => cr,
-                    Ok(None) => break,
-                    Err(_) => {
-                        // M2 (0.27.x): a 60s idle timeout firing AFTER a terminal
-                        // marker (usageMetadata / finishReason) is a clean end —
-                        // treat it as such instead of reporting an interruption.
-                        // Only when no terminal marker was seen is the freeze a
-                        // genuine truncation.
-                        if saw_terminal {
-                            break;
-                        }
-                        let _ = tx
-                            .send(Err(GeminiError::StreamInterrupted(
-                                "stream idle timeout (no data for 60s)".to_string(),
-                            )))
-                            .await;
-                        return;
+                let next = if let Some(token) = cancel.as_ref() {
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        next = byte_stream.next() => next,
                     }
+                } else {
+                    byte_stream.next().await
+                };
+                let chunk_result = match next {
+                    Some(cr) => cr,
+                    None => break,
                 };
                 if let Ok(bytes) = chunk_result {
                     // Extract complete events from the byte-level framer
@@ -804,7 +970,8 @@ impl GeminiChat {
                                         for candidate in candidates {
                                             // A10: a `finishReason` marks the terminal chunk —
                                             // the model signalled the end of generation.
-                                            if candidate.finish_reason.is_some() {
+                                            if let Some(reason) = candidate.finish_reason {
+                                                finish_reason = Some(reason);
                                                 saw_terminal = true;
                                             }
                                             if let Some(content) = candidate.content {
@@ -820,22 +987,23 @@ impl GeminiChat {
                                                             .unwrap_or(serde_json::json!({}))
                                                             .to_string();
                                                         // M5: unique id per call.
-                                                        let id =
-                                                            format!("call_{}_{}", fc.name, call_index);
+                                                        let id = format!(
+                                                            "call_{}_{}",
+                                                            fc.name, call_index
+                                                        );
                                                         call_index += 1;
                                                         let call =
-                                                            lc_core::tools::ToolCall::builder(
-                                                                id,
-                                                            )
-                                                            .name(fc.name)
-                                                            .arguments(args_str)
-                                                            .build();
+                                                            lc_core::tools::ToolCall::builder(id)
+                                                                .name(fc.name)
+                                                                .arguments(args_str)
+                                                                .build();
                                                         if tx
                                                             .send(Ok(StreamChunk {
                                                                 text: String::new(),
                                                                 thinking_content: None,
                                                                 token_usage: None,
                                                                 tool_calls: Some(vec![call]),
+                                                                finish_reason: None,
                                                             }))
                                                             .await
                                                             .is_err()
@@ -850,6 +1018,7 @@ impl GeminiChat {
                                                                     thinking_content: Some(text),
                                                                     token_usage: None,
                                                                     tool_calls: None,
+                                                                    finish_reason: None,
                                                                 }))
                                                                 .await
                                                                 .is_err()
@@ -884,13 +1053,16 @@ impl GeminiChat {
                                                 as usize,
                                             total_tokens: usage.total_token_count.unwrap_or(0)
                                                 as usize,
-                                        ..TokenUsage::default()};
+                                            ..TokenUsage::default()
+                                        };
                                         let usage_chunk = StreamChunk {
                                             thinking_content: None,
                                             text: String::new(),
                                             token_usage: Some(token_usage),
                                             tool_calls: None,
+                                            finish_reason: finish_reason.clone(),
                                         };
+                                        finish_reason_emitted = finish_reason.is_some();
                                         if tx.send(Ok(usage_chunk)).await.is_err() {
                                             return;
                                         }
@@ -924,6 +1096,23 @@ impl GeminiChat {
                         "connection closed before usageMetadata or finishReason".to_string(),
                     )))
                     .await;
+                return;
+            }
+            // A provider that reported a finish reason but no usage metadata
+            // never emitted a terminal chunk — emit the reason on its own so
+            // streaming callers see the same terminal fact as buffered ones.
+            if !finish_reason_emitted {
+                if let Some(reason) = finish_reason {
+                    let _ = tx
+                        .send(Ok(StreamChunk {
+                            text: String::new(),
+                            thinking_content: None,
+                            token_usage: None,
+                            tool_calls: None,
+                            finish_reason: Some(reason),
+                        }))
+                        .await;
+                }
             }
         });
 
@@ -952,7 +1141,10 @@ impl Runnable<Vec<Message>, LLMResult> for GeminiChat {
     {
         let model = self.config.model.clone();
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let token_stream = effective.stream_chat_internal(input).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let token_stream = effective
+            .stream_chat_internal_with_cancel(input, cancel)
+            .await?;
 
         // C1 fix: true streaming — emit one LLMResult per token,
         // matching OpenAI/Ollama/Anthropic behavior.
@@ -965,6 +1157,7 @@ impl Runnable<Vec<Message>, LLMResult> for GeminiChat {
                 // layer instead of hardcoding them away.
                 tool_calls: chunk.tool_calls,
                 thinking_content: chunk.thinking_content,
+                finish_reason: chunk.finish_reason,
             }),
             Err(e) => Err(e),
         });
@@ -1103,9 +1296,14 @@ impl BaseChatModel for GeminiChat {
         }
 
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let stream = effective.stream_chat_internal(messages).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let stream = effective
+            .stream_chat_internal_with_cancel(messages, cancel.clone())
+            .await?;
 
         let callbacks = config.and_then(|c| c.callbacks);
+        let finalize_callbacks = callbacks.clone();
+        let finalize_run = run.clone();
         let stream = stream.then(move |token_result| {
             let cbs = callbacks.clone();
             let run = run.clone();
@@ -1121,7 +1319,12 @@ impl BaseChatModel for GeminiChat {
             }
         });
 
-        Ok(Box::pin(stream))
+        Ok(crate::stream_finalize::finalize_stream(
+            Box::pin(stream),
+            finalize_run,
+            finalize_callbacks,
+            cancel,
+        ))
     }
 
     fn bind_tools(
@@ -1137,7 +1340,7 @@ impl BaseChatModel for GeminiChat {
 /// Method for structured output calls via Gemini function calling.
 pub struct GeminiStructuredOutputMethod<T: DeserializeOwned + JsonSchema> {
     config: GeminiConfig,
-    client: reqwest::Client,
+    http: HttpClient,
     _phantom: PhantomData<T>,
 }
 
@@ -1146,7 +1349,8 @@ impl<T: DeserializeOwned + JsonSchema> GeminiStructuredOutputMethod<T> {
     pub async fn invoke(&self, messages: Vec<Message>) -> Result<T, GeminiError> {
         let chat = GeminiChat {
             config: self.config.clone(),
-            client: self.client.clone(),
+            http_api: self.http.clone(),
+            http_sse: crate::provider_http::provider_sse_client(),
         };
 
         let result = chat.chat_internal(messages).await?;

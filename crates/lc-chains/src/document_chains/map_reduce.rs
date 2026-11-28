@@ -354,7 +354,7 @@ impl MapReduceDocumentsChain {
             let combine_template = self.combine_template();
 
             if self.verbose {
-                println!(
+                log::debug!(
                     "--- Reduce level {}: {} item(s) in {} batch(es) of {} ---",
                     level + 1,
                     current.len(),
@@ -367,13 +367,17 @@ impl MapReduceDocumentsChain {
             for chunk in current.chunks(batch) {
                 let prompt = self.build_merge_prompt(combine_template, chunk, input);
                 let messages = vec![Message::human(&prompt)];
-                let response = self.llm.invoke(messages, config.cloned()).await.map_err(|e| {
-                    ChainError::ExecutionError(format!(
-                        "Reduce level {} call failed: {}",
-                        level + 1,
-                        e
-                    ))
-                })?;
+                let response = self
+                    .llm
+                    .invoke(messages, config.cloned())
+                    .await
+                    .map_err(|e| {
+                        ChainError::ExecutionError(format!(
+                            "Reduce level {} call failed: {}",
+                            level + 1,
+                            e
+                        ))
+                    })?;
                 next.push(response.content);
             }
 
@@ -406,7 +410,7 @@ impl MapReduceDocumentsChain {
         }
 
         if self.verbose {
-            println!("--- Final reduce over {} item(s) ---", remaining.len());
+            log::debug!("--- Final reduce over {} item(s) ---", remaining.len());
         }
 
         let reduce_prompt = self.build_reduce_prompt(&remaining, input);
@@ -430,16 +434,24 @@ impl MapReduceDocumentsChain {
         let prompt = self.build_map_prompt(&doc.content, input);
 
         if self.verbose {
-            println!("\n--- Map document {} ---", index + 1);
+            log::debug!("\n--- Map document {} ---", index + 1);
         }
 
         let messages = vec![Message::human(&prompt)];
-        let response = self.llm.invoke(messages, config.cloned()).await.map_err(|e| {
-            ChainError::ExecutionError(format!("Map call failed (document {}): {}", index + 1, e))
-        })?;
+        let response = self
+            .llm
+            .invoke(messages, config.cloned())
+            .await
+            .map_err(|e| {
+                ChainError::ExecutionError(format!(
+                    "Map call failed (document {}): {}",
+                    index + 1,
+                    e
+                ))
+            })?;
 
         if self.verbose {
-            println!("Document {} answer: {}", index + 1, response.content);
+            log::debug!("Document {} answer: {}", index + 1, response.content);
         }
 
         Ok(response.content)
@@ -488,11 +500,10 @@ impl MapReduceDocumentsChain {
                     .enumerate()
                     .map(|(i, fut)| async move { fut.await.map(|s| (i, s)) })
                     .collect();
-                let mut indexed: Vec<(usize, String)> =
-                    futures_util::stream::iter(indexed_futures)
-                        .buffer_unordered(limit)
-                        .try_collect()
-                        .await?;
+                let mut indexed: Vec<(usize, String)> = futures_util::stream::iter(indexed_futures)
+                    .buffer_unordered(limit)
+                    .try_collect()
+                    .await?;
                 indexed.sort_unstable_by_key(|&(i, _)| i);
                 Ok(indexed.into_iter().map(|(_, s)| s).collect())
             }
@@ -525,27 +536,27 @@ impl MapReduceDocumentsChain {
         }
 
         if self.verbose {
-            println!("\n=== MapReduceDocumentsChain ===");
-            println!("Document count: {}", documents.len());
-            println!("Input: {}", input);
+            log::debug!("\n=== MapReduceDocumentsChain ===");
+            log::debug!("Document count: {}", documents.len());
+            log::debug!("Input: {}", input);
         }
 
         if self.verbose {
-            println!("\n--- Map phase ---");
+            log::debug!("\n--- Map phase ---");
         }
 
         let summaries = self.map_phase(&documents, input, config).await?;
 
         if self.verbose {
-            println!("\n--- Reduce phase ---");
-            println!("Merging answers from {} documents", summaries.len());
+            log::debug!("\n--- Reduce phase ---");
+            log::debug!("Merging answers from {} documents", summaries.len());
         }
 
         let final_answer = self.reduce_phase(summaries, input, config).await?;
 
         if self.verbose {
-            println!("Final answer: {}", final_answer);
-            println!("=== MapReduceDocumentsChain complete ===\n");
+            log::debug!("Final answer: {}", final_answer);
+            log::debug!("=== MapReduceDocumentsChain complete ===\n");
         }
 
         Ok(final_answer)
@@ -702,9 +713,13 @@ impl BaseChain for MapReduceDocumentsChain {
     ) -> Result<ChainStream, ChainError> {
         let inner = config.clone();
         let output_key = Some(self.output_key.clone());
-        stream_chain_with_callbacks(self.name(), inputs, config, output_key, |inputs| async move {
-            self.stream_inner(inputs, inner.as_ref()).await
-        })
+        stream_chain_with_callbacks(
+            self.name(),
+            inputs,
+            config,
+            output_key,
+            |inputs| async move { self.stream_inner(inputs, inner.as_ref()).await },
+        )
         .await
     }
 
@@ -779,6 +794,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -864,6 +880,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -918,8 +935,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            out,
-            "C(M(doc 0)+M(doc 1)+M(doc 2)+M(doc 3))",
+            out, "C(M(doc 0)+M(doc 1)+M(doc 2)+M(doc 3))",
             "map answers must be merged in input document order, got {out}"
         );
     }
@@ -1062,6 +1078,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -1099,7 +1116,10 @@ mod tests {
         {
             // Not counted as an `invoke`: the streaming path drives the final
             // combine through `stream_chat`, which the tests assert separately.
-            let prompt = messages.last().map(|m| m.content.clone()).unwrap_or_default();
+            let prompt = messages
+                .last()
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
             let tokens = [Ok(StreamChunk::new(hierarchy_reply(&prompt)))];
             Ok(Box::pin(futures_util::stream::iter(tokens)))
         }
@@ -1320,7 +1340,11 @@ mod tests {
         while let Some(item) = stream.next().await {
             tokens.push(item.unwrap());
         }
-        assert_eq!(tokens.len(), 2, "final-combine token + trailing final marker");
+        assert_eq!(
+            tokens.len(),
+            2,
+            "final-combine token + trailing final marker"
+        );
         assert!(!tokens[0].is_final);
         assert_eq!(
             tokens[0].token,

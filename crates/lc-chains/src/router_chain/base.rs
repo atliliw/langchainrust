@@ -152,9 +152,9 @@ impl RouterChain {
             .ok_or_else(|| ChainError::MissingInput(self.input_key.clone()))?;
 
         if self.verbose {
-            println!("\n=== RouterChain execution ===");
-            println!("Input: {}", input);
-            println!("Route destination count: {}", self.destinations.len());
+            log::debug!("\n=== RouterChain execution ===");
+            log::debug!("Input: {}", input);
+            log::debug!("Route destination count: {}", self.destinations.len());
         }
 
         let route_result = self.select_route(input)?;
@@ -162,14 +162,14 @@ impl RouterChain {
         let chain = match route_result {
             Some(dest) => {
                 if self.verbose {
-                    println!("Routed to: {} ({})", dest.name(), dest.description());
+                    log::debug!("Routed to: {} ({})", dest.name(), dest.description());
                 }
                 dest.chain()
             }
             None => {
                 if let Some(default) = &self.default_chain {
                     if self.verbose {
-                        println!("No keyword match, using default Chain");
+                        log::debug!("No keyword match, using default Chain");
                     }
                     default
                 } else {
@@ -183,7 +183,7 @@ impl RouterChain {
         let result = chain.invoke_with_config(inputs, config).await?;
 
         if self.verbose {
-            println!("=== RouterChain complete ===\n");
+            log::debug!("=== RouterChain complete ===\n");
         }
 
         Ok(result)

@@ -73,9 +73,9 @@ impl RetrievalQA {
             .ok_or_else(|| ChainError::MissingInput(self.input_key.clone()))?;
 
         if self.verbose {
-            println!("\n=== RetrievalQA Stream ===");
-            println!("Question: {}", question);
-            println!("Retrieval count (k): {}", self.k);
+            log::debug!("\n=== RetrievalQA Stream ===");
+            log::debug!("Question: {}", question);
+            log::debug!("Retrieval count (k): {}", self.k);
         }
 
         let mut documents = self
@@ -90,7 +90,7 @@ impl RetrievalQA {
         documents.truncate(self.k);
 
         if self.verbose {
-            println!("Retrieved {} documents", documents.len());
+            log::debug!("Retrieved {} documents", documents.len());
         }
 
         let context = self.format_context(&documents);
@@ -218,8 +218,7 @@ impl RetrievalQA {
             ("context".to_string(), context.to_string()),
             ("question".to_string(), question.to_string()),
         ]);
-        let (prompt, missing) =
-            crate::base::substitute_template(&self.prompt_template, &vars);
+        let (prompt, missing) = crate::base::substitute_template(&self.prompt_template, &vars);
         if !missing.is_empty() {
             log::warn!(
                 "RetrievalQA: prompt template has unsubstituted variable(s): {}",
@@ -266,10 +265,10 @@ impl RetrievalQA {
         config: Option<&RunnableConfig>,
     ) -> Result<(String, Vec<Document>), ChainError> {
         if self.verbose {
-            println!("\n=== RetrievalQA Execution ===");
-            println!("Question: {}", question);
-            println!("Retrieval count (k): {}", self.k);
-            println!("\n--- Step 1: Retrieve relevant documents ---");
+            log::debug!("\n=== RetrievalQA Execution ===");
+            log::debug!("Question: {}", question);
+            log::debug!("Retrieval count (k): {}", self.k);
+            log::debug!("\n--- Step 1: Retrieve relevant documents ---");
         }
 
         let mut documents = self
@@ -284,24 +283,24 @@ impl RetrievalQA {
         documents.truncate(self.k);
 
         if self.verbose {
-            println!("Retrieved {} documents", documents.len());
+            log::debug!("Retrieved {} documents", documents.len());
             for (i, doc) in documents.iter().enumerate() {
                 let preview: String = doc.content.chars().take(100).collect();
-                println!("Document {}: {}", i + 1, preview);
+                log::debug!("Document {}: {}", i + 1, preview);
             }
             if documents.is_empty() {
-                println!("Warning: No relevant documents retrieved");
+                log::debug!("Warning: No relevant documents retrieved");
             }
-            println!("\n--- Step 2: Assemble Prompt ---");
+            log::debug!("\n--- Step 2: Assemble Prompt ---");
         }
 
         let context = self.format_context(&documents);
         let prompt = self.build_prompt(&context, question);
 
         if self.verbose {
-            println!("Context length: {} characters", context.len());
-            println!("Prompt length: {} characters", prompt.len());
-            println!("\n--- Step 3: LLM generates answer ---");
+            log::debug!("Context length: {} characters", context.len());
+            log::debug!("Prompt length: {} characters", prompt.len());
+            log::debug!("\n--- Step 3: LLM generates answer ---");
         }
 
         let messages = vec![Message::human(&prompt)];
@@ -312,8 +311,8 @@ impl RetrievalQA {
             .map_err(|e| ChainError::ExecutionError(format!("LLM call failed: {}", e)))?;
 
         if self.verbose {
-            println!("Answer: {}", response.content);
-            println!("=== RetrievalQA Complete ===\n");
+            log::debug!("Answer: {}", response.content);
+            log::debug!("=== RetrievalQA Complete ===\n");
         }
 
         Ok((response.content, documents))
@@ -470,6 +469,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -503,6 +503,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
         async fn stream_chat(
@@ -546,6 +547,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -611,7 +613,10 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         let config = RunnableConfig::new().with_cancellation_token(token);
-        let result = chain.invoke_with_config(inputs, Some(config)).await.unwrap();
+        let result = chain
+            .invoke_with_config(inputs, Some(config))
+            .await
+            .unwrap();
         assert_eq!(result["result"], serde_json::json!("config: cancelled"));
     }
 

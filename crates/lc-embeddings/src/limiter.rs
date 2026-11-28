@@ -163,7 +163,6 @@ mod tests {
         for h in handles {
             match h.await.expect("acquire task should not panic") {
                 Ok(()) => granted += 1,
-                Err(TokenBucketError::Exhausted) => exhausted += 1,
                 Err(_) => exhausted += 1,
             }
         }
@@ -180,7 +179,9 @@ mod tests {
     #[tokio::test]
     async fn burst_only_exhausted_fails_immediately() {
         let b = TokenBucket::new(1, 0.0);
-        b.acquire().await.expect("first acquire consumes the lone token");
+        b.acquire()
+            .await
+            .expect("first acquire consumes the lone token");
         assert_eq!(
             b.acquire().await,
             Err(TokenBucketError::Exhausted),
@@ -238,7 +239,10 @@ mod tests {
                 Err(_) => exhausted += 1,
             }
         }
-        assert_eq!(granted, 3, "shared bucket funds all consumers up to capacity");
+        assert_eq!(
+            granted, 3,
+            "shared bucket funds all consumers up to capacity"
+        );
         assert_eq!(exhausted, 1, "the one over-capacity consumer fails fast");
     }
 }

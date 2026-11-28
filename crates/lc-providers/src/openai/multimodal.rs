@@ -174,7 +174,7 @@ impl OpenAIChat {
 
         let response = self
             .http_api
-            .post_json_with(
+            .post_json_bytes_with(
                 &url,
                 &body,
                 self.request_options()
@@ -183,7 +183,8 @@ impl OpenAIChat {
             .await
             .map_err(map_multimodal_http)?;
 
-        Ok(response.body.into_bytes())
+        // Binary-safe path: never decode audio through `String`.
+        Ok(response.body)
     }
 
     /// Generates an image using DALL-E.
@@ -254,7 +255,8 @@ impl MultimodalModel for OpenAIChat {
 /// the `HTTP {status}: {body}` message shape callers saw before 0.25.0.
 fn map_multimodal_http(err: lc_core::http::HttpError) -> MultimodalError {
     match err {
-        lc_core::http::HttpError::Status { status, body } => {
+        lc_core::http::HttpError::Status { status, body }
+        | lc_core::http::HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
             MultimodalError::ApiError(format!("HTTP {status}: {body}"))
         }
         other => MultimodalError::HttpError(other.to_string()),

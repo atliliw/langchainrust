@@ -19,6 +19,7 @@ mod media;
 mod provider_http;
 mod retry;
 mod sampling;
+mod stream_finalize;
 mod wrapper;
 
 /// LLMClient — zero-config unified entry point.
@@ -41,18 +42,24 @@ pub use openai::{
     ResponsesError, ResponsesModel, OPENAI_MODELS,
 };
 pub use openai_compatible::{
-    GroqChat, OpenAICompatibleChat, OpenAICompatibleConfig, OpenRouterChat, XaiChat,
-    DEFAULT_GROQ_MODEL, DEFAULT_XAI_MODEL, GROQ_BASE_URL, GROQ_MODELS, OPENROUTER_BASE_URL,
-    XAI_BASE_URL, XAI_MODELS,
+    vertex_base_url, FireworksChat, GroqChat, HuggingFaceChat, LlamaCppChat, OpenAICompatibleChat,
+    OpenAICompatibleConfig, OpenRouterChat, TogetherChat, VertexChat, XaiChat,
+    DEFAULT_FIREWORKS_MODEL, DEFAULT_GROQ_MODEL, DEFAULT_HUGGINGFACE_MODEL,
+    DEFAULT_LLAMA_CPP_MODEL, DEFAULT_TOGETHER_MODEL, DEFAULT_VERTEX_MODEL, DEFAULT_XAI_MODEL,
+    FIREWORKS_BASE_URL, FIREWORKS_MODELS, GROQ_BASE_URL, GROQ_MODELS, HUGGINGFACE_BASE_URL,
+    HUGGINGFACE_MODELS, LLAMA_CPP_BASE_URL, OPENROUTER_BASE_URL, TOGETHER_BASE_URL,
+    TOGETHER_MODELS, VERTEX_DEFAULT_BASE_URL, VERTEX_MODELS, XAI_BASE_URL, XAI_MODELS,
 };
 pub use providers::{
     AnthropicChat, AnthropicConfig, AnthropicError, AnthropicStreamToken,
     AnthropicStructuredOutputMethod, AnthropicUsage, AzureOpenAIChat, AzureOpenAIConfig,
-    AzureOpenAIError, CohereChat, CohereConfig, CohereError, DeepSeekChat, DeepSeekConfig,
-    GeminiChat, GeminiConfig, GeminiError, GeminiStructuredOutputMethod, MistralChat,
-    MistralConfig, MoonshotChat, MoonshotConfig, QwenChat, QwenConfig, ThinkingConfig,
+    AzureOpenAIError, AzureStructuredOutput, CohereChat, CohereConfig, CohereError, DeepSeekChat,
+    DeepSeekConfig, GeminiChat, GeminiConfig, GeminiError, GeminiStructuredOutputMethod,
+    MistralChat, MistralConfig, MoonshotChat, MoonshotConfig, QwenChat, QwenConfig, ThinkingConfig,
     ThinkingType, ZhipuChat, ZhipuConfig,
 };
+#[cfg(feature = "bedrock")]
+pub use providers::{BedrockChat, BedrockConfig, BedrockError, BedrockStructuredOutput};
 pub use wrapper::{wrap_chat_model, ChatModelWrapper};
 
 /// Global mutex for serializing env-var tests across the crate.

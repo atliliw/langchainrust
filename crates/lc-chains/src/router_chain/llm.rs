@@ -240,7 +240,7 @@ impl LLMRouterChain {
                 Ok(decision) => {
                     if let Some(reason) = &decision.reason {
                         if self.verbose {
-                            println!("LLM route reason: {}", reason);
+                            log::debug!("LLM route reason: {}", reason);
                         }
                     }
                     if let Some(dest) = self.find_destination(&decision.destination) {
@@ -292,9 +292,9 @@ impl LLMRouterChain {
             .ok_or_else(|| ChainError::MissingInput(self.input_key.clone()))?;
 
         if self.verbose {
-            println!("\n=== LLMRouterChain execution ===");
-            println!("Input: {}", input);
-            println!("Route destination count: {}", self.destinations.len());
+            log::debug!("\n=== LLMRouterChain execution ===");
+            log::debug!("Input: {}", input);
+            log::debug!("Route destination count: {}", self.destinations.len());
         }
 
         let route_result = self.select_route(input, config.clone()).await;
@@ -302,7 +302,7 @@ impl LLMRouterChain {
         let chain = match route_result {
             Ok(dest) => {
                 if self.verbose {
-                    println!("Routed to: {} ({})", dest.name(), dest.description());
+                    log::debug!("Routed to: {} ({})", dest.name(), dest.description());
                 }
                 dest.chain()
             }
@@ -325,7 +325,7 @@ impl LLMRouterChain {
         let result = chain.invoke_with_config(inputs, config).await?;
 
         if self.verbose {
-            println!("=== LLMRouterChain complete ===\n");
+            log::debug!("=== LLMRouterChain complete ===\n");
         }
 
         Ok(result)

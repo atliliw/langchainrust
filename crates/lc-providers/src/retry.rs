@@ -1,6 +1,14 @@
 // lc-providers/src/retry.rs
 //! Exponential backoff retry for provider HTTP calls (0.22.0 audit H-P2).
 //!
+//! PROVIDER-01 moved Anthropic / Gemini / Ollama onto [`lc_core::http`], which
+//! now owns retriable-status classification, `Retry-After`, backoff and
+//! at-most-once POST semantics. The shim below is retained (with its tests) for
+//! callers that still build raw `reqwest` requests, so its helpers can be
+//! unused in a given feature set — silence dead-code warnings rather than
+//! deleting a tested safety contract.
+#![allow(dead_code)]
+//!
 //! Providers previously errored on the first transient failure (429 rate
 //! limiting, 5xx server errors, transport blips), turning a single network
 //! hiccup into a hard failure. This module provides [`send_with_retry`]:

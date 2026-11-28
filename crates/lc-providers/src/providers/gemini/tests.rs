@@ -389,7 +389,8 @@ data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done\"}]}}],\"usageM
         let method = chat.with_structured_output::<Out>();
         let inner = GeminiChat {
             config: method.config.clone(),
-            client: chat.client.clone(),
+            http_api: chat.http_api.clone(),
+            http_sse: chat.http_sse.clone(),
         };
         let req = inner.build_request(vec![]);
         let mode = req
@@ -405,8 +406,14 @@ data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done\"}]}}],\"usageM
     /// bare function name for multi-round replay, and leave foreign ids untouched.
     #[test]
     fn synthesized_tool_call_ids_round_trip_to_function_name() {
-        assert_eq!(strip_synth_id_into_name("call_get_weather_0"), "get_weather");
-        assert_eq!(strip_synth_id_into_name("call_get_weather_1"), "get_weather");
+        assert_eq!(
+            strip_synth_id_into_name("call_get_weather_0"),
+            "get_weather"
+        );
+        assert_eq!(
+            strip_synth_id_into_name("call_get_weather_1"),
+            "get_weather"
+        );
         assert_eq!(strip_synth_id_into_name("call_get_2_0"), "get_2");
         // legacy single-call form
         assert_eq!(strip_synth_id_into_name("call_get_weather"), "get_weather");
@@ -420,8 +427,8 @@ data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done\"}]}}],\"usageM
 /// correlation).
 #[tokio::test]
 async fn repeated_same_function_calls_get_unique_ids() {
-    use tokio::net::TcpListener;
     use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -148,6 +148,7 @@ fn decision_response(destination: &str, reason: &str) -> LLMResult {
             ))
             .build()]),
         thinking_content: None,
+        finish_reason: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn text_response(content: &str) -> LLMResult {
         token_usage: None,
         tool_calls: None,
         thinking_content: None,
+        finish_reason: None,
     }
 }
 

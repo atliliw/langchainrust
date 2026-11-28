@@ -4,8 +4,8 @@
 use std::env;
 
 use crate::ProviderError;
-use lc_core::SensitiveString;
 use lc_core::tools::ToolDefinition;
+use lc_core::SensitiveString;
 
 /// Cohere API endpoint.
 pub const COHERE_BASE_URL: &str = "https://api.cohere.com/v2";

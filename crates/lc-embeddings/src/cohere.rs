@@ -234,7 +234,8 @@ impl CohereEmbeddings {
     /// to [`EmbeddingError::HttpError`].
     fn map_http_error(err: lc_core::http::HttpError) -> EmbeddingError {
         match err {
-            lc_core::http::HttpError::Status { status, body } => {
+            lc_core::http::HttpError::Status { status, body }
+            | lc_core::http::HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
                 EmbeddingError::ApiError(format!("HTTP {status}: {body}"))
             }
             other => EmbeddingError::HttpError(other.to_string()),

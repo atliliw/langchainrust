@@ -10,6 +10,9 @@ pub(crate) struct CohereChatResponse {
     pub(crate) model: String,
     pub(crate) message: Option<CohereMessage>,
     pub(crate) usage: Option<CohereUsage>,
+    /// Why generation stopped (`COMPLETE`, `MAX_TOKENS`, `TOOL_CALL`, ...).
+    #[serde(default)]
+    pub(crate) finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,6 +93,10 @@ pub(crate) struct CohereStreamDelta {
     pub(crate) message: Option<CohereStreamMessage>,
     #[serde(default)]
     pub(crate) usage: Option<CohereUsage>,
+    /// `message-end` carries the stop reason here (`COMPLETE`, `MAX_TOKENS`,
+    /// `TOOL_CALL`, ...).
+    #[serde(default)]
+    pub(crate) finish_reason: Option<String>,
     /// `tool-call-end` carries the finished call index at `delta.index`.
     /// Framing marker only — the accumulator correlates via the per-call index.
     #[allow(dead_code)]

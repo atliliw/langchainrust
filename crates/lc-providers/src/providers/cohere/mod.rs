@@ -95,14 +95,16 @@ impl CohereChat {
     /// Returns an error when the configured API key is empty (fail-fast before
     /// the wire instead of a silent 401).
     fn request_options(&self) -> Result<lc_core::http::RequestOptions, CohereError> {
-        provider_request_options(true, self.config.api_key.expose_secret(), &[]).map_err(CohereError::from)
+        provider_request_options(true, self.config.api_key.expose_secret(), &[])
+            .map_err(CohereError::from)
     }
 
     /// Maps a unified-layer error onto the Cohere error enum while keeping the
     /// `HTTP {status}: {body}` message shape.
     fn map_http_error(err: lc_core::http::HttpError) -> CohereError {
         match err {
-            lc_core::http::HttpError::Status { status, body } => {
+            lc_core::http::HttpError::Status { status, body }
+            | lc_core::http::HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
                 CohereError::Api(format!("HTTP {status}: {body}"))
             }
             other => CohereError::Http(other.to_string()),
@@ -119,17 +121,86 @@ impl CohereChat {
     /// Cohere v2 chat API uses:
     /// - `role`: "system" | "user" | "assistant" | "tool"
     /// - `content`: string or array of content parts
+    ///
+    /// SCHEMA-01: when `content_parts` is non-empty it is authoritative. User
+    /// turns emit native `text` / `image_url` blocks; parts Cohere cannot
+    /// express (audio, video, files, thinking) become deterministic `text`
+    /// fallback blocks rather than being dropped. Assistant turns flatten to a
+    /// text projection because Cohere's assistant content is a string, while
+    /// ToolUse parts map onto the native `tool_calls` array. Tool turns derive
+    /// their result content (and call id) from ToolResult parts.
     fn message_to_cohere_format(message: &Message) -> serde_json::Value {
         match &message.message_type {
             lc_schema::MessageType::System => json!({
                 "role": "system",
-                "content": message.content,
+                "content": crate::media::message_text_projection(message),
             }),
-            lc_schema::MessageType::Human => json!({
-                "role": "user",
-                "content": message.content,
-            }),
+            lc_schema::MessageType::Human => {
+                if !message.content_parts.is_empty() {
+                    let blocks: Vec<serde_json::Value> = message
+                        .content_parts
+                        .iter()
+                        .map(Self::cohere_user_block)
+                        .collect();
+                    return json!({"role": "user", "content": blocks});
+                }
+                json!({
+                    "role": "user",
+                    "content": message.content,
+                })
+            }
             lc_schema::MessageType::AI => {
+                if !message.content_parts.is_empty() {
+                    // ToolUse parts are surfaced natively as `tool_calls`
+                    // below; exclude them from the text projection so a call is
+                    // not duplicated as visible content.
+                    let content: String = message
+                        .content_parts
+                        .iter()
+                        .filter(|part| !matches!(part, lc_schema::ContentPart::ToolUse { .. }))
+                        .map(crate::media::content_part_text_fallback)
+                        .collect();
+                    let mut msg = json!({
+                        "role": "assistant",
+                        "content": content,
+                    });
+                    let part_calls: Vec<serde_json::Value> = message
+                        .content_parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            lc_schema::ContentPart::ToolUse { id, name, input } => Some(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": input.to_string(),
+                                }
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    if !part_calls.is_empty() {
+                        msg["tool_calls"] = json!(part_calls);
+                    } else if let Some(tool_calls) = &message.tool_calls {
+                        msg["tool_calls"] = serde_json::to_value(
+                            tool_calls
+                                .iter()
+                                .map(|tc| {
+                                    json!({
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc.function.name,
+                                            "arguments": tc.function.arguments,
+                                        }
+                                    })
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .unwrap_or(serde_json::Value::Null);
+                    }
+                    return msg;
+                }
                 let mut msg = json!({
                     "role": "assistant",
                     "content": message.content,
@@ -154,10 +225,64 @@ impl CohereChat {
                 }
                 msg
             }
-            lc_schema::MessageType::Tool { tool_call_id } => json!({
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": message.content,
+            lc_schema::MessageType::Tool { tool_call_id } => {
+                // SCHEMA-01: tool results come from ToolResult parts. Cohere's
+                // tool message pairs one result per message, so a single result
+                // keeps its exact id; multiple results are joined (deterministic)
+                // under the first result's id.
+                if !message.content_parts.is_empty() {
+                    let results: Vec<(&str, &str)> = message
+                        .content_parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            lc_schema::ContentPart::ToolResult {
+                                tool_use_id,
+                                content,
+                            } => Some((tool_use_id.as_str(), content.as_str())),
+                            _ => None,
+                        })
+                        .collect();
+                    if !results.is_empty() {
+                        let id = results[0].0;
+                        let id = if id.is_empty() {
+                            tool_call_id.as_str()
+                        } else {
+                            id
+                        };
+                        let content = results
+                            .iter()
+                            .map(|(_, content)| *content)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": content,
+                        });
+                    }
+                }
+                json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": message.content,
+                })
+            }
+        }
+    }
+
+    /// Maps one ordered part to a Cohere v2 user content block.
+    ///
+    /// Only text and image URLs are native; everything else becomes a
+    /// deterministic text block so the information is not silently lost.
+    fn cohere_user_block(part: &lc_schema::ContentPart) -> serde_json::Value {
+        match part {
+            lc_schema::ContentPart::Text { text } => json!({"type": "text", "text": text}),
+            lc_schema::ContentPart::Image { image } => {
+                json!({"type": "image_url", "image_url": {"url": image.url}})
+            }
+            other => json!({
+                "type": "text",
+                "text": crate::media::content_part_text_fallback(other),
             }),
         }
     }
@@ -275,16 +400,29 @@ impl CohereChat {
                 prompt_tokens: u.tokens.input_tokens,
                 completion_tokens: u.tokens.output_tokens,
                 total_tokens: u.tokens.input_tokens + u.tokens.output_tokens,
-            ..TokenUsage::default()}),
+                ..TokenUsage::default()
+            }),
             tool_calls,
             thinking_content: None,
+            finish_reason: chat_response.finish_reason,
         })
     }
 
-    /// Internal streaming implementation.
+    /// Internal streaming implementation without a cancellation token.
+    #[allow(dead_code)] // in-crate tests still call the no-token variant
     async fn stream_chat_internal(
         &self,
         messages: Vec<Message>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, CohereError>> + Send>>, CohereError>
+    {
+        self.stream_chat_internal_with_cancel(messages, None).await
+    }
+
+    /// Internal streaming implementation.
+    async fn stream_chat_internal_with_cancel(
+        &self,
+        messages: Vec<Message>,
+        cancel: Option<lc_core::runnables::CancellationToken>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, CohereError>> + Send>>, CohereError>
     {
         use crate::openai::sse::{SSEParser, SseByteFramer};
@@ -312,7 +450,17 @@ impl CohereChat {
             let mut tool_acc = CohereToolCallAccumulator::default();
             let mut tool_calls_emitted = false;
             let mut saw_terminal = false;
-            while let Some(chunk_result) = byte_stream.next().await {
+            // CORE-05: cancellation closes the connection by dropping the stream.
+            loop {
+                let next = if let Some(token) = cancel.as_ref() {
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        next = byte_stream.next() => next,
+                    }
+                } else {
+                    byte_stream.next().await
+                };
+                let Some(chunk_result) = next else { break };
                 let chunk_bytes = match chunk_result {
                     Ok(bytes) => bytes,
                     Err(e) => {
@@ -412,6 +560,7 @@ impl CohereChat {
                             thinking_content: None,
                             token_usage: None,
                             tool_calls: Some(calls),
+                            finish_reason: None,
                         }))
                         .await;
                 }
@@ -541,6 +690,7 @@ fn cohere_event_to_chunk(
                 thinking_content: Some(plan),
                 token_usage: None,
                 tool_calls: None,
+                finish_reason: None,
             }),
         "tool-call-start" | "tool-call-delta" => {
             if let Some(delta) = &ev.delta {
@@ -562,12 +712,17 @@ fn cohere_event_to_chunk(
                     prompt_tokens: usage.tokens.input_tokens,
                     completion_tokens: usage.tokens.output_tokens,
                     total_tokens: usage.tokens.input_tokens + usage.tokens.output_tokens,
-                ..TokenUsage::default()});
-            (token_usage.is_some() || tool_calls.is_some()).then(|| StreamChunk {
-                text: String::new(),
-                thinking_content: None,
-                token_usage,
-                tool_calls,
+                    ..TokenUsage::default()
+                });
+            let finish_reason = ev.delta.as_ref().and_then(|d| d.finish_reason.clone());
+            (token_usage.is_some() || tool_calls.is_some() || finish_reason.is_some()).then(|| {
+                StreamChunk {
+                    text: String::new(),
+                    thinking_content: None,
+                    token_usage,
+                    tool_calls,
+                    finish_reason,
+                }
             })
         }
         _ => None,
@@ -629,7 +784,10 @@ impl Runnable<Vec<Message>, LLMResult> for CohereChat {
 
         let model = self.config.model.clone();
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let token_stream = effective.stream_chat_internal(input).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let token_stream = effective
+            .stream_chat_internal_with_cancel(input, cancel)
+            .await?;
 
         let stream = token_stream.map(move |token_result| match token_result {
             Ok(chunk) => Ok(LLMResult {
@@ -638,6 +796,7 @@ impl Runnable<Vec<Message>, LLMResult> for CohereChat {
                 token_usage: chunk.token_usage,
                 tool_calls: chunk.tool_calls,
                 thinking_content: chunk.thinking_content,
+                finish_reason: chunk.finish_reason,
             }),
             Err(e) => Err(e),
         });
@@ -745,9 +904,14 @@ impl BaseChatModel for CohereChat {
         }
 
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let stream = effective.stream_chat_internal(messages).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let stream = effective
+            .stream_chat_internal_with_cancel(messages, cancel.clone())
+            .await?;
 
         let callbacks = config.and_then(|c| c.callbacks);
+        let finalize_callbacks = callbacks.clone();
+        let finalize_run = run.clone();
         let stream = stream.then(move |token_result| {
             let cbs = callbacks.clone();
             let run = run.clone();
@@ -763,6 +927,19 @@ impl BaseChatModel for CohereChat {
             }
         });
 
-        Ok(Box::pin(stream))
+        Ok(crate::stream_finalize::finalize_stream(
+            Box::pin(stream),
+            finalize_run,
+            finalize_callbacks,
+            cancel,
+        ))
+    }
+
+    fn bind_tools(
+        &self,
+        tools: Vec<ToolDefinition>,
+    ) -> Option<Box<dyn lc_core::language_models::BaseChatModel<Error = Self::Error> + Send + Sync>>
+    {
+        Some(Box::new(self.bind_tools(tools)))
     }
 }

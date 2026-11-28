@@ -39,7 +39,10 @@ pub use error::AzureOpenAIError;
 
 use async_trait::async_trait;
 use futures_util::Stream;
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde_json::json;
+use std::marker::PhantomData;
 use std::pin::Pin;
 
 use self::types::*;
@@ -53,7 +56,7 @@ use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
 use lc_core::runnables::{run_tree_from_config, Runnable};
-use lc_core::tools::ToolDefinition;
+use lc_core::tools::{StructuredOutput, ToolDefinition};
 use lc_core::RunnableConfig;
 use lc_schema::Message;
 use reqwest::header::{HeaderName, HeaderValue};
@@ -122,7 +125,8 @@ impl AzureOpenAIChat {
     /// `HTTP {status}: {body}` message shape.
     fn map_http_error(err: lc_core::http::HttpError) -> AzureOpenAIError {
         match err {
-            lc_core::http::HttpError::Status { status, body } => {
+            lc_core::http::HttpError::Status { status, body }
+            | lc_core::http::HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
                 AzureOpenAIError::Api(format!("HTTP {status}: {body}"))
             }
             other => AzureOpenAIError::Http(other.to_string()),
@@ -135,13 +139,23 @@ impl AzureOpenAIChat {
     }
 
     /// Converts a Message to OpenAI API format (same as OpenAI).
+    ///
+    /// SCHEMA-01: when `content_parts` is non-empty it is authoritative, and
+    /// the parts are emitted in caller order in the Chat Completions dialect.
+    /// ToolUse parts become the native `tool_calls` array on assistant turns;
+    /// parts with no content-block form become deterministic text fallbacks
+    /// instead of being dropped. With no parts the legacy path is unchanged.
     fn message_to_openai_format(message: &Message) -> serde_json::Value {
         match &message.message_type {
             lc_schema::MessageType::System => json!({
                 "role": "system",
-                "content": message.content,
+                "content": crate::media::message_text_projection(message),
             }),
             lc_schema::MessageType::Human => {
+                if !message.content_parts.is_empty() {
+                    let blocks = Self::content_parts_to_blocks(&message.content_parts, false);
+                    return json!({"role": "user", "content": blocks});
+                }
                 // B7: shared multimodal blocks (Azure chat completions speaks
                 // the same dialect as OpenAI).
                 if let Some(blocks) = crate::media::openai_user_blocks(message) {
@@ -151,6 +165,39 @@ impl AzureOpenAIChat {
                 }
             }
             lc_schema::MessageType::AI => {
+                if !message.content_parts.is_empty() {
+                    // ToolUse parts are represented natively as `tool_calls`
+                    // below, so they are excluded from the content blocks to
+                    // avoid duplicating the call as visible text.
+                    let blocks = Self::content_parts_to_blocks(&message.content_parts, true);
+                    let content = if blocks.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        json!(blocks)
+                    };
+                    let mut msg = json!({"role": "assistant", "content": content});
+                    let part_calls: Vec<serde_json::Value> = message
+                        .content_parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            lc_schema::ContentPart::ToolUse { id, name, input } => {
+                                Some(crate::media::openai_tool_call_value(id, name, input))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !part_calls.is_empty() {
+                        msg["tool_calls"] = json!(part_calls);
+                    } else if let Some(tool_calls) = &message.tool_calls {
+                        msg["tool_calls"] = serde_json::to_value(tool_calls).unwrap_or_else(|e| {
+                            log::warn!(
+                                "Azure OpenAI: failed to serialize tool_calls, omitting them: {e}"
+                            );
+                            serde_json::Value::Null
+                        });
+                    }
+                    return msg;
+                }
                 let mut msg = json!({
                     "role": "assistant",
                     "content": message.content,
@@ -165,12 +212,73 @@ impl AzureOpenAIChat {
                 }
                 msg
             }
-            lc_schema::MessageType::Tool { tool_call_id } => json!({
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": message.content,
-            }),
+            lc_schema::MessageType::Tool { tool_call_id } => {
+                // SCHEMA-01: derive the result from ToolResult parts when the
+                // tool turn carries them; the part id keeps the pairing exact.
+                if !message.content_parts.is_empty() {
+                    let results: Vec<(&str, &str)> = message
+                        .content_parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            lc_schema::ContentPart::ToolResult {
+                                tool_use_id,
+                                content,
+                            } => Some((tool_use_id.as_str(), content.as_str())),
+                            _ => None,
+                        })
+                        .collect();
+                    if !results.is_empty() {
+                        let id = results[0].0;
+                        let id = if id.is_empty() {
+                            tool_call_id.as_str()
+                        } else {
+                            id
+                        };
+                        let content = results
+                            .iter()
+                            .map(|(_, content)| *content)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": content,
+                        });
+                    }
+                }
+                json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": message.content,
+                })
+            }
         }
+    }
+
+    /// Maps ordered parts to OpenAI Chat Completions content blocks, with a
+    /// deterministic text fallback for parts the dialect cannot express.
+    ///
+    /// `skip_tool_use` drops ToolUse parts from the content blocks: assistant
+    /// turns surface them natively as `tool_calls`, so a textual fallback would
+    /// duplicate the call.
+    fn content_parts_to_blocks(
+        parts: &[lc_schema::ContentPart],
+        skip_tool_use: bool,
+    ) -> Vec<serde_json::Value> {
+        parts
+            .iter()
+            .filter(|part| {
+                !(skip_tool_use && matches!(part, lc_schema::ContentPart::ToolUse { .. }))
+            })
+            .map(|part| {
+                crate::media::openai_part_block(part).unwrap_or_else(|| {
+                    json!({
+                        "type": "text",
+                        "text": crate::media::content_part_text_fallback(part),
+                    })
+                })
+            })
+            .collect()
     }
 
     /// Builds the API request body.
@@ -246,6 +354,33 @@ impl AzureOpenAIChat {
         self
     }
 
+    /// Enables structured JSON output with schema validation.
+    ///
+    /// Uses Azure's OpenAI-compatible function calling: a single tool named
+    /// `structured_output` is bound and `tool_choice` is forced to `required`,
+    /// so the model must answer through the tool. The JSON is then parsed by
+    /// the shared [`StructuredOutput`] parser (content or tool arguments).
+    pub fn with_structured_output<T: DeserializeOwned + JsonSchema>(
+        &self,
+    ) -> AzureStructuredOutput<T> {
+        use schemars::schema_for;
+        let schema = serde_json::to_value(schema_for!(T))
+            .unwrap_or_else(|_| serde_json::json!({"type": "object", "properties": {}}));
+        let tool = ToolDefinition::new("structured_output", "Return structured JSON output")
+            .with_parameters(schema);
+
+        let mut config = self.config.clone();
+        config.tools = Some(vec![tool]);
+        config.tool_choice = Some("required".to_string());
+
+        AzureStructuredOutput {
+            config,
+            http_api: self.http_api.clone(),
+            http_sse: self.http_sse.clone(),
+            _phantom: PhantomData,
+        }
+    }
+
     /// Internal chat implementation (no callback overhead).
     async fn chat_internal(&self, messages: Vec<Message>) -> Result<LLMResult, AzureOpenAIError> {
         let url = self.config.chat_url();
@@ -285,16 +420,31 @@ impl AzureOpenAIChat {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
                 total_tokens: u.total_tokens,
-            ..TokenUsage::default()}),
+                ..TokenUsage::default()
+            }),
             tool_calls: message.tool_calls.clone(),
             thinking_content: None,
+            finish_reason: choice.finish_reason.clone(),
         })
     }
 
-    /// Internal streaming implementation.
+    /// Internal streaming implementation without a cancellation token.
+    #[allow(dead_code)] // in-crate tests still call the no-token variant
     async fn stream_chat_internal(
         &self,
         messages: Vec<Message>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<StreamChunk, AzureOpenAIError>> + Send>>,
+        AzureOpenAIError,
+    > {
+        self.stream_chat_internal_with_cancel(messages, None).await
+    }
+
+    /// Internal streaming implementation.
+    async fn stream_chat_internal_with_cancel(
+        &self,
+        messages: Vec<Message>,
+        cancel: Option<lc_core::runnables::CancellationToken>,
     ) -> Result<
         Pin<Box<dyn Stream<Item = Result<StreamChunk, AzureOpenAIError>> + Send>>,
         AzureOpenAIError,
@@ -322,17 +472,30 @@ impl AzureOpenAIChat {
         tokio::spawn(async move {
             use futures_util::StreamExt;
             let mut byte_stream = byte_stream;
+            // CORE-05: honour caller cancellation by racing the read against
+            // `token.cancelled()`. Returning drops `byte_stream` (and the HTTP
+            // response), which closes the connection.
             // 0.20.0 S3.2: accumulate streaming tool_calls deltas so the terminal
             // chunk carries complete tool calls (mirrors OpenAI's stream loop).
             let mut tool_acc = StreamToolCallAccumulator::default();
             let mut tool_calls_emitted = false;
+            let mut finish_reason: Option<String> = None;
             // 0.22.0 audit fix (Medium): `[DONE]` must also exit the outer
             // byte-chunk loop, not just the inner event loop.
             let mut done = false;
             // A12: require a terminal marker (`[DONE]` or `finish_reason`); a
             // connection that closes first delivered a truncated answer.
             let mut saw_terminal = false;
-            while let Some(chunk_result) = byte_stream.next().await {
+            loop {
+                let next = if let Some(token) = cancel.as_ref() {
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        next = byte_stream.next() => next,
+                    }
+                } else {
+                    byte_stream.next().await
+                };
+                let Some(chunk_result) = next else { break };
                 let chunk_bytes = match chunk_result {
                     Ok(bytes) => bytes,
                     Err(e) => {
@@ -394,6 +557,7 @@ impl AzureOpenAIChat {
                                             thinking_content: Some(reasoning.to_string()),
                                             token_usage: None,
                                             tool_calls: None,
+                                            finish_reason: None,
                                         }))
                                         .await
                                         .is_err()
@@ -408,7 +572,10 @@ impl AzureOpenAIChat {
                                 }
                             }
                             // A12: a non-null `finish_reason` is a terminal marker.
-                            if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
+                            if let Some(reason) =
+                                chunk.choices.iter().find_map(|c| c.finish_reason.clone())
+                            {
+                                finish_reason = Some(reason);
                                 saw_terminal = true;
                             }
                             // Azure OpenAI 与 OpenAI 同构:末尾 chunk 携带 usage。
@@ -418,7 +585,8 @@ impl AzureOpenAIChat {
                                     prompt_tokens: usage.prompt_tokens,
                                     completion_tokens: usage.completion_tokens,
                                     total_tokens: usage.total_tokens,
-                                ..TokenUsage::default()};
+                                    ..TokenUsage::default()
+                                };
                                 let tool_calls = tool_acc.build();
                                 if !tool_calls.is_empty() {
                                     tool_calls_emitted = true;
@@ -428,6 +596,7 @@ impl AzureOpenAIChat {
                                     text: String::new(),
                                     token_usage: Some(token_usage),
                                     tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                                    finish_reason: finish_reason.clone(),
                                 };
                                 if tx.send(Ok(final_chunk)).await.is_err() {
                                     return;
@@ -467,6 +636,7 @@ impl AzureOpenAIChat {
                             text: String::new(),
                             token_usage: None,
                             tool_calls: Some(tool_calls),
+                            finish_reason: finish_reason.clone(),
                         }))
                         .await;
                 }
@@ -511,6 +681,30 @@ impl BaseLanguageModel<Vec<Message>, LLMResult> for AzureOpenAIChat {
     }
 }
 
+/// Structured-output wrapper for Azure OpenAI, parsing a chat response into a
+/// typed value (same forced-tool path as OpenAI).
+pub struct AzureStructuredOutput<T: DeserializeOwned + JsonSchema> {
+    config: AzureOpenAIConfig,
+    http_api: HttpClient,
+    http_sse: HttpClient,
+    _phantom: PhantomData<T>,
+}
+
+impl<T: DeserializeOwned + JsonSchema> AzureStructuredOutput<T> {
+    /// Invokes the model and parses the result as the structured type.
+    pub async fn invoke(&self, messages: Vec<Message>) -> Result<T, AzureOpenAIError> {
+        let chat = AzureOpenAIChat {
+            config: self.config.clone(),
+            http_api: self.http_api.clone(),
+            http_sse: self.http_sse.clone(),
+        };
+        let result = chat.chat_internal(messages).await?;
+        StructuredOutput::<T>::new(result)
+            .parse()
+            .map_err(|e| AzureOpenAIError::Parse(e.to_string()))
+    }
+}
+
 #[async_trait]
 impl Runnable<Vec<Message>, LLMResult> for AzureOpenAIChat {
     type Error = AzureOpenAIError;
@@ -533,7 +727,10 @@ impl Runnable<Vec<Message>, LLMResult> for AzureOpenAIChat {
 
         let model = self.config.effective_model().to_string();
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let token_stream = effective.stream_chat_internal(input).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let token_stream = effective
+            .stream_chat_internal_with_cancel(input, cancel)
+            .await?;
 
         // 0.25.0: pass the accumulated terminal tool_calls, usage and
         // reasoning deltas through instead of collapsing them to None.
@@ -544,6 +741,7 @@ impl Runnable<Vec<Message>, LLMResult> for AzureOpenAIChat {
                 token_usage: chunk.token_usage,
                 tool_calls: chunk.tool_calls,
                 thinking_content: chunk.thinking_content,
+                finish_reason: chunk.finish_reason,
             }),
             Err(e) => Err(e),
         });
@@ -651,9 +849,14 @@ impl BaseChatModel for AzureOpenAIChat {
         }
 
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let stream = effective.stream_chat_internal(messages).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let stream = effective
+            .stream_chat_internal_with_cancel(messages, cancel.clone())
+            .await?;
 
         let callbacks = config.and_then(|c| c.callbacks);
+        let finalize_callbacks = callbacks.clone();
+        let finalize_run = run.clone();
         let stream = stream.then(move |token_result| {
             let cbs = callbacks.clone();
             let run = run.clone();
@@ -669,6 +872,19 @@ impl BaseChatModel for AzureOpenAIChat {
             }
         });
 
-        Ok(Box::pin(stream))
+        Ok(crate::stream_finalize::finalize_stream(
+            Box::pin(stream),
+            finalize_run,
+            finalize_callbacks,
+            cancel,
+        ))
+    }
+
+    fn bind_tools(
+        &self,
+        tools: Vec<ToolDefinition>,
+    ) -> Option<Box<dyn lc_core::language_models::BaseChatModel<Error = Self::Error> + Send + Sync>>
+    {
+        Some(Box::new(self.bind_tools(tools)))
     }
 }
