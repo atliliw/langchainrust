@@ -20,6 +20,23 @@
 //! - [`MemoryResumeStore`]: in-memory implementation, for tests / single-process
 //!   demos.
 //!
+//! # Delivery semantics: at-least-once, not exactly-once
+//!
+//! [`FileResumeStore::claim_pending`] guarantees that at most one process
+//! *claims* a checkpoint at a time: `pending.json` is renamed to a
+//! uniquely-named `claimed.<uuid>.json`, and only one renamer can win. If the
+//! owner dies before finalizing the decision, a later process may **reclaim**
+//! the stale claim after `claim_ttl` (default 5 minutes) elapses.
+//!
+//! The journal (`journal/<hex>.started` / `journal/<hex>.done`) lets a resumer
+//! skip a tool whose observation was already recorded. However, the `done`
+//! marker is written **after** the tool executes. If a process executes a
+//! side-effecting tool and then crashes before writing `done`, a reclaiming
+//! process will execute that tool a second time. Cross-process resume is
+//! therefore **at-least-once**, not exactly-once, for side-effecting tools:
+//! callers should make such tools idempotent or pass an idempotency key derived
+//! from [`PendingApproval::tool_id`].
+//!
 //! Framework integration point (see `executor/agent_loop.rs::execute_tool_inner`):
 //! before each tool call enters the approval gate to wait for approval, the
 //! [`PendingApproval`] is written to the store; it is cleared once the approval
@@ -46,9 +63,25 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tokio::io::AsyncWriteExt;
 
 use crate::types::AgentStep;
+
+/// Default age after which an abandoned claim may be reclaimed by another process.
+const DEFAULT_CLAIM_TTL: Duration = Duration::from_secs(5 * 60);
+/// Default age after which journal entries (started / done markers) are garbage-collected.
+const DEFAULT_JOURNAL_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Pending-checkpoint file name.
+const PENDING_FILE: &str = "pending.json";
+/// Journal subdirectory name.
+const JOURNAL_DIR: &str = "journal";
+/// Prefix of the unique per-claim file names (`claimed.<uuid>.json`).
+const CLAIMED_PREFIX: &str = "claimed.";
+/// Suffix of claim file names.
+const CLAIMED_SUFFIX: &str = ".json";
 
 /// Cross-process resume error.
 #[derive(Debug, thiserror::Error)]
@@ -107,50 +140,274 @@ pub trait ResumeStore: Send + Sync {
     async fn load_pending(&self) -> Result<Option<PendingApproval>, ResumeError>;
     /// Clears the checkpoint (decision finalized / checkpoint claimed). Treats absence as success.
     async fn clear_pending(&self) -> Result<(), ResumeError>;
+
+    /// Atomically claims the checkpoint for this resumer.
+    ///
+    /// The default implementation is load-then-clear (NOT atomic); persistent
+    /// stores should override it with a rename/CAS so two processes cannot both
+    /// claim the same approval. [`FileResumeStore`] renames `pending.json` to a
+    /// uniquely-named `claimed.<uuid>.json` (exactly one process wins) and
+    /// keeps the claimed file until the decision is finalized, so a crash after
+    /// the claim does not lose the approval. A claim older than the store's
+    /// `claim_ttl` may be reclaimed by another process; `Ok(None)` therefore
+    /// means either "no checkpoint" or "another process owns a fresh claim".
+    async fn claim_pending(&self) -> Result<Option<PendingApproval>, ResumeError> {
+        let pending = self.load_pending().await?;
+        if pending.is_some() {
+            self.clear_pending().await?;
+        }
+        Ok(pending)
+    }
+
+    /// Records that the claimed tool call is about to execute.
+    ///
+    /// Used together with [`mark_completed`](Self::mark_completed) to make
+    /// resume skip a tool whose side effect already ran. The default is a
+    /// no-op (stores that cannot journal keep at-least-once semantics).
+    async fn mark_started(&self, _tool_id: &str) -> Result<(), ResumeError> {
+        Ok(())
+    }
+
+    /// Records the observation of a completed tool call, keyed by `tool_id`.
+    async fn mark_completed(&self, _tool_id: &str, _observation: &str) -> Result<(), ResumeError> {
+        Ok(())
+    }
+
+    /// Returns the recorded observation for `tool_id`, if the tool already ran.
+    async fn completed_observation(&self, _tool_id: &str) -> Result<Option<String>, ResumeError> {
+        Ok(None)
+    }
 }
 
-/// Disk checkpoint storage: JSON persistence + atomic write.
+/// Disk checkpoint storage: JSON persistence + atomic write, safe for
+/// concurrent cross-process resume.
 ///
 /// Atomic write: write `pending.json.tmp` first, then `rename`, so a crash never
-/// leaves a partial checkpoint. The directory is chosen by the caller;
-/// **concurrent executors must use separate directories** to avoid overwriting
-/// each other's checkpoints.
+/// leaves a partial checkpoint.
+///
+/// Claims are exclusive: a claim renames `pending.json` to a unique
+/// `claimed.<uuid>.json`; rename gives exactly one winner. If the claiming
+/// process dies before finalizing, the claim becomes reclaimable once its
+/// mtime is older than [`claim_ttl`](FileResumeStore::with_claim_ttl), and a
+/// later process can take it over by renaming it to a new unique name.
+/// Journal markers are garbage-collected after
+/// [`journal_ttl`](FileResumeStore::with_journal_ttl).
+///
+/// Multiple processes/executors may share the same directory; each claim has a
+/// unique name, and the journal is keyed by tool id. Delivery is
+/// **at-least-once** for side-effecting tools (see the module docs).
 pub struct FileResumeStore {
     dir: PathBuf,
+    claim_ttl: Duration,
+    journal_ttl: Duration,
 }
 
 impl FileResumeStore {
     /// Creates a checkpoint store; auto-creates the directory (and parents) if missing.
+    ///
+    /// Defaults: `claim_ttl` = 5 minutes, `journal_ttl` = 7 days.
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self, ResumeError> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)
             .map_err(|e| ResumeError::Io(format!("create dir {}: {}", dir.display(), e)))?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            claim_ttl: DEFAULT_CLAIM_TTL,
+            journal_ttl: DEFAULT_JOURNAL_TTL,
+        })
+    }
+
+    /// Overrides how long a claim may sit untouched before another process is
+    /// allowed to reclaim it.
+    ///
+    /// Must exceed the longest plausible tool execution (including approval
+    /// wait): reclaiming a claim whose process is still running can lead to a
+    /// second execution of the same tool.
+    pub fn with_claim_ttl(mut self, claim_ttl: Duration) -> Self {
+        self.claim_ttl = claim_ttl;
+        self
+    }
+
+    /// Overrides how long journal (`started` / `done`) entries are retained
+    /// before garbage collection. Default 7 days.
+    pub fn with_journal_ttl(mut self, journal_ttl: Duration) -> Self {
+        self.journal_ttl = journal_ttl;
+        self
     }
 
     fn pending_path(&self) -> PathBuf {
-        self.dir.join("pending.json")
+        self.dir.join(PENDING_FILE)
     }
-}
 
-#[async_trait]
-impl ResumeStore for FileResumeStore {
-    async fn save_pending(&self, pending: &PendingApproval) -> Result<(), ResumeError> {
-        let bytes = serde_json::to_vec_pretty(pending)
-            .map_err(|e| ResumeError::Serialize(e.to_string()))?;
-        let tmp = self.dir.join("pending.json.tmp");
-        tokio::fs::write(&tmp, &bytes)
+    fn pending_tmp_path(&self) -> PathBuf {
+        self.dir.join("pending.json.tmp")
+    }
+
+    fn journal_dir(&self) -> PathBuf {
+        self.dir.join(JOURNAL_DIR)
+    }
+
+    /// A fresh, unique claim destination. Unique names avoid rename-over-existing
+    /// failures (notably on Windows) and make every claim single-winner.
+    fn new_claimed_path(&self) -> PathBuf {
+        self.dir.join(format!(
+            "{CLAIMED_PREFIX}{}{CLAIMED_SUFFIX}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    fn is_claimed_name(name: &str) -> bool {
+        name.starts_with(CLAIMED_PREFIX) && name.ends_with(CLAIMED_SUFFIX)
+    }
+
+    fn journal_path(&self, tool_id: &str, suffix: &str) -> PathBuf {
+        let key = if tool_id.is_empty() {
+            "anonymous".to_string()
+        } else {
+            tool_id
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        self.journal_dir().join(format!("{key}.{suffix}"))
+    }
+
+    /// Lists `claimed.*.json` files with their modification times.
+    async fn list_claimed_files(&self) -> Result<Vec<(PathBuf, SystemTime)>, ResumeError> {
+        let mut reader = match tokio::fs::read_dir(&self.dir).await {
+            Ok(reader) => reader,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(ResumeError::Io(format!(
+                    "read dir {}: {}",
+                    self.dir.display(),
+                    e
+                )));
+            }
+        };
+        let mut claims = Vec::new();
+        while let Some(entry) = reader
+            .next_entry()
             .await
-            .map_err(|e| ResumeError::Io(format!("write {}: {}", tmp.display(), e)))?;
-        tokio::fs::rename(&tmp, self.pending_path())
+            .map_err(|e| ResumeError::Io(format!("read dir {}: {}", self.dir.display(), e)))?
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !Self::is_claimed_name(&name) {
+                continue;
+            }
+            let metadata = match entry.metadata().await {
+                Ok(metadata) => metadata,
+                // The claim was finalized/removed between read_dir and metadata.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(ResumeError::Io(format!(
+                        "stat {}: {}",
+                        entry.path().display(),
+                        e
+                    )));
+                }
+            };
+            let modified = metadata
+                .modified()
+                .map_err(|e| ResumeError::Io(format!("mtime {}: {}", entry.path().display(), e)))?;
+            claims.push((entry.path(), modified));
+        }
+        Ok(claims)
+    }
+
+    /// Returns the newest claim (by mtime, ties broken by path) if any.
+    fn newest_claim(claims: &[(PathBuf, SystemTime)]) -> Option<&Path> {
+        claims
+            .iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(path, _)| path.as_path())
+    }
+
+    /// Garbage-collects journal entries older than `journal_ttl`.
+    async fn gc_journal(&self) -> Result<(), ResumeError> {
+        let dir = self.journal_dir();
+        let mut reader = match tokio::fs::read_dir(&dir).await {
+            Ok(reader) => reader,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(ResumeError::Io(format!(
+                    "read dir {}: {}",
+                    dir.display(),
+                    e
+                )));
+            }
+        };
+        let now = SystemTime::now();
+        while let Some(entry) = reader
+            .next_entry()
             .await
-            .map_err(|e| ResumeError::Io(format!("rename {}: {}", tmp.display(), e)))?;
+            .map_err(|e| ResumeError::Io(format!("read dir {}: {}", dir.display(), e)))?
+        {
+            let metadata = match entry.metadata().await {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(ResumeError::Io(format!(
+                        "stat {}: {}",
+                        entry.path().display(),
+                        e
+                    )));
+                }
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let modified = match metadata.modified() {
+                Ok(modified) => modified,
+                Err(e) => {
+                    return Err(ResumeError::Io(format!(
+                        "mtime {}: {}",
+                        entry.path().display(),
+                        e
+                    )));
+                }
+            };
+            let expired = now
+                .duration_since(modified)
+                .map(|age| age > self.journal_ttl)
+                // A future mtime (clock skew) is treated as fresh: never evict.
+                .unwrap_or(false);
+            if !expired {
+                continue;
+            }
+            match tokio::fs::remove_file(entry.path()).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    // GC is best-effort maintenance; never fail the primary operation.
+                    log::warn!(
+                        "resume journal GC could not remove {:?}: {}",
+                        entry.path(),
+                        e
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
-    async fn load_pending(&self) -> Result<Option<PendingApproval>, ResumeError> {
-        let path = self.pending_path();
-        let bytes = match tokio::fs::read(&path).await {
+    /// Best-effort GC used on the write paths (`save_pending` / `claim_pending`).
+    async fn gc_journal_best_effort(&self) {
+        if let Err(e) = self.gc_journal().await {
+            log::warn!("resume journal GC failed: {e}");
+        }
+    }
+
+    async fn ensure_journal_dir(&self) -> Result<(), ResumeError> {
+        let dir = self.journal_dir();
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| ResumeError::Io(format!("create {}: {}", dir.display(), e)))
+    }
+
+    async fn read_pending_file(&self, path: &Path) -> Result<Option<PendingApproval>, ResumeError> {
+        let bytes = match tokio::fs::read(path).await {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -161,14 +418,178 @@ impl ResumeStore for FileResumeStore {
             .map_err(|e| ResumeError::Serialize(format!("parse {}: {}", path.display(), e)))?;
         Ok(Some(pending))
     }
+}
+
+#[async_trait]
+impl ResumeStore for FileResumeStore {
+    async fn save_pending(&self, pending: &PendingApproval) -> Result<(), ResumeError> {
+        self.gc_journal_best_effort().await;
+        let bytes = serde_json::to_vec_pretty(pending)
+            .map_err(|e| ResumeError::Serialize(e.to_string()))?;
+        let tmp = self.pending_tmp_path();
+        tokio::fs::write(&tmp, &bytes)
+            .await
+            .map_err(|e| ResumeError::Io(format!("write {}: {}", tmp.display(), e)))?;
+        tokio::fs::rename(&tmp, self.pending_path())
+            .await
+            .map_err(|e| ResumeError::Io(format!("rename {}: {}", tmp.display(), e)))?;
+        Ok(())
+    }
+
+    async fn load_pending(&self) -> Result<Option<PendingApproval>, ResumeError> {
+        if let Some(pending) = self.read_pending_file(&self.pending_path()).await? {
+            return Ok(Some(pending));
+        }
+        // No pending checkpoint: surface the most recent claim, so callers can
+        // inspect a crash-interrupted claim without stealing it.
+        let claims = self.list_claimed_files().await?;
+        match Self::newest_claim(&claims) {
+            Some(path) => self.read_pending_file(path).await,
+            None => Ok(None),
+        }
+    }
 
     async fn clear_pending(&self) -> Result<(), ResumeError> {
-        let path = self.pending_path();
-        match tokio::fs::remove_file(&path).await {
+        // Remove the pending checkpoint, any half-written temp, and every claim
+        // regardless of which process created it.
+        let mut paths = vec![self.pending_path(), self.pending_tmp_path()];
+        paths.extend(
+            self.list_claimed_files()
+                .await?
+                .into_iter()
+                .map(|(path, _)| path),
+        );
+        for path in paths {
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                // Checkpoint already absent: idempotent clear, treated as success.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(ResumeError::Io(format!("remove {}: {}", path.display(), e)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn claim_pending(&self) -> Result<Option<PendingApproval>, ResumeError> {
+        self.gc_journal_best_effort().await;
+
+        // Fast path: atomically move `pending.json` to a unique claim name.
+        // Rename has exactly one winner, and a unique destination avoids
+        // rename-over-existing failures on Windows when two processes race.
+        let claimed_path = self.new_claimed_path();
+        match tokio::fs::rename(self.pending_path(), &claimed_path).await {
+            Ok(()) => return self.read_pending_file(&claimed_path).await,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ResumeError::Io(format!(
+                    "claim {}: {}",
+                    self.pending_path().display(),
+                    e
+                )));
+            }
+        }
+
+        // No pending checkpoint. A claim is either fresh (owned by a live
+        // process) or stale (its process died before finalizing). If any fresh
+        // claim exists, another process owns the checkpoint -> Ok(None). Only
+        // when every claim is stale do we reclaim, and we deterministically pick
+        // a single source so that even with several stale files at most one
+        // reclaimer can win the rename.
+        let claims = self.list_claimed_files().await?;
+        if claims.is_empty() {
+            return Ok(None);
+        }
+        let now = SystemTime::now();
+        let is_stale = |modified: SystemTime| {
+            now.duration_since(modified)
+                .map(|age| age > self.claim_ttl)
+                // A future mtime (clock skew) is treated as fresh.
+                .unwrap_or(false)
+        };
+        if claims.iter().any(|(_, modified)| !is_stale(*modified)) {
+            return Ok(None);
+        }
+
+        let mut stale: Vec<&(PathBuf, SystemTime)> = claims.iter().collect();
+        stale.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let source = stale[0].0.clone();
+        let reclaimed_path = self.new_claimed_path();
+        match tokio::fs::rename(&source, &reclaimed_path).await {
+            Ok(()) => self.read_pending_file(&reclaimed_path).await,
+            // Another process reclaimed the same source first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ResumeError::Io(format!(
+                "reclaim {}: {}",
+                source.display(),
+                e
+            ))),
+        }
+    }
+
+    async fn mark_started(&self, tool_id: &str) -> Result<(), ResumeError> {
+        self.ensure_journal_dir().await?;
+        let path = self.journal_path(tool_id, "started");
+        // Marker content is empty and idempotent, so concurrent writers are safe.
+        tokio::fs::write(&path, b"")
+            .await
+            .map_err(|e| ResumeError::Io(format!("write {}: {}", path.display(), e)))
+    }
+
+    async fn mark_completed(&self, tool_id: &str, observation: &str) -> Result<(), ResumeError> {
+        self.ensure_journal_dir().await?;
+        let path = self.journal_path(tool_id, "done");
+        // Unique temp name: concurrent writers for the same tool id never share
+        // a partial file. Sync before rename so the published marker is durable.
+        let tmp = self.journal_path(
+            tool_id,
+            &format!("done.{}.tmp", uuid::Uuid::new_v4().simple()),
+        );
+        let write_result = async {
+            let mut file = tokio::fs::File::create(&tmp)
+                .await
+                .map_err(|e| ResumeError::Io(format!("create {}: {}", tmp.display(), e)))?;
+            file.write_all(observation.as_bytes())
+                .await
+                .map_err(|e| ResumeError::Io(format!("write {}: {}", tmp.display(), e)))?;
+            file.sync_data()
+                .await
+                .map_err(|e| ResumeError::Io(format!("sync {}: {}", tmp.display(), e)))?;
+            Ok::<(), ResumeError>(())
+        }
+        .await;
+        if let Err(e) = write_result {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        match tokio::fs::rename(&tmp, &path).await {
             Ok(()) => Ok(()),
-            // Checkpoint already absent: idempotent clear, treated as success.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(ResumeError::Io(format!("remove {}: {}", path.display(), e))),
+            Err(rename_err) => {
+                // A concurrent writer may already have published the same
+                // `done` marker (or Windows may refuse to replace an open file).
+                // If the destination exists, completion is recorded.
+                let published = tokio::fs::metadata(&path).await.is_ok();
+                let _ = tokio::fs::remove_file(&tmp).await;
+                if published {
+                    Ok(())
+                } else {
+                    Err(ResumeError::Io(format!(
+                        "rename {}: {}",
+                        path.display(),
+                        rename_err
+                    )))
+                }
+            }
+        }
+    }
+
+    async fn completed_observation(&self, tool_id: &str) -> Result<Option<String>, ResumeError> {
+        let path = self.journal_path(tool_id, "done");
+        match tokio::fs::read_to_string(&path).await {
+            Ok(observation) => Ok(Some(observation)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ResumeError::Io(format!("read {}: {}", path.display(), e))),
         }
     }
 }
@@ -177,6 +598,7 @@ impl ResumeStore for FileResumeStore {
 #[derive(Default)]
 pub struct MemoryResumeStore {
     pending: tokio::sync::Mutex<Option<PendingApproval>>,
+    completed: tokio::sync::Mutex<HashMap<String, String>>,
 }
 
 impl MemoryResumeStore {
@@ -200,6 +622,22 @@ impl ResumeStore for MemoryResumeStore {
     async fn clear_pending(&self) -> Result<(), ResumeError> {
         *self.pending.lock().await = None;
         Ok(())
+    }
+
+    async fn claim_pending(&self) -> Result<Option<PendingApproval>, ResumeError> {
+        Ok(self.pending.lock().await.take())
+    }
+
+    async fn mark_completed(&self, tool_id: &str, observation: &str) -> Result<(), ResumeError> {
+        self.completed
+            .lock()
+            .await
+            .insert(tool_id.to_string(), observation.to_string());
+        Ok(())
+    }
+
+    async fn completed_observation(&self, tool_id: &str) -> Result<Option<String>, ResumeError> {
+        Ok(self.completed.lock().await.get(tool_id).cloned())
     }
 }
 
@@ -325,5 +763,138 @@ mod tests {
         let store = FileResumeStore::new(&nested).unwrap();
         assert!(nested.is_dir());
         assert!(store.load_pending().await.is_ok());
+    }
+
+    /// Two independent stores over the same directory race to claim one
+    /// checkpoint: rename semantics must give exactly one winner.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_file_store_concurrent_claim_exactly_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a = FileResumeStore::new(dir.path()).unwrap();
+        let store_b = FileResumeStore::new(dir.path()).unwrap();
+        store_a.save_pending(&sample_pending()).await.unwrap();
+
+        let claim_a = tokio::spawn(async move { store_a.claim_pending().await.unwrap().is_some() });
+        let claim_b = tokio::spawn(async move { store_b.claim_pending().await.unwrap().is_some() });
+        let (a, b) = (claim_a.await.unwrap(), claim_b.await.unwrap());
+        assert!(
+            a ^ b,
+            "exactly one process must win the claim (a={a}, b={b})"
+        );
+    }
+
+    /// A fresh claim belongs to its owner; once stale (older than `claim_ttl`)
+    /// another process may reclaim it, and the reclaimed claim is fresh again.
+    #[tokio::test]
+    async fn test_file_store_stale_claim_is_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_millis(10);
+        let first = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_claim_ttl(ttl);
+        let second = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_claim_ttl(ttl);
+        first.save_pending(&sample_pending()).await.unwrap();
+
+        assert!(first.claim_pending().await.unwrap().is_some());
+        // Fresh claim: the second process must not steal it.
+        assert!(second.claim_pending().await.unwrap().is_none());
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Stale claim: the second process may reclaim it.
+        assert!(second.claim_pending().await.unwrap().is_some());
+        // The reclaimed claim is fresh again, so it is not stolen twice.
+        assert!(first.claim_pending().await.unwrap().is_none());
+    }
+
+    /// `clear_pending` removes `pending.json`, its temp file, and every
+    /// `claimed.*.json` regardless of which process created it.
+    #[tokio::test]
+    async fn test_file_store_clear_removes_all_claimed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileResumeStore::new(dir.path()).unwrap();
+        store.save_pending(&sample_pending()).await.unwrap();
+        assert!(store.claim_pending().await.unwrap().is_some());
+
+        // Simulate a second abandoned claim from another process.
+        std::fs::write(dir.path().join("claimed.manual.json"), b"{}").unwrap();
+
+        store.clear_pending().await.unwrap();
+
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with("claimed.") && n.ends_with(".json")),
+            "clear_pending must remove every claimed file, got {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == "pending.json" || n == "pending.json.tmp"),
+            "clear_pending must remove the pending checkpoint and temp, got {names:?}"
+        );
+    }
+
+    /// `load_pending` falls back to the newest claimed file when no pending
+    /// checkpoint exists.
+    #[tokio::test]
+    async fn test_file_store_load_pending_reads_newest_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileResumeStore::new(dir.path()).unwrap();
+
+        store.save_pending(&sample_pending()).await.unwrap();
+        assert!(store.claim_pending().await.unwrap().is_some());
+
+        // Ensure the second checkpoint's mtime is strictly newer.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut newest = sample_pending();
+        newest.tool_name = "newest".to_string();
+        store.save_pending(&newest).await.unwrap();
+        let claimed = store.claim_pending().await.unwrap().unwrap();
+        assert_eq!(claimed.tool_name, "newest");
+
+        let loaded = store.load_pending().await.unwrap().unwrap();
+        assert_eq!(loaded.tool_name, "newest");
+    }
+
+    /// Journal GC deletes entries older than `journal_ttl` on the write paths.
+    #[tokio::test]
+    async fn test_journal_gc_removes_expired_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_journal_ttl(Duration::from_millis(10));
+        store.mark_started("call_1").await.unwrap();
+        store.mark_completed("call_1", "observation").await.unwrap();
+        assert_eq!(
+            store
+                .completed_observation("call_1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("observation")
+        );
+
+        // Trigger GC via `save_pending` after the entries age past the TTL.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store.save_pending(&sample_pending()).await.unwrap();
+
+        let journal = dir.path().join("journal");
+        let remaining = match std::fs::read_dir(&journal) {
+            Ok(reader) => reader.count(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("read journal dir: {e}"),
+        };
+        assert_eq!(remaining, 0, "expired journal entries should be gone");
+        assert!(store
+            .completed_observation("call_1")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

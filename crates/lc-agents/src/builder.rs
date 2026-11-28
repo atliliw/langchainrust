@@ -334,8 +334,7 @@ mod tests {
     fn test_build_executor_without_llm_errors() {
         let err = AgentBuilder::new()
             .build_executor()
-            .err()
-            .expect("missing LLM must fail");
+            .expect_err("missing LLM must fail");
 
         assert!(err.to_string().contains("LLM is required"));
     }

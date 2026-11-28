@@ -87,6 +87,7 @@ impl BaseChatModel for MockProvider {
             token_usage: Some(self.usage.clone()),
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 
@@ -101,6 +102,7 @@ impl BaseChatModel for MockProvider {
             text: self.content.clone(),
             token_usage: Some(self.usage.clone()),
             tool_calls: None,
+            finish_reason: None,
         };
         Ok(Box::pin(futures_util::stream::iter(vec![Ok(chunk)])))
     }

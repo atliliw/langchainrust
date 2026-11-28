@@ -24,6 +24,12 @@ impl TaskAdapter {
     pub fn new(inner: Arc<dyn Orchestrator<Input = String, Output = String>>) -> Self {
         Self { inner }
     }
+
+    /// Wraps an [`AgentExecutor`](crate::executor::AgentExecutor) directly,
+    /// preserving its exact token usage for aggregate budget accounting.
+    pub fn from_executor(executor: Arc<crate::executor::AgentExecutor>) -> Self {
+        Self::new(Arc::new(super::ExecutorOrchestrator::new(executor)))
+    }
 }
 
 #[async_trait]
@@ -42,7 +48,32 @@ impl Orchestrator for TaskAdapter {
             task.objective,
             ctx.trace_id
         );
-        self.inner.run_with_context(task.objective, ctx).await
+        if let Some(governor) = &ctx.governor {
+            governor.check()?;
+        }
+        let objective_chars = task.objective.chars().count();
+        let output = self.inner.run_with_context(task.objective, ctx).await?;
+        if let Some(governor) = &ctx.governor {
+            match self.inner.last_usage() {
+                Some(usage) => {
+                    if let Some(tokens) = usage.tokens {
+                        governor.record_tokens(tokens);
+                    } else {
+                        // The worker ran but did not report tokens.
+                        governor.record_estimated_tokens(objective_chars + output.chars().count());
+                    }
+                    if let Some(cost) = usage.cost_usd {
+                        governor.record_cost_usd(cost);
+                    }
+                }
+                None => {
+                    // No usage reporting: keep the documented chars/4 estimate
+                    // so the aggregate cap still bounds a multi-worker run.
+                    governor.record_estimated_tokens(objective_chars + output.chars().count());
+                }
+            }
+        }
+        Ok(output)
     }
 }
 

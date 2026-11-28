@@ -85,11 +85,11 @@ async fn search_with_timeout(
                     // F-22: bound each single request. A timed-out request becomes a
                     // soft `ToolError::Timeout`, routed through the same skip-with-
                     // warning path as any other tool error below.
-                    let output = match tokio::time::timeout(request_timeout, searcher.run(input)).await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(ToolError::Timeout(request_timeout.as_secs().max(1))),
-                    };
+                    let output =
+                        match tokio::time::timeout(request_timeout, searcher.run(input)).await {
+                            Ok(r) => r,
+                            Err(_) => Err(ToolError::Timeout(request_timeout.as_secs().max(1))),
+                        };
                     (query, output)
                 }
             })

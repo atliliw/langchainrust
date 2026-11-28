@@ -214,6 +214,9 @@ impl Orchestrator for Supervisor {
         let mut history: Vec<(String, String)> = Vec::new();
 
         for round in 0..self.max_rounds {
+            if let Some(governor) = &ctx.governor {
+                governor.check()?;
+            }
             log::debug!(
                 target: "lc_agents::orchestrator",
                 "Supervisor round {}/{} workers={} trace_id={}",

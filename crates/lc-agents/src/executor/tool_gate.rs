@@ -45,8 +45,7 @@
 use super::budget::{budget_tool_gate, BudgetConfig};
 use super::engine::AgentExecutor;
 use super::tools::{
-    denied_observation, is_non_execution_observation, run_tool_with_timeout,
-    tool_error_observation, wrap_tool_output,
+    denied_observation, run_tool_with_timeout, tool_error_observation, wrap_tool_output,
 };
 use super::AgentError;
 use crate::approval::{ApprovalDecision, ApprovalHandler};
@@ -73,10 +72,31 @@ use tokio::sync::Semaphore;
 /// rather than aborting the run or a batch of safe siblings.
 #[derive(Debug)]
 pub(crate) enum ToolOutcome {
-    /// Normal terminal observation (tool output, hook `Skip`).
-    Done(String),
+    /// Normal terminal observation.
+    Done {
+        /// Observation fed back to the model.
+        observation: String,
+        /// Whether the tool actually executed (budget accounting must not rely
+        /// on string prefixes, which a tool's own output could spoof).
+        executed: bool,
+    },
     /// Approval handler returned `Deny`.
     Denied { reason: String },
+}
+
+impl ToolOutcome {
+    /// Whether this outcome represents a real tool execution.
+    pub(crate) fn executed(&self) -> bool {
+        matches!(self, Self::Done { executed: true, .. })
+    }
+
+    /// Consumes the outcome into the model-facing observation text.
+    pub(crate) fn into_observation(self) -> String {
+        match self {
+            Self::Done { observation, .. } => observation,
+            Self::Denied { reason } => denied_observation(&reason),
+        }
+    }
 }
 
 /// Checkpoint context for cross-process resume. Carries references to the
@@ -93,18 +113,20 @@ pub(crate) struct ResumeCtx<'a> {
 /// B5: the per-slot output of a parallel-batch task — `(emission index, outcome)`.
 /// The index reorders observations back into action order; the inner `Result` is
 /// the tool's own outcome (its `AgentError`), the outer one is the task wrapper.
-type BatchJoinOutput = Result<(usize, Result<String, AgentError>), AgentError>;
+type BatchMember = Result<(String, bool), AgentError>;
+type IndexedBatchMember = (usize, BatchMember);
+type BatchJoinOutput = Result<IndexedBatchMember, AgentError>;
 
 /// stage-G G3 / R-1: preserve the observations already collected from completed
 /// siblings when a parallel batch is aborted (framework hard error or the
 /// mid-batch `max_tool_calls` recheck), instead of discarding them. Only
 /// `Ok`/`ToolExecutionError`/`ToolNotFound` members carry an observation; a
 /// hard error member yields nothing (its cause is the batch's abort reason).
-fn collect_partial(results: &[(usize, Result<String, AgentError>)]) -> Vec<String> {
+fn collect_partial(results: &[IndexedBatchMember]) -> Vec<String> {
     results
         .iter()
         .filter_map(|(_, rr)| match rr {
-            Ok(o) => Some(o.clone()),
+            Ok((observation, _)) => Some(observation.clone()),
             Err(e @ AgentError::ToolExecutionError(_)) => Some(tool_error_observation(e)),
             Err(AgentError::ToolNotFound(name)) => Some(format!("[Tool not found: {name}]")),
             _ => None,
@@ -151,6 +173,8 @@ pub(crate) struct ToolGate {
     tools: Arc<HashMap<String, Arc<dyn BaseTool>>>,
     hooks: Vec<Arc<dyn AgentHook>>,
     approval: Option<Arc<dyn ApprovalHandler>>,
+    approval_timeout: Option<Duration>,
+    cancellation_token: Option<lc_core::runnables::CancellationToken>,
     policy: Option<ToolPolicy>,
     callbacks: Option<Arc<CallbackManager>>,
     rule_of_two: bool,
@@ -169,6 +193,8 @@ impl ToolGate {
             ex.tools_by_name.clone(),
             ex.hooks.clone(),
             ex.approval.clone(),
+            ex.approval_timeout,
+            ex.cancellation_token.clone(),
             ex.tool_policy.clone(),
             ex.callbacks.clone(),
             ex.rule_of_two,
@@ -185,6 +211,8 @@ impl ToolGate {
         tools: HashMap<String, Arc<dyn BaseTool>>,
         hooks: Vec<Arc<dyn AgentHook>>,
         approval: Option<Arc<dyn ApprovalHandler>>,
+        approval_timeout: Option<Duration>,
+        cancellation_token: Option<lc_core::runnables::CancellationToken>,
         policy: Option<ToolPolicy>,
         callbacks: Option<Arc<CallbackManager>>,
         rule_of_two: bool,
@@ -196,6 +224,8 @@ impl ToolGate {
             tools: Arc::new(tools),
             hooks,
             approval,
+            approval_timeout,
+            cancellation_token,
             policy,
             callbacks,
             rule_of_two,
@@ -246,7 +276,10 @@ impl ToolGate {
         // is the single choke point, so both the sequential and parallel invoke
         // paths inherit it.
         if action.server_executed {
-            return Ok(ToolOutcome::Done(server_executed_observation(action)));
+            return Ok(ToolOutcome::Done {
+                observation: server_executed_observation(action),
+                executed: true,
+            });
         }
         // B5: resolve the tool_id up front. An explicit provider id wins; otherwise
         // the gate stamps a framework uuid so observability / resume never persist
@@ -281,7 +314,10 @@ impl ToolGate {
                     )));
                 }
                 ToolCallAction::Skip => {
-                    return Ok(ToolOutcome::Done("[Skipped by hook]".to_string()));
+                    return Ok(ToolOutcome::Done {
+                        observation: "[Skipped by hook]".to_string(),
+                        executed: false,
+                    });
                 }
             }
         }
@@ -304,7 +340,33 @@ impl ToolGate {
                     );
                 }
             }
-            apply_approval_decision(handler.approve(&tool_ctx).await, &mut tool_ctx)
+            let approval = async {
+                match self.approval_timeout {
+                    Some(timeout) => {
+                        match tokio::time::timeout(timeout, handler.approve(&tool_ctx)).await {
+                            Ok(decision) => Ok(decision),
+                            Err(_) => Err(AgentError::Other(format!(
+                                "approval timed out after {timeout:?} for tool '{}'",
+                                tool_ctx.name
+                            ))),
+                        }
+                    }
+                    None => Ok(handler.approve(&tool_ctx).await),
+                }
+            };
+            let decision = match &self.cancellation_token {
+                Some(token) => tokio::select! {
+                    _ = token.cancelled() => {
+                        return Err(AgentError::Other(format!(
+                            "approval cancelled for tool '{}'",
+                            tool_ctx.name
+                        )));
+                    }
+                    decision = approval => decision?,
+                },
+                None => approval.await?,
+            };
+            apply_approval_decision(decision, &mut tool_ctx)
         } else {
             None
         };
@@ -347,10 +409,11 @@ impl ToolGate {
                 tool_name,
                 tool.risk().count_armed()
             );
-            return Ok(ToolOutcome::Done(
-                "[BLOCKED by Rule of Two: tool declares untrusted-input + sensitive-access + state-changing]"
+            return Ok(ToolOutcome::Done {
+                observation: "[BLOCKED by Rule of Two: tool declares untrusted-input + sensitive-access + state-changing]"
                     .to_string(),
-            ));
+                executed: false,
+            });
         }
 
         let input_for_tool = serde_json::to_string(&tool_ctx.arguments)
@@ -374,7 +437,24 @@ impl ToolGate {
         }
 
         let started = Instant::now();
+        // Journal the in-flight call: a crash after the side effect but before
+        // `clear_resume` is then recoverable — `resume()` sees `done` and reuses
+        // the observation instead of executing the tool twice. Anonymous calls
+        // (no tool id) cannot be de-duplicated safely, so they are not journaled.
+        let journaled = resume.filter(|_| !tool_ctx.tool_id.is_empty());
+        if let Some(ctx) = journaled {
+            if let Err(e) = ctx.store.mark_started(&tool_ctx.tool_id).await {
+                log::warn!(target: "lc_agents::resume", "failed to journal tool start: {e}");
+            }
+        }
         let result = run_tool_with_timeout(tool, input_for_tool.clone(), self.timeout).await;
+        if let Some(ctx) = journaled {
+            if let Ok(ref output) = result {
+                if let Err(e) = ctx.store.mark_completed(&tool_ctx.tool_id, output).await {
+                    log::warn!(target: "lc_agents::resume", "failed to journal tool completion: {e}");
+                }
+            }
+        }
         // The tool has now run (or its timeout fired): the checkpoint's job is done,
         // this step's fate is fixed regardless of success or error, so clear it.
         Self::clear_resume(resume).await;
@@ -420,7 +500,10 @@ impl ToolGate {
                 } else {
                     result_ctx.result
                 };
-                Ok(ToolOutcome::Done(observed))
+                Ok(ToolOutcome::Done {
+                    observation: observed,
+                    executed: true,
+                })
             }
             Err(e) => {
                 log::info!(
@@ -479,7 +562,7 @@ impl ToolGate {
         budget: Option<&BudgetConfig>,
         loop_start: Instant,
         base_tool_calls: usize,
-    ) -> Result<Vec<String>, AgentError> {
+    ) -> Result<(Vec<String>, usize), AgentError> {
         let sem = self.concurrency.clone();
         // Shared parent for the spawned tasks. `RunTree::create_child` takes `&self`,
         // so a shared Arc (cloned snapshot — the parent is not mutated mid-batch) lets
@@ -499,11 +582,10 @@ impl ToolGate {
                 let (idx, r) = (
                     idx,
                     match gate.execute_one(&action, &shared_root, None, None).await {
-                        Ok(ToolOutcome::Done(text)) => Ok(text),
-                        // Deny is a soft observation (unified with the single-invoke
-                        // path): the model gets `[DENIED ...]` back to re-plan around,
-                        // not a batch-aborting error.
-                        Ok(ToolOutcome::Denied { reason }) => Ok(denied_observation(&reason)),
+                        Ok(outcome) => {
+                            let executed = outcome.executed();
+                            Ok((outcome.into_observation(), executed))
+                        }
                         Err(e) => Err(e),
                     },
                 );
@@ -511,8 +593,7 @@ impl ToolGate {
             });
         }
 
-        let mut results: Vec<(usize, Result<String, AgentError>)> =
-            Vec::with_capacity(actions.len());
+        let mut results: Vec<IndexedBatchMember> = Vec::with_capacity(actions.len());
         // R-1: how many tools in THIS batch have actually executed so far. A
         // `Deny` / `ToolNotFound` / `Skip` / Rule-of-Two block is a non-execution:
         // it must not consume `max_tool_calls` (same H2 semantics as the sequential
@@ -576,11 +657,11 @@ impl ToolGate {
                     });
                 }
                 Ok(_) => {
-                    // A completed member whose observation is a real execution
-                    // consumes a budget slot; a `Deny`/`ToolNotFound`/`Skip`/block
-                    // does not. Re-gate after the completion (not just at launch) so
-                    // an overloaded batch can never sneak past the cap.
-                    if !is_non_execution_observation(r.as_ref().unwrap()) {
+                    // A completed member whose outcome says it executed consumes a
+                    // budget slot; a `Deny`/`ToolNotFound`/`Skip`/block does not.
+                    // Re-gate after completion (not just at launch) so an overloaded
+                    // batch can never sneak past the cap.
+                    if r.as_ref().is_ok_and(|(_, executed)| *executed) {
                         batch_executed += 1;
                     }
                     results.push((idx, r));
@@ -605,15 +686,16 @@ impl ToolGate {
 
         // Reassemble in the action order the model emitted.
         results.sort_by_key(|(i, _)| *i);
-        results
+        let observations = results
             .into_iter()
             .map(|(_, r)| match r {
-                Ok(o) => Ok(o),
+                Ok((observation, _)) => Ok(observation),
                 Err(e @ AgentError::ToolExecutionError(_)) => Ok(tool_error_observation(&e)),
                 Err(AgentError::ToolNotFound(name)) => Ok(format!("[Tool not found: {name}]")),
                 Err(e) => Err(e),
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((observations, batch_executed))
     }
 }
 
@@ -697,6 +779,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             false,
             false,
             Some(Duration::from_secs(5)),
@@ -736,6 +820,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             false,
             false,
             Some(Duration::from_secs(5)),
@@ -750,6 +836,6 @@ mod tests {
         let result = gate
             .execute_many(&[action("ok")], &root, Some(&budget), Instant::now(), 0)
             .await;
-        assert_eq!(result.unwrap(), vec!["done".to_string()]);
+        assert_eq!(result.unwrap(), (vec!["done".to_string()], 1));
     }
 }

@@ -72,6 +72,7 @@ pub(crate) fn denied_observation(reason: &str) -> String {
 /// `ToolCallAction::Skip` and `Done("[BLOCKED by Rule of Two: ...]")` for a
 /// high-risk tool — neither executes, but both were previously counted toward
 /// `max_tool_calls` and pushed into `intermediate_steps` as if a tool had run.
+#[allow(dead_code)] // Kept for tests/back-compat; budget accounting now uses typed ToolOutcome.
 pub(crate) fn is_non_execution_observation(obs: &str) -> bool {
     obs.starts_with("[DENIED by approval:")
         || obs.starts_with("[Tool not found: ")

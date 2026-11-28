@@ -694,6 +694,7 @@ mod tests {
             }),
             tool_calls: Some(vec![call]),
             thinking_content: None,
+            finish_reason: None,
         }
     }
 
@@ -709,6 +710,7 @@ mod tests {
             }),
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         }
     }
 
@@ -738,6 +740,7 @@ mod tests {
                         ..TokenUsage::default()
                     }),
                     tool_calls: None,
+                    finish_reason: None,
                 },
             ]),
             text_result("unused"),
@@ -787,6 +790,7 @@ mod tests {
                     ..TokenUsage::default()
                 }),
                 tool_calls: None,
+                finish_reason: None,
             }]),
             calculator_call_result(),
         );
@@ -863,6 +867,7 @@ mod tests {
                 .name("calculator")
                 .arguments(r#"{"expression": "2+3"}"#)
                 .build()]),
+            finish_reason: None,
         };
         let llm = MockFuncLLM::new(Some(vec![tool_chunk]), text_result("unused"));
         let (agent, llm) = streaming_agent(llm);
@@ -911,6 +916,7 @@ mod tests {
                         .name("calculator")
                         .arguments(r#"{"expression": "2+3"}"#)
                         .build()]),
+                    finish_reason: None,
                 },
             ]),
             text_result("unused"),
