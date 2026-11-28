@@ -239,6 +239,22 @@ impl CallbackManager {
         }
     }
 
+    /// Returns a copy of this manager with one more handler.
+    ///
+    /// Unlike [`CallbackManager::add_handler`] (which consumes `self`), this
+    /// borrows and preserves the existing handlers, tracer and active-span
+    /// state. Used by `Runnable::astream_events` to attach an event bridge
+    /// without disturbing the caller's callbacks.
+    pub fn with_handler(&self, handler: Arc<dyn CallbackHandler>) -> Self {
+        let mut handlers = self.inner.handlers.clone();
+        handlers.push(handler);
+        Self {
+            inner: Arc::new(CallbackManagerInner { handlers }),
+            tracer: self.tracer.clone(),
+            active_trace_spans: self.active_trace_spans.clone(),
+        }
+    }
+
     /// Add a callback handler
     pub fn add_handler(self, handler: Arc<dyn CallbackHandler>) -> Self {
         let mut handlers = self.inner.handlers.clone();
@@ -821,9 +837,18 @@ mod tests {
         // force-closed, strictly FIFO; the newest 4096 stay open.
         let spans = backend.spans();
         assert_eq!(spans.len(), MAX_ACTIVE_TRACE_SPANS + 20);
-        assert!(spans[0].end_time.is_some(), "oldest span must be force-closed");
-        assert!(spans[19].end_time.is_some(), "20th span must be force-closed");
-        assert!(spans[20].end_time.is_none(), "newest span must still be open");
+        assert!(
+            spans[0].end_time.is_some(),
+            "oldest span must be force-closed"
+        );
+        assert!(
+            spans[19].end_time.is_some(),
+            "20th span must be force-closed"
+        );
+        assert!(
+            spans[20].end_time.is_none(),
+            "newest span must still be open"
+        );
         assert_eq!(spans[0].name, "run-0", "oldest span must be evicted first");
         assert_eq!(spans[19].name, "run-19", "eviction is strictly FIFO");
 

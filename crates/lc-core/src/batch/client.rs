@@ -553,6 +553,7 @@ impl BatchClient {
                         token_usage,
                         tool_calls: None,
                         thinking_content: None,
+                        finish_reason: None,
                     })
                 } else {
                     Err(BatchError::Api("empty response body".to_string()))
@@ -662,6 +663,7 @@ impl BatchClient {
                             token_usage,
                             tool_calls: None,
                             thinking_content: None,
+                            finish_reason: None,
                         })
                     } else {
                         Err(BatchError::Api(

@@ -302,6 +302,7 @@ mod tests {
             }),
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         }
     }
 
@@ -397,54 +398,54 @@ mod tests {
     }
 
     /// F-14: hits refresh the *LRU* timestamp (`last_accessed`) only — the TTL
-/// baseline (`cached_at`, the write time) never slides. A key hit inside the TTL
-/// window must still expire once its absolute write time exceeds the TTL,
-/// instead of being kept alive forever by frequent access.
-#[tokio::test]
-async fn test_frequent_hits_do_not_slide_ttl() {
-    let config = CacheConfig::new().with_ttl(Duration::from_millis(30));
-    let cache = LLMCache::with_config(config);
+    /// baseline (`cached_at`, the write time) never slides. A key hit inside the TTL
+    /// window must still expire once its absolute write time exceeds the TTL,
+    /// instead of being kept alive forever by frequent access.
+    #[tokio::test]
+    async fn test_frequent_hits_do_not_slide_ttl() {
+        let config = CacheConfig::new().with_ttl(Duration::from_millis(30));
+        let cache = LLMCache::with_config(config);
 
-    cache.put("key".to_string(), make_result("v")).await;
-    let write = cache
-        .store
-        .read()
-        .await
-        .get("key")
-        .cloned()
-        .expect("entry just stored");
+        cache.put("key".to_string(), make_result("v")).await;
+        let write = cache
+            .store
+            .read()
+            .await
+            .get("key")
+            .cloned()
+            .expect("entry just stored");
 
-    // Hit the key (still inside the TTL window).
-    assert!(cache.get("key").await.is_some(), "within the TTL window");
+        // Hit the key (still inside the TTL window).
+        assert!(cache.get("key").await.is_some(), "within the TTL window");
 
-    // After the hit: the LRU timestamp moved, the write-time TTL baseline did not.
-    let after = cache
-        .store
-        .read()
-        .await
-        .get("key")
-        .cloned()
-        .expect("entry still present");
-    assert_eq!(
-        after.cached_at, write.cached_at,
-        "hits must not refresh the TTL baseline"
-    );
-    assert!(
-        after.last_accessed > write.cached_at,
-        "hits must refresh the LRU timestamp"
-    );
+        // After the hit: the LRU timestamp moved, the write-time TTL baseline did not.
+        let after = cache
+            .store
+            .read()
+            .await
+            .get("key")
+            .cloned()
+            .expect("entry still present");
+        assert_eq!(
+            after.cached_at, write.cached_at,
+            "hits must not refresh the TTL baseline"
+        );
+        assert!(
+            after.last_accessed > write.cached_at,
+            "hits must refresh the LRU timestamp"
+        );
 
-    // Let absolute write-time exceed the TTL by a comfortable margin (60ms over
-    // 30ms; robust even under heavy load). Despite the recent hit, the entry
-    // must expire because the write-time TTL never slid.
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
-        cache.get("key").await.is_none(),
-        "absolute TTL must still expire despite a recent hit"
-    );
-}
+        // Let absolute write-time exceed the TTL by a comfortable margin (60ms over
+        // 30ms; robust even under heavy load). Despite the recent hit, the entry
+        // must expire because the write-time TTL never slid.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            cache.get("key").await.is_none(),
+            "absolute TTL must still expire despite a recent hit"
+        );
+    }
 
-#[tokio::test]
+    #[tokio::test]
     async fn test_cache_no_ttl() {
         let config = CacheConfig::new().no_ttl();
         let cache = LLMCache::with_config(config);

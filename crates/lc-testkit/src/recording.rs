@@ -391,6 +391,7 @@ where
                                 } else {
                                     Some(thinking)
                                 },
+                                finish_reason: None,
                             };
                             recorder.record(&RecordedExchange {
                                 messages: record_request,
@@ -436,6 +437,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             },
             tools: Vec::new(),
         }

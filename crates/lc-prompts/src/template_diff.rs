@@ -168,6 +168,9 @@ mod tests {
         let diff = diff_templates("{c} {a} {b}", "{c} {x} {a}");
         assert_eq!(diff.added, vec!["x".to_string()]);
         assert_eq!(diff.removed, vec!["b".to_string()]);
-        assert!(!diff.reordered, "shared {{c}},{{a}} keep their relative order");
+        assert!(
+            !diff.reordered,
+            "shared {{c}},{{a}} keep their relative order"
+        );
     }
 }

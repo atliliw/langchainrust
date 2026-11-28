@@ -182,6 +182,7 @@ impl BaseChatModel for ScriptedModel {
             token_usage: self.usage.clone(),
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 
@@ -206,6 +207,7 @@ impl BaseChatModel for ScriptedModel {
                 text: "world".to_string(),
                 token_usage: usage,
                 tool_calls: None,
+                finish_reason: None,
             });
         }))
     }

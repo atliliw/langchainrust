@@ -912,7 +912,12 @@ mod tests {
         );
 
         // Aggregates still fold *all* calls (calls not capped).
-        assert_eq!(tracker.record_scoped(None, None, Some("openai"), "gpt-4o-mini", 1000, 1000).await, 0.75);
+        assert_eq!(
+            tracker
+                .record_scoped(None, None, Some("openai"), "gpt-4o-mini", 1000, 1000)
+                .await,
+            0.75
+        );
         assert_eq!(tracker.report().await.calls, 8);
         // 4 * 0.75 + 3 * 4.80 (haiku) + 0.75 (final scoped) = 3.0 + 14.4 + 0.75 = 18.15
         assert!((tracker.total_cost_usd().await - 18.15).abs() < 1e-6);

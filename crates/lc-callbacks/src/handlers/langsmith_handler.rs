@@ -42,48 +42,76 @@ impl HandlerInner {
         b.push_back(op);
     }
 
-    /// Send one `create_run` (trace started); returns whether it reached the server.
-    async fn send_create(&self, run: &RunTree) -> bool {
-        match self.client.create_run(run).await {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("[LangSmith] create_run failed: {}", e);
-                false
-            }
-        }
+    /// Send one `create_run` (trace started).
+    async fn send_create(&self, run: &RunTree) -> Result<(), LangSmithError> {
+        self.client.create_run(run).await.map_err(|e| {
+            eprintln!("[LangSmith] create_run failed: {}", e);
+            e
+        })
     }
 
-    /// Send one `update_run` (trace ended); returns whether it reached the server.
-    async fn send_update(&self, run: &RunTree) -> bool {
-        match self.client.update_run(run).await {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("[LangSmith] update_run failed: {}", e);
-                false
-            }
-        }
+    /// Send one `update_run` (trace ended).
+    async fn send_update(&self, run: &RunTree) -> Result<(), LangSmithError> {
+        self.client.update_run(run).await.map_err(|e| {
+            eprintln!("[LangSmith] update_run failed: {}", e);
+            e
+        })
     }
 
     /// Best-effort replay of buffered trace ops, run after a send succeeded (the
-    /// breaker is closing or already closed). Stops at the first failure so a
-    /// still-down endpoint is not hammered by the whole backlog.
-    async fn flush_buffer(&self) {
-        let drained: Vec<BufferedOp> = {
+    /// breaker is closing or already closed).
+    ///
+    /// The local queue is drained **in full** up front. On the first send
+    /// failure the failed op and every op after it are put back at the FRONT of
+    /// the degradation buffer (preserving create/update order), so a still-down
+    /// endpoint is not hammered by the whole backlog and no buffered run is
+    /// silently lost. The first error is returned for the caller to observe.
+    async fn flush_buffer(&self) -> Option<LangSmithError> {
+        let drained: VecDeque<BufferedOp> = {
             let mut b = self.buffer.lock().await;
             b.drain(..).collect()
         };
-        for op in drained {
-            let ok = match op {
-                BufferedOp::Create(r) => self.send_create(&r).await,
-                BufferedOp::Update(r) => self.send_update(&r).await,
+        if drained.is_empty() {
+            return None;
+        }
+
+        let mut first_error = None;
+        let mut remaining: VecDeque<BufferedOp> = VecDeque::new();
+        let mut iter = drained.into_iter();
+        while let Some(op) = iter.next() {
+            let result = match &op {
+                BufferedOp::Create(r) => self.send_create(r).await,
+                BufferedOp::Update(r) => self.send_update(r).await,
             };
-            if !ok {
-                if let Some(b) = &self.breaker {
-                    b.record_failure();
-                }
-                return;
+            if let Err(err) = result {
+                first_error = Some(err);
+                // This op did not reach the server, and neither did the rest of
+                // the drained queue: re-queue them all rather than dropping.
+                remaining.push_back(op);
+                remaining.extend(iter);
+                break;
             }
         }
+
+        if !remaining.is_empty() {
+            let mut b = self.buffer.lock().await;
+            // Prepending keeps the drained (older) ops ahead of anything that
+            // was buffered concurrently while this flush was in flight.
+            for op in remaining.into_iter().rev() {
+                b.push_front(op);
+            }
+            // The buffer cap remains a hard bound even on a failed replay.
+            while b.len() > LANGSMITH_BUFFER_CAP {
+                b.pop_front();
+            }
+        }
+
+        if first_error.is_some() {
+            if let Some(b) = &self.breaker {
+                b.record_failure();
+            }
+        }
+        first_error
     }
 
     /// Dispatch a `create_run` through the breaker (degrading to the local
@@ -91,16 +119,18 @@ impl HandlerInner {
     async fn dispatch_create(&self, run: &RunTree) {
         match &self.breaker {
             None => {
-                self.send_create(run).await;
+                let _ = self.send_create(run).await;
             }
             Some(b) => {
                 if !b.allow() {
                     self.buffer_push(BufferedOp::Create(run.clone())).await;
                     return;
                 }
-                if self.send_create(run).await {
+                if self.send_create(run).await.is_ok() {
                     b.record_success();
-                    self.flush_buffer().await;
+                    // A failed replay is already logged and its unsent tail
+                    // re-queued; flush_buffer records the breaker failure.
+                    let _ = self.flush_buffer().await;
                 } else {
                     b.record_failure();
                 }
@@ -113,16 +143,18 @@ impl HandlerInner {
     async fn dispatch_update(&self, run: &RunTree) {
         match &self.breaker {
             None => {
-                self.send_update(run).await;
+                let _ = self.send_update(run).await;
             }
             Some(b) => {
                 if !b.allow() {
                     self.buffer_push(BufferedOp::Update(run.clone())).await;
                     return;
                 }
-                if self.send_update(run).await {
+                if self.send_update(run).await.is_ok() {
                     b.record_success();
-                    self.flush_buffer().await;
+                    // A failed replay is already logged and its unsent tail
+                    // re-queued; flush_buffer records the breaker failure.
+                    let _ = self.flush_buffer().await;
                 } else {
                     b.record_failure();
                 }
@@ -137,6 +169,15 @@ impl HandlerInner {
 /// attached via [`with_circuit_breaker`](LangSmithHandler::with_circuit_breaker),
 /// repeated network failures cause it to degrade to bounded local buffering
 /// instead of stalling or tail-latency-ing every subsequent trace.
+///
+/// # Async mode is the default
+///
+/// Sends are dispatched on [`tokio::spawn`] by default, so a slow LangSmith
+/// endpoint cannot add its round-trip (up to the 15s
+/// `LANGSMITH_TIMEOUT` client bound) to every traced run. Opt into synchronous
+/// sends with [`with_async_mode(false)`](LangSmithHandler::with_async_mode)
+/// when a caller needs the send to be observable before the callback returns
+/// (for example in a test that inspects the local buffer immediately).
 pub struct LangSmithHandler {
     inner: Arc<HandlerInner>,
 }
@@ -147,7 +188,10 @@ impl LangSmithHandler {
         Self {
             inner: Arc::new(HandlerInner {
                 client: Arc::new(LangSmithClient::new(config)),
-                async_mode: false, // default to sync mode so the request completes
+                // OBS-01: async by default. The client already bounds a single
+                // send at 15s, but in sync mode that budget lands on the run's
+                // critical path; spawning keeps observability off it.
+                async_mode: true,
                 breaker: None,
                 buffer: Mutex::new(VecDeque::new()),
             }),
@@ -161,6 +205,11 @@ impl LangSmithHandler {
     }
 
     /// Enables or disables asynchronous mode for sending traces.
+    ///
+    /// Async mode (the default) spawns each send; synchronous mode runs the
+    /// send inline, bounded by the client's 15s request timeout. Synchronous
+    /// mode is mainly useful in tests, where it makes the buffer contents
+    /// deterministic immediately after the callback returns.
     pub fn with_async_mode(mut self, async_mode: bool) -> Self {
         let current = &*self.inner;
         self.inner = Arc::new(HandlerInner {
@@ -294,10 +343,41 @@ mod tests {
         // An endpoint that can never be reached: 127.0.0.1 on a port that is not
         // listening. Wiring is the point, not the status code.
         let config = LangSmithConfig::new("ls_test").with_endpoint("http://127.0.0.1:9");
-        let handler =
-            LangSmithHandler::new(config).with_circuit_breaker(2, Duration::from_secs(3600));
+        // Tests assert on the buffer immediately after the callback, so they
+        // opt out of the async-by-default dispatch.
+        let handler = LangSmithHandler::new(config)
+            .with_async_mode(false)
+            .with_circuit_breaker(2, Duration::from_secs(3600));
         let inner = Arc::clone(&handler.inner);
         (handler, inner)
+    }
+
+    #[test]
+    fn async_mode_is_enabled_by_default() {
+        let handler = LangSmithHandler::new(LangSmithConfig::new("ls_test"));
+        assert!(
+            handler.inner.async_mode,
+            "OBS-01: sends must be off the run's critical path by default"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_buffer_requeues_the_unsent_tail_on_failure() {
+        // OBS-01: draining the buffer then hitting a failure must not drop the
+        // remaining runs; the failed op and its tail go back in FIFO order.
+        let (_handler, inner) = broken_handler();
+        inner.buffer_push(BufferedOp::Create(run("a"))).await;
+        inner.buffer_push(BufferedOp::Update(run("a"))).await;
+        inner.buffer_push(BufferedOp::Create(run("b"))).await;
+
+        let first_error = inner.flush_buffer().await;
+
+        assert!(first_error.is_some(), "the first failure is returned");
+        let buf = inner.buffer.lock().await;
+        assert_eq!(buf.len(), 3, "no buffered op is lost");
+        assert!(matches!(buf[0], BufferedOp::Create(_)));
+        assert!(matches!(buf[1], BufferedOp::Update(_)));
+        assert!(matches!(buf[2], BufferedOp::Create(_)));
     }
 
     #[tokio::test]

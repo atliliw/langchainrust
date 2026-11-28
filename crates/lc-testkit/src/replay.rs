@@ -477,6 +477,7 @@ impl BaseChatModel for ReplayProvider {
             text: response.content,
             token_usage: response.token_usage,
             tool_calls,
+            finish_reason: None,
         })]);
         Ok(Box::pin(stream))
     }
@@ -506,7 +507,8 @@ mod tests {
                     prompt_tokens: 1,
                     completion_tokens: 2,
                     total_tokens: 3,
-                ..TokenUsage::default()}),
+                    ..TokenUsage::default()
+                }),
                 ..Default::default()
             },
             tools: Vec::new(),

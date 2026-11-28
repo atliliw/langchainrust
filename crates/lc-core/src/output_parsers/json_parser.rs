@@ -143,6 +143,41 @@ impl Runnable<LLMResult, serde_json::Value> for JsonOutputParser {
         self.parse(&input.content).await
     }
 
+    async fn transform(
+        &self,
+        input: Pin<Box<dyn Stream<Item = Result<LLMResult, Self::Error>> + Send>>,
+        _config: Option<RunnableConfig>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<serde_json::Value, Self::Error>> + Send + '_>>,
+        Self::Error,
+    > {
+        use futures_util::StreamExt;
+        let mut input = input;
+        let stream = async_stream::stream! {
+            let mut buffer = String::new();
+            let mut last_error = None;
+            while let Some(item) = input.next().await {
+                match item {
+                    Ok(result) => {
+                        buffer.push_str(&result.content);
+                        match self.parse(&buffer).await {
+                            Ok(value) => yield Ok(value),
+                            Err(error) => last_error = Some(error),
+                        }
+                    }
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                }
+            }
+            if let Some(error) = last_error {
+                yield Err(error);
+            }
+        };
+        Ok(Box::pin(stream))
+    }
+
     async fn stream(
         &self,
         input: LLMResult,

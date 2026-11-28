@@ -20,7 +20,7 @@
 //!   survives a partial recovery.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,16 @@ use super::edge_buffer::EdgeBuffer;
 
 /// Default number of events accumulated before a batch is delivered.
 pub const DEFAULT_BATCH_SIZE: usize = 64;
+
+/// Default maximum age of a below-`batch_size` batch before it is delivered
+/// anyway.
+///
+/// Without this bound the last `< batch_size` events of a process would sit in
+/// memory forever: `flush` only delivered a full batch, so a quiet exporter
+/// (fewer than one batch per lifetime) lost its tail on exit. Two seconds keeps
+/// the request rate low for busy exporters while guaranteeing a partial batch
+/// drains shortly after the activity stops.
+pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Kind tag used by [`trace_event`] for a completed trace tree.
 pub const TRACE_EVENT_KIND: &str = "trace";
@@ -152,7 +162,8 @@ impl Default for RetryPolicy {
 pub enum FlushOutcome {
     /// Nothing was pending, so no request was made.
     Empty,
-    /// The pending batch was still below `batch_size`; nothing was sent.
+    /// The pending batch was still below `batch_size` and younger than the
+    /// flush interval; nothing was sent yet.
     Pending {
         /// Events waiting in the in-memory batch.
         queued: usize,
@@ -183,6 +194,11 @@ pub struct BatchExporter {
     buffer: Arc<EdgeBuffer>,
     policy: RetryPolicy,
     batch_size: usize,
+    /// Maximum age of a partial batch before it is sent anyway.
+    flush_interval: Duration,
+    /// When the last delivery was attempted; a partial batch older than
+    /// `flush_interval` is no longer held back.
+    last_flush_at: Mutex<Instant>,
     pending: Mutex<Vec<ExportEvent>>,
 }
 
@@ -199,6 +215,8 @@ impl BatchExporter {
             buffer,
             policy,
             batch_size: batch_size.max(1),
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
+            last_flush_at: Mutex::new(Instant::now()),
             pending: Mutex::new(Vec::new()),
         }
     }
@@ -206,6 +224,16 @@ impl BatchExporter {
     /// Build an exporter with [`DEFAULT_BATCH_SIZE`] and [`RetryPolicy::default`].
     pub fn with_defaults(sink: Arc<dyn BatchSink>, buffer: Arc<EdgeBuffer>) -> Self {
         Self::new(sink, buffer, DEFAULT_BATCH_SIZE, RetryPolicy::default())
+    }
+
+    /// Overrides how long a below-`batch_size` batch may sit in memory before
+    /// [`flush`](BatchExporter::flush) sends it anyway.
+    ///
+    /// Defaults to [`DEFAULT_FLUSH_INTERVAL`]; a zero interval makes every
+    /// flush send whatever is pending immediately.
+    pub fn with_flush_interval(mut self, interval: Duration) -> Self {
+        self.flush_interval = interval;
+        self
     }
 
     /// Name of the underlying sink.
@@ -230,15 +258,32 @@ impl BatchExporter {
 
     /// Append one event without doing any I/O.
     ///
-    /// Returns `true` when the batch has reached `batch_size`, i.e. when a
-    /// delivery is now due.
+    /// Returns `true` when a delivery is due: either the batch reached
+    /// `batch_size`, or the pending partial batch has been waiting longer than
+    /// the flush interval. The time check keeps a low-traffic exporter from
+    /// holding its tail indefinitely (the caller is expected to flush on
+    /// `true`).
     pub fn record(&self, event: ExportEvent) -> bool {
-        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.push(event);
-        pending.len() >= self.batch_size
+        let full = {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            pending.push(event);
+            pending.len() >= self.batch_size
+        };
+        // Drop the pending lock before touching `last_flush_at`: `flush` takes
+        // them in the opposite order, so holding both would deadlock.
+        full || self.flush_due()
     }
 
-    /// Append an event and deliver the batch when it is full.
+    /// Whether a partial batch has outlived the flush interval.
+    fn flush_due(&self) -> bool {
+        self.last_flush_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .elapsed()
+            >= self.flush_interval
+    }
+
+    /// Append an event and deliver the batch when it is full or aged out.
     ///
     /// On a successful delivery the on-disk backlog is drained too, so a remote
     /// that just came back is caught up without an explicit [`replay`] call.
@@ -257,24 +302,26 @@ impl BatchExporter {
         Ok(outcome)
     }
 
-    /// Deliver the pending batch once it reaches `batch_size`.
+    /// Deliver the pending batch when it is full **or old enough**.
     ///
-    /// A below-threshold batch is **kept pending** (reported [`FlushOutcome::Pending`])
-    /// rather than pushed out partial, so a batching sink is not hammered with a
-    /// request per event. An [`enqueue`](BatchExporter::enqueue) only calls this on
-    /// a full batch; a direct `flush` call defers a partial batch until it fills.
+    /// A below-threshold batch is normally kept pending (reported
+    /// [`FlushOutcome::Pending`]) so a batching sink is not hammered with a
+    /// request per event. Once the batch has been waiting for at least the
+    /// flush interval ([`with_flush_interval`](BatchExporter::with_flush_interval),
+    /// 2s by default) it is delivered partial instead, so the tail is never
+    /// stranded across a process exit.
     ///
-    /// A still-failing full-batch delivery is parked on the edge buffer and
-    /// reported as [`FlushOutcome::Buffered`]; only a local buffer failure is an
-    /// `Err`.
+    /// A still-failing delivery is parked on the edge buffer and reported as
+    /// [`FlushOutcome::Buffered`]; only a local buffer failure is an `Err`.
     pub async fn flush(&self) -> Result<FlushOutcome, ExportError> {
         let queued = self.pending_len();
         if queued == 0 {
             return Ok(FlushOutcome::Empty);
         }
-        if queued < self.batch_size {
+        if queued < self.batch_size && !self.flush_due() {
             return Ok(FlushOutcome::Pending { queued });
         }
+        *self.last_flush_at.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
         let batch = self.take_pending();
         let events = batch.len();
         match self.deliver(&batch).await {
@@ -339,24 +386,7 @@ impl BatchExporter {
 
     /// Deliver one batch with bounded retry/backoff.
     async fn deliver(&self, batch: &[ExportEvent]) -> Result<(), ExportError> {
-        let attempts = self.policy.max_attempts.max(1);
-        let mut last = ExportError::Retryable("no attempt was made".to_string());
-        for attempt in 0..attempts {
-            match self.sink.send_batch(batch).await {
-                Ok(()) => return Ok(()),
-                Err(err @ ExportError::Fatal(_)) => return Err(err),
-                Err(err) => {
-                    last = err;
-                    if attempt + 1 < attempts {
-                        let delay = self.policy.delay_for(attempt);
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                    }
-                }
-            }
-        }
-        Err(last)
+        deliver_batch(self.sink.as_ref(), self.policy, batch).await
     }
 
     /// Take the pending events, leaving the in-memory batch empty.
@@ -369,10 +399,11 @@ impl BatchExporter {
     /// The callback is handed to
     /// [`InMemoryTracingBackend::add_trace_flush_callback`] and is invoked once
     /// per completed trace. It only *records* the serialized trace (no I/O, so
-    /// span teardown never blocks); when that record completes a full batch the
+    /// span teardown never blocks); when that record makes a delivery due (a
+    /// full batch, or a partial batch older than the flush interval) the
     /// delivery is handed to the current tokio runtime. With no runtime active
-    /// the batch simply stays pending until something calls
-    /// [`flush`](BatchExporter::flush).
+    /// the batch stays pending until something calls
+    /// [`flush`](BatchExporter::flush) (or [`Drop`] runs inside a runtime).
     ///
     /// [`InMemoryTracingBackend::add_trace_flush_callback`]:
     /// crate::tracing::InMemoryTracingBackend::add_trace_flush_callback
@@ -398,13 +429,102 @@ impl BatchExporter {
                     });
                 }
                 Err(_) => log::warn!(
-                    "trace batch for {} is full but no tokio runtime is active; it stays pending",
+                    "trace batch for {} is due but no tokio runtime is active; it stays pending",
                     node.span.id
                 ),
             }
             Ok(())
         })
     }
+}
+
+impl Drop for BatchExporter {
+    /// Best-effort final drain of a partial batch.
+    ///
+    /// The exporter may be dropped without an explicit `flush` (for example
+    /// when a long-lived process exits while fewer than `batch_size` traces
+    /// are pending). When a Tokio runtime is active the pending events are
+    /// handed to a spawned task that delivers them once and parks them on the
+    /// edge buffer if the sink is still unreachable. With no runtime nothing
+    /// can be driven asynchronously, so the events are left unexported and the
+    /// loss is logged rather than panicking from `drop`.
+    fn drop(&mut self) {
+        let pending = match self.pending.get_mut() {
+            Ok(p) => std::mem::take(p),
+            Err(poisoned) => std::mem::take(poisoned.into_inner()),
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let events = pending.len();
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle,
+            Err(_) => {
+                log::warn!(
+                    "export to {} dropped with {events} pending event(s) and no tokio runtime; \
+                     nothing could be flushed",
+                    self.sink.name()
+                );
+                return;
+            }
+        };
+
+        let sink = Arc::clone(&self.sink);
+        let buffer = Arc::clone(&self.buffer);
+        let policy = self.policy;
+        let name = self.sink.name().to_string();
+        handle.spawn(async move {
+            match deliver_batch(sink.as_ref(), policy, &pending).await {
+                Ok(()) => {}
+                Err(err @ ExportError::Fatal(_)) => {
+                    log::error!("export to {name} rejected {events} final event(s): {err}");
+                }
+                Err(err) => {
+                    if let Err(park_err) = buffer.push(&pending) {
+                        log::error!(
+                            "export to {name} failed ({err}) and the {events} final event(s) \
+                             could not be parked: {park_err}"
+                        );
+                    } else {
+                        log::warn!(
+                            "export to {name} failed ({err}); parked {events} final event(s) in {}",
+                            buffer.dir().display()
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Deliver one batch with bounded retry/backoff.
+///
+/// Free-standing (rather than a `BatchExporter` method) so [`Drop`] can move
+/// the owned sink/buffer/policy into a `'static` task without borrowing the
+/// exporter being dropped.
+async fn deliver_batch(
+    sink: &dyn BatchSink,
+    policy: RetryPolicy,
+    batch: &[ExportEvent],
+) -> Result<(), ExportError> {
+    let attempts = policy.max_attempts.max(1);
+    let mut last = ExportError::Retryable("no attempt was made".to_string());
+    for attempt in 0..attempts {
+        match sink.send_batch(batch).await {
+            Ok(()) => return Ok(()),
+            Err(err @ ExportError::Fatal(_)) => return Err(err),
+            Err(err) => {
+                last = err;
+                if attempt + 1 < attempts {
+                    let delay = policy.delay_for(attempt);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 /// Serialize a completed trace tree into one export event.
@@ -715,6 +835,56 @@ mod tests {
         assert_eq!(event.body["root"]["id"], "root");
         assert_eq!(event.body["spans"][0]["id"], "root");
         assert_eq!(event.body["spans"][1]["id"], "child");
+    }
+
+    #[tokio::test]
+    async fn partial_batch_flushes_once_the_interval_elapses() {
+        // OBS-01: below `batch_size` traffic must not sit in memory forever.
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::new(vec![]);
+        let buffer = Arc::new(EdgeBuffer::open(dir.path(), 16).unwrap());
+        let exporter = BatchExporter::new(
+            Arc::clone(&sink) as Arc<dyn BatchSink>,
+            buffer,
+            8,
+            RetryPolicy::new(1, 0),
+        )
+        .with_flush_interval(Duration::from_millis(10));
+
+        exporter.record(event("a"));
+        assert_eq!(
+            exporter.flush().await.unwrap(),
+            FlushOutcome::Pending { queued: 1 }
+        );
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(exporter.flush().await.unwrap(), FlushOutcome::Sent(1));
+        assert_eq!(sink.batches().len(), 1, "the aged partial batch was sent");
+    }
+
+    #[tokio::test]
+    async fn drop_best_effort_flushes_a_pending_batch() {
+        // OBS-01: exiting with fewer than `batch_size` events must not strand
+        // them. Drop is synchronous, so it hands the tail to the runtime.
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::new(vec![]);
+        let buffer = Arc::new(EdgeBuffer::open(dir.path(), 16).unwrap());
+        let exporter = BatchExporter::new(
+            Arc::clone(&sink) as Arc<dyn BatchSink>,
+            buffer,
+            8,
+            RetryPolicy::new(1, 0),
+        );
+
+        exporter.record(event("a"));
+        exporter.record(event("b"));
+        drop(exporter);
+
+        // The drop-spawned delivery runs as a task; give it a moment.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let batches = sink.batches();
+        assert_eq!(batches.len(), 1, "Drop must deliver the pending tail");
+        assert_eq!(batches[0].len(), 2);
     }
 
     #[tokio::test]

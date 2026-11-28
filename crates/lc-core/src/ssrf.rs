@@ -284,6 +284,20 @@ pub async fn guarded_get(
     check_ssrf: bool,
     timeout: Option<Duration>,
 ) -> Result<reqwest::Response, ToolError> {
+    guarded_get_with_headers(url, check_ssrf, timeout, &[]).await
+}
+
+/// [`guarded_get`] with caller-supplied headers (e.g. bearer tokens for SaaS APIs).
+///
+/// Headers are applied on every redirect hop. Callers must only forward
+/// credentials to origins they trust; the SSRF guard restricts *where* the
+/// request can go, not *which* headers are sent.
+pub async fn guarded_get_with_headers(
+    url: &str,
+    check_ssrf: bool,
+    timeout: Option<Duration>,
+    headers: &[(&str, &str)],
+) -> Result<reqwest::Response, ToolError> {
     let mut current = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let parsed = parse_http_url(&current)?;
@@ -293,8 +307,11 @@ pub async fn guarded_get(
         }
         let client = pinned_client(&parsed, &addrs, timeout)?;
 
-        let resp = client
-            .get(&current)
+        let mut request = client.get(&current);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| ToolError::ExecutionFailed(format!("HTTP request failed: {}", e)))?;
@@ -343,6 +360,41 @@ pub async fn guarded_post_json(
         .map_err(|e| ToolError::ExecutionFailed(format!("HTTP request failed: {}", e)))
 }
 
+/// PUT request with a raw body and caller-supplied headers, behind the same
+/// resolve-once / validate-all / pin-IP protection. Redirects are not followed
+/// (the 3xx response is handed back as-is), matching the POST helpers.
+///
+/// Used by object-store writers (S3 SigV4, GCS media upload) and webhook tools
+/// where the destination is resolved once and the signed/credentialed payload
+/// is only sent to those pinned addresses.
+pub async fn guarded_put_bytes_with_headers(
+    url: &str,
+    body: &[u8],
+    content_type: Option<&str>,
+    headers: &[(&str, &str)],
+    check_ssrf: bool,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response, ToolError> {
+    let parsed = parse_http_url(url)?;
+    let addrs = resolve_url_addrs(&parsed).await?;
+    if check_ssrf {
+        ensure_all_public(&addrs)?;
+    }
+    let client = pinned_client(&parsed, &addrs, timeout)?;
+
+    let mut request = client.put(url).body(body.to_vec());
+    if let Some(content_type) = content_type {
+        request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request
+        .send()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("HTTP request failed: {}", e)))
+}
+
 /// POST request with a URL-encoded form body, behind the same resolve-once /
 /// validate-all / pin-IP protection as [`guarded_post_json`]. Used by the OAuth
 /// token exchange (F3) where the request body carries a client secret: the
@@ -386,6 +438,33 @@ pub async fn read_body_bounded(
     response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<(String, bool), ToolError> {
+    let (body, truncated) = read_body_bounded_bytes(response, max_bytes).await?;
+
+    let text = if truncated {
+        // Trim the capped body to a UTF-8 char boundary so we never emit a mangled char.
+        let bytes = &body;
+        let valid = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        std::str::from_utf8(&bytes[..valid])
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::from_utf8_lossy(&body).into_owned()
+    };
+    Ok((text, truncated))
+}
+
+/// Reads a response body with a byte cap, preserving the raw bytes.
+///
+/// This is the binary-safe counterpart of [`read_body_bounded`]: audio/image
+/// payloads must never pass through `String::from_utf8_lossy` (which replaces
+/// every non-UTF-8 byte with U+FFFD and silently corrupts the file).
+pub async fn read_body_bounded_bytes(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), ToolError> {
     use futures_util::StreamExt;
 
     let mut body: Vec<u8> = Vec::new();
@@ -403,21 +482,7 @@ pub async fn read_body_bounded(
         }
         body.extend_from_slice(&chunk);
     }
-
-    let text = if truncated {
-        // Trim the capped body to a UTF-8 char boundary so we never emit a mangled char.
-        let bytes = &body;
-        let valid = match std::str::from_utf8(bytes) {
-            Ok(_) => bytes.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        std::str::from_utf8(&bytes[..valid])
-            .unwrap_or("")
-            .to_string()
-    } else {
-        String::from_utf8_lossy(&body).into_owned()
-    };
-    Ok((text, truncated))
+    Ok((body, truncated))
 }
 
 /// Resolves the Location header (possibly relative) into an absolute URL, rejecting non-http(s) protocols.

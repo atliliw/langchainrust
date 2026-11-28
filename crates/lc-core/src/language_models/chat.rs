@@ -29,6 +29,15 @@ pub struct LLMResult {
     /// Model reasoning/thinking content, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_content: Option<String>,
+    /// Why the model stopped generating, as reported verbatim by the provider
+    /// (`stop`, `length`, `tool_calls`, `end_turn`, `max_tokens`, ...).
+    ///
+    /// OpenAI/Azure/Ollama expose `finish_reason`, Anthropic/Cohere expose
+    /// `stop_reason`, and Gemini exposes `finishReason`; the value is not
+    /// normalized so callers can distinguish provider-specific causes.
+    /// `None` when the provider did not report one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
 }
 
 /// Token usage statistics.
@@ -92,6 +101,10 @@ pub struct StreamChunk {
     /// streaming `tool_calls` (OpenAI / Azure and their delegates); `None`
     /// otherwise.
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// Why the model stopped generating, when the provider reported it on the
+    /// terminal chunk (`finish_reason` / `stop_reason` / `done_reason` /
+    /// `finishReason`). Intermediate text chunks carry `None`.
+    pub finish_reason: Option<String>,
 }
 
 impl StreamChunk {
@@ -102,6 +115,7 @@ impl StreamChunk {
             thinking_content: None,
             token_usage: None,
             tool_calls: None,
+            finish_reason: None,
         }
     }
 }
@@ -382,6 +396,7 @@ mod tests {
                 token_usage: None,
                 tool_calls,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
 
@@ -490,6 +505,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -532,6 +548,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
 

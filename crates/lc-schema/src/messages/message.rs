@@ -30,6 +30,73 @@ pub enum Modality {
     File,
 }
 
+/// One ordered block of a multimodal message body.
+///
+/// SCHEMA-01: unlike the parallel `images` / `audio` / `videos` / `files`
+/// vectors (which providers flatten into a fixed canonical order), this vector
+/// preserves caller-defined ordering and can interleave text with media and
+/// tool/thinking blocks. It is additive and backward-compatible:
+/// [`Message::content`] remains the legacy plain-text mirror, and an empty
+/// `content_parts` means "use the legacy fields".
+///
+/// Serialized shape (internally tagged, snake_case):
+/// `{"type": "text", "text": "..."}`,
+/// `{"type": "tool_use", "id": ..., "name": ..., "input": {...}}`, etc.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    /// Plain text.
+    Text {
+        /// Text payload.
+        text: String,
+    },
+    /// Image attachment.
+    Image {
+        /// Image URL or `data:` URI.
+        image: ImageContent,
+    },
+    /// Audio attachment.
+    Audio {
+        /// Audio URL or `data:` URI.
+        audio: AudioContent,
+    },
+    /// Video attachment.
+    Video {
+        /// Video URL or `data:` URI.
+        video: VideoContent,
+    },
+    /// File/document attachment.
+    File {
+        /// File URL or `data:` URI.
+        file: FileContent,
+    },
+    /// A tool invocation emitted by the assistant.
+    ToolUse {
+        /// Provider tool-call id.
+        id: String,
+        /// Tool/function name.
+        name: String,
+        /// JSON arguments for the call.
+        input: Value,
+    },
+    /// The result of an earlier tool invocation.
+    ToolResult {
+        /// Id of the [`ContentPart::ToolUse`] this result answers.
+        tool_use_id: String,
+        /// Result content.
+        content: String,
+    },
+    /// Extended-thinking block (assistant replay).
+    Thinking {
+        /// Thinking text.
+        text: String,
+        /// Opaque provider signature (Anthropic requires it to replay a
+        /// thinking block). Omitted from JSON when `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+}
+
 /// One media attachment of a [`Message`], exposed by [`Message::media_parts`].
 ///
 /// This is the provider-neutral unified view (B7, v0.22.4) over the parallel
@@ -163,6 +230,20 @@ pub struct Message {
     /// Message text content
     pub content: String,
 
+    /// Ordered multimodal content blocks (SCHEMA-01).
+    ///
+    /// When non-empty this vector is authoritative for providers that support
+    /// ordered content; providers otherwise fall back to `content` + the
+    /// parallel media vectors. Constructors leave it empty so serialized
+    /// messages that never use it stay byte-identical; populate it with
+    /// [`Message::with_content_parts`] / [`Message::append_part`].
+    ///
+    /// Note: [`Message::content`] is NOT derived from this vector — it stays
+    /// the legacy textual mirror. Callers that need a text projection use
+    /// [`Message::parts_text`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content_parts: Vec<ContentPart>,
+
     /// Image content (multimodal vision)
     #[serde(default)]
     pub images: Vec<ImageContent>,
@@ -205,6 +286,7 @@ impl Message {
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            content_parts: Vec::new(),
             images: Vec::new(),
             audio: Vec::new(),
             videos: Vec::new(),
@@ -221,6 +303,7 @@ impl Message {
     pub fn human(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            content_parts: Vec::new(),
             images: Vec::new(),
             audio: Vec::new(),
             videos: Vec::new(),
@@ -262,6 +345,7 @@ impl Message {
     pub fn ai(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            content_parts: Vec::new(),
             images: Vec::new(),
             audio: Vec::new(),
             videos: Vec::new(),
@@ -282,6 +366,7 @@ impl Message {
     pub fn ai_with_tool_calls(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
             content: content.into(),
+            content_parts: Vec::new(),
             images: Vec::new(),
             audio: Vec::new(),
             videos: Vec::new(),
@@ -298,6 +383,7 @@ impl Message {
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            content_parts: Vec::new(),
             images: Vec::new(),
             audio: Vec::new(),
             videos: Vec::new(),
@@ -352,6 +438,38 @@ impl Message {
     pub fn with_file(mut self, file: FileContent) -> Self {
         self.files.push(file);
         self
+    }
+
+    /// Replaces the ordered multimodal content blocks (SCHEMA-01).
+    ///
+    /// The legacy `content` string and parallel media vectors are left
+    /// untouched. Passing an empty vector restores the legacy provider path.
+    pub fn with_content_parts(mut self, parts: Vec<ContentPart>) -> Self {
+        self.content_parts = parts;
+        self
+    }
+
+    /// Appends one ordered content block (SCHEMA-01).
+    pub fn append_part(mut self, part: ContentPart) -> Self {
+        self.content_parts.push(part);
+        self
+    }
+
+    /// Concatenates the textual blocks of [`Self::content_parts`].
+    ///
+    /// Legacy fallback: when `content_parts` is empty this returns [`Self::content`],
+    /// so callers always get a text projection. Non-text parts are skipped.
+    pub fn parts_text(&self) -> String {
+        if self.content_parts.is_empty() {
+            return self.content.clone();
+        }
+        self.content_parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Clears all image attachments.
@@ -497,7 +615,8 @@ impl Message {
     /// * an AI message's tool calls must each have a non-empty `id` and an
     ///   empty-function-name is rejected (a name is required to dispatch);
     /// * the message must be meaningful — non-empty `content`, at least one
-    ///   media attachment, or (AI) tool calls — not an empty shell.
+    ///   media attachment, non-empty `content_parts`, or (AI) tool calls — not
+    ///   an empty shell.
     pub fn validate(&self) -> Result<(), MessageError> {
         match &self.message_type {
             MessageType::Tool { tool_call_id } if tool_call_id.is_empty() => {
@@ -516,8 +635,12 @@ impl Message {
             _ => {}
         }
         if self.content.is_empty()
+            && self.content_parts.is_empty()
             && !self.is_multimodal()
-            && self.tool_calls.as_deref().is_none_or(|calls| calls.is_empty())
+            && self
+                .tool_calls
+                .as_deref()
+                .is_none_or(|calls| calls.is_empty())
         {
             return Err(MessageError::EmptyMessage);
         }
@@ -767,10 +890,8 @@ mod tests {
     #[test]
     fn test_media_part_content_bytes() {
         // base64("BBBB") = "QkJCQg".
-        let msg = Message::human("h").with_image(ImageContent::from_base64_with_mime(
-            "QkJCQg",
-            "image/webp",
-        ));
+        let msg = Message::human("h")
+            .with_image(ImageContent::from_base64_with_mime("QkJCQg", "image/webp"));
         let part = &msg.media_parts()[0];
         assert_eq!(part.content_bytes().as_deref(), Some(&b"BBBB"[..]));
 
@@ -852,7 +973,12 @@ mod tests {
         // Meaningful: content present.
         assert_eq!(Message::human("hi").validate(), Ok(()));
         // Meaningful: content empty but multimodal attachment present.
-        assert_eq!(Message::human("").with_image(ImageContent::from_url("u")).validate(), Ok(()));
+        assert_eq!(
+            Message::human("")
+                .with_image(ImageContent::from_url("u"))
+                .validate(),
+            Ok(())
+        );
         // Broken: empty text, no media, no tool calls.
         assert_eq!(
             Message::human("").validate(),
@@ -861,11 +987,14 @@ mod tests {
         // Broken: tool message with empty id.
         let empty_id = Message {
             content: "r".into(),
+            content_parts: Vec::new(),
             images: Vec::new(),
             audio: Vec::new(),
             videos: Vec::new(),
             files: Vec::new(),
-            message_type: MessageType::Tool { tool_call_id: String::new() },
+            message_type: MessageType::Tool {
+                tool_call_id: String::new(),
+            },
             name: None,
             additional_kwargs: HashMap::new(),
             id: None,
@@ -874,6 +1003,66 @@ mod tests {
         assert_eq!(empty_id.validate(), Err(MessageError::MissingToolCallId));
         // Broken: ai tool call missing its function name.
         let empty_name = Message::ai_with_tool_calls("go", vec![ToolCall::builder("a").build()]);
-        assert_eq!(empty_name.validate(), Err(MessageError::MissingFunctionName));
+        assert_eq!(
+            empty_name.validate(),
+            Err(MessageError::MissingFunctionName)
+        );
+    }
+
+    // --- SCHEMA-01: ordered multimodal content parts ---
+
+    #[test]
+    fn content_parts_constructors_leave_legacy_fields_untouched() {
+        let msg = Message::human("hi");
+        assert!(msg.content_parts.is_empty());
+        // Legacy fallback: parts_text() returns the plain-text content.
+        assert_eq!(msg.parts_text(), "hi");
+    }
+
+    #[test]
+    fn with_content_parts_and_append_preserve_order() {
+        let msg = Message::human("legacy")
+            .with_content_parts(vec![
+                ContentPart::Text { text: "a".into() },
+                ContentPart::Image {
+                    image: ImageContent::from_url("https://e.com/a.png"),
+                },
+            ])
+            .append_part(ContentPart::Text { text: "b".into() });
+        // The legacy content string is never rewritten.
+        assert_eq!(msg.content, "legacy");
+        assert_eq!(msg.content_parts.len(), 3);
+        assert_eq!(msg.parts_text(), "ab");
+        assert!(matches!(msg.content_parts[1], ContentPart::Image { .. }));
+    }
+
+    #[test]
+    fn content_parts_serde_roundtrip_and_skip_when_empty() {
+        let plain = Message::human("hi");
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("content_parts"));
+
+        let msg = Message::ai("").with_content_parts(vec![
+            ContentPart::Thinking {
+                text: "hmm".into(),
+                signature: Some("sig".into()),
+            },
+            ContentPart::ToolUse {
+                id: "c1".into(),
+                name: "f".into(),
+                input: serde_json::json!({"x": 1}),
+            },
+        ]);
+        let json = serde_json::to_string(&msg).unwrap();
+        let back: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.content_parts, msg.content_parts);
+        assert!(json.contains("\"type\":\"thinking\""));
+        assert!(json.contains("\"signature\":\"sig\""));
+    }
+
+    #[test]
+    fn validate_accepts_message_with_only_content_parts() {
+        let msg = Message::human("").append_part(ContentPart::Text { text: "x".into() });
+        assert_eq!(msg.validate(), Ok(()));
     }
 }

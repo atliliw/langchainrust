@@ -97,6 +97,18 @@ pub enum PromptsError {
         variable: String,
     },
 
+    /// A renderer was selected but its optional dependency was not compiled in.
+    ///
+    /// [`Renderer::Jinja`](crate::Renderer::Jinja) requires the `jinja` feature;
+    /// without it the enum variant still exists so call sites stay
+    /// feature-agnostic, and rendering fails with this error.
+    #[error("renderer {0} is not available; enable its Cargo feature")]
+    RendererUnavailable(&'static str),
+
+    /// The selected renderer failed to compile or render the template.
+    #[error("template render error: {0}")]
+    RenderError(String),
+
     /// A few-shot template's declared `input_variables` disagree with the
     /// variables its suffix actually uses.
     ///

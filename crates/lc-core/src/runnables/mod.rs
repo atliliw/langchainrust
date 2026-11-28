@@ -63,5 +63,5 @@ pub use parallel::RunnableParallel;
 pub use passthrough::RunnablePassthrough;
 pub use pick::RunnablePick;
 pub use retry::{RetryConfig, RetryOn, RunnableRetry};
-pub use runnable_trait::Runnable;
+pub use runnable_trait::{Runnable, RunnableEvent, RunnableEventStream};
 pub use sequence::RunnableSequence;

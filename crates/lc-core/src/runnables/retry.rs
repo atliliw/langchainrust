@@ -160,23 +160,29 @@ impl RetryConfig {
 }
 
 /// Check if an error looks like a transient (retriable) error.
+///
+/// `LcelError` is type-erased to a string by the time it reaches a retry
+/// policy, so the request method (and therefore idempotency) is not available
+/// here. Method-aware safety for POST status retries is enforced at the HTTP
+/// client ([`crate::http::HttpClient`]), which is the only layer that knows
+/// whether a request was dispatched.
 fn is_transient_error(error: &str) -> bool {
     let error_lower = error.to_lowercase();
 
-    // HTTP status codes that are retriable. Matched as **whole tokens** (B3):
-    // a bare `contains("500")` misclassifies "5000 tokens" or "1.500ms" as a 500
+    // Status codes are classified with the shared HTTP retry set instead of a
+    // duplicated string list. Matched as **whole tokens** (B3): a bare
+    // `contains("500")` misclassifies "5000 tokens" or "1.500ms" as a 500
     // error. `split` on non-alphanumerics keeps "500" recognisable whether it
-    // appears bare, bracketed ("[500]"), or percent-encoded status-adjacent text.
-    for code in &["429", "500", "502", "503", "504"] {
-        if error_lower
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|t| t == *code)
-        {
-            return true;
-        }
+    // appears bare, bracketed ("[500]"), or status-adjacent text.
+    if error_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|token| token.parse::<u16>().ok())
+        .any(crate::http::is_retryable_status_code)
+    {
+        return true;
     }
 
-    // Common transient error patterns
+    // Non-status transient phrases (no numeric status to classify).
     let transient_patterns = [
         "rate limit",
         "rate_limit",
@@ -371,6 +377,18 @@ mod tests {
         assert!(!is_transient_error("HTTP 403: Forbidden"));
         assert!(!is_transient_error("invalid API key"));
         assert!(!is_transient_error("model not found"));
+    }
+
+    #[test]
+    fn transient_classification_uses_the_shared_http_status_set() {
+        // ERROR-01: statuses come from `lc_core::http`, so 408 is included and
+        // 501/505 stay non-retriable. Whole-token matching still avoids the
+        // "5000 tokens" false positive.
+        assert!(is_transient_error("HTTP 408: Request Timeout"));
+        assert!(is_transient_error("[503] upstream unavailable"));
+        assert!(!is_transient_error("HTTP 501: Not Implemented"));
+        assert!(!is_transient_error("HTTP 505: Version Not Supported"));
+        assert!(!is_transient_error("generated 5000 tokens"));
     }
 
     #[tokio::test]

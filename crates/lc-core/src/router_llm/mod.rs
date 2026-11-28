@@ -149,9 +149,7 @@ impl std::error::Error for RouterError {
             RouterError::AllFailed { last, .. } => Some(last.as_ref()),
             RouterError::Model { source, .. } => Some(source.as_ref()),
             RouterError::BudgetExceeded(exceeded) => Some(exceeded),
-            RouterError::Empty
-            | RouterError::RateLimited { .. }
-            | RouterError::Internal(_) => None,
+            RouterError::Empty | RouterError::RateLimited { .. } | RouterError::Internal(_) => None,
         }
     }
 }
