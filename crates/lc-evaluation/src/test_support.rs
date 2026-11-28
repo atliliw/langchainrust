@@ -98,6 +98,7 @@ impl BaseChatModel for ToolJudge {
                 .arguments(arguments)
                 .build()]),
             thinking_content: None,
+            finish_reason: None,
         })
     }
     async fn stream_chat(
