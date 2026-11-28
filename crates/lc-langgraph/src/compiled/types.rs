@@ -137,6 +137,10 @@ pub enum StreamEvent<S: StateSchema> {
     NodeInterrupt(String, JsonValue),
     /// Execution resumed after a runtime interrupt with the given decision.
     Resumed(String, JsonValue),
+    /// A token produced inside a node (LangGraph `stream_mode="messages"`).
+    Token(String, String),
+    /// An application-defined event emitted by a node.
+    Custom(String, JsonValue),
 }
 
 impl<S: StateSchema> StreamEvent<S> {
@@ -170,10 +174,66 @@ impl<S: StateSchema> StreamEvent<S> {
         Self::NodeInterrupt(name.into(), payload)
     }
 
+    /// Construct a token event emitted inside a node.
+    pub fn token(name: impl Into<String>, delta: impl Into<String>) -> Self {
+        Self::Token(name.into(), delta.into())
+    }
+
+    /// Construct a custom node event.
+    pub fn custom(name: impl Into<String>, payload: JsonValue) -> Self {
+        Self::Custom(name.into(), payload)
+    }
+
     /// Construct a `Resumed` stream event.
     pub fn resumed(name: impl Into<String>, decision: JsonValue) -> Self {
         Self::Resumed(name.into(), decision)
     }
+}
+
+/// One LangGraph-style streaming mode (C2).
+///
+/// A run can subscribe to several modes at once; [`ModeStreamEvent`] carries the
+/// mode so callers can dispatch without re-inspecting the event shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamMode {
+    /// Full state after every state-changing event (`Start`, `StateUpdate`,
+    /// `End`).
+    Values,
+    /// Per-node output as it completes.
+    Updates,
+    /// Token deltas emitted by nodes through their
+    /// [`StreamWriter`](crate::node::StreamWriter).
+    Messages,
+    /// Application-defined events emitted by nodes.
+    Custom,
+}
+
+/// A streaming event selected by [`StreamMode`].
+#[derive(Debug, Clone)]
+pub enum ModeStreamEvent<S: StateSchema> {
+    /// Full state snapshot (`StreamMode::Values`).
+    Values(S),
+    /// One node's output (`StreamMode::Updates`).
+    Updates {
+        /// Node that completed.
+        node: String,
+        /// The node's update.
+        update: StateUpdate<S>,
+    },
+    /// A token delta (`StreamMode::Messages`).
+    Messages {
+        /// Node that emitted it.
+        node: String,
+        /// Token text.
+        delta: String,
+    },
+    /// An application event (`StreamMode::Custom`).
+    Custom {
+        /// Node that emitted it.
+        node: String,
+        /// Arbitrary payload.
+        payload: JsonValue,
+    },
 }
 
 /// A suspended runtime interrupt: the payload a node published when it
@@ -186,6 +246,17 @@ pub struct PendingInterrupt {
     /// The decision/value collected from the human, injected back into the node
     /// on resume.
     pub value: JsonValue,
+    /// The payload of the [`crate::errors::GraphError::DynamicInterrupt`] being
+    /// resumed, when the resume went through
+    /// [`CompiledGraph::resume_from_interrupt`](crate::compiled::CompiledGraph::resume_from_interrupt).
+    ///
+    /// It is forwarded to the resumed node's `NodeConfig.metadata` under
+    /// [`crate::node::INTERRUPT_PAYLOAD_KEY`] so a node that delegated the
+    /// suspension to a nested run (a
+    /// [`SubgraphNode`](crate::subgraph::SubgraphNode)) can resume that run at
+    /// the exact checkpoint it suspended on. `None` for resumes that carry no
+    /// payload (`resume_with_value`, `resume_from_checkpoint`).
+    pub payload: Option<JsonValue>,
 }
 
 /// GraphExecution - State for interrupted execution that can be resumed

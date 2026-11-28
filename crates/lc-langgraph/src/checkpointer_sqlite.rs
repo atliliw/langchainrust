@@ -32,7 +32,7 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
-use crate::checkpointer::{CheckpointInfo, Checkpointer};
+use crate::checkpointer::{CheckpointInfo, Checkpointer, PendingTask};
 use crate::errors::{GraphError, GraphResult};
 use crate::state::StateSchema;
 
@@ -54,6 +54,15 @@ CREATE TABLE IF NOT EXISTS lc_checkpoints (
 );
 CREATE INDEX IF NOT EXISTS idx_lc_checkpoints_thread
     ON lc_checkpoints(thread_id, ts, seq);
+-- AGENT-08: at most one pending-node record per thread. Written before a node
+-- body runs, deleted once the following checkpoint is persisted.
+CREATE TABLE IF NOT EXISTS lc_pending_tasks (
+    thread_id  TEXT PRIMARY KEY,
+    node       TEXT NOT NULL,
+    run_id     TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
 "#;
 
 /// Idempotently add the `parent_id` (fork-lineage) column to a table written by
@@ -213,36 +222,35 @@ impl<S: StateSchema> SqliteCheckpointer<S> {
         .await?;
         Ok(id)
     }
-}
 
-#[async_trait]
-impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
-    async fn save(&self, state: &S, recursion_count: usize) -> GraphResult<String> {
-        self.insert_internal(self.thread_id.clone(), None, state, recursion_count)
-            .await
-    }
-
-    async fn save_threaded(
+    /// Save a checkpoint under an arbitrary thread (AGENT-07).
+    ///
+    /// Unlike the trait's thread-bound methods (`save_threaded`, …), this does
+    /// **not** check the instance's constructor-supplied thread: one
+    /// `SqliteCheckpointer` (one database file) can serve any number of
+    /// threads. The bound trait methods delegate here with the bound thread.
+    pub async fn save_for_thread(
         &self,
         thread: &str,
         state: &S,
         recursion_count: usize,
     ) -> GraphResult<String> {
-        self.assert_thread(thread)?;
-        self.insert_internal(self.thread_id.clone(), None, state, recursion_count)
+        validate_thread(thread)?;
+        self.insert_internal(thread.to_string(), None, state, recursion_count)
             .await
     }
 
-    async fn save_fork_threaded(
+    /// Save a checkpoint under `thread`, stamped as forked from `parent_id`.
+    pub async fn save_fork_for_thread(
         &self,
         parent_id: Option<&str>,
         thread: &str,
         state: &S,
         recursion_count: usize,
     ) -> GraphResult<String> {
-        self.assert_thread(thread)?;
+        validate_thread(thread)?;
         self.insert_internal(
-            self.thread_id.clone(),
+            thread.to_string(),
             parent_id.map(ToOwned::to_owned),
             state,
             recursion_count,
@@ -250,33 +258,9 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
         .await
     }
 
-    async fn load_threaded(&self, thread: &str, checkpoint_id: &str) -> GraphResult<S> {
-        self.assert_thread(thread)?;
-        self.load(checkpoint_id).await
-    }
-
-    async fn list_threaded(&self, thread: &str) -> GraphResult<Vec<String>> {
-        self.assert_thread(thread)?;
-        self.list().await
-    }
-
-    async fn delete_threaded(&self, thread: &str, checkpoint_id: &str) -> GraphResult<()> {
-        self.assert_thread(thread)?;
-        self.delete(checkpoint_id).await
-    }
-
-    async fn last_threaded(&self, thread: &str) -> GraphResult<Option<(S, usize)>> {
-        self.assert_thread(thread)?;
-        self.last().await
-    }
-
-    async fn snapshots_threaded(&self, thread: &str) -> GraphResult<Vec<CheckpointInfo<S>>> {
-        self.assert_thread(thread)?;
-        self.snapshots().await
-    }
-
-    async fn load(&self, checkpoint_id: &str) -> GraphResult<S> {
-        let thread_id = self.thread_id.clone();
+    /// Load `checkpoint_id` from `thread`.
+    pub async fn load_for_thread(&self, thread: &str, checkpoint_id: &str) -> GraphResult<S> {
+        let thread_id = thread.to_string();
         let id = checkpoint_id.to_string();
         let state_json: Option<String> = self
             .with_conn(move |conn| {
@@ -291,8 +275,9 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
         decode_state(checkpoint_id, state_json)
     }
 
-    async fn list(&self) -> GraphResult<Vec<String>> {
-        let thread_id = self.thread_id.clone();
+    /// List `thread`'s checkpoint ids, oldest first.
+    pub async fn list_for_thread(&self, thread: &str) -> GraphResult<Vec<String>> {
+        let thread_id = thread.to_string();
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id FROM lc_checkpoints WHERE thread_id = ?1 \
@@ -304,8 +289,9 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
         .await
     }
 
-    async fn delete(&self, checkpoint_id: &str) -> GraphResult<()> {
-        let thread_id = self.thread_id.clone();
+    /// Delete `checkpoint_id` from `thread`.
+    pub async fn delete_for_thread(&self, thread: &str, checkpoint_id: &str) -> GraphResult<()> {
+        let thread_id = thread.to_string();
         let id = checkpoint_id.to_string();
         self.with_conn(move |conn| {
             conn.execute(
@@ -317,8 +303,33 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
         Ok(())
     }
 
-    async fn snapshots(&self) -> GraphResult<Vec<CheckpointInfo<S>>> {
-        let thread_id = self.thread_id.clone();
+    /// Most recent checkpoint of `thread` by `(ts, seq)`.
+    pub async fn last_for_thread(&self, thread: &str) -> GraphResult<Option<(S, usize)>> {
+        let thread_id = thread.to_string();
+        let row: Option<(String, i64)> = self
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT state, recursion_count FROM lc_checkpoints \
+                     WHERE thread_id = ?1 ORDER BY ts DESC, seq DESC LIMIT 1",
+                    params![thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+            })
+            .await?;
+        match row {
+            Some((state_json, recursion_count)) => {
+                let state: S = serde_json::from_str(&state_json)
+                    .map_err(|e| GraphError::CheckpointError(format!("deserialize error: {e}")))?;
+                Ok(Some((state, recursion_count as usize)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Full snapshots of `thread`, oldest first.
+    pub async fn snapshots_for_thread(&self, thread: &str) -> GraphResult<Vec<CheckpointInfo<S>>> {
+        let thread_id = thread.to_string();
         let rows: Vec<(String, i64, i64, i64, String, Option<String>)> = self
             .with_conn(move |conn| {
                 let mut stmt = conn.prepare(
@@ -354,27 +365,183 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
         Ok(snaps)
     }
 
-    async fn last(&self) -> GraphResult<Option<(S, usize)>> {
-        let thread_id = self.thread_id.clone();
-        let row: Option<(String, i64)> = self
+    /// Delete every checkpoint of `thread` and return how many were removed.
+    ///
+    /// The thread's pending-task record is left untouched (it describes a node
+    /// that may still be running); use [`clear_pending_task`](Checkpointer::clear_pending_task)
+    /// for that.
+    pub async fn clear_for_thread(&self, thread: &str) -> GraphResult<usize> {
+        let thread_id = thread.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM lc_checkpoints WHERE thread_id = ?1",
+                params![thread_id],
+            )
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
+    async fn save(&self, state: &S, recursion_count: usize) -> GraphResult<String> {
+        self.save_for_thread(&self.thread_id, state, recursion_count)
+            .await
+    }
+
+    async fn save_threaded(
+        &self,
+        thread: &str,
+        state: &S,
+        recursion_count: usize,
+    ) -> GraphResult<String> {
+        // Preserve the historical thread-bound contract of the *threaded trait*
+        // API; the new `*_for_thread` inherent methods are the unrestricted
+        // per-call entry points (AGENT-07).
+        self.assert_thread(thread)?;
+        self.save_for_thread(thread, state, recursion_count).await
+    }
+
+    async fn save_fork_threaded(
+        &self,
+        parent_id: Option<&str>,
+        thread: &str,
+        state: &S,
+        recursion_count: usize,
+    ) -> GraphResult<String> {
+        self.assert_thread(thread)?;
+        self.save_fork_for_thread(parent_id, thread, state, recursion_count)
+            .await
+    }
+
+    async fn load_threaded(&self, thread: &str, checkpoint_id: &str) -> GraphResult<S> {
+        self.assert_thread(thread)?;
+        self.load_for_thread(thread, checkpoint_id).await
+    }
+
+    async fn list_threaded(&self, thread: &str) -> GraphResult<Vec<String>> {
+        self.assert_thread(thread)?;
+        self.list_for_thread(thread).await
+    }
+
+    async fn delete_threaded(&self, thread: &str, checkpoint_id: &str) -> GraphResult<()> {
+        self.assert_thread(thread)?;
+        self.delete_for_thread(thread, checkpoint_id).await
+    }
+
+    async fn last_threaded(&self, thread: &str) -> GraphResult<Option<(S, usize)>> {
+        self.assert_thread(thread)?;
+        self.last_for_thread(thread).await
+    }
+
+    async fn snapshots_threaded(&self, thread: &str) -> GraphResult<Vec<CheckpointInfo<S>>> {
+        self.assert_thread(thread)?;
+        self.snapshots_for_thread(thread).await
+    }
+
+    async fn legacy_thread(&self) -> String {
+        self.thread_id.clone()
+    }
+
+    async fn save_pending_task(
+        &self,
+        thread: &str,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        validate_thread(thread)?;
+        let record = PendingTask {
+            thread: thread.to_string(),
+            node: node.to_string(),
+            run_id: run_id.to_string(),
+            seq,
+            created_at: chrono::Utc::now().timestamp(),
+        };
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO lc_pending_tasks (thread_id, node, run_id, seq, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(thread_id) DO UPDATE SET \
+                   node = excluded.node, run_id = excluded.run_id, \
+                   seq = excluded.seq, created_at = excluded.created_at",
+                params![
+                    record.thread,
+                    record.node,
+                    record.run_id,
+                    record.seq as i64,
+                    record.created_at,
+                ],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
+        // One pending slot per thread; the run id is diagnostic only.
+        let _ = run_id;
+        let thread_id = thread.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM lc_pending_tasks WHERE thread_id = ?1",
+                params![thread_id],
+            )
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
+        let thread_id = thread.to_string();
+        let row: Option<(String, String, String, i64, i64)> = self
             .with_conn(move |conn| {
                 conn.query_row(
-                    "SELECT state, recursion_count FROM lc_checkpoints \
-                     WHERE thread_id = ?1 ORDER BY ts DESC, seq DESC LIMIT 1",
+                    "SELECT thread_id, node, run_id, seq, created_at FROM lc_pending_tasks \
+                     WHERE thread_id = ?1",
                     params![thread_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .optional()
             })
             .await?;
-        match row {
-            Some((state_json, recursion_count)) => {
-                let state: S = serde_json::from_str(&state_json)
-                    .map_err(|e| GraphError::CheckpointError(format!("deserialize error: {e}")))?;
-                Ok(Some((state, recursion_count as usize)))
-            }
-            None => Ok(None),
-        }
+        Ok(
+            row.map(|(thread, node, run_id, seq, created_at)| PendingTask {
+                thread,
+                node,
+                run_id,
+                seq: seq as usize,
+                created_at,
+            }),
+        )
+    }
+
+    async fn load(&self, checkpoint_id: &str) -> GraphResult<S> {
+        self.load_for_thread(&self.thread_id, checkpoint_id).await
+    }
+
+    async fn list(&self) -> GraphResult<Vec<String>> {
+        self.list_for_thread(&self.thread_id).await
+    }
+
+    async fn delete(&self, checkpoint_id: &str) -> GraphResult<()> {
+        self.delete_for_thread(&self.thread_id, checkpoint_id).await
+    }
+
+    async fn snapshots(&self) -> GraphResult<Vec<CheckpointInfo<S>>> {
+        self.snapshots_for_thread(&self.thread_id).await
+    }
+
+    async fn last(&self) -> GraphResult<Option<(S, usize)>> {
+        self.last_for_thread(&self.thread_id).await
     }
 
     async fn update_state(
@@ -455,6 +622,17 @@ fn decode_state<S: StateSchema>(checkpoint_id: &str, state_json: Option<String>)
 
 fn sql_err(e: rusqlite::Error) -> GraphError {
     GraphError::CheckpointError(format!("sqlite error: {e}"))
+}
+
+/// Reject an empty per-call thread id (the constructor already rejects it for
+/// the bound thread; the `*_for_thread` methods need the same guard).
+fn validate_thread(thread: &str) -> GraphResult<()> {
+    if thread.is_empty() {
+        return Err(GraphError::CheckpointError(
+            "thread_id must not be empty".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -547,6 +725,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cp_a.load(&id).await.unwrap().input, "for-a");
+    }
+
+    /// AGENT-07: one instance (one database file) serves several threads
+    /// through the unrestricted `*_for_thread` methods, independently of the
+    /// constructor-bound thread used by the legacy trait API.
+    #[tokio::test]
+    async fn per_thread_methods_serve_multiple_threads() {
+        let cp = SqliteCheckpointer::<AgentState>::in_memory("bound").unwrap();
+
+        let a = cp
+            .save_for_thread("a", &AgentState::new("a1".to_string()), 1)
+            .await
+            .unwrap();
+        let b = cp
+            .save_for_thread("b", &AgentState::new("b1".to_string()), 2)
+            .await
+            .unwrap();
+
+        // The bound thread is still empty: per-call writes do not leak into it.
+        assert!(cp.list().await.unwrap().is_empty());
+
+        assert_eq!(cp.list_for_thread("a").await.unwrap(), vec![a.clone()]);
+        assert_eq!(cp.list_for_thread("b").await.unwrap(), vec![b.clone()]);
+        assert_eq!(cp.load_for_thread("a", &a).await.unwrap().input, "a1");
+        assert!(cp.load_for_thread("b", &a).await.is_err());
+        let (last_b, rc_b) = cp.last_for_thread("b").await.unwrap().unwrap();
+        assert_eq!((last_b.input.as_str(), rc_b), ("b1", 2));
+        assert_eq!(cp.snapshots_for_thread("a").await.unwrap().len(), 1);
+
+        // Pending-task records are per thread too.
+        cp.save_pending_task("a", "node-a", "run", 1).await.unwrap();
+        cp.save_pending_task("b", "node-b", "run", 1).await.unwrap();
+        assert_eq!(cp.pending_task("a").await.unwrap().unwrap().node, "node-a");
+        cp.clear_pending_task("a", "run").await.unwrap();
+        assert!(cp.pending_task("a").await.unwrap().is_none());
+        assert!(cp.pending_task("b").await.unwrap().is_some());
+
+        cp.delete_for_thread("a", &a).await.unwrap();
+        assert!(cp.list_for_thread("a").await.unwrap().is_empty());
+        assert_eq!(cp.clear_for_thread("b").await.unwrap(), 1);
+        assert!(cp.last_for_thread("b").await.unwrap().is_none());
     }
 
     #[tokio::test]

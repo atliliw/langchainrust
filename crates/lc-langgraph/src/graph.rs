@@ -5,6 +5,7 @@ use crate::compiled::CompiledGraph;
 use crate::edge::{ConditionalEdge, GraphEdge};
 use crate::errors::{GraphError, GraphResult};
 use crate::node::{AsyncFn, AsyncNode, GraphNode, SyncNode};
+use crate::send::SendRouter;
 use crate::state::{MergeReducer, Reducer, ReplaceReducer, StateSchema, StateUpdate};
 use crate::subgraph::SubgraphNode;
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ pub struct StateGraph<S: StateSchema> {
     reducers: Vec<(String, Arc<dyn Reducer<S>>)>,
     default_reducer: Arc<dyn Reducer<S>>,
     conditional_routers: HashMap<String, Arc<dyn ConditionalEdge<S>>>,
+    send_routes: HashMap<String, (Arc<dyn SendRouter<S>>, String)>,
 }
 
 impl<S: StateSchema + 'static> StateGraph<S> {
@@ -41,6 +43,7 @@ impl<S: StateSchema + 'static> StateGraph<S> {
             reducers: Vec::new(),
             default_reducer: Arc::new(ReplaceReducer),
             conditional_routers: HashMap::new(),
+            send_routes: HashMap::new(),
         }
     }
 
@@ -133,6 +136,20 @@ impl<S: StateSchema + 'static> StateGraph<S> {
         self
     }
 
+    /// Register a `Send` route (C3): after `source` runs, `router` decides the
+    /// branches at runtime; their results are reduced in declaration order and
+    /// execution continues at `join` (`END` allowed).
+    pub fn add_send<R: SendRouter<S> + 'static>(
+        &mut self,
+        source: impl Into<String>,
+        join: impl Into<String>,
+        router: R,
+    ) -> &mut Self {
+        self.send_routes
+            .insert(source.into(), (Arc::new(router), join.into()));
+        self
+    }
+
     /// Register a conditional routing function by name.
     pub fn set_conditional_router<R: ConditionalEdge<S> + 'static>(
         &mut self,
@@ -215,6 +232,9 @@ impl<S: StateSchema + 'static> StateGraph<S> {
 
         for (name, router) in &self.conditional_routers {
             compiled.add_router(name.clone(), router.clone());
+        }
+        for (source, (router, join)) in &self.send_routes {
+            compiled.add_send_route(source.clone(), router.clone(), join.clone());
         }
 
         compiled.validate()?;
@@ -327,6 +347,18 @@ impl<S: StateSchema + 'static> GraphBuilder<S> {
     /// Add a FanIn edge joining multiple sources into one target.
     pub fn add_fan_in(mut self, sources: Vec<String>, target: impl Into<String>) -> Self {
         self.graph.add_fan_in(sources, target);
+        self
+    }
+
+    /// Register a `Send` route (C3): runtime-decided fan-out, reduced in send
+    /// declaration order, then continuing at `join`.
+    pub fn add_send<R: SendRouter<S> + 'static>(
+        mut self,
+        source: impl Into<String>,
+        join: impl Into<String>,
+        router: R,
+    ) -> Self {
+        self.graph.add_send(source, join, router);
         self
     }
 

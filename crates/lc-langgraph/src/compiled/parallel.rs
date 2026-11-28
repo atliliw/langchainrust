@@ -105,6 +105,47 @@ impl<S: StateSchema> CompiledGraph<S> {
                 }
             }
 
+            // C3 Send: runtime-decided fan-out, reduced in send order.
+            if let Some((router, join)) = self.send_route(&current_node) {
+                recursion_count += 1;
+                let sends = router.routes(&state).await?;
+                if !sends.is_empty() {
+                    let results = self
+                        .execute_sends(
+                            &sends,
+                            &state,
+                            recursion_count,
+                            self.recursion_limit,
+                            &NodeConfig::default(),
+                        )
+                        .await?;
+                    let mut send_branches: Vec<ParallelBranch<S>> = Vec::new();
+                    for (index, (send, branch)) in results.into_iter().enumerate() {
+                        let mut metadata = HashMap::new();
+                        metadata.insert("send_index".to_string(), serde_json::json!(index));
+                        metadata.insert("send_node".to_string(), serde_json::json!(send.node));
+                        steps.push(ExecutionStep::ParallelNode {
+                            branch: send.node.clone(),
+                            metadata,
+                        });
+                        send_branches.push(branch);
+                    }
+                    let base = state.clone();
+                    state = self.merge_parallel_states(&send_branches, &base)?;
+                    parallel_branches.extend(send_branches);
+                }
+                if let Some(ref checkpointer) = self.checkpointer {
+                    let checkpoint_id = checkpointer
+                        .lock()
+                        .await
+                        .save(&state, recursion_count)
+                        .await?;
+                    steps.push(ExecutionStep::checkpoint(checkpoint_id, join.clone()));
+                }
+                current_node = join;
+                continue;
+            }
+
             // FanOut: after the source node has run, execute all branches and merge.
             let fan_out_targets = self.find_fan_out_targets(&current_node).await;
 
@@ -514,8 +555,7 @@ fn delta_union_field<S: StateSchema>(
     };
     let mut union: Vec<serde_json::Value> = base_els.clone();
     for branch in branches {
-        let Some(arr) = field_value(&branch.final_state, field)
-            .and_then(|v| v.as_array().cloned())
+        let Some(arr) = field_value(&branch.final_state, field).and_then(|v| v.as_array().cloned())
         else {
             return Ok(None);
         };

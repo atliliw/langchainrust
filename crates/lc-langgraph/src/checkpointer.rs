@@ -165,6 +165,67 @@ pub trait Checkpointer<S: StateSchema>: Send + Sync {
     }
 
     // ------------------------------------------------------------------
+    // Pending-task records (AGENT-08): at-least-once crash visibility.
+    //
+    // The engine writes a record before each node body runs and clears it once
+    // the checkpoint capturing the node's effect is persisted. Every method
+    // here defaults to a no-op / `None`, so existing backends and downstream
+    // implementors keep compiling; only backends that override them offer the
+    // resume warning.
+    // ------------------------------------------------------------------
+
+    /// Record that `node` is about to execute under `thread` for invocation
+    /// `run_id`.
+    ///
+    /// A backend has at most one pending slot per thread, so a later save for
+    /// the same thread replaces the previous record. The default is a no-op.
+    async fn save_pending_task(
+        &self,
+        thread: &str,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        let _ = (thread, node, run_id, seq);
+        Ok(())
+    }
+
+    /// Clear the pending-task record for `thread` after the checkpoint that
+    /// captures the node's effect has been persisted.
+    ///
+    /// `run_id` identifies the invocation for diagnostics; since a thread has
+    /// at most one pending slot, backends normally clear it unconditionally.
+    /// The default is a no-op.
+    async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
+        let _ = (thread, run_id);
+        Ok(())
+    }
+
+    /// The pending-task record for `thread`, when the backend persists them.
+    ///
+    /// The engine reads this on resume: a still-present record means a node
+    /// started but its checkpoint was never saved, so it will execute again
+    /// (at-least-once). The default reports none.
+    async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
+        let _ = thread;
+        Ok(None)
+    }
+
+    /// Thread that this checkpointer's thread-agnostic API (`save`, `load`,
+    /// `list`, …) operates on.
+    ///
+    /// Thread-bound durable backends (SQLite/Postgres/Redis) override this with
+    /// their bound thread id; thread-agnostic backends return
+    /// [`DEFAULT_THREAD`]. The engine passes this value to
+    /// [`save_pending_task`](Self::save_pending_task) so the pending record is
+    /// keyed in the same thread its checkpoints land in. A decorator that
+    /// namespaces threads (e.g. [`TerritoryCheckpointer`]) leaves the default:
+    /// the token is namespaced by the decorator's pending-task implementation.
+    async fn legacy_thread(&self) -> String {
+        DEFAULT_THREAD.to_string()
+    }
+
+    // ------------------------------------------------------------------
     // Growth control (0.26.0 track 1): pruning + cursor pagination. These
     // exist so a long-lived checkpointer cannot accumulate checkpoints without
     // bound. Existing implementors are unaffected: every method has a default
@@ -373,6 +434,32 @@ pub struct CheckpointInfo<S: StateSchema> {
     pub parent: Option<String>,
 }
 
+/// A "pending task" record: written by the graph engine immediately before a
+/// node starts executing and cleared once the checkpoint capturing that node's
+/// effect has been persisted.
+///
+/// The record makes a crash between "node started" and "checkpoint saved"
+/// observable on resume: the engine logs a warning when a record is still
+/// present, because the interrupted node may have produced side effects that
+/// never reached a checkpoint. This is the **at-least-once** contract — a
+/// resumed run may re-execute a node that had already partially run, so node
+/// bodies should be idempotent (or key side effects by `run_id`) when
+/// exactly-once behaviour matters. The record is diagnostic only; it is never
+/// used to skip work.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingTask {
+    /// Thread (conversation / workflow lineage) the record belongs to.
+    pub thread: String,
+    /// Node that was about to execute.
+    pub node: String,
+    /// Invocation that wrote the record (diagnostics / correlation).
+    pub run_id: String,
+    /// Recursion step the node was about to run at.
+    pub seq: usize,
+    /// Unix timestamp (seconds) when the record was written.
+    pub created_at: i64,
+}
+
 impl<S: StateSchema> CheckpointData<S> {
     /// Create a new checkpoint for the given state.
     pub fn new(state: S) -> Self {
@@ -543,6 +630,42 @@ async fn mem_delete<S: StateSchema>(
     Ok(())
 }
 
+/// Per-thread pending-task slot shared by the in-memory checkpointers.
+type PendingMap = HashMap<String, PendingTask>;
+
+async fn mem_save_pending(
+    pending: &Mutex<PendingMap>,
+    thread: &str,
+    node: &str,
+    run_id: &str,
+    seq: usize,
+) -> GraphResult<()> {
+    let mut guard = pending.lock().await;
+    guard.insert(
+        thread.to_string(),
+        PendingTask {
+            thread: thread.to_string(),
+            node: node.to_string(),
+            run_id: run_id.to_string(),
+            seq,
+            created_at: chrono::Utc::now().timestamp(),
+        },
+    );
+    Ok(())
+}
+
+async fn mem_clear_pending(pending: &Mutex<PendingMap>, thread: &str) -> GraphResult<()> {
+    pending.lock().await.remove(thread);
+    Ok(())
+}
+
+async fn mem_pending(
+    pending: &Mutex<PendingMap>,
+    thread: &str,
+) -> GraphResult<Option<PendingTask>> {
+    Ok(pending.lock().await.get(thread).cloned())
+}
+
 /// Build a [`CheckpointInfo`] from stored [`CheckpointData`] (used by the
 /// in-memory checkpointers' `snapshots`).
 fn checkpoint_info_from_data<S: StateSchema>(d: &CheckpointData<S>) -> CheckpointInfo<S> {
@@ -589,6 +712,7 @@ async fn update_locked<S: StateSchema>(
 /// In-memory checkpointer for development
 pub struct MemoryCheckpointer<S: StateSchema> {
     threads: Mutex<ThreadMap<S>>,
+    pending: Mutex<PendingMap>,
 }
 
 impl<S: StateSchema> MemoryCheckpointer<S> {
@@ -596,6 +720,7 @@ impl<S: StateSchema> MemoryCheckpointer<S> {
     pub fn new() -> Self {
         Self {
             threads: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -693,11 +818,31 @@ impl<S: StateSchema> Checkpointer<S> for MemoryCheckpointer<S> {
         }
         Ok(None)
     }
+
+    async fn save_pending_task(
+        &self,
+        thread: &str,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        mem_save_pending(&self.pending, thread, node, run_id, seq).await
+    }
+
+    async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
+        let _ = run_id;
+        mem_clear_pending(&self.pending, thread).await
+    }
+
+    async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
+        mem_pending(&self.pending, thread).await
+    }
 }
 
 /// Thread-safe memory checkpointer
 pub struct ThreadSafeMemoryCheckpointer<S: StateSchema> {
     threads: Mutex<ThreadMap<S>>,
+    pending: Mutex<PendingMap>,
 }
 
 impl<S: StateSchema> ThreadSafeMemoryCheckpointer<S> {
@@ -705,6 +850,7 @@ impl<S: StateSchema> ThreadSafeMemoryCheckpointer<S> {
     pub fn new() -> Self {
         Self {
             threads: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -801,6 +947,25 @@ impl<S: StateSchema> Checkpointer<S> for ThreadSafeMemoryCheckpointer<S> {
             }
         }
         Ok(None)
+    }
+
+    async fn save_pending_task(
+        &self,
+        thread: &str,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        mem_save_pending(&self.pending, thread, node, run_id, seq).await
+    }
+
+    async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
+        let _ = run_id;
+        mem_clear_pending(&self.pending, thread).await
+    }
+
+    async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
+        mem_pending(&self.pending, thread).await
     }
 }
 
@@ -914,6 +1079,14 @@ impl<S: StateSchema> FileCheckpointer<S> {
     fn thread_dir(&self, thread: &str) -> GraphResult<PathBuf> {
         validate_segment(thread)?;
         Ok(self.directory.join(thread))
+    }
+
+    /// Path of a thread's pending-task record. The file deliberately uses a
+    /// non-`.json` extension: the checkpoint scanners only read `*.json`, so a
+    /// pending record is never mistaken for a [`CheckpointData`] checkpoint.
+    fn pending_path(&self, thread: &str) -> GraphResult<PathBuf> {
+        validate_segment(thread)?;
+        Ok(self.thread_dir(thread)?.join("_pending.pending"))
     }
 
     /// Find the checkpoint file for `id` inside `dir`, matching the
@@ -1280,6 +1453,57 @@ impl<S: StateSchema> Checkpointer<S> for FileCheckpointer<S> {
         }
         Ok(None)
     }
+
+    async fn save_pending_task(
+        &self,
+        thread: &str,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        let path = self.pending_path(thread)?;
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| GraphError::CheckpointError(format!("Create dir error: {}", e)))?;
+        }
+        let record = PendingTask {
+            thread: thread.to_string(),
+            node: node.to_string(),
+            run_id: run_id.to_string(),
+            seq,
+            created_at: chrono::Utc::now().timestamp(),
+        };
+        let json = serde_json::to_string_pretty(&record)
+            .map_err(|e| GraphError::CheckpointError(format!("Serialize error: {}", e)))?;
+        self.atomic_write(&path, &json).await
+    }
+
+    async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
+        // A thread has at most one pending slot, so the run id is diagnostic
+        // only; clearing is unconditional for that thread.
+        let _ = run_id;
+        let path = self.pending_path(thread)?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(GraphError::CheckpointError(format!("Delete error: {}", e))),
+        }
+    }
+
+    async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
+        let path = self.pending_path(thread)?;
+        let json = match tokio::fs::read_to_string(&path).await {
+            Ok(json) => json,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(GraphError::CheckpointError(format!("Read error: {}", e)));
+            }
+        };
+        let record: PendingTask = serde_json::from_str(&json)
+            .map_err(|e| GraphError::CheckpointError(format!("Deserialize error: {}", e)))?;
+        Ok(Some(record))
+    }
 }
 
 /// A checkpointer decorator that enforces a [`CheckpointRetention`] policy on
@@ -1476,6 +1700,36 @@ impl<S: StateSchema> Checkpointer<S> for RetainingCheckpointer<S> {
             .await
             .checkpoint_lineage(checkpoint_id)
             .await
+    }
+
+    async fn save_pending_task(
+        &self,
+        thread: &str,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        self.inner
+            .lock()
+            .await
+            .save_pending_task(thread, node, run_id, seq)
+            .await
+    }
+
+    async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
+        self.inner
+            .lock()
+            .await
+            .clear_pending_task(thread, run_id)
+            .await
+    }
+
+    async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
+        self.inner.lock().await.pending_task(thread).await
+    }
+
+    async fn legacy_thread(&self) -> String {
+        self.inner.lock().await.legacy_thread().await
     }
 }
 
@@ -1685,6 +1939,35 @@ impl<S: StateSchema> Checkpointer<S> for TerritoryCheckpointer<S> {
             .checkpoint_lineage(checkpoint_id)
             .await
     }
+
+    async fn save_pending_task(
+        &self,
+        thread: &str,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        let thread = self.ns_thread(thread);
+        self.inner
+            .lock()
+            .await
+            .save_pending_task(&thread, node, run_id, seq)
+            .await
+    }
+
+    async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
+        let thread = self.ns_thread(thread);
+        self.inner
+            .lock()
+            .await
+            .clear_pending_task(&thread, run_id)
+            .await
+    }
+
+    async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
+        let thread = self.ns_thread(thread);
+        self.inner.lock().await.pending_task(&thread).await
+    }
 }
 
 #[cfg(test)]
@@ -1752,6 +2035,36 @@ mod tests {
         assert_eq!(cp.list_threaded("thread-b").await.unwrap(), vec![b1]);
     }
 
+    /// AGENT-08: the in-memory backend persists the pending-task slot per
+    /// thread (save replaces, clear removes, other threads are untouched).
+    #[tokio::test]
+    async fn test_memory_pending_task_roundtrip() {
+        let cp = MemoryCheckpointer::<AgentState>::new();
+        assert!(cp.pending_task("t1").await.unwrap().is_none());
+
+        cp.save_pending_task("t1", "draft", "run-a", 3)
+            .await
+            .unwrap();
+        let pending = cp.pending_task("t1").await.unwrap().unwrap();
+        assert_eq!(pending.node, "draft");
+        assert_eq!(pending.run_id, "run-a");
+        assert_eq!(pending.seq, 3);
+        assert_eq!(pending.thread, "t1");
+        assert!(cp.pending_task("t2").await.unwrap().is_none());
+
+        // A second save replaces the thread's single slot.
+        cp.save_pending_task("t1", "publish", "run-a", 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            cp.pending_task("t1").await.unwrap().unwrap().node,
+            "publish"
+        );
+
+        cp.clear_pending_task("t1", "run-a").await.unwrap();
+        assert!(cp.pending_task("t1").await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn test_memory_save_fork_records_parent() {
         let cp = ThreadSafeMemoryCheckpointer::<AgentState>::new();
@@ -1779,8 +2092,7 @@ mod tests {
         let parent_id = raw.save(&AgentState::new("parent"), 0).await.unwrap();
 
         // The territorial graph shares the SAME back-end but is namespaced.
-        let raw_lock: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> =
-            Arc::new(Mutex::new(raw));
+        let raw_lock: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> = Arc::new(Mutex::new(raw));
         let boundary: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> = Arc::new(Mutex::new(
             TerritoryCheckpointer::new(raw_lock.clone(), "cart"),
         ));
@@ -1802,7 +2114,11 @@ mod tests {
         // The parent (on DEFAULT_THREAD) is untouched: it still sees only its own
         // save, and cannot load the territorial checkpoint.
         let parent_snaps = raw_lock.lock().await.snapshots().await.unwrap();
-        assert_eq!(parent_snaps.len(), 1, "parent history not advanced by territory");
+        assert_eq!(
+            parent_snaps.len(),
+            1,
+            "parent history not advanced by territory"
+        );
         assert_eq!(parent_snaps[0].id, parent_id);
         assert!(raw_lock.lock().await.load(&ter_id).await.is_err());
     }
@@ -1811,12 +2127,10 @@ mod tests {
     async fn test_two_territories_sharing_one_backend_do_not_collide() {
         // One physical back-end shared by two territories (multi-tenant / nested
         // subgraphs each scoped to their own key space).
-        let raw: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> = Arc::new(Mutex::new(
-            ThreadSafeMemoryCheckpointer::<AgentState>::new(),
-        ));
-        let cart: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> = Arc::new(Mutex::new(
-            TerritoryCheckpointer::new(raw.clone(), "cart"),
-        ));
+        let raw: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> =
+            Arc::new(Mutex::new(ThreadSafeMemoryCheckpointer::<AgentState>::new()));
+        let cart: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> =
+            Arc::new(Mutex::new(TerritoryCheckpointer::new(raw.clone(), "cart")));
         let wishlist: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> = Arc::new(Mutex::new(
             TerritoryCheckpointer::new(raw.clone(), "wishlist"),
         ));
@@ -1845,7 +2159,10 @@ mod tests {
             cart.lock().await.list().await.unwrap(),
             vec![cart_id.clone(), cart_last.clone()]
         );
-        assert_eq!(wishlist.lock().await.list().await.unwrap(), vec![wish_id.clone()]);
+        assert_eq!(
+            wishlist.lock().await.list().await.unwrap(),
+            vec![wish_id.clone()]
+        );
 
         // last() is per-territory.
         let (c_last, c_rc) = cart.lock().await.last().await.unwrap().unwrap();

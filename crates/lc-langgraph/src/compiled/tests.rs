@@ -1188,6 +1188,7 @@ async fn test_invoke_with_config_forwards_metadata_and_debug() {
                 recursion_limit: 0,
                 debug: true,
                 metadata,
+                stream_writer: None,
             },
         )
         .await
@@ -1500,12 +1501,12 @@ async fn test_territorial_subgraph_history_stays_isolated_from_parent() {
         .compile()
         .unwrap()
         .with_checkpointer(ThreadSafeMemoryCheckpointer::<AgentState>::new());
-    parent
-        .invoke(AgentState::new("x"))
-        .await
-        .unwrap();
+    parent.invoke(AgentState::new("x")).await.unwrap();
     let parent_history = parent.get_state_history().await.unwrap();
-    assert!(!parent_history.is_empty(), "parent saved its own checkpoint");
+    assert!(
+        !parent_history.is_empty(),
+        "parent saved its own checkpoint"
+    );
 
     // A sibling graph over its OWN back-end but with_territory("cart") set BEFORE
     // with_checkpointer (order-independent wiring) must succeed and keep its
@@ -1540,4 +1541,240 @@ async fn test_territorial_subgraph_history_stays_isolated_from_parent() {
     // install a TerritoryCheckpointer (regression guard — previously the territory
     // was silently dropped in this call order).
     let _ = (parent_history, cart_history);
+}
+
+// ── C2: streaming modes ─────────────────────────────────────────────────────
+
+/// Node that emits two tokens and one custom event through its stream writer.
+struct EmittingNode;
+
+#[async_trait]
+impl GraphNode<AgentState> for EmittingNode {
+    async fn execute(
+        &self,
+        state: &AgentState,
+        config: Option<NodeConfig>,
+    ) -> NodeResult<AgentState> {
+        if let Some(writer) = config.as_ref().and_then(|c| c.stream_writer.as_ref()) {
+            writer.token("hel");
+            writer.token("lo");
+            writer.custom(serde_json::json!({"progress": 1}));
+        }
+        let mut next = state.clone();
+        next.set_output("done".to_string());
+        Ok(StateUpdate::full(next))
+    }
+
+    fn name(&self) -> &str {
+        "emit"
+    }
+}
+
+#[tokio::test]
+async fn test_stream_modes_filter_and_tag_events() {
+    use crate::compiled::{ModeStreamEvent, StreamMode};
+
+    let compiled = GraphBuilder::<AgentState>::new()
+        .add_node(EmittingNode)
+        .add_edge(START, "emit")
+        .add_edge("emit", END)
+        .compile()
+        .unwrap();
+
+    let events = compiled
+        .stream_modes_collected(
+            AgentState::new("x".to_string()),
+            &[
+                StreamMode::Values,
+                StreamMode::Updates,
+                StreamMode::Messages,
+                StreamMode::Custom,
+            ],
+        )
+        .await
+        .unwrap();
+
+    let values = events
+        .iter()
+        .filter(|event| matches!(event, ModeStreamEvent::Values(_)))
+        .count();
+    assert_eq!(values, 3, "start + one state update + end");
+
+    let updates = events
+        .iter()
+        .filter(|event| matches!(event, ModeStreamEvent::Updates { .. }))
+        .count();
+    assert_eq!(updates, 1, "one node completion");
+
+    let messages: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ModeStreamEvent::Messages { delta, .. } => Some(delta.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages, "hello");
+
+    let custom = events
+        .iter()
+        .filter(|event| matches!(event, ModeStreamEvent::Custom { .. }))
+        .count();
+    assert_eq!(custom, 1);
+
+    // Single-mode subscription keeps only that mode.
+    let only_messages = compiled
+        .stream_modes_collected(AgentState::new("x".to_string()), &[StreamMode::Messages])
+        .await
+        .unwrap();
+    assert_eq!(only_messages.len(), 2);
+    assert!(only_messages
+        .iter()
+        .all(|event| matches!(event, ModeStreamEvent::Messages { .. })));
+}
+
+// ── C3: Send / map-reduce ──────────────────────────────────────────────────
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct MapReduceState {
+    items: Vec<i64>,
+    seed: i64,
+    results: Vec<i64>,
+    total: i64,
+}
+
+impl crate::state::StateSchema for MapReduceState {}
+
+/// One `Send` per item; the branch count is decided at runtime from state.
+struct FanOutRouter;
+
+#[async_trait]
+impl crate::send::SendRouter<MapReduceState> for FanOutRouter {
+    async fn routes(
+        &self,
+        state: &MapReduceState,
+    ) -> crate::errors::GraphResult<Vec<crate::send::Send>> {
+        Ok(state
+            .items
+            .iter()
+            .map(|item| {
+                crate::send::Send::new("double").with_input(serde_json::json!({"seed": item}))
+            })
+            .collect())
+    }
+
+    fn declared_targets(&self) -> Vec<String> {
+        vec!["double".to_string()]
+    }
+}
+
+#[tokio::test]
+async fn test_send_dynamic_fanout_and_deterministic_reduce() {
+    use crate::compiled::ExecutionStep;
+    use crate::graph::StateGraph;
+    use crate::state::AppendReducer;
+
+    let mut graph = StateGraph::<MapReduceState>::new();
+    graph.add_node_fn("dispatch", |state| Ok(StateUpdate::full(state.clone())));
+    graph.add_node_fn("double", |state| {
+        let mut next = state.clone();
+        next.results = vec![state.seed * 2];
+        Ok(StateUpdate::full(next))
+    });
+    graph.add_node_fn("reduce", |state| {
+        let mut next = state.clone();
+        next.total = state.results.iter().sum();
+        // The append reducer expects a delta; clearing `results` keeps the
+        // already-merged values from being appended a second time.
+        next.results = Vec::new();
+        Ok(StateUpdate::full(next))
+    });
+    graph.add_send("dispatch", "reduce", FanOutRouter);
+    graph.add_edge("reduce", END);
+    graph.set_reducer(
+        "results",
+        Arc::new(AppendReducer::<MapReduceState, i64> {
+            field_accessor: |state| &state.results,
+            field_mutator: |state, values| state.results = values,
+        }),
+    );
+    graph.set_entry_point("dispatch");
+
+    let compiled = graph.compile().unwrap();
+    // The join node must be reachable from the send source for validation.
+    let result = compiled
+        .invoke(MapReduceState {
+            items: vec![1, 2, 3],
+            seed: 0,
+            results: vec![],
+            total: 0,
+        })
+        .await
+        .unwrap();
+
+    // Branch count came from the state (3), and the append order follows the
+    // router's send order, not completion order.
+    assert_eq!(result.final_state.results, vec![2, 4, 6]);
+    assert_eq!(result.final_state.total, 12);
+    let parallel_steps = result
+        .steps
+        .iter()
+        .filter(|step| matches!(step, ExecutionStep::ParallelNode { .. }))
+        .count();
+    assert_eq!(parallel_steps, 3);
+}
+
+// ── C4: visualization (conditional edges, subgraphs, Graphviz) ─────────────
+
+#[tokio::test]
+async fn test_visualize_conditional_edges_and_subgraphs() {
+    use crate::compiled::GraphFormat;
+    use crate::edge::FunctionRouter;
+    use crate::graph::StateGraph;
+
+    let subgraph = GraphBuilder::<AgentState>::new()
+        .add_node_fn("child", |state| Ok(StateUpdate::full(state.clone())))
+        .add_edge(START, "child")
+        .add_edge("child", END)
+        .compile()
+        .unwrap();
+
+    let mut graph = StateGraph::<AgentState>::new();
+    graph.add_node_fn("agent:one", |state| Ok(StateUpdate::full(state.clone())));
+    graph.add_node_fn("decide", |state| Ok(StateUpdate::full(state.clone())));
+    graph.add_subgraph_same_state("nested", subgraph);
+    graph.set_conditional_router(
+        "route",
+        FunctionRouter::new(|_state: &AgentState| "decide".to_string()),
+    );
+    graph.add_conditional_edges(
+        "decide",
+        "route",
+        HashMap::from([("decide".to_string(), "agent:one".to_string())]),
+        Some(END.to_string()),
+    );
+    graph.add_edge("agent:one", "nested");
+    graph.add_edge("nested", END);
+    graph.set_entry_point("decide");
+    let compiled = graph.compile().unwrap();
+
+    let mermaid = compiled.visualize(GraphFormat::Mermaid);
+    assert!(mermaid.contains("agent_one[\"agent:one\"]"), "{mermaid}");
+    assert!(mermaid.contains("-->|route/decide| agent_one"), "{mermaid}");
+    assert!(mermaid.contains("subgraph nested"), "{mermaid}");
+    assert!(mermaid.contains("nested_child[\"child\"]"), "{mermaid}");
+    assert!(mermaid.contains("-.->|default| END"), "{mermaid}");
+
+    let dot = compiled.visualize(GraphFormat::Graphviz);
+    assert!(dot.starts_with("digraph G {"), "{dot}");
+    assert!(dot.contains("subgraph cluster_nested"), "{dot}");
+    assert!(
+        dot.contains("\"child\" [label=\"child\"]") || dot.contains("child"),
+        "{dot}"
+    );
+    assert!(
+        dot.contains("\"decide\" -> \"agent:one\" [label=\"route/decide\"]"),
+        "{dot}"
+    );
+    assert!(dot.contains("style=dashed"), "{dot}");
+    assert!(dot.contains("\"agent:one\" -> \"nested\""), "{dot}");
 }

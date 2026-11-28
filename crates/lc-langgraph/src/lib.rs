@@ -60,6 +60,8 @@ pub mod checkpointer_redis;
 /// Durable SQLite checkpointer (B2, `checkpoint-sqlite` feature).
 #[cfg(feature = "checkpoint-sqlite")]
 pub mod checkpointer_sqlite;
+/// Unified resume / time-travel command (C6).
+pub mod command;
 pub mod compiled;
 pub mod edge;
 /// Graph error types and result aliases.
@@ -67,34 +69,54 @@ pub mod errors;
 pub mod graph;
 pub mod node;
 pub mod persistence;
+pub mod presets;
+pub mod remote;
+pub mod send;
 pub mod state;
 pub mod subgraph;
 
 // Re-export core types
 pub use checkpointer::{
     CheckpointData, CheckpointInfo, Checkpointer, FileCheckpointer, MemoryCheckpointer,
-    RetainingCheckpointer, TerritoryCheckpointer, ThreadSafeMemoryCheckpointer, DEFAULT_THREAD,
+    PendingTask, RetainingCheckpointer, TerritoryCheckpointer, ThreadSafeMemoryCheckpointer,
+    DEFAULT_THREAD,
 };
+pub use command::{interrupt, Command, ForkCommand, ResumeCommand};
 pub use compiled::{
     CompiledGraph, DynamicInjection, DynamicPlanner, DynamicTask, ExecutionStep, GraphExecution,
-    GraphFormat, GraphInvocation, ParallelBranch, ParallelInvocation, PendingInterrupt,
-    StreamEvent,
+    GraphFormat, GraphInvocation, ModeStreamEvent, ParallelBranch, ParallelInvocation,
+    PendingInterrupt, StreamEvent, StreamMode,
 };
 pub use edge::{AsyncFunctionRouter, ConditionalEdge, EdgeTarget, FunctionRouter, GraphEdge};
 pub use errors::{GraphError, GraphResult};
 pub use graph::{GraphBuilder, StateGraph, END, START};
 pub use node::{
-    AsyncFn, AsyncNode, GraphNode, InterruptibleNode, NodeConfig, NodeResult, INTERRUPT_RESUME_KEY,
+    AsyncFn, AsyncNode, CustomStreamItem, GraphNode, InterruptibleNode, NodeConfig, NodeResult,
+    StreamWriter, INTERRUPT_PAYLOAD_KEY, INTERRUPT_RESUME_KEY,
 };
 pub use persistence::{
     EdgeDefinition, EdgeType, FilePersistence, GraphDefinition, GraphPersistence,
     MemoryPersistence, NodeDefinition, NodeType, PersistenceError, RouterDefinition,
 };
+pub use presets::{
+    create_react_agent, create_supervisor, create_swarm, ReactDecider, ReactDecision,
+    ReactPresetConfig, ReactPresetState, ReactTool, ReactToolCall, SupervisorDecider,
+    SupervisorPresetConfig, SupervisorPresetState, SupervisorRoute, SupervisorWorker,
+    SwarmPresetAgent, SwarmPresetConfig, SwarmPresetDecision, SwarmPresetState,
+};
+pub use remote::{
+    handle_invoke, RemoteGraphClient, RemoteGraphRequest, RemoteGraphResponse,
+    RemoteGraphTransport, REMOTE_GRAPH_INVOKE_PATH,
+};
+pub use send::{Send, SendRouter, SEND_INDEX_KEY, SEND_NODE_KEY};
 pub use state::{
     AgentState, AppendMessagesReducer, AppendReducer, AppendStepsReducer, MessageEntry,
     MessageRole, Reducer, ReplaceReducer, StateSchema, StateUpdate, StepEntry,
 };
-pub use subgraph::{SubgraphBuilder, SubgraphNode};
+pub use subgraph::{
+    SubgraphBuilder, SubgraphNode, SUBGRAPH_CHECKPOINT_KEY, SUBGRAPH_INTERRUPT_NODE_KEY,
+    SUBGRAPH_TERRITORY_KEY,
+};
 
 #[cfg(feature = "mongodb-persistence")]
 pub use persistence::{MongoConfig, MongoPersistence};

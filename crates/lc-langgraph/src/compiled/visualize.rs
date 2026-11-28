@@ -17,6 +17,8 @@ pub enum GraphFormat {
     Mermaid,
     /// The structural graph as serialized JSON.
     Json,
+    /// Graphviz DOT (render with `dot -Tsvg`).
+    Graphviz,
 }
 
 impl<S: StateSchema> CompiledGraph<S> {
@@ -30,6 +32,7 @@ impl<S: StateSchema> CompiledGraph<S> {
             GraphFormat::Ascii => self.visualize_ascii(),
             GraphFormat::Mermaid => self.visualize_mermaid(),
             GraphFormat::Json => self.visualize_json().to_string(),
+            GraphFormat::Graphviz => self.visualize_graphviz(),
         }
     }
 
@@ -91,7 +94,11 @@ impl<S: StateSchema> CompiledGraph<S> {
         output
     }
 
-    /// Visualize the graph structure in Mermaid format
+    /// Visualize the graph structure in Mermaid format.
+    ///
+    /// Node ids are sanitized (Mermaid rejects `:` and other punctuation);
+    /// labels keep the original name. Nodes backing a nested graph render as a
+    /// `subgraph` block listing the nested nodes.
     pub fn visualize_mermaid(&self) -> String {
         let mut output = String::new();
         output.push_str("```mermaid\n");
@@ -100,42 +107,177 @@ impl<S: StateSchema> CompiledGraph<S> {
         output.push_str("  START[\"START\"]\n");
         output.push_str("  END[\"END\"]\n");
 
-        for name in self.nodes.keys() {
-            output.push_str(&format!("  {}[\"{}\"]\n", name, name));
+        for name in self.node_names() {
+            let id = mermaid_id(&name);
+            match self.nodes.get(&name).and_then(|node| node.subgraph_nodes()) {
+                Some(children) => {
+                    output.push_str(&format!(
+                        "  subgraph {id}[\"{}\"]\n    direction TB\n",
+                        mermaid_label(&name)
+                    ));
+                    for child in children {
+                        output.push_str(&format!(
+                            "    {}_{}[\"{}\"]\n",
+                            id,
+                            mermaid_id(&child),
+                            mermaid_label(&child)
+                        ));
+                    }
+                    output.push_str("  end\n");
+                }
+                None => output.push_str(&format!("  {id}[\"{}\"]\n", mermaid_label(&name))),
+            }
         }
 
         for edge in &self.edges {
             match edge {
                 GraphEdge::Fixed { source, target } => {
-                    output.push_str(&format!("  {} --> {}\n", source, target));
+                    output.push_str(&format!(
+                        "  {} --> {}\n",
+                        mermaid_node(source),
+                        mermaid_node(target)
+                    ));
                 }
                 GraphEdge::Conditional {
                     source,
                     router_name,
                     targets,
-                    ..
+                    default_target,
                 } => {
                     for (route, target) in targets {
-                        output.push_str(&format!("  {} -->|{}| {}\n", source, route, target));
+                        output.push_str(&format!(
+                            "  {} -->|{}/{}| {}\n",
+                            mermaid_node(source),
+                            mermaid_label(router_name),
+                            mermaid_label(route),
+                            mermaid_node(target)
+                        ));
                     }
-                    let _ = router_name; // router name not rendered in Mermaid edge syntax
+                    if let Some(default) = default_target {
+                        output.push_str(&format!(
+                            "  {} -.->|default| {}\n",
+                            mermaid_node(source),
+                            mermaid_node(default)
+                        ));
+                    }
                 }
                 GraphEdge::FanOut { source, targets } => {
-                    output.push_str(&format!("  {} --> {{\n", source));
                     for target in targets {
-                        output.push_str(&format!("    --> {}\n", target));
+                        output.push_str(&format!(
+                            "  {} -->|fan-out| {}\n",
+                            mermaid_node(source),
+                            mermaid_node(target)
+                        ));
                     }
-                    output.push_str("  }\n");
                 }
                 GraphEdge::FanIn { sources, target } => {
                     for source in sources {
-                        output.push_str(&format!("  {} --> {}\n", source, target));
+                        output.push_str(&format!(
+                            "  {} -->|fan-in| {}\n",
+                            mermaid_node(source),
+                            mermaid_node(target)
+                        ));
                     }
                 }
             }
         }
 
         output.push_str("```\n");
+        output
+    }
+
+    /// Visualize the graph structure as Graphviz DOT.
+    ///
+    /// Conditional edges carry the router/route as an edge label, fan-out and
+    /// fan-in edges are styled, and nested graphs render as a `cluster`.
+    pub fn visualize_graphviz(&self) -> String {
+        let mut output = String::new();
+        output.push_str("digraph G {\n");
+        output.push_str("  rankdir=TD;\n");
+        output.push_str("  node [fontname=\"Helvetica\"];\n");
+        output.push_str("  START [label=\"START\", shape=ellipse];\n");
+        output.push_str("  END [label=\"END\", shape=ellipse];\n");
+
+        for name in self.node_names() {
+            match self.nodes.get(&name).and_then(|node| node.subgraph_nodes()) {
+                Some(children) => {
+                    output.push_str(&format!(
+                        "  subgraph cluster_{} {{\n    label=\"{}\";\n",
+                        dot_id(&name),
+                        dot_label(&name)
+                    ));
+                    for child in children {
+                        output.push_str(&format!(
+                            "    \"{}::{}\" [label=\"{}\"];\n",
+                            dot_label(&name),
+                            dot_label(&child),
+                            dot_label(&child)
+                        ));
+                    }
+                    output.push_str("  }\n");
+                }
+                None => output.push_str(&format!(
+                    "  \"{}\" [label=\"{}\"];\n",
+                    dot_label(&name),
+                    dot_label(&name)
+                )),
+            }
+        }
+
+        for edge in &self.edges {
+            match edge {
+                GraphEdge::Fixed { source, target } => {
+                    output.push_str(&format!(
+                        "  \"{}\" -> \"{}\";\n",
+                        dot_label(source),
+                        dot_label(target)
+                    ));
+                }
+                GraphEdge::Conditional {
+                    source,
+                    router_name,
+                    targets,
+                    default_target,
+                } => {
+                    for (route, target) in targets {
+                        output.push_str(&format!(
+                            "  \"{}\" -> \"{}\" [label=\"{}/{}\"];\n",
+                            dot_label(source),
+                            dot_label(target),
+                            dot_label(router_name),
+                            dot_label(route)
+                        ));
+                    }
+                    if let Some(default) = default_target {
+                        output.push_str(&format!(
+                            "  \"{}\" -> \"{}\" [label=\"default\", style=dashed];\n",
+                            dot_label(source),
+                            dot_label(default)
+                        ));
+                    }
+                }
+                GraphEdge::FanOut { source, targets } => {
+                    for target in targets {
+                        output.push_str(&format!(
+                            "  \"{}\" -> \"{}\" [label=\"fan-out\"];\n",
+                            dot_label(source),
+                            dot_label(target)
+                        ));
+                    }
+                }
+                GraphEdge::FanIn { sources, target } => {
+                    for source in sources {
+                        output.push_str(&format!(
+                            "  \"{}\" -> \"{}\" [label=\"fan-in\", style=dotted];\n",
+                            dot_label(source),
+                            dot_label(target)
+                        ));
+                    }
+                }
+            }
+        }
+
+        output.push_str("}\n");
         output
     }
 
@@ -237,4 +379,47 @@ impl<S: StateSchema> CompiledGraph<S> {
 
         definition
     }
+}
+
+/// Mermaid-safe node id: alphanumerics and `_` survive; everything else becomes `_`.
+fn mermaid_id(name: &str) -> String {
+    let mut id = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            id.push(ch);
+        } else {
+            id.push('_');
+        }
+    }
+    if id.is_empty() {
+        "node".to_string()
+    } else if id.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        format!("n_{id}")
+    } else {
+        id
+    }
+}
+
+/// Mermaid node reference: START/END stay literal, everything else is sanitized.
+fn mermaid_node(name: &str) -> String {
+    match name {
+        crate::START => "START".to_string(),
+        crate::END => "END".to_string(),
+        other => mermaid_id(other),
+    }
+}
+
+/// Escape a Mermaid label so it cannot terminate the quoted node text.
+fn mermaid_label(label: &str) -> String {
+    label.replace('"', "'").replace('\\', "/")
+}
+
+/// Graphviz cluster id.
+fn dot_id(name: &str) -> String {
+    mermaid_id(name)
+}
+
+/// Escape a Graphviz quoted label.
+fn dot_label(label: &str) -> String {
+    label.replace('\\', "\\\\").replace('"', "\\\"")
 }
