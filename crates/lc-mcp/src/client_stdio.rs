@@ -25,10 +25,12 @@
 //! # }
 //! ```
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::client_request::{capabilities_for_handler, ClientRequestHandler};
 use crate::protocol::{
     negotiate_protocol_version, JsonRpcId, MCPError, ProtocolInfo, VersionPolicy, MCP_VERSION,
 };
@@ -70,11 +72,53 @@ impl StdioMcpClient {
         policy: VersionPolicy,
         request_timeout: Duration,
     ) -> Result<Self, MCPError> {
-        let transport = StdioTransport::spawn(command)?;
+        Self::connect_inner(command, policy, request_timeout, None).await
+    }
+
+    /// Spawns `command` with a handler for server-initiated requests
+    /// (`sampling/createMessage`, `roots/list`, `elicitation/create`, `ping`),
+    /// using the default version policy and a 60s request timeout (PROTO-03).
+    ///
+    /// The `initialize` handshake advertises exactly the capabilities the
+    /// handler reports via its `supports_*` predicates.
+    pub async fn connect_with_request_handler(
+        command: StdioCommand,
+        handler: Arc<dyn ClientRequestHandler>,
+    ) -> Result<Self, MCPError> {
+        Self::connect_with_handler(
+            command,
+            VersionPolicy::default(),
+            STDIO_REQUEST_TIMEOUT,
+            handler,
+        )
+        .await
+    }
+
+    /// Like [`StdioMcpClient::connect_with`], but also registers a handler for
+    /// server-initiated requests (PROTO-03).
+    pub async fn connect_with_handler(
+        command: StdioCommand,
+        policy: VersionPolicy,
+        request_timeout: Duration,
+        handler: Arc<dyn ClientRequestHandler>,
+    ) -> Result<Self, MCPError> {
+        Self::connect_inner(command, policy, request_timeout, Some(handler)).await
+    }
+
+    async fn connect_inner(
+        command: StdioCommand,
+        policy: VersionPolicy,
+        request_timeout: Duration,
+        request_handler: Option<Arc<dyn ClientRequestHandler>>,
+    ) -> Result<Self, MCPError> {
+        let transport = match request_handler.clone() {
+            Some(handler) => StdioTransport::spawn_with_handler(command, handler)?,
+            None => StdioTransport::spawn(command)?,
+        };
 
         let init_params = json!({
             "protocolVersion": MCP_VERSION,
-            "capabilities": {},
+            "capabilities": capabilities_for_handler(request_handler.as_ref()),
             "clientInfo": {
                 "name": "langchainrust-mcp-client",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -154,6 +198,23 @@ impl StdioMcpClient {
             .unwrap_or(&Value::Null)
     }
 
+    /// Registers (or replaces) the handler for server-initiated requests
+    /// (`sampling/createMessage`, `roots/list`, `elicitation/create`, `ping`)
+    /// after the connection is up (PROTO-03).
+    ///
+    /// The `initialize` handshake already advertised the capabilities present
+    /// at connect time; a handler installed later still answers requests the
+    /// server chooses to send, but does not retroactively re-advertise.
+    pub fn set_request_handler(&self, handler: Arc<dyn ClientRequestHandler>) {
+        self.transport.set_request_handler(handler);
+    }
+
+    /// Removes the server-request handler, restoring the default `-32601`
+    /// answer for every method except `ping`.
+    pub fn clear_request_handler(&self) {
+        self.transport.clear_request_handler();
+    }
+
     /// Sends a raw JSON-RPC request, returning the result payload.
     ///
     /// Public for methods without a typed wrapper; honors the configured
@@ -205,9 +266,8 @@ impl StdioMcpClient {
         cursor: Option<String>,
     ) -> Result<ListToolsResult, MCPError> {
         let params = ListToolsParams { cursor };
-        let params = serde_json::to_value(&params).map_err(|e| {
-            MCPError::new(-1, format!("failed to encode tools/list params: {e}"))
-        })?;
+        let params = serde_json::to_value(&params)
+            .map_err(|e| MCPError::new(-1, format!("failed to encode tools/list params: {e}")))?;
         let result = self.send("tools/list", Some(params)).await?;
         serde_json::from_value(result)
             .map_err(|e| MCPError::new(-1, format!("failed to parse tool list: {e}")))
@@ -257,10 +317,7 @@ impl crate::tool_client::McpToolClient for StdioMcpClient {
         StdioMcpClient::list_tools(self).await
     }
 
-    async fn list_tools_page(
-        &self,
-        cursor: Option<String>,
-    ) -> Result<ListToolsResult, MCPError> {
+    async fn list_tools_page(&self, cursor: Option<String>) -> Result<ListToolsResult, MCPError> {
         StdioMcpClient::list_tools_page(self, cursor).await
     }
 

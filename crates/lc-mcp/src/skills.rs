@@ -124,7 +124,10 @@ mod tests {
     fn manifest_excludes_body() {
         let skill = McpSkill::new("write", "write prose", "long body here");
         let m = skill.manifest();
-        assert!(m.get("content").is_none(), "manifest must not leak the body");
+        assert!(
+            m.get("content").is_none(),
+            "manifest must not leak the body"
+        );
         assert_eq!(m["name"], json!("write"));
     }
 

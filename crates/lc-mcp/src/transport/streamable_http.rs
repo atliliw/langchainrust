@@ -24,13 +24,14 @@
 //! advertise no capabilities that need it.
 
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 
 use futures_util::{Stream, StreamExt};
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use crate::client_request::{answer_client_request, ClientRequestHandler};
 use crate::oauth2::{BearerTokenProvider, OAuthChallenge, StaticBearerToken};
 use crate::protocol::{
     notification_message, MCPError, MCPRequest, MCPResponse, MCP_ERROR_UNAUTHORIZED,
@@ -59,6 +60,10 @@ pub struct StreamableHttpTransport {
     /// POST. `None` = no check (current behavior); `Some(empty)` rejects all
     /// egress; `Some(configured)` allows only the listed hosts.
     egress: Option<Arc<EgressPolicy>>,
+    /// Optional handler for server-initiated requests over an SSE response
+    /// (PROTO-03). `None` keeps the historical `-32601` answer for every
+    /// method except `ping`.
+    request_handler: RwLock<Option<Arc<dyn ClientRequestHandler>>>,
 }
 
 impl std::fmt::Debug for StreamableHttpTransport {
@@ -67,7 +72,23 @@ impl std::fmt::Debug for StreamableHttpTransport {
             .field("url", &self.url)
             .field("session", &self.session)
             .field("has_token_provider", &self.token_provider.is_some())
+            .field("has_request_handler", &self.has_request_handler())
             .finish()
+    }
+}
+
+impl StreamableHttpTransport {
+    /// The currently registered server-request handler, if any.
+    pub(crate) fn request_handler(&self) -> Option<Arc<dyn ClientRequestHandler>> {
+        self.request_handler
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether a server-request handler is registered.
+    fn has_request_handler(&self) -> bool {
+        self.request_handler().is_some()
     }
 }
 
@@ -114,6 +135,7 @@ impl StreamableHttpTransport {
             token_provider: None,
             session: Mutex::new(None),
             egress: None,
+            request_handler: RwLock::new(None),
         }
     }
 
@@ -129,7 +151,33 @@ impl StreamableHttpTransport {
             token_provider: Some(provider),
             session: Mutex::new(None),
             egress: None,
+            request_handler: RwLock::new(None),
         }
+    }
+
+    /// Registers (or replaces) the handler for server-initiated requests
+    /// (`sampling/createMessage`, `roots/list`, `elicitation/create`, `ping`)
+    /// arriving over an SSE response (PROTO-03).
+    pub fn with_request_handler(mut self, handler: Arc<dyn ClientRequestHandler>) -> Self {
+        self.request_handler = RwLock::new(Some(handler));
+        self
+    }
+
+    /// Registers (or replaces) the server-request handler after construction.
+    pub fn set_request_handler(&self, handler: Arc<dyn ClientRequestHandler>) {
+        *self
+            .request_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    /// Removes the server-request handler, restoring the default `-32601`
+    /// answer for every method except `ping`.
+    pub fn clear_request_handler(&self) {
+        *self
+            .request_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// B8: enforces a client-side [`EgressPolicy`] before every outbound POST
@@ -484,9 +532,7 @@ impl StreamableHttpTransport {
             if buf.len() > MAX_SSE_BUFFER_BYTES {
                 return Err(MCPError::new(
                     -32000,
-                    format!(
-                        "SSE stream exceeded {MAX_SSE_BUFFER_BYTES} single-frame buffer limit"
-                    ),
+                    format!("SSE stream exceeded {MAX_SSE_BUFFER_BYTES} single-frame buffer limit"),
                 ));
             }
 
@@ -507,12 +553,18 @@ impl StreamableHttpTransport {
                     );
                     continue;
                 };
+                let is_server_request =
+                    message.get("id").is_some() && message.get("method").is_some();
+                if is_server_request {
+                    // PROTO-03: a server-initiated request on this POST's SSE
+                    // stream is answered instead of being silently dropped.
+                    self.answer_server_request(&message).await;
+                    continue;
+                }
                 let is_response = message.get("id").is_some()
                     && (message.get("result").is_some() || message.get("error").is_some());
                 if !is_response {
-                    // Server notification or server-initiated request: the
-                    // client exposes no sampling/roots capabilities, so such
-                    // frames are diagnostics-only on a POST response.
+                    // Server notification: diagnostics-only on a POST response.
                     log::trace!(
                         target: "lc_mcp::transport::streamable_http",
                         "ignoring non-response SSE frame: {message}"
@@ -548,6 +600,48 @@ impl StreamableHttpTransport {
                 format!("SSE stream closed without a response for request id {want}"),
             )),
             None => Ok(empty_accepted_response()),
+        }
+    }
+
+    /// Answers one server-initiated request and POSTs the JSON-RPC response
+    /// back to the endpoint (PROTO-03).
+    ///
+    /// Best-effort: a failed response POST is logged, never propagated — it
+    /// must not abort the response stream currently being read. With no
+    /// handler registered every method except `ping` is answered `-32601`, the
+    /// same default the stdio transport uses.
+    pub(crate) async fn answer_server_request(&self, message: &Value) {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let params = message.get("params");
+
+        let outcome = if method == "ping" {
+            Ok(json!({}))
+        } else {
+            match self.request_handler() {
+                Some(handler) => answer_client_request(handler.as_ref(), &method, params).await,
+                None => Err(MCPError::method_not_found()),
+            }
+        };
+        let body = match outcome {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+        };
+        let mut token_used = None;
+        match self.exchange(&body, &mut token_used).await {
+            Ok(Exchange::Accepted) | Ok(Exchange::Payload(_)) => {}
+            Ok(Exchange::Unauthorized { .. }) => log::debug!(
+                target: "lc_mcp::transport::streamable_http",
+                "server-request response was rejected as unauthorized"
+            ),
+            Err(e) => log::debug!(
+                target: "lc_mcp::transport::streamable_http",
+                "failed to POST server-request response: {e}"
+            ),
         }
     }
 }
@@ -608,8 +702,7 @@ where
                     if event_type == "message" {
                         if let Ok(value) = serde_json::from_str::<Value>(&data) {
                             let is_response = value.get("id").is_some()
-                                && (value.get("result").is_some()
-                                    || value.get("error").is_some());
+                                && (value.get("result").is_some() || value.get("error").is_some());
                             if !is_response {
                                 return Poll::Ready(Some(Ok(value)));
                             }
@@ -1009,8 +1102,7 @@ event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}\n\n";
             }
         });
 
-        let transport =
-            StreamableHttpTransport::new(format!("http://127.0.0.1:{port}/mcp"));
+        let transport = StreamableHttpTransport::new(format!("http://127.0.0.1:{port}/mcp"));
         let mut stream = transport
             .open_push_stream()
             .await

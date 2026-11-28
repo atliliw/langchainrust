@@ -12,26 +12,65 @@ use crate::protocol::A2AMessage;
 /// become the input content.
 pub(crate) fn extract_message(params: &Value) -> A2AMessage {
     match params.get("message") {
-        Some(msg_val) => serde_json::from_value(msg_val.clone()).unwrap_or_else(|_| {
-            let content = extract_content_text(msg_val.get("content"));
-            if content.is_empty() {
-                log::warn!(
-                    "tasks/send: message content is not a plain string and yielded no text; \
-                     role={:?} content={:?}",
-                    msg_val.get("role"),
-                    msg_val.get("content")
-                );
+        Some(msg_val) => match serde_json::from_value::<A2AMessage>(msg_val.clone()) {
+            Ok(mut message) => {
+                // Spec-native clients send `parts`, not `content`; normalize so
+                // every downstream consumer can keep reading `content`.
+                if message.content.is_empty() {
+                    message.content = message.text();
+                }
+                message
             }
-            A2AMessage::new(
-                msg_val
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("user"),
-                content,
-            )
-        }),
+            Err(_) => {
+                let content = extract_content_text(msg_val.get("content"));
+                let content = if content.is_empty() {
+                    extract_parts_text(msg_val.get("parts"))
+                } else {
+                    content
+                };
+                if content.is_empty() {
+                    log::warn!(
+                        "tasks/send: message content is not a plain string and yielded no text; \
+                     role={:?} content={:?}",
+                        msg_val.get("role"),
+                        msg_val.get("content")
+                    );
+                }
+                A2AMessage::new(
+                    msg_val
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user"),
+                    content,
+                )
+            }
+        },
         None => A2AMessage::user(params.to_string()),
     }
+}
+
+/// Extracts text from a spec-native `parts` array.
+fn extract_parts_text(parts: Option<&Value>) -> String {
+    let Some(parts) = parts.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for part in parts {
+        let text = part
+            .get("text")
+            .and_then(Value::as_str)
+            .or_else(|| part.get("content").and_then(Value::as_str));
+        if let Some(text) = text {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(text);
+        }
+    }
+    if out.is_empty() && !parts.is_empty() {
+        out = serde_json::to_string(parts).unwrap_or_default();
+    }
+    out
 }
 
 /// Extract readable text from a message's `content`.
@@ -64,11 +103,11 @@ pub(crate) fn build_chain_input_from_history(
     chain: &dyn BaseChain,
 ) -> HashMap<String, Value> {
     let content = if history.len() == 1 {
-        history[0].content.clone()
+        history[0].text()
     } else {
         history
             .iter()
-            .map(|m| format!("{}: {}", m.role, m.content))
+            .map(|m| format!("{}: {}", m.role, m.text()))
             .collect::<Vec<_>>()
             .join("\n")
     };

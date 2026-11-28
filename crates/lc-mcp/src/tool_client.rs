@@ -29,10 +29,7 @@ pub trait McpToolClient: Send + Sync {
     /// large tool set. Concrete clients override `send`-backed pagination; the
     /// fallback here degrades to a single page via `list_tools` when a client
     /// does not implement the cursor-aware path.
-    async fn list_tools_page(
-        &self,
-        _cursor: Option<String>,
-    ) -> Result<ListToolsResult, MCPError> {
+    async fn list_tools_page(&self, _cursor: Option<String>) -> Result<ListToolsResult, MCPError> {
         let tools = self.list_tools().await?;
         Ok(ListToolsResult {
             tools,

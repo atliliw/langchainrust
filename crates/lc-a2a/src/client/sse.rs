@@ -375,7 +375,7 @@ mod tests {
         // without bound.
         let mut p = A2aSseParser::new();
         let data_line = "data: ".to_string() + &"x".repeat(64 * 1024); // 64 KiB, no terminator
-        // Fill the buffer right up to the cap without tripping it.
+                                                                       // Fill the buffer right up to the cap without tripping it.
         let fills = SSE_MAX_BUFFER_BYTES / data_line.len();
         for _ in 0..fills {
             assert!(

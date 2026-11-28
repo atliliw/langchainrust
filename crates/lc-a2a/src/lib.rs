@@ -89,8 +89,9 @@ pub use discovery::{AgentRegistry, RegistryClient, RegistryError};
 pub use gateway::{CallPolicy, DataContract, FederationGateway, GatewayError};
 pub use protocol::{
     metadata_keys, A2AArtifact, A2AErrorData, A2AMessage, A2ARequest, A2AResponse, A2ATask,
-    A2ATaskDetails, A2ATaskResult, A2AWorkflow, AgentCard, AgentSkill, FilePart, MessageEnvelope,
-    Part, TaskFilter, TaskPushNotification, TaskStatus, TraceContext, WorkflowStep,
+    A2ATaskDetails, A2ATaskResult, A2AWorkflow, AgentCapabilities, AgentCard, AgentSkill, FilePart,
+    MessageEnvelope, Part, TaskFilter, TaskPushNotification, TaskStatus, TraceContext,
+    WorkflowStep,
 };
 pub use rate_limiter::{RateLimitError, RateLimiter};
 pub use resilient::{ResilienceConfig, ResilientA2AClient};
@@ -105,5 +106,9 @@ pub use security::{
     AccessRequest, SandboxConfig, SecurityError, TrustConfig, TrustRegistry, TrustRole,
     TrustVerification, TrustedAgent,
 };
-pub use server::{A2AServer, AuthError, Authenticator, Principal, StaticBearer};
-pub use store::{in_memory_store, InMemoryTaskStore, StoreError, StoredTask, TaskStore};
+pub use server::{
+    A2AServer, AuthError, Authenticator, Principal, PushNotificationConfig, StaticBearer,
+};
+pub use store::{
+    in_memory_store, FileTaskStore, InMemoryTaskStore, StoreError, StoredTask, TaskStore,
+};

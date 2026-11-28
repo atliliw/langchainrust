@@ -1,6 +1,8 @@
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::message::A2AMessage;
+use super::part::A2AArtifact;
 
 /// Task lifecycle status.
 ///
@@ -119,7 +121,26 @@ impl std::fmt::Display for TaskStatus {
 }
 
 /// A unit of work in the A2A protocol.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// # Wire shape
+///
+/// Serializes to the A2A spec task object:
+///
+/// ```json
+/// {
+///   "kind": "task",
+///   "id": "t-1",
+///   "contextId": "ctx-1",
+///   "status": { "state": "working", "timestamp": "...", "message": {} },
+///   "history": [ ... ],
+///   "artifacts": [ ... ]
+/// }
+/// ```
+///
+/// The legacy flat `status: "working"` string (and the legacy top-level
+/// `message` / `messages` fields) is still accepted on deserialize, so
+/// pre-spec peers and persisted tasks keep loading.
+#[derive(Debug, Clone)]
 pub struct A2ATask {
     /// Unique task identifier.
     pub id: String,
@@ -134,15 +155,23 @@ pub struct A2ATask {
     ///
     /// Used for ownership authorization: `tasks/get`/`tasks/cancel` from a
     /// different caller are rejected with a `403`-style error.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// Full message history for multi-turn dialogue (P2-2).
     ///
     /// The first element is the initiating message (equal to [`message`](Self::message));
     /// subsequent turns are appended by `tasks/send` with a `taskId`. The
     /// chain is invoked over this whole history for continued tasks.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<A2AMessage>,
+    /// Wire `contextId`, grouping tasks that belong to the same conversation.
+    pub context_id: Option<String>,
+    /// Additional message attached to the current status (`status.message`),
+    /// e.g. the prompt behind `input-required`.
+    pub status_message: Option<A2AMessage>,
+    /// ISO-8601 timestamp of the last status transition
+    /// (`status.timestamp`).
+    pub status_timestamp: Option<String>,
+    /// Artifacts produced by this task (spec `artifacts`).
+    pub artifacts: Vec<A2AArtifact>,
 }
 
 impl A2ATask {
@@ -155,6 +184,10 @@ impl A2ATask {
             message,
             status: TaskStatus::Submitted,
             owner: None,
+            context_id: None,
+            status_message: None,
+            status_timestamp: None,
+            artifacts: Vec::new(),
         }
     }
 
@@ -187,5 +220,170 @@ impl A2ATask {
         } else {
             std::borrow::Cow::Borrowed(&self.messages)
         }
+    }
+
+    /// Set the wire `contextId`.
+    pub fn with_context_id(mut self, context_id: impl Into<String>) -> Self {
+        self.context_id = Some(context_id.into());
+        self
+    }
+
+    /// Attach a message to the current status (`status.message`).
+    pub fn with_status_message(mut self, message: A2AMessage) -> Self {
+        self.status_message = Some(message);
+        self
+    }
+
+    /// Set the `status.timestamp` (ISO-8601).
+    pub fn with_status_timestamp(mut self, timestamp: impl Into<String>) -> Self {
+        self.status_timestamp = Some(timestamp.into());
+        self
+    }
+
+    /// Append an artifact produced by this task.
+    pub fn push_artifact(&mut self, artifact: A2AArtifact) {
+        self.artifacts.push(artifact);
+    }
+
+    /// Set the artifacts produced by this task.
+    pub fn with_artifacts(mut self, artifacts: Vec<A2AArtifact>) -> Self {
+        self.artifacts = artifacts;
+        self
+    }
+}
+
+/// The spec `status` object.
+struct StatusObject<'a> {
+    state: TaskStatus,
+    timestamp: &'a Option<String>,
+    message: &'a Option<A2AMessage>,
+}
+
+impl Serialize for StatusObject<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("state", &self.state)?;
+        if let Some(timestamp) = self.timestamp {
+            map.serialize_entry("timestamp", timestamp)?;
+        }
+        if let Some(message) = self.message {
+            map.serialize_entry("message", message)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for A2ATask {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("kind", "task")?;
+        map.serialize_entry("id", &self.id)?;
+        if let Some(context_id) = &self.context_id {
+            map.serialize_entry("contextId", context_id)?;
+        }
+        map.serialize_entry(
+            "status",
+            &StatusObject {
+                state: self.status,
+                timestamp: &self.status_timestamp,
+                message: &self.status_message,
+            },
+        )?;
+        map.serialize_entry("history", &*self.message_history())?;
+        map.serialize_entry("artifacts", &self.artifacts)?;
+        // `owner` is a langchainrust extension used for authorization; keep it
+        // on the wire so older peers (and the server's own round-trip) retain it.
+        if let Some(owner) = &self.owner {
+            map.serialize_entry("owner", owner)?;
+        }
+        map.end()
+    }
+}
+
+/// Untagged `status`: accepts the spec object and the legacy flat string.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StatusWire {
+    Object {
+        state: TaskStatus,
+        #[serde(default)]
+        timestamp: Option<String>,
+        #[serde(default)]
+        message: Option<A2AMessage>,
+    },
+    Legacy(TaskStatus),
+}
+
+/// Deserialization helper for both wire generations.
+#[derive(Deserialize)]
+struct A2ATaskWire {
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "contextId")]
+    context_id: Option<String>,
+    #[serde(default)]
+    status: Option<StatusWire>,
+    #[serde(default)]
+    history: Vec<A2AMessage>,
+    #[serde(default)]
+    artifacts: Vec<A2AArtifact>,
+    #[serde(default)]
+    owner: Option<String>,
+    // Legacy fields (pre-parts, single-message shape).
+    #[serde(default)]
+    message: Option<A2AMessage>,
+    #[serde(default)]
+    messages: Vec<A2AMessage>,
+}
+
+impl<'de> Deserialize<'de> for A2ATask {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = A2ATaskWire::deserialize(deserializer)?;
+
+        let (status, status_timestamp, status_message) = match wire.status {
+            Some(StatusWire::Object {
+                state,
+                timestamp,
+                message,
+            }) => (state, timestamp, message),
+            Some(StatusWire::Legacy(state)) => (state, None, None),
+            None => (TaskStatus::Submitted, None, None),
+        };
+
+        // Prefer the spec `history`; fall back to the legacy `messages` array,
+        // then to the single legacy `message`.
+        let history = if !wire.history.is_empty() {
+            wire.history
+        } else {
+            wire.messages
+        };
+
+        let message = wire
+            .message
+            .or_else(|| history.first().cloned())
+            .unwrap_or_else(|| A2AMessage::user(""));
+        // `messages` is the multi-turn history only; when it is empty,
+        // `message_history()` falls back to the single `message`.
+
+        Ok(Self {
+            id: wire.id,
+            message,
+            status,
+            owner: wire.owner,
+            messages: history,
+            context_id: wire.context_id,
+            status_message,
+            status_timestamp,
+            artifacts: wire.artifacts,
+        })
     }
 }

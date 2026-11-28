@@ -18,19 +18,19 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use super::auth::TokenValidator;
 use super::completion::{CompletionProvider, CompletionRequest};
 use super::elicitation::{ElicitationHandler, ElicitationRequest, ElicitationResponse};
+use super::logging::{message_envelope, LogLevel, LogSink, LOGGING_SETLEVEL};
 use super::prompts::PromptProvider;
 use super::protocol::{
     cacheable_result, complete_result, JsonRpcId, MCPError, MCPRequest, MCPResponse, MCP_VERSION,
     MCP_VERSION_STATELESS, SUPPORTED_PROTOCOL_VERSIONS,
 };
 use super::resources::{ReadResourceResult, ResourceProvider};
-use super::tasks::TaskProvider;
 use super::sampling::{SamplingHandler, SamplingRequest, SamplingResult};
 use super::skills::{McpSkill, SkillsDirectory};
-use super::logging::{message_envelope, LogLevel, LogSink, LOGGING_SETLEVEL};
 use super::subscriptions::{
     ResourcePushSink, ResourceSubscriptions, RESOURCES_SUBSCRIBE, RESOURCES_UNSUBSCRIBE,
 };
+use super::tasks::TaskProvider;
 use super::types::{MCPContent, MCPToolDefinition, MCPToolResult};
 use lc_core::BaseTool;
 
@@ -518,9 +518,7 @@ impl MCPServer {
                 // pages, so non-paginated peers keep working.
                 let params = req.params.clone().unwrap_or(Value::Null);
                 let cursor = params.get("cursor").and_then(Value::as_str);
-                let offset = cursor
-                    .and_then(|c| c.parse::<usize>().ok())
-                    .unwrap_or(0);
+                let offset = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
                 let mut tools: Vec<MCPToolDefinition> = self
                     .tools
                     .iter()
@@ -639,8 +637,7 @@ impl MCPServer {
                     .map(str::to_string);
                 match provider.list_resources_page(cursor).await {
                     Ok(result) => {
-                        let result =
-                            serde_json::to_value(result).unwrap_or(Value::Null);
+                        let result = serde_json::to_value(result).unwrap_or(Value::Null);
                         Self::ok_response(req.id, cacheable_result(result))
                     }
                     Err(e) => Self::error_response(req.id, e),
@@ -1504,7 +1501,6 @@ pub(crate) async fn read_http_request(sock: &mut tokio::net::TcpStream) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CACHE_SCOPE_PUBLIC, DEFAULT_LIST_TTL_MS, RESULT_TYPE_COMPLETE};
     use crate::completion::{CompletionResult, CompletionValue};
     use crate::elicitation::ElicitationAction;
     use crate::prompts::{
@@ -1513,6 +1509,7 @@ mod tests {
     use crate::resources::{ListResourcesResult, Resource, ResourceContent};
     use crate::sampling::{SamplingContent, SamplingMessage, SamplingRole};
     use crate::tasks::{ShippingLabel, TaskResponse, TaskState, TaskStatus};
+    use crate::{CACHE_SCOPE_PUBLIC, DEFAULT_LIST_TTL_MS, RESULT_TYPE_COMPLETE};
     use lc_core::tools::ToolError;
 
     /// A test tool that echoes its input
@@ -1642,11 +1639,18 @@ mod tests {
         let skills = result["skills"].as_array().unwrap();
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0]["name"], json!("write"));
-        assert!(skills[0].get("content").is_none(), "manifest must not leak body");
+        assert!(
+            skills[0].get("content").is_none(),
+            "manifest must not leak body"
+        );
 
         // get: full markdown body
         let resp2 = server
-            .handle_request(MCPRequest::new(2, "skills/get", Some(json!({"name": "write"}))))
+            .handle_request(MCPRequest::new(
+                2,
+                "skills/get",
+                Some(json!({"name": "write"})),
+            ))
             .await;
         assert!(!resp2.is_error());
         assert_eq!(
@@ -1656,7 +1660,11 @@ mod tests {
 
         // unregistered skill -> error (-32602), not a bogus 200
         let resp3 = server
-            .handle_request(MCPRequest::new(3, "skills/get", Some(json!({"name": "nope"}))))
+            .handle_request(MCPRequest::new(
+                3,
+                "skills/get",
+                Some(json!({"name": "nope"})),
+            ))
             .await;
         assert!(resp3.is_error());
     }
@@ -1667,9 +1675,13 @@ mod tests {
         let resp = server
             .handle_request(MCPRequest::new(1, "skills/list", None))
             .await;
-        assert!(resp.is_error(), "skills/list must be method_not_found with no skills");
+        assert!(
+            resp.is_error(),
+            "skills/list must be method_not_found with no skills"
+        );
     }
 
+    #[tokio::test]
     async fn test_tools_list_carries_result_type_and_cache_fields() {
         let server = server_with_echo();
         let resp = server
@@ -2033,7 +2045,7 @@ mod tests {
             .await;
         assert!(
             !resp.is_error(),
-            "tasks/get 注册后应成功: {:?}",
+            "tasks/get should succeed after registration: {:?}",
             resp.error
         );
         let result: TaskResponse = serde_json::from_value(resp.result.unwrap()).unwrap();
@@ -2056,7 +2068,11 @@ mod tests {
     async fn test_tasks_cancel_registered() {
         let server = MCPServer::new().with_task_provider(Arc::new(MockTasks));
         let resp = server
-            .handle_request(MCPRequest::new(92, "tasks/cancel", Some(json!({"id": "t-1"}))))
+            .handle_request(MCPRequest::new(
+                92,
+                "tasks/cancel",
+                Some(json!({"id": "t-1"})),
+            ))
             .await;
         assert!(!resp.is_error(), "tasks/cancel 注册后应成功");
         let result = resp.result.unwrap();
@@ -2279,7 +2295,10 @@ mod tests {
         let list_changed = server
             .notify_resource_changed("file:///a.txt")
             .expect("watched uri emits list_changed");
-        assert_eq!(list_changed["method"], crate::NOTIFICATIONS_RESOURCES_LIST_CHANGED);
+        assert_eq!(
+            list_changed["method"],
+            crate::NOTIFICATIONS_RESOURCES_LIST_CHANGED
+        );
 
         let updated = server
             .notify_resource_updated("file:///a.txt")
@@ -2289,7 +2308,9 @@ mod tests {
         assert!(updated.get("id").is_none(), "notifications carry no id");
 
         // An unwatched resource never emits (honest, no fabricated traffic).
-        assert!(server.notify_resource_updated("file:///other.txt").is_none());
+        assert!(server
+            .notify_resource_updated("file:///other.txt")
+            .is_none());
     }
 
     // ============================================================================
@@ -2341,7 +2362,9 @@ mod tests {
             "logging/setLevel result must only carry resultType"
         );
         assert!(
-            server.emit_log(LogLevel::Info, Some("tools"), json!(1)).is_none(),
+            server
+                .emit_log(LogLevel::Info, Some("tools"), json!(1))
+                .is_none(),
             "below threshold must be filtered"
         );
         let env2 = server

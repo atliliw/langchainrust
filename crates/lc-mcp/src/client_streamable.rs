@@ -38,6 +38,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
+use crate::client_request::{capabilities_for_handler, ClientRequestHandler};
 use crate::protocol::{
     negotiate_protocol_version, JsonRpcId, MCPError, MCPRequest, ProtocolInfo, VersionPolicy,
     MCP_ERROR_REQUEST_TIMEOUT, MCP_VERSION,
@@ -96,6 +97,25 @@ impl StreamableMcpClient {
     ) -> Result<Self, MCPError> {
         let transport = Arc::new(StreamableHttpTransport::new(url));
         Self::handshake(transport, policy, request_timeout).await
+    }
+
+    /// Completes the handshake against an unauthenticated endpoint and
+    /// registers a handler for server-initiated requests (`sampling/createMessage`,
+    /// `roots/list`, `elicitation/create`, `ping`) (PROTO-03).
+    ///
+    /// The `initialize` handshake advertises exactly the capabilities the
+    /// handler reports via its `supports_*` predicates.
+    pub async fn connect_with_handler(
+        url: impl Into<String>,
+        handler: Arc<dyn ClientRequestHandler>,
+    ) -> Result<Self, MCPError> {
+        let transport = Arc::new(StreamableHttpTransport::new(url).with_request_handler(handler));
+        Self::handshake(
+            transport,
+            VersionPolicy::default(),
+            STREAMABLE_REQUEST_TIMEOUT,
+        )
+        .await
     }
 
     /// Completes the handshake against an OAuth 2.1-protected endpoint using
@@ -178,6 +198,21 @@ impl StreamableMcpClient {
             .unwrap_or(Value::Null)
     }
 
+    /// Registers (or replaces) the handler for server-initiated requests
+    /// arriving over an SSE response (PROTO-03).
+    ///
+    /// As with the stdio client, capabilities advertised during `initialize`
+    /// are not retroactively changed; requests sent later are still answered.
+    pub fn set_request_handler(&self, handler: Arc<dyn ClientRequestHandler>) {
+        self.transport.set_request_handler(handler);
+    }
+
+    /// Removes the server-request handler, restoring the default `-32601`
+    /// answer for every method except `ping`.
+    pub fn clear_request_handler(&self) {
+        self.transport.clear_request_handler();
+    }
+
     /// The server-assigned session id, when the server is stateful.
     pub fn session_id(&self) -> Option<String> {
         self.transport.session_id()
@@ -256,9 +291,8 @@ impl StreamableMcpClient {
         cursor: Option<String>,
     ) -> Result<ListToolsResult, MCPError> {
         let params = ListToolsParams { cursor };
-        let params = serde_json::to_value(&params).map_err(|e| {
-            MCPError::new(-1, format!("failed to encode tools/list params: {e}"))
-        })?;
+        let params = serde_json::to_value(&params)
+            .map_err(|e| MCPError::new(-1, format!("failed to encode tools/list params: {e}")))?;
         let result = self.send("tools/list", Some(params)).await?;
         serde_json::from_value(result)
             .map_err(|e| MCPError::new(-1, format!("failed to parse tool list: {e}")))
@@ -319,7 +353,14 @@ impl StreamableMcpClient {
         let mut stream = self.transport.open_push_stream().await?;
         while let Some(frame) = stream.next().await {
             let frame = frame?;
-            if frame.get("method").and_then(Value::as_str) == Some(NOTIFICATIONS_RESOURCES_LIST_CHANGED)
+            // PROTO-03: server-initiated requests on the push channel are
+            // answered through the registered handler instead of being dropped.
+            if frame.get("id").is_some() && frame.get("method").is_some() {
+                self.transport.answer_server_request(&frame).await;
+                continue;
+            }
+            if frame.get("method").and_then(Value::as_str)
+                == Some(NOTIFICATIONS_RESOURCES_LIST_CHANGED)
             {
                 handler(frame);
             }
@@ -334,10 +375,7 @@ impl crate::tool_client::McpToolClient for StreamableMcpClient {
         StreamableMcpClient::list_tools(self).await
     }
 
-    async fn list_tools_page(
-        &self,
-        cursor: Option<String>,
-    ) -> Result<ListToolsResult, MCPError> {
+    async fn list_tools_page(&self, cursor: Option<String>) -> Result<ListToolsResult, MCPError> {
         StreamableMcpClient::list_tools_page(self, cursor).await
     }
 
@@ -353,9 +391,10 @@ async fn initialize(
     policy: VersionPolicy,
     request_timeout: Duration,
 ) -> Result<(ProtocolInfo, Value), MCPError> {
+    let handler = transport.request_handler();
     let init_params = json!({
         "protocolVersion": MCP_VERSION,
-        "capabilities": {},
+        "capabilities": capabilities_for_handler(handler.as_ref()),
         "clientInfo": {
             "name": "langchainrust-mcp-client",
             "version": env!("CARGO_PKG_VERSION"),

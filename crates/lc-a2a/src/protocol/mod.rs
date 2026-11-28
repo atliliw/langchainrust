@@ -17,8 +17,10 @@ mod model;
 mod part;
 mod task;
 
-pub use card::{A2ATransport, AgentCard, AgentInterface, AgentSkill, A2A_VERSION_V101};
-pub use message::A2AMessage;
+pub use card::{
+    A2ATransport, AgentCapabilities, AgentCard, AgentInterface, AgentSkill, A2A_VERSION_V101,
+};
+pub use message::{A2AMessage, A2APart};
 pub use model::{
     metadata_keys, A2AErrorData, A2ARequest, A2AResponse, A2ATaskDetails, A2ATaskResult,
     A2AWorkflow, MessageEnvelope, TaskFilter, TaskPushNotification, TraceContext, WorkflowStep,

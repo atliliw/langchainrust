@@ -153,7 +153,10 @@ impl<'de> Deserialize<'de> for LogLevel {
         impl de::Visitor<'_> for V {
             type Value = LogLevel;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "a logging level name (`warning`, `error`, …) or integer 0..=8")
+                write!(
+                    f,
+                    "a logging level name (`warning`, `error`, …) or integer 0..=8"
+                )
             }
             fn visit_u64<E: de::Error>(self, n: u64) -> Result<LogLevel, E> {
                 LogLevel::from_u8(n as u8)

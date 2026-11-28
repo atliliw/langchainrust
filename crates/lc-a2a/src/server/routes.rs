@@ -427,6 +427,52 @@ impl A2AServer {
         }
     }
 
+    /// Handle `tasks/resubscribe` (PROTO-02): re-attach to an existing task's
+    /// event stream without creating or re-running it.
+    ///
+    /// This server pushes task events over the process-wide broadcast bus
+    /// exposed by [`A2AServer::subscribe`] / `subscribe_task`, not per-request
+    /// SSE channels. The method therefore validates the task and ownership and
+    /// returns its current state as the subscription acknowledgement; the HTTP
+    /// layer then follows the bus for that task id. When streaming was not
+    /// enabled (no [`A2AServer::with_streaming`]) there is nothing to
+    /// re-subscribe to, so the method reports `method not found`.
+    pub(crate) async fn handle_tasks_resubscribe(
+        &self,
+        req: A2ARequest,
+        owner: Option<&str>,
+    ) -> A2AResponse {
+        if self.event_bus.is_none() {
+            return A2AResponse::from_error_data(req.id, A2AErrorData::method_not_found());
+        }
+        let task_id = req
+            .params
+            .as_ref()
+            .and_then(|p| p.get("taskId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if task_id.is_empty() {
+            return A2AResponse::from_error_data(
+                req.id,
+                A2AErrorData::invalid_params("Missing taskId parameter"),
+            );
+        }
+        self.cleanup_expired_tasks().await;
+        match self.store.get(task_id).await {
+            Ok(Some(stored)) => {
+                if !self.caller_owns(owner, &stored.task) {
+                    return forbidden(req.id, "caller does not own this task");
+                }
+                A2AResponse::ok(req.id, json!({ "task": stored.task }))
+            }
+            Ok(None) => task_not_found(req.id, task_id),
+            Err(_) => A2AResponse::from_error_data(
+                req.id,
+                A2AErrorData::internal_error("task store read failed"),
+            ),
+        }
+    }
+
     /// Handle `tasks/list`: list stored tasks, optionally filtered by
     /// `owner` / `status` params (P1-1).
     ///

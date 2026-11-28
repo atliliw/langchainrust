@@ -213,7 +213,11 @@ impl SkillAffinityRouter {
             "skill affinity: no route for `{skill_id}` clears thresholds {:.3}; considered [{}]{}",
             self.min_score,
             considered.join(", "),
-            if self.fallback.is_some() { "; using fallback" } else { "" },
+            if self.fallback.is_some() {
+                "; using fallback"
+            } else {
+                ""
+            },
         );
         match &self.fallback {
             Some(chain) => Ok(chain.clone()),

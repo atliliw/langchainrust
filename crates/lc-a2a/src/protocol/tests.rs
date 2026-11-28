@@ -318,7 +318,9 @@ fn agent_card_with_signature_and_extensions() {
     assert_eq!(card.signature.as_deref(), Some("sig-v1"));
     assert_eq!(card.data_class.as_deref(), Some("confidential"));
     assert_eq!(card.jurisdiction.as_deref(), Some("EU"));
-    assert_eq!(card.capabilities.len(), 2);
+    assert!(card.capabilities.streaming);
+    assert!(card.capabilities.supports("input-required-resume"));
+    assert_eq!(card.capabilities.extensions.len(), 1);
 
     let json = serde_json::to_string(&card).unwrap();
     assert!(json.contains("\"signature\":\"sig-v1\""));
@@ -705,6 +707,107 @@ fn artifact_text_accessor_and_roundtrip() {
 fn artifact_default_id_empty() {
     let a = A2AArtifact::new(vec![Part::text("x")]);
     assert_eq!(a.artifact_id(), "");
+}
+
+// ---- PROTO-01: spec-compliant wire shapes ----
+
+#[test]
+fn a2a_task_serializes_spec_shape() {
+    let task = A2ATask::new("t1", A2AMessage::user("hi"))
+        .with_status(TaskStatus::Working)
+        .with_context_id("ctx-1")
+        .with_status_timestamp("2026-01-01T00:00:00Z")
+        .with_status_message(A2AMessage::agent("working on it"));
+    let json = serde_json::to_value(&task).unwrap();
+
+    assert_eq!(json["kind"], "task");
+    assert_eq!(json["id"], "t1");
+    assert_eq!(json["contextId"], "ctx-1");
+    assert_eq!(json["status"]["state"], "working");
+    assert_eq!(json["status"]["timestamp"], "2026-01-01T00:00:00Z");
+    assert_eq!(json["status"]["message"]["role"], "agent");
+    assert_eq!(json["history"].as_array().unwrap().len(), 1);
+    assert_eq!(json["history"][0]["role"], "user");
+    assert!(json["artifacts"].as_array().unwrap().is_empty());
+    // The legacy top-level `message` key is not emitted.
+    assert!(json.get("message").is_none());
+}
+
+#[test]
+fn a2a_task_roundtrips_spec_shape() {
+    let task = A2ATask::new("t1", A2AMessage::user("hi"))
+        .with_status(TaskStatus::Completed)
+        .with_context_id("ctx-1");
+    let json = serde_json::to_string(&task).unwrap();
+    let back: A2ATask = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.id, "t1");
+    assert_eq!(back.status, TaskStatus::Completed);
+    assert_eq!(back.context_id.as_deref(), Some("ctx-1"));
+    assert_eq!(back.message_history().len(), 1);
+}
+
+#[test]
+fn a2a_task_accepts_legacy_status_object_and_flat_string() {
+    // Flat legacy string.
+    let flat: A2ATask = serde_json::from_str(
+        r#"{"id":"t","message":{"role":"user","content":"x"},"status":"working"}"#,
+    )
+    .unwrap();
+    assert_eq!(flat.status, TaskStatus::Working);
+
+    // Spec object, history only (no top-level message).
+    let spec: A2ATask = serde_json::from_str(
+        r#"{"kind":"task","id":"t","status":{"state":"input-required"},
+            "history":[{"kind":"message","role":"user","parts":[{"kind":"text","text":"more?"}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(spec.status, TaskStatus::InputRequired);
+    assert_eq!(spec.message_history().len(), 1);
+    assert_eq!(spec.message.content, "more?");
+}
+
+#[test]
+fn a2a_message_serializes_kind_and_correlation_ids() {
+    let msg = A2AMessage::user("hi")
+        .with_message_id("m-1")
+        .with_context_id("ctx-1")
+        .with_task_id("t-1");
+    let json = serde_json::to_value(&msg).unwrap();
+    assert_eq!(json["kind"], "message");
+    assert_eq!(json["messageId"], "m-1");
+    assert_eq!(json["contextId"], "ctx-1");
+    assert_eq!(json["taskId"], "t-1");
+    assert_eq!(json["role"], "user");
+    assert_eq!(json["parts"][0]["kind"], "text");
+}
+
+#[test]
+fn a2a_message_accepts_legacy_content_only_payload() {
+    let msg: A2AMessage = serde_json::from_str(r#"{"role":"user","content":"hi"}"#).unwrap();
+    assert_eq!(msg.role, "user");
+    assert_eq!(msg.content, "hi");
+    assert!(msg.parts.is_empty());
+    assert!(msg.message_id.is_none());
+    assert_eq!(msg.text(), "hi");
+}
+
+#[test]
+fn agent_skill_serializes_optional_modes_and_tags() {
+    let skill = AgentSkill::new("s1", "translate", "Translates text")
+        .with_tags(vec!["nlp".to_string(), "translation".to_string()])
+        .with_examples(vec!["hello".to_string()])
+        .with_input_modes(vec!["text".to_string()])
+        .with_output_modes(vec!["text".to_string()]);
+    let json = serde_json::to_value(&skill).unwrap();
+    assert_eq!(json["tags"][0], "nlp");
+    assert_eq!(json["examples"][0], "hello");
+    assert_eq!(json["inputModes"][0], "text");
+    assert_eq!(json["outputModes"][0], "text");
+
+    // Defaults: fields are optional and omitted when empty.
+    let bare = serde_json::to_value(AgentSkill::new("s2", "n", "d")).unwrap();
+    assert!(bare.get("tags").is_none());
+    assert!(bare.get("inputModes").is_none());
 }
 
 // ---- P2-9: tasks/sendSubscribe ----

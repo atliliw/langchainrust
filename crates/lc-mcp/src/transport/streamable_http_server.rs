@@ -730,9 +730,7 @@ mod tests {
     async fn expired_session_sweep_clears_its_subscriptions() {
         use crate::subscriptions::ResourceSubscriptions;
         let subs = Arc::new(ResourceSubscriptions::new());
-        let server = Arc::new(
-            crate::MCPServer::new().with_subscription_registry(subs.clone()),
-        );
+        let server = Arc::new(crate::MCPServer::new().with_subscription_registry(subs.clone()));
         let state = Arc::new(StreamableState {
             server,
             sessions: Mutex::new(HashMap::new()),

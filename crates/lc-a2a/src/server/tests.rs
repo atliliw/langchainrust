@@ -176,6 +176,7 @@ async fn wait_for_status(server: &A2AServer, task_id: &str, want: &str) -> A2ARe
         if let Some(r) = &resp.result {
             if r.get("task")
                 .and_then(|t| t.get("status"))
+                .and_then(|s| s.get("state"))
                 .and_then(|s| s.as_str())
                 == Some(want)
             {
@@ -234,7 +235,7 @@ async fn handle_tasks_send_returns_submitted_immediately() {
     // The request acknowledges immediately with a `submitted` task.
     let result = resp.result.unwrap();
     let task = result.get("task").unwrap();
-    assert_eq!(task["status"], "submitted");
+    assert_eq!(task["status"]["state"], "submitted");
     // No result yet.
     assert!(result.get("result").is_none());
 }
@@ -271,7 +272,7 @@ async fn handle_tasks_get_shows_working_then_completed() {
     let result = done.result.unwrap();
     let task = result.get("task").unwrap();
     assert_eq!(task["id"], task_id);
-    assert_eq!(task["status"], "completed");
+    assert_eq!(task["status"]["state"], "completed");
     let task_result = result.get("result").unwrap();
     assert_eq!(task_result["output"], "hello");
 }
@@ -291,7 +292,7 @@ async fn handle_tasks_send_failure() {
         .to_string();
     let done = wait_for_status(&server, &task_id, "failed").await;
     let result = done.result.unwrap();
-    assert_eq!(result["task"]["status"], "failed");
+    assert_eq!(result["task"]["status"]["state"], "failed");
     let error = result.get("error").unwrap();
     assert!(error.as_str().unwrap().contains("intentional failure"));
 }
@@ -349,14 +350,20 @@ async fn handle_tasks_cancel_working_task() {
     let get_resp = server
         .handle_a2a_request(A2ARequest::get_task(2, &task_id))
         .await;
-    assert_eq!(get_resp.result.unwrap()["task"]["status"], "working");
+    assert_eq!(
+        get_resp.result.unwrap()["task"]["status"]["state"],
+        "working"
+    );
 
     // Cancel it mid-flight.
     let cancel_resp = server
         .handle_a2a_request(A2ARequest::cancel_task(3, &task_id))
         .await;
     assert!(!cancel_resp.is_error());
-    assert_eq!(cancel_resp.result.unwrap()["task"]["status"], "cancelled");
+    assert_eq!(
+        cancel_resp.result.unwrap()["task"]["status"]["state"],
+        "cancelled"
+    );
 
     // Release the chain; the background worker must NOT clobber the
     // cancelled status back to completed.
@@ -365,7 +372,10 @@ async fn handle_tasks_cancel_working_task() {
     let get_resp = server
         .handle_a2a_request(A2ARequest::get_task(4, &task_id))
         .await;
-    assert_eq!(get_resp.result.unwrap()["task"]["status"], "cancelled");
+    assert_eq!(
+        get_resp.result.unwrap()["task"]["status"]["state"],
+        "cancelled"
+    );
 }
 
 #[tokio::test]
@@ -386,7 +396,10 @@ async fn handle_tasks_cancel_completed_is_idempotent() {
         .await;
     assert!(!cancel_resp.is_error());
     // Already terminal: returned unchanged.
-    assert_eq!(cancel_resp.result.unwrap()["task"]["status"], "completed");
+    assert_eq!(
+        cancel_resp.result.unwrap()["task"]["status"]["state"],
+        "completed"
+    );
 }
 
 #[tokio::test]
@@ -846,7 +859,7 @@ async fn handle_tasks_cancel_owner_enforced() {
         .handle_a2a_request(A2ARequest::cancel_task(3, &task_id).with_owner("alice"))
         .await;
     assert!(!ok.is_error());
-    assert_eq!(ok.result.unwrap()["task"]["status"], "cancelled");
+    assert_eq!(ok.result.unwrap()["task"]["status"]["state"], "cancelled");
 }
 
 #[tokio::test]
@@ -1325,7 +1338,7 @@ async fn run_workflow_executes_steps_in_order_and_aggregates() {
         .to_string();
     let done = wait_for_status(&server, &task_id, "completed").await;
     let result = done.result.unwrap();
-    assert_eq!(result["task"]["status"], "completed");
+    assert_eq!(result["task"]["status"]["state"], "completed");
     assert_eq!(result["result"]["output"], "first\nsecond");
 
     // The backing task was persisted with the aggregated output.
@@ -1381,7 +1394,7 @@ async fn run_workflow_routes_steps_by_skill() {
         .to_string();
     let done = wait_for_status(&server, &task_id, "completed").await;
     let result = done.result.unwrap();
-    assert_eq!(result["task"]["status"], "completed");
+    assert_eq!(result["task"]["status"]["state"], "completed");
     // Steps are routed per skill: the default chain echoes "hello", the
     // "translate" skill produces "translated".
     assert_eq!(result["result"]["output"], "hello\ntranslated");
@@ -1409,7 +1422,7 @@ async fn run_workflow_step_failure_marks_task_failed_and_stops() {
         .to_string();
     let done = wait_for_status(&failing, &task_id, "failed").await;
     let result = done.result.unwrap();
-    assert_eq!(result["task"]["status"], "failed");
+    assert_eq!(result["task"]["status"]["state"], "failed");
     assert!(result["error"]
         .as_str()
         .unwrap()
@@ -1671,7 +1684,10 @@ async fn cancel_terminates_in_flight_execution() {
     let cancel = server
         .handle_a2a_request(A2ARequest::cancel_task(2, &task_id))
         .await;
-    assert_eq!(cancel.result.unwrap()["task"]["status"], "cancelled");
+    assert_eq!(
+        cancel.result.unwrap()["task"]["status"]["state"],
+        "cancelled"
+    );
 
     // The cancel Notify is now the only ready branch of the `select!` in
     // `run_task` (invoke is still blocked on `release`, which is NOT yet fired),
@@ -1785,7 +1801,7 @@ fn canceled_single_l_spelling_accepted_on_receive() {
     .unwrap();
     assert_eq!(task.status, TaskStatus::Cancelled);
     let json = serde_json::to_value(&task).unwrap();
-    assert_eq!(json["status"], "cancelled");
+    assert_eq!(json["status"]["state"], "cancelled");
 }
 
 // ---- P2-9: tasks/sendSubscribe consent + push increments ----
@@ -1802,7 +1818,7 @@ async fn send_subscribe_acknowledges_task_and_publishes_increments() {
     let task_id = result["task"]["id"].as_str().unwrap().to_string();
     // The subscription confirmation returns the acknowledged (submitted) task.
     assert_eq!(
-        result["task"]["status"].as_str(),
+        result["task"]["status"]["state"].as_str(),
         Some("submitted"),
         "ack returns the acknowledged task"
     );
@@ -2017,7 +2033,10 @@ async fn read_with_retry_recovers_from_transient_failure() {
         .unwrap();
 
     let stored = read_with_retry(&store, "t2").await;
-    assert!(stored.is_some(), "transient read failure is retried to a value");
+    assert!(
+        stored.is_some(),
+        "transient read failure is retried to a value"
+    );
     assert_eq!(stored.unwrap().task.status, TaskStatus::Working);
 }
 
@@ -2038,7 +2057,10 @@ async fn read_with_retry_is_bounded_on_permanent_failure() {
 
     let start = std::time::Instant::now();
     let stored = read_with_retry(&store, "t3").await;
-    assert!(stored.is_none(), "permanent failure returns None after bounded attempts");
+    assert!(
+        stored.is_none(),
+        "permanent failure returns None after bounded attempts"
+    );
     assert!(
         start.elapsed() < Duration::from_millis(5_000),
         "bounded attempts must not hang"

@@ -36,7 +36,10 @@ impl BaseChain for EchoChain {
     }
     async fn invoke(&self, inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
         let input = inputs.get("input").and_then(Value::as_str).unwrap_or("");
-        Ok(HashMap::from([("output".to_string(), Value::String(input.to_string()))]))
+        Ok(HashMap::from([(
+            "output".to_string(),
+            Value::String(input.to_string()),
+        )]))
     }
     fn name(&self) -> &str {
         "echo-chain"

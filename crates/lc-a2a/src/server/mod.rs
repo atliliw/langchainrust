@@ -72,9 +72,11 @@ mod auth;
 mod execution;
 mod handlers;
 mod message;
+mod push;
 mod routes;
 
 pub use auth::{AuthError, Authenticator, Principal, StaticBearer};
+pub use push::PushNotificationConfig;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -99,7 +101,8 @@ use crate::security::SandboxConfig;
 
 #[allow(unused_imports)] // `read_with_retry` is used by `#[cfg(test)]` (server/tests.rs)
 use execution::{
-    read_with_retry, run_task, run_workflow, sweep_expired_tasks, InflightResume, MAX_WORKFLOW_STEPS,
+    read_with_retry, run_task, run_workflow, sweep_expired_tasks, InflightResume,
+    MAX_WORKFLOW_STEPS,
 };
 use handlers::{forbidden, publish_status, task_details_response, task_not_found};
 use message::extract_message;
@@ -320,6 +323,12 @@ pub struct A2AServer {
     /// tune it (or `0` to disable). When the budget is exhausted a new task is
     /// rejected with a busy error instead of spawning another worker.
     in_flight: Arc<Semaphore>,
+    /// Per-task push-notification webhook configuration (PROTO-02).
+    ///
+    /// In-memory only (config per task id); nothing triggers delivery. Exposed
+    /// through `tasks/pushNotificationConfig/set|get|list|delete` and the
+    /// matching [`A2AServer::set_push_notification_config`] accessors.
+    push_configs: std::sync::RwLock<HashMap<String, PushNotificationConfig>>,
 }
 
 impl A2AServer {
@@ -367,6 +376,7 @@ impl A2AServer {
             trust_metadata_owner: false,
             cancellations: Arc::new(RwLock::new(HashMap::new())),
             in_flight: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT)),
+            push_configs: std::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -831,10 +841,21 @@ impl A2AServer {
             "tasks/send" | "message/send" => self.handle_tasks_send(req, owner).await,
             // P2-9: streaming subscribe — acknowledged like `tasks/send`, then
             // increments are pushed over the SSE/broadcast bus.
-            "tasks/sendSubscribe" | "message/stream" => self.handle_tasks_send_subscribe(req, owner).await,
+            "tasks/sendSubscribe" | "message/stream" => {
+                self.handle_tasks_send_subscribe(req, owner).await
+            }
             "tasks/get" | "task/get" => self.handle_tasks_get(req, owner).await,
             "tasks/cancel" | "task/cancel" => self.handle_tasks_cancel(req, owner).await,
             "tasks/list" => self.handle_tasks_list(req, owner).await,
+            // PROTO-02: per-task webhook configuration (stored, not delivered).
+            "tasks/pushNotificationConfig/set" => self.handle_push_config_set(req, owner).await,
+            "tasks/pushNotificationConfig/get" => self.handle_push_config_get(req, owner).await,
+            "tasks/pushNotificationConfig/list" => self.handle_push_config_list(req, owner).await,
+            "tasks/pushNotificationConfig/delete" => {
+                self.handle_push_config_delete(req, owner).await
+            }
+            // PROTO-02: re-attach to a task's stream without re-sending it.
+            "tasks/resubscribe" => self.handle_tasks_resubscribe(req, owner).await,
             "tasks/runWorkflow" => self.handle_workflow_run(req, owner).await,
             _ => A2AResponse::from_error_data(req.id, A2AErrorData::method_not_found()),
         }

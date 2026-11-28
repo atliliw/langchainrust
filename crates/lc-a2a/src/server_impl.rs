@@ -335,7 +335,9 @@ async fn owned_notification(
     let owned = server
         .notification_visible(principal, notification.id())
         .await;
-    let wanted = task_id.as_ref().is_none_or(|want| want == notification.id());
+    let wanted = task_id
+        .as_ref()
+        .is_none_or(|want| want == notification.id());
     if !owned || !wanted {
         None
     } else {
@@ -395,14 +397,9 @@ async fn sse_stream(
             async move {
                 match item {
                     Ok(notification) => {
-                        owned_notification(
-                            &server,
-                            principal.as_deref(),
-                            &task_id,
-                            notification,
-                        )
-                        .await
-                        .map(|data| Event::default().event("task").data(data))
+                        owned_notification(&server, principal.as_deref(), &task_id, notification)
+                            .await
+                            .map(|data| Event::default().event("task").data(data))
                     }
                     // A slow subscriber dropped events; signal a reset rather
                     // than stall (a dropped sender ends the stream).
@@ -476,7 +473,9 @@ async fn ws_serve(
     let mut stream = BroadcastStream::new(rx);
     while let Some(item) = stream.next().await {
         let data = match item {
-            Ok(notification) => owned_notification(&server, principal.as_deref(), &task_id, notification).await,
+            Ok(notification) => {
+                owned_notification(&server, principal.as_deref(), &task_id, notification).await
+            }
             // A slow subscriber dropped events: skip silently — the text
             // stream carries no reset event, so a lagged frame is best dropped
             // than mis-serialized as a task payload.
