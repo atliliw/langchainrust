@@ -1,7 +1,7 @@
 # A2A Protocol
 
 > **Cargo feature (v0.31+):** opt-in. Enable it with
-> `langchainrust = { version = "0.31", features = ["a2a"] }`
+> `langchainrust = { version = "0.32", features = ["a2a"] }`
 > (the `a2a` feature implies `chains`).
 
 The [A2A](https://github.com/google/A2A) (Agent-to-Agent) protocol is Google's open standard for agent interoperability — letting agents built by different teams and vendors discover and call each other. LangChainRust provides both a server and client implementation over JSON-RPC 2.0.
@@ -97,7 +97,27 @@ let server = A2AServer::new(chain)
 // POST /                       → server.handle_a2a_request(body).await
 ```
 
-Endpoints: `GET /.well-known/agent-card.json` (discovery) and `POST /` (JSON-RPC requests). Tasks from `tasks/send` are stored in an in-memory `RwLock<HashMap>` — wrap with a database-backed `TaskStore` for production.
+Endpoints: `GET /.well-known/agent-card.json` (discovery) and `POST /` (JSON-RPC requests). Tasks from `tasks/send` are stored in an in-memory `RwLock<HashMap>` by default. For durable, multi-process deployments use the built-in `FileTaskStore` (see below) or a database-backed `TaskStore`.
+
+### Task Store: `FileTaskStore` (multi-process safe)
+
+`FileTaskStore` persists one JSON snapshot per task (atomic `tmp` + `rename`) under a root directory. It is **safe for multiple processes** sharing the same directory:
+
+- **Locking granularity:** one advisory lock file per task id, `<root>/.locks/<hex(task_id)>.lock` (`flock` on Unix, `LockFileEx` on Windows, via `fs4`). Unrelated tasks never contend.
+- **Atomic CAS:** `upsert`, `upsert_claimed`, `compare_and_update` and `delete` hold that exclusive lock across the whole read-modify-write window. Two processes racing `compare_and_update` on the same task therefore see serialized snapshots — exactly one status transition wins and no update is lost. `upsert_claimed`'s ownership check is atomic in the same way.
+- **Lock-free reads:** `get`/`list` do not lock; the final write is a rename, so a reader observes either the old snapshot or the new one.
+- **Bounded waits:** a contended lock is retried with a 10-second deadline and then returns `StoreError::Unavailable` instead of hanging. The blocking lock/IO runs on `spawn_blocking`, so the async runtime is never stalled.
+- Lock files are retained after `delete` (removing a waited-on lock file would break mutual exclusion); they are empty and ignored by `list`.
+
+```rust
+use langchainrust::a2a::store::FileTaskStore;
+use std::sync::Arc;
+
+let store = Arc::new(FileTaskStore::new("/var/lib/my-agent/tasks"));
+let server = A2AServer::new(chain).with_store(store);
+```
+
+Remaining limits: advisory locks require every writer to cooperate (same store type) and a filesystem with working record locks (NFS behavior depends on mount options); readers see snapshots, not a transactionally consistent view across a concurrent `list`.
 
 ## A2A Client (Call Remote Agent)
 

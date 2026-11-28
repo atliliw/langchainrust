@@ -57,6 +57,7 @@ pub mod prompts;
 pub mod callbacks;
 
 /// LangGraph: StateGraph, CompiledGraph, Checkpointer.
+#[cfg(feature = "graph")]
 pub mod langgraph;
 
 /// MCP: Model Context Protocol client.
@@ -118,19 +119,33 @@ pub mod a2a;
 // candle/ort pulls that need platform binaries).
 
 // Re-export the commonly used types
+#[cfg(feature = "graph")]
+pub use agents::ApprovalGate;
 pub use agents::{
-    parse_review_verdict, parse_supervisor_decision, review_envelope, supervisor_envelope,
-    task_adapter, AdaptiveRAG, AdaptiveRAGError, AdaptiveRAGResult, AgentAction, AgentBuilder,
-    AgentError, AgentEventRunnable, AgentExecutor, AgentFinish, AgentOutput, AgentRunnable,
-    AgentStep, AgentStreamEvent, AgentTask, AllowAll, ApprovalDecision, ApprovalGate,
+    consensus_score, group_chat_envelope, parse_group_chat_decision, parse_review_verdict,
+    parse_supervisor_decision, review_envelope, supervisor_envelope, task_adapter,
+    worker_failure_content, AdaptiveRAG, AdaptiveRAGError, AdaptiveRAGResult, AgentAction,
+    AgentBuilder, AgentError, AgentEventRunnable, AgentExecutor, AgentFinish, AgentOutput,
+    AgentRunnable, AgentStep, AgentStreamEvent, AgentTask, AllowAll, ApprovalDecision,
     ApprovalHandler, BaseAgent, BudgetConfig, BudgetExceeded, CRAGError, CRAGResult, Citation,
-    CorrectiveRAGAgent, DeepResearchAgent, FanOutFanIn, FileResumeStore, FunctionCallingAgent,
-    HandoffManager, LlmMemoryExtractor, MemoryResumeStore, Orchestrator, OrchestratorRunnable,
+    CorrectiveRAGAgent, DeepResearchAgent, DiscoveredStructure, ExecutorOrchestrator, FanOutFanIn,
+    FileGroupChatTranscriptStore, FileResumeStore, FunctionCallingAgent, GroupChat,
+    GroupChatConfig, GroupChatDecision, GroupChatError, GroupChatResult, GroupChatTranscriptStore,
+    GroupMessage, GroupParticipant, HandoffManager, LatsAgent, LatsConfig, LatsEnvironment,
+    LatsNode, LatsResult, LatsStep, LatsStepResult, LlmMemoryExtractor,
+    MemoryGroupChatTranscriptStore, MemoryResumeStore, Orchestrator, OrchestratorRunnable,
     PendingApproval, PlanExecuteAgent, PlanExecuteError, PromptInjectionHook, RagDecision,
-    ReActAgent, ResearchError, ResearchReport, ResumeStore, ReviewOrchestrator, ReviewVerdict,
-    RunContext, SequentialPipeline, StreamingFunctionCallingAgent, Supervisor, SupervisorNext,
-    TaskAdapter, TokenBudgetHook, ToolInput, ToolPolicy, ToolRisk, SUPERVISOR_FINISH,
+    ReActAgent, ReWooAgent, ReWooConfig, ReWooError, ReWooObservation, ReWooPlan, ReWooResult,
+    ReWooStep, ReWooToolExecutor, ReasoningModule, ReflexionAgent, ReflexionAttempt,
+    ReflexionConfig, ReflexionResult, ResearchError, ResearchReport, ResumeStore,
+    ReviewOrchestrator, ReviewVerdict, RunContext, RunUsage, SelfDiscoverAgent, SelfDiscoverConfig,
+    SelfDiscoverResult, SequentialPipeline, SpeakerSelector, StreamingFunctionCallingAgent,
+    Supervisor, SupervisorNext, Swarm, SwarmAgent, SwarmConfig, SwarmDecision, SwarmError,
+    SwarmHandoff, SwarmResult, TaskAdapter, Termination, ThoughtState, TokenBudgetHook, ToolInput,
+    ToolPolicy, ToolRisk, TotConfig, TotResult, TreeOfThoughts, CONSENSUS_PASS_MARKER,
+    GROUP_CHAT_FINISH, SUPERVISOR_FINISH, SWARM_HANDOFF,
 };
+
 pub use core::batch::{
     BatchClient, BatchError, BatchId, BatchProvider, BatchRequest, BatchResult, BatchStatus,
 };
@@ -178,6 +193,8 @@ pub use core::{
     RunnableConfig,
     RunnableConfigurable,
     RunnableConfigurableFields,
+    RunnableEvent,
+    RunnableEventStream,
     RunnableExt,
     RunnableLambda,
     RunnableParallel,
@@ -207,13 +224,16 @@ pub use guardrails::{
     PiiKind, PiiRedactionGuardrail, SchemaOutputGuardrail, SensitiveInfoGuardrail,
 };
 pub use language_models::{
-    AnthropicChat, AnthropicConfig, AnthropicError, AnthropicStreamToken,
-    AnthropicStructuredOutputMethod, AssistantError, DeepSeekChat, DeepSeekConfig, GeminiChat,
-    GeminiConfig, GeminiError, GeminiStructuredOutputMethod, GroqChat, LLMClient, MoonshotChat,
-    MoonshotConfig, OllamaChat, OllamaConfig, OpenAIAssistant, OpenAIChat, OpenAICompatibleChat,
-    OpenAICompatibleConfig, OpenAIConfig, OpenRouterChat, QwenChat, QwenConfig, ThinkingConfig,
-    ThinkingType, XaiChat, ZhipuChat, ZhipuConfig,
+    vertex_base_url, AnthropicChat, AnthropicConfig, AnthropicError, AnthropicStreamToken,
+    AnthropicStructuredOutputMethod, AssistantError, DeepSeekChat, DeepSeekConfig, FireworksChat,
+    GeminiChat, GeminiConfig, GeminiError, GeminiStructuredOutputMethod, GroqChat, HuggingFaceChat,
+    LLMClient, LlamaCppChat, MoonshotChat, MoonshotConfig, OllamaChat, OllamaConfig,
+    OpenAIAssistant, OpenAIChat, OpenAICompatibleChat, OpenAICompatibleConfig, OpenAIConfig,
+    OpenRouterChat, QwenChat, QwenConfig, ThinkingConfig, ThinkingType, TogetherChat, VertexChat,
+    XaiChat, ZhipuChat, ZhipuConfig,
 };
+#[cfg(feature = "bedrock")]
+pub use language_models::{BedrockChat, BedrockConfig, BedrockError};
 pub use memory::{
     BaseMemory, ChatMessageHistory, ContextWindow, ConversationBufferMemory,
     ConversationBufferWindowMemory, ConversationSummaryBufferMemory, ConversationSummaryMemory,
@@ -227,10 +247,15 @@ pub use memory::{
 pub use memory::VectorStoreRetrieverMemory;
 pub use schema::{ImageContent, Message, MessageType};
 pub use tools::{
-    Calculator, CalculatorInput, CodeSandbox, ComputerMode, ComputerUseInput, ComputerUseOutput,
-    ComputerUseTool, DateTimeInput, DateTimeTool, DuckDuckGoSearchTool, FileTool, HTTPTool,
-    HostedSearchTool, Language, LocalSandbox, MathInput, PythonREPLInput, PythonREPLTool,
-    RunResult, SandboxError, SandboxTool, SearchInput, SimpleMathTool, URLFetchInput, URLFetchTool,
+    gcs_object_url, gcs_upload_url, sign_v4, Calculator, CalculatorInput, CodeSandbox,
+    ComputerMode, ComputerUseInput, ComputerUseOutput, ComputerUseTool, ConfluencePageInput,
+    ConfluencePageTool, DateTimeInput, DateTimeTool, DiscordWebhookInput, DiscordWebhookTool,
+    DuckDuckGoSearchTool, EmailMessage, EmailTool, EmailToolInput, EmailToolOutput, FileTool,
+    GcsGetInput, GcsGetTool, GcsPutInput, GcsPutTool, GitFileEntry, GitFilesInput, GitFilesOutput,
+    GitFilesTool, HTTPTool, HostedSearchTool, Language, LocalSandbox, MathInput, NotionPageInput,
+    NotionPageTool, ObjectOutput, PythonREPLInput, PythonREPLTool, RunResult, S3GetInput,
+    S3GetTool, S3PutInput, S3PutTool, SandboxError, SandboxTool, ScreenBackend, SearchInput,
+    SimpleMathTool, SlackWebhookInput, SlackWebhookTool, URLFetchInput, URLFetchTool,
     WikipediaInput, WikipediaTool,
 };
 
@@ -238,7 +263,8 @@ pub use tools::{
 // `ws://` only); hosted search itself is re-exported unconditionally above.
 #[cfg(feature = "browser-cdp")]
 pub use tools::browser::{
-    BrowserInput, BrowserOutput, CdpBrowser, CdpBrowserTool, NavigationInfo, PageLink, PageMetadata,
+    BrowserInput, BrowserOutput, CdpBrowser, CdpBrowserTool, ChromeLauncher, ChromeSession,
+    NavigationInfo, PageLink, PageMetadata,
 };
 
 #[cfg(feature = "chains")]
@@ -264,8 +290,8 @@ pub use embeddings::LocalEmbeddings;
 // Vector Stores
 pub use vector_stores::{
     ChromaDBConfig, ChromaDBVectorStore, Document, FileVectorStore, FilterOp, InMemoryVectorStore,
-    MetadataFilter, SearchResult, VectorStore, VectorStoreBuilder, VectorStoreError,
-    VectorStoreProvider, VectorStoreType,
+    MetadataFilter, MilvusConfig, MilvusVectorStore, SearchResult, VectorStore, VectorStoreBuilder,
+    VectorStoreError, VectorStoreProvider, VectorStoreType,
 };
 
 #[cfg(feature = "redis-storage")]
@@ -289,6 +315,11 @@ pub use vector_stores::{
 #[cfg(feature = "qdrant-integration")]
 pub use vector_stores::{QdrantConfig, QdrantVectorStore};
 
+#[cfg(feature = "elasticsearch")]
+pub use vector_stores::{ElasticsearchConfig, ElasticsearchVectorStore};
+#[cfg(feature = "weaviate")]
+pub use vector_stores::{WeaviateConfig, WeaviateVectorStore};
+
 #[cfg(feature = "mongodb-persistence")]
 pub use vector_stores::{MongoChunkedDocumentStore, MongoStoreConfig};
 
@@ -306,28 +337,48 @@ pub use retrieval::{
 };
 // v0.23/v0.24 retrieval depth: hosted neural rerankers, small-to-big retrieval,
 // MMR diversity selection and the token-level late-chunking entry points.
+#[cfg(feature = "graph-postgres")]
+pub use retrieval::PostgresGraphPersistence as PostgresGraphSnapshot;
 pub use retrieval::{late_chunk, late_index_in, LateChunk, LateChunkConfig};
 pub use retrieval::{mmr, SentenceWindowRetriever};
+pub use retrieval::{
+    parse_neo4j_snapshot, FileGraphPersistence as FileGraphSnapshot,
+    GlobalLevel as GraphGlobalLevel, GraphCommunity, GraphEntity,
+    GraphPersistence as GraphSnapshotPersistence, GraphRAG, GraphRAGConfig, GraphRAGError,
+    GraphRAGResult, GraphRelation, GraphStore, MemoryGraphPersistence as MemoryGraphSnapshot,
+    Neo4jGraphPersistence as Neo4jGraphSnapshot, QueryMode as GraphQueryMode,
+};
 pub use retrieval::{rerank_async, AsyncReranker, CohereRerank, JinaRerank};
 pub use retrieval::{
-    CSVLoader, DocumentLoader, DocxLoader, HTMLLoader, JSONLoader, LoaderError, MarkdownLoader,
-    PDFLoader, ParentDocumentRetriever, RecursiveCharacterSplitter, Retriever, RetrieverError,
-    RetrieverRunnable, RetrieverTrait, SelfQueryRetriever, SemanticSplitter, SimilarityRetriever,
-    SitemapLoader, TextLoader, TextSplitter, WebScraperLoader,
+    CSVLoader, ConfluenceLoader, DocumentLoader, DocxLoader, EmailFormat, EmailLoader, EpubLoader,
+    GcsObjectLoader, GitRepoLoader, HTMLLoader, JSONLoader, LoaderError, MarkdownLoader,
+    NotionLoader, PDFLoader, ParentDocumentRetriever, PptxLoader, RecursiveCharacterSplitter,
+    Retriever, RetrieverError, RetrieverRunnable, RetrieverTrait, S3ObjectLoader,
+    SelfQueryRetriever, SemanticSplitter, SimilarityRetriever, SitemapLoader, SqlDumpLoader,
+    TextLoader, TextSplitter, WebScraperLoader, XlsxLoader,
 };
 pub use retrieval::{FusionMode, HybridIndexConfig, HybridSearchResult, UnifiedHybridIndex};
-pub use retrieval::{
-    GlobalLevel as GraphGlobalLevel, GraphCommunity, GraphEntity, GraphRAG, GraphRAGConfig,
-    GraphRAGError, GraphRAGResult, GraphRelation, GraphStore, QueryMode as GraphQueryMode,
-};
 pub use retrieval::{HyDEConfig, HyDEError, HyDERetriever};
 pub use retrieval::{MultiQueryConfig, MultiQueryError, MultiQueryRetriever, StaticQueryGenerator};
+// v0.32.0 RAG depth: RAPTOR recursive summary tree + contextual retrieval.
+pub use retrieval::{
+    ContextualConfig, ContextualEnhancer, ContextualError, RaptorConfig, RaptorIndex, RaptorNode,
+    RaptorRetriever, RaptorSearchMode, RaptorSummarizer, CONTEXTUAL_METADATA_KEY,
+    RAPTOR_LEVEL_METADATA_KEY, RAPTOR_NODE_METADATA_KEY, RAPTOR_SUMMARY_METADATA_KEY,
+};
+// v0.32.0 B5–B7: alternative indexes, chunk preprocessing, recursive/ensemble retrievers.
+pub use retrieval::{
+    parse_propositions, ContextualHeaderConfig, ContextualHeaderTransformer, DocumentResolver,
+    EnsembleRetriever, HierarchicalNode, HierarchicalNodeIndex, HierarchicalNodeRetriever,
+    KeywordTableConfig, KeywordTableIndex, KeywordTableRetriever, PropositionChunker,
+    RecursiveRetriever, SummaryIndex, SummaryIndexConfig, SummaryRetriever, CONTEXTUAL_HEADER_KEY,
+};
 
 // Prompts
 pub use prompts::{
-    ChatPromptTemplate, ExampleSelector, FewShotPromptTemplate, LengthBasedExampleSelector,
-    PromptRegistry, PromptTemplate, PromptVersionInfo, RegisteredPrompt, VariableDiff, VersionSpec,
-    MIN_HASH_PREFIX,
+    ChatPromptInput, ChatPromptTemplate, ExampleSelector, FewShotPromptTemplate,
+    LengthBasedExampleSelector, MessageTemplate, PromptRegistry, PromptTemplate, PromptVersionInfo,
+    RegisteredPrompt, Renderer, VariableDiff, VersionSpec, MIN_HASH_PREFIX,
 };
 
 // Callbacks
@@ -356,8 +407,11 @@ pub use core::output_parsers::{
 
 // Structured Output
 pub use core::structured_output::{
-    stream_structured_output, with_structured_output, PartialJsonError, PartialJsonParser,
-    StreamingStructuredOutputExt, StructuredOutputError, StructuredOutputExt,
+    stream_structured_output, stream_structured_output_with_config,
+    stream_structured_output_with_hooks, stream_structured_output_with_hooks_and_config,
+    with_structured_output, with_structured_output_with_config, with_structured_output_with_repair,
+    PartialJsonError, PartialJsonParser, StreamHooks, StreamingStructuredOutputExt,
+    StructuredOutputBuilder, StructuredOutputError, StructuredOutputExt,
 };
 
 // A2A
@@ -373,17 +427,29 @@ pub use a2a::{
 pub use a2a::{Authenticator, Principal, StaticBearer};
 
 // LangGraph
+#[cfg(feature = "graph")]
 pub use langgraph::{
-    AgentState, AppendMessagesReducer, AppendReducer, AppendStepsReducer, AsyncFn,
-    AsyncFunctionRouter, AsyncNode, CheckpointData, CheckpointInfo, Checkpointer, CompiledGraph,
+    create_react_agent, create_supervisor, create_swarm, handle_invoke, interrupt, AgentState,
+    AppendMessagesReducer, AppendReducer, AppendStepsReducer, AsyncFn, AsyncFunctionRouter,
+    AsyncNode, CheckpointData, CheckpointInfo, Checkpointer, Command, CompiledGraph,
     ConditionalEdge, EdgeDefinition, EdgeTarget, EdgeType, ExecutionStep, FileCheckpointer,
-    FilePersistence, FunctionRouter, GraphBuilder, GraphDefinition, GraphEdge, GraphError,
-    GraphExecution, GraphInvocation, GraphNode, GraphPersistence, GraphResult, InterruptibleNode,
-    MemoryCheckpointer, MemoryPersistence, MessageEntry, MessageRole, NodeConfig, NodeDefinition,
-    NodeResult, NodeType, ParallelBranch, ParallelInvocation, PendingInterrupt, Reducer,
-    ReplaceReducer, RouterDefinition, StateGraph, StateSchema, StateUpdate, StepEntry, StreamEvent,
-    SubgraphBuilder, SubgraphNode, ThreadSafeMemoryCheckpointer, END, START,
+    FilePersistence, ForkCommand, FunctionRouter, GraphBuilder, GraphDefinition, GraphEdge,
+    GraphError, GraphExecution, GraphFormat, GraphInvocation, GraphNode, GraphPersistence,
+    GraphResult, InterruptibleNode, MemoryCheckpointer, MemoryPersistence, MessageEntry,
+    MessageRole, ModeStreamEvent, NodeConfig, NodeDefinition, NodeResult, NodeType, ParallelBranch,
+    ParallelInvocation, PendingInterrupt, ReactDecider, ReactDecision, ReactPresetConfig,
+    ReactPresetState, ReactTool, ReactToolCall, Reducer, RemoteGraphClient, RemoteGraphRequest,
+    RemoteGraphResponse, RemoteGraphTransport, ReplaceReducer, ResumeCommand, RouterDefinition,
+    Send, SendRouter, StateGraph, StateSchema, StateUpdate, StepEntry, StreamEvent, StreamMode,
+    SubgraphBuilder, SubgraphNode, SupervisorDecider, SupervisorPresetConfig,
+    SupervisorPresetState, SupervisorRoute, SupervisorWorker, SwarmPresetAgent, SwarmPresetConfig,
+    SwarmPresetDecision, SwarmPresetState, ThreadSafeMemoryCheckpointer, END,
+    REMOTE_GRAPH_INVOKE_PATH, SEND_INDEX_KEY, SEND_NODE_KEY, START,
 };
+
+/// Graph-as-Tool (C5): a `CompiledGraph` behind `BaseTool`.
+#[cfg(feature = "graph")]
+pub use agents::GraphTool;
 
 // B2 (0.22.4): durable LangGraph checkpointers.
 #[cfg(feature = "checkpoint-postgres")]
@@ -556,8 +622,7 @@ mod reexport_guard {
         let err = AgentBuilder::new()
             .tool(Calculator::new())
             .build_executor()
-            .err()
-            .expect("missing LLM must be an error");
+            .expect_err("missing LLM must be an error");
         assert!(err.to_string().contains("LLM is required"));
     }
 
@@ -615,8 +680,7 @@ mod reexport_guard {
     #[cfg(feature = "chains")]
     #[test]
     fn lc_error_folds_chain_error() {
-        let err: crate::Error =
-            crate::error::ChainError::ExecutionError("boom".into()).into();
+        let err: crate::Error = crate::error::ChainError::ExecutionError("boom".into()).into();
         assert!(matches!(err, crate::Error::Chain(_)));
         assert!(err.to_string().contains("Chain error"));
     }

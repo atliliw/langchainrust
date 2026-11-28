@@ -1,6 +1,6 @@
 # LLM Providers
 
-LangChainRust supports 10+ LLM providers through a unified `BaseChatModel` trait.
+LangChainRust supports 12 LLM providers through a unified `BaseChatModel` trait.
 
 ## Supported Providers
 
@@ -17,6 +17,12 @@ LangChainRust supports 10+ LLM providers through a unified `BaseChatModel` trait
 | Mistral | `MistralChat` | `MISTRAL_API_KEY` |
 | Azure OpenAI | `AzureOpenAIChat` | `AZURE_OPENAI_API_KEY` |
 | Cohere | `CohereChat` | `COHERE_API_KEY` |
+| AWS Bedrock | `BedrockChat` | AWS access key + region (feature `bedrock`) |
+| Together | `TogetherChat` | `TOGETHER_API_KEY` |
+| Fireworks | `FireworksChat` | `FIREWORKS_API_KEY` |
+| HuggingFace router | `HuggingFaceChat` | `HF_TOKEN` |
+| llama.cpp | `LlamaCppChat` | none (`llama-server --port 8080`) |
+| Vertex AI | `VertexChat` | `VERTEX_ACCESS_TOKEN` + project/location |
 
 ## Auto-Detection
 
@@ -36,10 +42,52 @@ DeepSeek, Qwen, Moonshot, Zhipu, and Mistral all wrap `OpenAIChat` internally
 via `into_openai_config()` — they use the same chat format but with different
 base URLs and default models.
 
+The `openai_compatible` presets share one transport (`OpenAICompatibleChat`):
+
+```rust
+use langchainrust::{OpenAICompatibleConfig, TogetherChat, VertexChat};
+
+let together = TogetherChat::together_from_env()?; // TOGETHER_API_KEY
+let llama = langchainrust::LlamaCppChat::llama_cpp_from_env()?; // keyless local server
+let vertex = VertexChat::new(OpenAICompatibleConfig::vertex(
+    std::env::var("VERTEX_ACCESS_TOKEN")?, "project-id", "us-central1",
+    "google/gemini-2.5-flash",
+));
+```
+
+Vertex uses a short-lived OAuth2 access token (not an API key) and a
+project/location-scoped base URL; refresh the token outside the client.
+`llama.cpp` is keyless unless `LLAMA_CPP_API_KEY` is set.
+
 ## Native Providers
 
 Azure OpenAI and Cohere have native implementations because their URL/auth
 format differs from OpenAI's.
+
+### AWS Bedrock (feature `bedrock`)
+
+Bedrock uses SigV4 request signing and the Converse API, so it is a native
+provider rather than an OpenAI-compatible wrapper. Credentials come from the
+standard AWS environment variables; no AWS SDK is pulled in.
+
+```rust
+use langchainrust::{BedrockChat, BedrockConfig, BaseChatModel, Message};
+
+let llm = BedrockChat::from_env_result()?; // AWS_REGION + AWS_ACCESS_KEY_ID + ...
+// or:
+let llm = BedrockChat::new(
+    BedrockConfig::new("us-east-1", "anthropic.claude-3-5-sonnet-20240620-v1:0")
+        .with_credentials("ACCESS_KEY", "SECRET_KEY"),
+);
+
+let answer = llm.chat(vec![Message::human("hello".into())], None).await?;
+```
+
+Supported: chat, streaming, tool calling (including streamed tool-use
+deltas), structured output, multimodal image/document blocks, usage and
+`finish_reason`. `stream_chat` talks to `converse-stream` and decodes the AWS
+binary event-stream framing natively (no AWS SDK); it also honours the run's
+cancellation token.
 
 ## Streaming
 

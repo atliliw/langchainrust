@@ -25,6 +25,11 @@ members = [
     "crates/lc-testkit",
     "crates/lc-cli",
 ]
+# `benchmarks/` is a standalone workspace root for the framework-overhead
+# harness (hand-written agent loop vs AgentExecutor). Excluding it keeps the
+# harness out of `cargo test --workspace` and the release gate; run it with
+# `cargo run --release --manifest-path benchmarks/Cargo.toml`.
+exclude = ["benchmarks"]
 resolver = "3"
 
 # MSRV 承诺 1.85(默认特性;23 个 crate 经 [workspace.package] 统一继承,

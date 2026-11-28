@@ -8,18 +8,8 @@ use langchainrust::evaluation::{
 
 fn main() {
     // A winner counts only if it survives both A/B and B/A.
-    let original = [
-        Verdict::AWins,
-        Verdict::BWins,
-        Verdict::AWins,
-        Verdict::Tie,
-    ];
-    let swapped = [
-        Verdict::BWins,
-        Verdict::AWins,
-        Verdict::AWins,
-        Verdict::Tie,
-    ];
+    let original = [Verdict::AWins, Verdict::BWins, Verdict::AWins, Verdict::Tie];
+    let swapped = [Verdict::BWins, Verdict::AWins, Verdict::AWins, Verdict::Tie];
     for (a, b) in original.iter().zip(swapped.iter()) {
         println!("{a:?} + {b:?} -> {:?}", order_swap_consistent(*a, *b));
     }

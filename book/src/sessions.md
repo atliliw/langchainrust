@@ -141,6 +141,18 @@ experiment.chat(&id, &llm, "branch message".to_string()).await?;
 - `project()` / `to_session()` rebuild state from the log; orphan tool results are detected and rejected, so the history fed to the LLM is always properly paired.
 - `SessionCheckpoint` trait + `NoopCheckpoint` are the placeholder for durable checkpoints: durable projections were planned for 0.23.0, but as of 0.24.0 the no-op implementation is still the only one — recovery replays the full event log.
 
+### `FileEventStore` Multi-process Safety
+
+`FileEventStore` (one JSONL file per `(session, branch)`) is **safe for multiple processes** that share the same root directory:
+
+- **Locking granularity:** one advisory lock file per `(session_id, branch)` at `<root>/<hex(session_id)>/<hex(branch)>.lock` (`flock` on Unix, `LockFileEx` on Windows, via `fs4`). Different branches and different sessions never contend.
+- **Atomic appends:** `append`, `append_batch`, `delete_before`, and `fork`'s writes into the destination branch take the exclusive lock for the whole read-modify-write window. `append` is `lock → read the branch → skip an already-present id → append + fsync → unlock`, so the latest-id check and the write are atomic across processes.
+- **Lock-free reads:** `read`, `read_turns_range`, and `latest_id` do not lock. They see either the previous file or a prefix-complete append; a torn trailing line from a crashed writer is ignored.
+- **Bounded waits:** a contended lock is retried for at most 10 seconds, then surfaces `SessionError::StoreError` instead of hanging. The blocking lock/IO runs on `spawn_blocking`, so the async runtime is never stalled.
+- **Unchanged guarantees:** re-appending an existing id is still a no-op, and torn trailing lines are still tolerated.
+
+Remaining limits: `clear_session` is a teardown operation and does not take every branch lock, so it must not race live writers. A `latest_id` followed by a *separate* `append` is a snapshot plus a write — `append` re-reads the true latest under the lock (no corruption), but an id computed from a stale snapshot may be skipped as already-present. Cross-process `EventSessionManager::chat` turns therefore still need a shared database-backed store or one writer process per session; direct event appends are safe. Advisory locks require all writers to cooperate and a filesystem with working record locks (NFS behavior depends on mount options).
+
 ### Event Types
 
 | `EventPayload` variant | Meaning |

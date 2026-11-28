@@ -17,11 +17,19 @@ Examples that call a model read `OPENAI_API_KEY` (and optionally
 | `basic_chat` | Minimal chat completion | key |
 | `basic_streaming` | Token streaming | key |
 | `basic_multi_provider` | Swap providers behind one interface | key |
+| `basic_together` | Together AI (OpenAI-compatible preset) | `TOGETHER_API_KEY` |
+| `basic_fireworks` | Fireworks AI | `FIREWORKS_API_KEY` |
+| `basic_huggingface` | HuggingFace Inference router | `HF_TOKEN` |
+| `basic_llama_cpp` | Local llama.cpp server | — |
+| `basic_vertex` | Vertex AI Gemini (OAuth access token) | `VERTEX_ACCESS_TOKEN` |
+| `browser_actions` | Headless Chrome: wait/click/screenshot/close | Chrome |
+| `connectors` | Git files + S3/GCS tools (SSRF guard) | — |
 | `basic_quick_start` | The 3-line happy path | key |
 | `basic_responses_api` | OpenAI Responses API | key |
 | `basic_batch_api` | Batch inference | key |
 | `basic_sandbox` | Local code sandbox | — |
 | `basic_token_counter` | Token counting and cost | — |
+| `basic_bedrock` | AWS Bedrock provider (chat + streaming) | AWS creds |
 
 ## Agents
 
@@ -32,6 +40,13 @@ Examples that call a model read `OPENAI_API_KEY` (and optionally
 | `agent_multi_tool` | Several tools in one turn | key |
 | `agent_plan_execute` | Plan → execute → replan | key |
 | `agent_handoffs` | Multi-agent handoff | key |
+| `agent_group_chat` | Multi-round roundtable with a shared transcript | — |
+| `agent_reflexion` | Act → evaluate → reflect → retry (offline mocks) | — |
+| `agent_tree_of_thoughts` | Breadth-first thought search with beam pruning (offline mocks) | — |
+| `agent_swarm` | Decentralized handoff with shared context variables (offline mocks) | — |
+| `agent_self_discover` | Compose a reasoning structure, then solve (offline mocks) | — |
+| `agent_rewoo` | Plan a tool DAG once, execute, then solve (offline mocks) | — |
+| `agent_lats` | MCTS action search with backtracking in a mock environment | — |
 | `agent_subagent` | Fresh-context child agent, summary only | key |
 | `agent_assistants` | OpenAI Assistants API | key |
 | `agent_deep_research` | Multi-round research with citations | key |
@@ -42,7 +57,13 @@ Examples that call a model read `OPENAI_API_KEY` (and optionally
 | Example | Shows | Env |
 |---|---|---|
 | `rag_bm25_search` | BM25 keyword search, no embeddings | — |
+| `rag_elasticsearch` | Elasticsearch / OpenSearch vector store | — |
+| `rag_weaviate` | Weaviate vector store | — |
 | `rag_document_loaders` | Load text/JSON/Markdown/PDF/CSV/HTML | — |
+| `rag_raptor` | Recursive summary tree, collapsed + tree traversal (offline mock) | — |
+| `rag_contextual_retrieval` | Context prefix fixes an ambiguous chunk (offline mock) | — |
+| `rag_new_loaders` | XLSX / PPTX / EPUB / EML / MBOX / SQL / Git loaders + connector parsers | — |
+| `rag_indexes_and_retrievers` | Summary/Keyword/Hierarchical indexes, headers, recursive + ensemble | — |
 | `semantic_splitter` | Semantic chunking | — |
 | `file_vectorstore` | File-backed vector store | — |
 | `rag_corrective_rag` | Grade → rewrite → re-retrieve | key |
@@ -76,6 +97,12 @@ Examples that call a model read `OPENAI_API_KEY` (and optionally
 |---|---|---|
 | `langgraph_basic_graph` | Nodes, edges, state | — |
 | `langgraph_conditional_edge` | Conditional routing | — |
+| `langgraph_presets` | ReAct / Supervisor / Swarm preset graphs (offline mocks) | — |
+| `langgraph_modes_and_send` | Four streaming modes + runtime `Send` map-reduce | — |
+| `langgraph_hitl_command` | interrupt → resume → fork with Graphviz/Mermaid output | — |
+| `langgraph_graph_as_tool` | Compiled graph invoked as a tool by a ReAct agent | — |
+| `langgraph_remote_graph` | Remote graph client + handler over a pluggable transport | — |
+| `email_read` | Parse an `.eml` message offline | — |
 
 ## Evaluation
 

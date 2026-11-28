@@ -130,6 +130,10 @@ This document provides detailed usage instructions. For a quick overview, see [R
     - Difference from the orchestrators
     - SubagentTool / SubagentFactory
     - Four invariants and the depth cap
+  - [5.9 GroupChat (Multi-Round Roundtable)](#59-groupchat-multi-round-roundtable--v0320)
+    - Difference from Supervisor
+    - Three selectors and three stop conditions
+    - Error semantics and limits
 - **Chapter 6 · Retrieval & Knowledge**
   - [6.1 Document Loaders](#61-document-loaders)
     - HTMLLoader
@@ -238,7 +242,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-langchainrust = "0.31"
+langchainrust = "0.32"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -3082,6 +3086,8 @@ Contract and limits:
 - Decision protocol: JSON `{"next":"<worker>","task":"..."}` / `{"next":"FINISH","answer":"..."}` is parsed first, with a `<<<NEXT>>>` delimiter fallback for weaker models — parsing lives in `parse_supervisor_decision`, the prompt envelope in `supervisor_envelope(objective, worker_names, round, history)`, and `SUPERVISOR_FINISH` is the constant `"FINISH"`;
 - The entry point is the trait method `run_with_context(input, &RunContext)` (there is no inherent `.run`); `RunContext::new(id)` / `new_random()` carries the run id, and `AgentTask::new(objective)` can be chained with an expected-output contract and allowed-tool list.
 
+> Need a roundtable (every participant shares one transcript) instead of dispatch-and-collect? See [5.9 GroupChat](#59-groupchat-multi-round-roundtable--v0320).
+
 #### 5.1.8 Agent Hooks (Five Safety Controls) ✨ v0.11.0
 
 Hooks inject safety controls into the agent execution lifecycle:
@@ -3572,7 +3578,7 @@ let tool = std::sync::Arc::new(search) as std::sync::Arc<dyn langchainrust::Base
 It is an opt-in feature (pulls in tokio-tungstenite):
 
 ```toml
-langchainrust = { version = "0.31", features = ["browser-cdp"] }
+langchainrust = { version = "0.32", features = ["browser-cdp"] }
 ```
 
 ```rust
@@ -3736,6 +3742,91 @@ The parent model sees an ordinary tool whose argument is `{"task": "..."}`.
 | No privilege escalation | Tool subset / budget / approval belong to the executor built by the factory |
 
 > Note: `SubagentFactory` is `Fn(depth) -> Result<Arc<AgentExecutor>, AgentError>`. A recursive subagent must wire `SubagentTool::with_depth(depth)` in its factory for `max_depth` to take effect.
+
+### 5.9 GroupChat (Multi-Round Roundtable) ✨ v0.32.0
+
+#### 5.9.1 Concept: how it differs from Supervisor
+
+`Supervisor` folds each worker's output back into the **router's private scratchpad**; `GroupChat` keeps one **transcript shared by everyone**: every speaker's prompt carries the full history, so later speakers can genuinely respond to earlier ones. It fits role-play, debate and iterative refinement on one objective; use `Supervisor` when you need dispatch-and-collect delegation.
+
+#### 5.9.2 Minimal usage
+
+```rust
+use langchainrust::{
+    AgentTask, GroupChat, GroupChatConfig, GroupParticipant, Orchestrator,
+    RunContext, SpeakerSelector, TaskAdapter, Termination,
+};
+use std::sync::Arc;
+
+// Any leaf agent (TaskAdapter wrapping an AgentExecutor) can be a participant.
+let researcher: Arc<dyn Orchestrator<Input = AgentTask, Output = String>> =
+    Arc::new(TaskAdapter::new(Arc::new(research_executor)));
+
+let chat = GroupChat::new(
+    vec![
+        GroupParticipant::new("Planner", planner).with_role("break the objective into steps"),
+        GroupParticipant::new("Researcher", researcher).with_role("supply facts"),
+        GroupParticipant::new("Critic", critic).with_role("find weaknesses"),
+        GroupParticipant::new("Writer", writer).with_role("write the final answer"),
+    ],
+    GroupChatConfig {
+        max_rounds: 6,
+        selector: SpeakerSelector::RoundRobin,
+        termination: Termination::MaxRounds,
+    },
+)?;
+
+let result = chat
+    .run_detailed(
+        AgentTask::new("Should we add a reranker to our RAG pipeline?"),
+        &RunContext::new_random(),
+    )
+    .await?;
+
+for m in &result.transcript {
+    println!("[round {}] {}: {}", m.round, m.speaker, m.content);
+}
+println!("{}", result.answer);
+```
+
+`run_detailed` returns `GroupChatResult { answer, transcript, rounds }`. If you only need the final answer, `GroupChat` also implements `Orchestrator<Input = AgentTask, Output = String>`, so it can enter an LCEL pipeline or serve as another orchestrator's worker.
+
+#### 5.9.3 Three selectors
+
+| Option | Behavior |
+|---|---|
+| `SpeakerSelector::RoundRobin` | Cycle through participants in registration order |
+| `SpeakerSelector::Keyword(Vec<(String, String)>)` | Match `(keyword, participant name)` rules against the **latest message** (the objective in round 1); the first hit wins; no hit falls back to round-robin; empty keywords are skipped |
+| `SpeakerSelector::Llm(router)` | The router sees the objective, participants and roles, the round and the full transcript, and returns `{"next":"Researcher"}` or `{"next":"FINISH","answer":"..."}` |
+
+LLM routing parses JSON first, then falls back to `<<<NEXT>>>name<<<END_NEXT>>>` (optionally with `<<<ANSWER>>>...<<<END_ANSWER>>>`). If neither parses, it returns `GroupChatError::SelectorFailed` — it **never silently falls back to round-robin**. A name that is not registered returns `UnknownSpeaker`. The parser and prompt envelope are `parse_group_chat_decision` and `group_chat_envelope`.
+
+#### 5.9.4 Three stop conditions (first to fire wins)
+
+| Condition | Meaning |
+|---|---|
+| `max_rounds` | Hard cap; values below 1 clamp to 1 at construction |
+| Moderator `FINISH` | Ends the discussion as soon as the router returns `FINISH`; an empty `answer` falls back to the last message |
+| `Termination::Consensus { threshold }` | Ends when `consensus_score(transcript) >= threshold` |
+
+The first version of `consensus_score` is deterministic and embedding-free: `1.0` when the latest message contains a standalone `PASS` marker (`CONSENSUS_PASS_MARKER`); otherwise `1.0` when the two latest messages are identical after whitespace collapsing and lowercasing; `0.0` in every other case. A threshold in `(0.0, 1.0]` therefore behaves like `1.0`.
+
+#### 5.9.5 Error semantics and limits
+
+| Error | When |
+|---|---|
+| `EmptyParticipants` | Constructed with an empty participant list |
+| `UnknownSpeaker(name)` | The selection names an unregistered participant |
+| `SelectorFailed(msg)` | The router call failed or its output is unparseable (message includes the round) |
+| `WorkerFailed { speaker, round, source }` | A speaker failed; the speaker and round are preserved, never swallowed |
+| `MaxRoundsExceeded { rounds }` | No content to return (`max_rounds` is clamped to ≥1, so normal paths never hit it) |
+
+Other limits:
+
+- Every participant is still a leaf `Orchestrator`; its own executor owns budget / cost / approval, and `GroupChat` does not aggregate token cost again;
+- `GroupChatResult.rounds == transcript.len()` (completed speaking rounds); if the router emits `FINISH` before anyone speaks, `rounds == 0`;
+- Each worker's `AgentTask` inherits the parent's `expected_output` and `allowed_tools`, so constraints are never relaxed;
+- Runnable example: `crates/lc/examples/agent/group_chat.rs` (`cargo run --example agent_group_chat`, mock-only, no API key).
 
 ## Chapter 6 · Retrieval & Knowledge
 
@@ -4025,7 +4116,7 @@ A CPU-only local embedding backend built on [Candle](https://github.com/huggingf
 
 ```toml
 # Cargo.toml
-langchainrust = { version = "0.31", features = ["local-candle"] }
+langchainrust = { version = "0.32", features = ["local-candle"] }
 ```
 
 ```rust
@@ -4240,7 +4331,7 @@ Persistent vector store using Chroma. Requires a running Chroma service (default
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.31", features = ["chromadb"] }
+langchainrust = { version = "0.32", features = ["chromadb"] }
 ```
 
 ```rust
@@ -4631,7 +4722,7 @@ If you only need the vector leg, the free function (available since v0.23.0) `la
 `UnifiedHybridIndex` fuses with RRF on the client, which requires pulling both candidate lists back into memory. `QdrantVectorStore` (≥ 1.10) can push **multi-branch recall + fusion** down to the server-side Query API — a single network round trip. The capability is detected via the `NativeHybridSearch` trait — stores without it fail explicitly and point you to client-side RRF, never silently degrade.
 
 ```toml
-langchainrust = { version = "0.31", features = ["qdrant-integration"] }
+langchainrust = { version = "0.32", features = ["qdrant-integration"] }
 ```
 
 ```rust
@@ -5493,8 +5584,8 @@ If you don't want to wire an HTTP framework yourself, enable the `axum` feature 
 
 ```toml
 [dependencies]
-langchainrust = "0.31"
-lc-a2a = { version = "0.31", features = ["axum"] }
+langchainrust = "0.32"
+lc-a2a = { version = "0.32", features = ["axum"] }
 ```
 
 ```rust
@@ -5559,7 +5650,7 @@ while let Some(event) = stream.next().await {
 **WebSocket transport (`ws` feature, 0.27.0 #186)**: a second transport alongside SSE. With the `ws` feature on, the server exposes `GET /ws`, sharing the **exact same auth and per-connection filtering** as `/events` — bearer auth, the B7 cross-tenant `notification_visible` guard, and the `?taskId=` restriction all apply identically, and each filtered `TaskPushNotification` is serialized into **one text frame** for that connection. On the client, `connect_ws` / `send_task_streaming_ws` mirror `connect_sse` / `send_task_streaming`, and `A2AWebSocketStream::next()` answers protocol pings to keep an idle subscription alive while skipping pongs and binary frames. The two transports carry identical semantics; pick per deployment (WS suits a long-lived connection that does not want HTTP/SSE buffering):
 
 ```toml
-lc-a2a = { version = "0.31", features = ["ws"] }   # the server also needs the axum feature to serve
+lc-a2a = { version = "0.32", features = ["ws"] }   # the server also needs the axum feature to serve
 ```
 
 ```rust
@@ -5734,7 +5825,7 @@ let task = resilient.send_task(A2AMessage::user("hello")).await?;
 MCP and A2A solve **agent ↔ agent / agent ↔ tool**; many existing applications only speak OpenAI's `/v1/chat/completions`. The `openai-server` feature fills that gap with an axum `Router` backed by any `ChatBackend` (an agent, a chain, or a bare chat model).
 
 ```toml
-langchainrust = { version = "0.31", features = ["openai-server"] }
+langchainrust = { version = "0.32", features = ["openai-server"] }
 ```
 
 ```rust
@@ -6115,7 +6206,7 @@ Converts LLM / Chain / Tool / Retriever start / end / error events into OpenTele
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.31", features = ["opentelemetry"] }
+langchainrust = { version = "0.32", features = ["opentelemetry"] }
 ```
 
 ```rust
@@ -6133,7 +6224,7 @@ Nested spans; export to Jaeger / Tempo / Grafana.
 **One-shot OTLP export pipeline ✨ v0.22.4**: the `opentelemetry` feature carries API-only dependencies (spans are recorded in-process but never actually exported). To ship spans to an OpenTelemetry Collector, enable the `otlp` feature and use the batteries-included pipeline — OTLP over **HTTP/JSON** (reqwest, no native-TLS toolchain needed), a batch processor on the Tokio runtime, globally installed W3C trace-context propagation, and a `service.name` resource:
 
 ```toml
-langchainrust = { version = "0.31", features = ["otlp"] }
+langchainrust = { version = "0.32", features = ["otlp"] }
 ```
 
 ```rust
@@ -6660,7 +6751,7 @@ Workflow (using the document store as an example): first `create_indexes()` buil
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.31", features = ["mongodb-persistence"] }
+langchainrust = { version = "0.32", features = ["mongodb-persistence"] }
 ```
 
 #### 9.1.3 Usage
@@ -6735,14 +6826,14 @@ A one-line memory aid: Redis is "a shared warehouse used by many people", SQLite
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.31", features = ["redis-storage"] }
+langchainrust = { version = "0.32", features = ["redis-storage"] }
 ```
 
 or
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.31", features = ["sqlite-storage"] }
+langchainrust = { version = "0.32", features = ["sqlite-storage"] }
 ```
 
 #### 9.2.3 RedisDocumentStore
@@ -7075,7 +7166,7 @@ Backend capability boundaries (v0.22.4):
 The execution budget is enforced with **wasm fuel** (`timeout_ms × 1000` instructions, at least 1000) instead of a racy wall-clock thread, and exhaustion maps **deterministically** to `SandboxError::Timeout`. Any language other than `Language::Wasm` yields `SandboxError::UnsupportedLanguage`.
 
 ```toml
-lc-tools = { version = "0.31", features = ["sandbox-wasm"] }
+lc-tools = { version = "0.32", features = ["sandbox-wasm"] }
 # The `langchainrust` facade does not forward this feature yet, so enable it on lc-tools;
 # cargo feature unification still lets you import the type from the facade:
 # langchainrust::tools::sandbox::WasmSandbox

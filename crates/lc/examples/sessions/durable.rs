@@ -31,7 +31,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("recovered: {} messages", recovered.messages.len());
 
     // Fork a branch from the current state without touching the trunk.
-    let forked = manager.fork_session(&session_id, "experiment", None).await?;
+    let forked = manager
+        .fork_session(&session_id, "experiment", None)
+        .await?;
     let forked_history = forked.history(&session_id).await?;
     println!("forked branch: {} messages", forked_history.len());
 

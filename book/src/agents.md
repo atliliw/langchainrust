@@ -13,6 +13,13 @@ Agents are autonomous systems that use LLMs to decide which actions to take.
 | AdaptiveRAG | Adaptive retrieval routing | Different retrieval strategies |
 | DeepResearch | Multi-round research | Comprehensive reports |
 | `Supervisor` (orchestrator) | Runtime routing to named sub-agents | One objective, several specialist agents |
+| `ReflexionAgent` (orchestrator) | Act → evaluate → self-reflect → retry | Tasks improved by failure feedback |
+| `GroupChat` (orchestrator) | Multi-round roundtable with a shared transcript | Role-play, debate, iterative refinement |
+| `TreeOfThoughts` (orchestrator) | Breadth-first thought search with beam pruning | Planning with several competing paths |
+| `Swarm` (orchestrator) | Decentralized handoff between peer agents | No central router; peers decide who is next |
+| `SelfDiscoverAgent` (orchestrator) | Compose a reasoning structure, then solve | Problems that need a task-specific plan of attack |
+| `ReWooAgent` (orchestrator) | Plan a tool DAG once, execute, then solve | Multi-tool tasks where observations are bulky |
+| `LatsAgent` (orchestrator) | MCTS action search against an environment | Multi-step tool tasks that need backtracking |
 
 ## Basic Usage
 
@@ -70,6 +77,297 @@ adjusts it later; values below 1 clamp to 1) — if the model never emits
 `SUPERVISOR_FINISH`, the run errors instead of looping forever. Decisions parse as JSON
 first, with a `<<<NEXT>>>` delimiter fallback (`parse_supervisor_decision`), so weaker
 models still work with an envelope prompt (`supervisor_envelope`).
+
+## Reflexion: Learn From Failed Attempts
+
+`ReflexionAgent` runs a three-role loop: an **actor** produces an answer, an
+**evaluator** judges it (JSON verdict), and on failure a **reflector** turns the
+feedback into a concise lesson. Every later attempt receives the accumulated
+reflections, so the actor does not repeat the same mistake.
+
+```rust
+use langchainrust::{RunContext, ReflexionAgent, ReflexionConfig};
+use std::sync::Arc;
+
+let reflexion = ReflexionAgent::new(
+    actor,       // Arc<dyn Orchestrator<Input = AgentTask, Output = String>>
+    evaluator,   // {"passed": true} or {"passed": false, "feedback": "..."}
+    reflector,   // turns feedback into one actionable lesson
+    ReflexionConfig::new(3),
+);
+
+let result = reflexion
+    .run_detailed("What is the capital of France?", &RunContext::new_random())
+    .await?;
+println!("success={} rounds={}", result.success, result.rounds());
+```
+
+`ReflexionResult` keeps every attempt (`answer`, `passed`, `score`, `feedback`,
+`reflection`), so callers can inspect why the loop converged or gave up. The
+loop is bounded by `max_attempts` (clamped to at least 1); when the budget is
+exhausted it returns the last attempt with `success = false`.
+`Orchestrator::run_with_context` returns just the final answer.
+
+## Tree of Thoughts: Search Over Reasoning Paths
+
+`TreeOfThoughts` asks a **generator** for `breadth` candidate next thoughts,
+scores each with an **evaluator**, and keeps only the `beam_width` best states
+per depth. The remaining tree is bounded by `max_nodes` (default 64), so a wide
+search cannot explode.
+
+```rust
+use langchainrust::{RunContext, TotConfig, TreeOfThoughts};
+
+let tot = TreeOfThoughts::new(
+    generator,  // {"thoughts": ["...", "..."]}
+    evaluator,  // {"score": 0.0..=1.0}
+    TotConfig::new(3, 3, 2), // breadth, depth, beam_width
+);
+
+let result = tot.run_detailed("Plan the trip", &RunContext::new_random()).await?;
+println!("best path: {:?}", result.best_path);
+```
+
+`TotResult` keeps the best leaf (`answer`), its root-to-leaf `best_path`, every
+explored `states`, and the number of `nodes` evaluated. Unparseable generator or
+evaluator replies are errors rather than silently dropped branches.
+
+## Swarm: Decentralized Handoff
+
+`Supervisor` centralizes routing. `Swarm` has no router: the active agent either
+answers or hands control to one of the agents it is allowed to reach. Context
+variables (`{"currency":"EUR"}`) travel with the handoff, so the next agent does
+not need the whole conversation replayed.
+
+```rust
+use langchainrust::{RunContext, Swarm, SwarmAgent, SwarmConfig};
+use std::sync::Arc;
+
+let swarm = Swarm::new(
+    vec![
+        SwarmAgent::new("Triage", triage).handoff_to("Billing"),
+        SwarmAgent::new("Billing", billing),
+    ],
+    SwarmConfig::new("Triage").with_max_handoffs(4),
+)?;
+
+let result = swarm.run_detailed("I was charged twice", &RunContext::new_random()).await?;
+println!("{} answered: {}", result.agent, result.answer);
+```
+
+Replies are JSON (`{"handoff":"Billing","context":{...}}`) with a
+`<<<HANDOFF>>>Billing<<<END_HANDOFF>>>` fallback. Construction validates unique
+names, the entry agent, and every handoff target. A target outside the current
+agent's allowlist is `SwarmError::HandoffNotAllowed`; `max_handoffs` bounds a
+ping-pong; a failing agent keeps its `name` and `round` in the error.
+
+## Self-Discover: Compose Then Solve
+
+`SelfDiscoverAgent` first asks a **composer** to adapt atomic reasoning modules
+(decomposition, critical thinking, verification, ...) into task-specific
+structures, then runs a **solver** on the first structure.
+
+```rust
+use langchainrust::{RunContext, SelfDiscoverAgent, SelfDiscoverConfig};
+
+let discover = SelfDiscoverAgent::new(composer, solver, SelfDiscoverConfig::new(3));
+let result = discover.run_detailed("Break down the trip cost", &RunContext::new_random()).await?;
+println!("structure={} answer={}", result.used_structure.name, result.answer);
+```
+
+The composer replies `{"structures":[{"name":"...","steps":["..."]}]}`
+(delimiter fallback: `<<<STRUCTURE>>>{json}<<<END_STRUCTURE>>>`). The result keeps
+every proposed structure (capped by `max_structures`) plus the one that ran.
+Output that contains no usable structure is an explicit error.
+
+## ReWOO: One-Shot Tool DAG
+
+ReAct injects one observation per turn. `ReWooAgent` splits the work: a
+**planner** emits the whole tool DAG once, an executor runs it (independent
+steps in parallel, `#E1` references substituted), and a **solver** sees every
+observation a single time.
+
+```rust
+use langchainrust::{ReWooAgent, ReWooConfig, ReWooToolExecutor, RunContext};
+
+let rewoo = ReWooAgent::new(planner, solver, tools, ReWooConfig::default().with_max_retries(1));
+let result = rewoo.run_detailed("Twice the population of Paris?", &RunContext::new_random()).await?;
+```
+
+Tool access goes through the `ReWooToolExecutor` trait, so any tool registry can
+back it. Plans are validated before execution: empty plans, duplicate ids,
+unknown dependencies, and cycles are rejected; a failed step reports its id,
+tool, and attempt count, and can be retried `max_retries` times.
+
+## LATS: MCTS Over Actions
+
+`LatsAgent` applies Monte Carlo tree search to actions instead of thoughts. Each
+iteration selects a node by UCT, expands it with candidate actions, simulates a
+greedy rollout, and backpropagates the value. Dead ends are recorded, not
+returned: the best terminal-success path wins, and when nothing succeeded the
+highest-average node is returned so the dead ends stay inspectable.
+
+```rust
+use langchainrust::{LatsAgent, LatsConfig, LatsEnvironment, RunContext};
+
+let lats = LatsAgent::new(
+    expander,       // {"actions": ["...", "..."]}
+    evaluator,      // {"score": 0.0..=1.0} for non-terminal rollouts
+    environment,    // Arc<dyn LatsEnvironment>
+    LatsConfig::new(8, 4, 2), // iterations, depth, children
+);
+let result = lats.run_detailed("Reach count 3", &RunContext::new_random()).await?;
+println!("success={} path={:?}", result.success, result.best_path);
+```
+
+The environment contract is crucial: `step(path, action)` derives its state from
+the **action path**, not from mutable shared state. Search replays prefixes and
+explores siblings, so an environment that keeps side effects between calls would
+leak state across branches; implementations that must touch real systems should
+snapshot/restore or make actions idempotent.
+
+## Choosing a Multi-Agent Pattern
+
+| Scenario | Use |
+|---|---|
+| Fixed pipeline | `SequentialPipeline` |
+| Dynamically pick a specialist | `Supervisor` |
+| Parallel perspectives / voting | `FanOutFanIn` |
+| Explicit handover to an expert | `HandoffManager` |
+| Sub-task needs an isolated context | `SubagentTool` |
+| Cross-process / cross-service | A2A |
+| Complex state graph | `LangGraph` |
+| Multi-round roundtable / role-play | `GroupChat` |
+| Explore several reasoning paths, then take the best | `TreeOfThoughts` |
+| Peers hand control to each other without a router | `Swarm` |
+| The right reasoning shape is task-specific | `SelfDiscoverAgent` |
+| Many tools, and observations should not be re-injected every turn | `ReWooAgent` |
+| Actions change the world, and dead ends must be undone | `LatsAgent` |
+
+## GroupChat: Multi-Round Roundtable
+
+`Supervisor` keeps prior results in a private scratchpad and asks a router who acts
+next. `GroupChat` is the conversational counterpart: every participant sees the
+**whole transcript**, and one participant speaks per round. That is what makes it
+fit debates, role-play, and iterative refinement where later speakers must react to
+earlier ones rather than just receive a subtask.
+
+```rust
+use langchainrust::{
+    AgentTask, GroupChat, GroupChatConfig, GroupParticipant, Orchestrator,
+    RunContext, SpeakerSelector, Termination,
+};
+use std::sync::Arc;
+
+// Any leaf agent behind the Orchestrator trait (TaskAdapter wraps an AgentExecutor).
+let planner: Arc<dyn Orchestrator<Input = AgentTask, Output = String>> =
+    Arc::new(TaskAdapter::new(Arc::new(planner_executor)));
+
+let chat = GroupChat::new(
+    vec![
+        GroupParticipant::new("Planner", planner).with_role("break the objective into steps"),
+        GroupParticipant::new("Researcher", researcher).with_role("supply facts"),
+        GroupParticipant::new("Critic", critic).with_role("find weaknesses"),
+        GroupParticipant::new("Writer", writer).with_role("write the final answer"),
+    ],
+    GroupChatConfig {
+        max_rounds: 6,
+        selector: SpeakerSelector::RoundRobin,
+        termination: Termination::MaxRounds,
+    },
+)?;
+
+let result = chat
+    .run_detailed(AgentTask::new("Should we add a reranker?"), &RunContext::new_random())
+    .await?;
+
+for message in &result.transcript {
+    println!("[round {}] {}: {}", message.round, message.speaker, message.content);
+}
+println!("{}", result.answer);
+```
+
+**Speaker selection**
+
+- `SpeakerSelector::RoundRobin` — registration order, wrapping around.
+- `SpeakerSelector::Keyword(vec![("security".into(), "Critic".into())])` — the first
+  rule matching the last message (or the objective before round 1) wins; no match
+  falls back to round-robin for that turn.
+- `SpeakerSelector::Llm(router)` — the router sees the objective, participant names
+  and roles, the round, and the transcript. It answers with
+  `{"next":"Researcher"}` or `{"next":"FINISH","answer":"..."}`. A `<<<NEXT>>>...`
+  delimiter form is accepted as a fallback (`parse_group_chat_decision`); an
+  unparseable reply is an error (`SelectorFailed`), never a silent round-robin.
+
+**Termination** — first condition to fire wins:
+
+- `max_rounds` always bounds the discussion (values below 1 clamp to 1);
+- a router `FINISH` always ends it;
+- `Termination::Consensus { threshold }` additionally stops when
+  `consensus_score` reaches the threshold. The first version is deliberately
+  embedding-free: a standalone `PASS` marker in the latest message scores `1.0`,
+  otherwise identical last two messages score `1.0`, and everything else `0.0`.
+
+**Durable transcript (C3)**
+
+A roundtable can outlive the process that started it. Attach a transcript store
+and a run id; every message is appended as soon as it is produced, and a restarted
+`GroupChat` over the same store resumes at `max(round) + 1` instead of starting
+over:
+
+```rust
+use langchainrust::{FileGroupChatTranscriptStore, GroupChat};
+use std::sync::Arc;
+
+let store = Arc::new(FileGroupChatTranscriptStore::new("./transcripts")?);
+let chat = GroupChat::new(participants, config)?
+    .with_transcript_store(store, "brief-2026-11-27");
+```
+
+A later process rebuilds its participants and configuration, reopens the same
+store, and passes the same run id; it continues from the next round:
+
+```rust
+let resumed = GroupChat::new(participants, config)?
+    .with_transcript_store(store, "brief-2026-11-27");
+```
+
+- `FileGroupChatTranscriptStore` writes one JSONL file per run (the run id is
+  hex-encoded, so `/`, `..` or non-ASCII ids are filesystem-safe), syncs after
+  each append, treats a re-appended `(round, speaker)` as a no-op, and tolerates a
+  torn trailing line left by a crashed writer.
+- `MemoryGroupChatTranscriptStore` is the process-local variant for tests.
+- `max_rounds` is a **global** cap: a resumed run whose transcript already used
+  every round returns that transcript without calling another worker. `rounds` on
+  the result counts the whole transcript, prior runs included.
+- Without a store, the transcript stays in memory exactly as before.
+
+Any `GroupChatTranscriptStore` implementation (`load` / `append` / `clear`) can be
+plugged in for a database or object store.
+
+**Failure degradation**
+
+By default a failing worker no longer aborts the discussion. GroupChat appends a
+`[worker failed: <speaker>: <error>]` message to the transcript and moves on, so
+the selector — the keyword selector in particular — can route around an unhealthy
+participant:
+
+```rust
+SpeakerSelector::Keyword(vec![
+    ("[worker failed:".into(), "Critic".into()),
+    ("security".into(), "Critic".into()),
+])
+```
+
+- `GroupChat::with_fail_fast(true)` restores the old behavior of returning
+  `GroupChatError::WorkerFailed { speaker, round, source }` on the first failure.
+- If every participant has failed at least once and no message was ever produced,
+  the run still returns `WorkerFailed` rather than a transcript of placeholders.
+- Unknown speaker names remain structured `UnknownSpeaker` errors.
+
+Like `Supervisor`, each worker runs its own full lifecycle (budget, cost,
+approval); `GroupChat` only composes them. For a runnable offline demo, see
+`crates/lc/examples/agent/group_chat.rs` (`agent_group_chat`).
 
 ## Subagent: Context Isolation
 

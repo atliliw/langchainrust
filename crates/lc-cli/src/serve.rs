@@ -34,29 +34,32 @@ struct AgentBackend {
 impl ChatBackend for AgentBackend {
     async fn complete(&self, messages: Vec<Message>) -> Result<LLMResult, String> {
         let input = last_human_text(&messages);
-        let text = self.executor.invoke(input).await.map_err(|e| e.to_string())?;
+        let text = self
+            .executor
+            .invoke(input)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok(LLMResult {
             content: text,
             model: "langchainrust-agent".to_string(),
             token_usage: None,
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 
     async fn stream_chat(
         &self,
         messages: Vec<Message>,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>,
-        String,
-    > {
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String> {
         let text = self.complete(messages).await?.content;
         let chunk = StreamChunk {
             text,
             thinking_content: None,
             token_usage: None,
             tool_calls: None,
+            finish_reason: None,
         };
         Ok(Box::pin(once(async move { Ok(chunk) })))
     }
@@ -100,22 +103,21 @@ where
             token_usage: None,
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 
     async fn stream_chat(
         &self,
         messages: Vec<Message>,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>,
-        String,
-    > {
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String> {
         let text = self.complete(messages).await?.content;
         let chunk = StreamChunk {
             text,
             thinking_content: None,
             token_usage: None,
             tool_calls: None,
+            finish_reason: None,
         };
         Ok(Box::pin(once(async move { Ok(chunk) })))
     }

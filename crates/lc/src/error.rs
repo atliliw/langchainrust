@@ -74,7 +74,9 @@ pub use lc_tools::sandbox::SandboxError;
 pub use lc_callbacks::LangSmithError;
 
 // ---- Graph Errors ----
+#[cfg(feature = "graph")]
 pub use lc_langgraph::errors::GraphError;
+#[cfg(feature = "graph")]
 pub use lc_langgraph::PersistenceError;
 
 // ---- Guardrail Errors ----
@@ -240,9 +242,11 @@ pub enum Error {
 
     // ---- LangGraph ----
     /// Graph execution error.
+    #[cfg(feature = "graph")]
     #[error("Graph error: {0}")]
     Graph(#[from] GraphError),
     /// Graph persistence error.
+    #[cfg(feature = "graph")]
     #[error("Persistence error: {0}")]
     Persistence(#[from] PersistenceError),
 

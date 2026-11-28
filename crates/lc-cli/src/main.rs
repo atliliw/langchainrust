@@ -96,15 +96,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             auth,
             mcp_port,
             a2a_port,
-        } => serve::run(
-            port,
-            model.as_deref(),
-            &backend,
-            auth.as_deref(),
-            mcp_port,
-            a2a_port,
-        )
-        .await,
+        } => {
+            serve::run(
+                port,
+                model.as_deref(),
+                &backend,
+                auth.as_deref(),
+                mcp_port,
+                a2a_port,
+            )
+            .await
+        }
         Command::Eval {
             dataset,
             output,

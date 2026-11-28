@@ -228,3 +228,188 @@ while let Some(event) = stream.next().await {
 println!("{}", compiled.visualize_ascii());
 println!("{}", compiled.visualize_mermaid());
 ```
+
+## Prebuilt Agent Graphs
+
+Three presets assemble ordinary `StateGraph`s — they are not a separate agent
+runtime, so they checkpoint, stream, and compose like any hand-built graph.
+Models and tools are behind small traits, which keeps the graphs offline-testable.
+
+```rust
+use langchainrust::{
+    create_react_agent, create_supervisor, create_swarm,
+    ReactPresetConfig, ReactPresetState, SupervisorPresetConfig,
+    SupervisorPresetState, SwarmPresetConfig, SwarmPresetState,
+};
+
+// ReAct: model → tools → model … until Finish.
+let graph = create_react_agent(decider, tools, ReactPresetConfig::new(8))?;
+let result = graph.invoke(ReactPresetState::new("what is 2+2?")).await?;
+
+// Supervisor: one router assigns instructions to named workers.
+let graph = create_supervisor(router, workers, SupervisorPresetConfig::new(8))?;
+let result = graph.invoke(SupervisorPresetState::new("objective")).await?;
+
+// Swarm: peers hand control to each other; no central router.
+let graph = create_swarm(agents, SwarmPresetConfig::new("Triage", 8))?;
+let result = graph.invoke(SwarmPresetState::new("objective", "Triage")).await?;
+```
+
+Behavior notes:
+
+- ReAct feeds tool errors and unknown tool names back as observations (the model
+  can recover); a model failure aborts the run. `max_iterations` bounds tool rounds.
+- Supervisor rejects an empty worker map and the reserved name `supervisor`;
+  routing to an unknown worker is a `GraphError::RoutingError`.
+- Swarm rejects a missing entry and unknown handoff targets; `max_handoffs`
+  stops a ping-pong. Worker/agent names are validated at graph build time.
+
+## Streaming Modes
+
+`stream_with_modes` selects the LangGraph event families. Errors are never
+filtered; asking for a mode twice does not duplicate events.
+
+```rust
+use langchainrust::{ModeStreamEvent, StreamMode};
+
+let events = compiled
+    .stream_modes_collected(
+        state,
+        &[
+            StreamMode::Values,   // full state: Start / StateUpdate / End
+            StreamMode::Updates,  // per-node output
+            StreamMode::Messages, // token deltas from node StreamWriters
+            StreamMode::Custom,   // application events
+        ],
+    )
+    .await?;
+```
+
+`stream_mode(input, mode)` is the single-mode convenience. A node that emits
+tokens and then returns has its queued events drained before the node is marked
+complete, so `Messages` / `Custom` events are not lost to a `select!` race.
+
+## Send / Map-Reduce
+
+`Send` fans out a **runtime-decided** number of branches. The router runs after
+its source node; each branch receives a copy of the state with its `Send::input`
+JSON object merged on top, and results are reduced in send declaration order, so
+the merge is deterministic regardless of completion order.
+
+```rust
+use langchainrust::{Send, SendRouter, StateGraph};
+
+struct FanOut;
+#[async_trait]
+impl SendRouter<MapState> for FanOut {
+    async fn routes(&self, state: &MapState) -> GraphResult<Vec<Send>> {
+        Ok(state.items.iter()
+            .map(|item| Send::new("map").with_input(json!({"item": item})))
+            .collect())
+    }
+    fn declared_targets(&self) -> Vec<String> { vec!["map".into()] }
+}
+
+graph.add_send("dispatch", "reduce", FanOut);
+```
+
+`declared_targets` is only used by static validation (reachability / cycle
+checks); runtime targets are validated against the node registry. The fan-out
+concurrency bound (`with_max_concurrency`) applies; results still fold in send
+order. Append-style reducers expect **deltas**: a reduce node that returns the
+already-merged vector unchanged will append it again.
+
+## Visualization (C4)
+
+`visualize` renders the same graph for different consumers; node ids are
+sanitized for Mermaid (labels keep the original name), and nodes that wrap a
+nested graph render as a `subgraph`/`cluster` listing the nested nodes.
+
+```rust
+use langchainrust::GraphFormat;
+
+compiled.visualize(GraphFormat::Ascii);     // terminal
+compiled.visualize(GraphFormat::Mermaid);   // ```mermaid graph TD
+compiled.visualize(GraphFormat::Graphviz);  // digraph G { ... }
+compiled.visualize(GraphFormat::Json);      // structural JSON
+```
+
+Conditional edges render with their router/route label plus a dashed default
+edge; fan-out and fan-in edges are labelled. `visualize_graphviz()` is also
+available directly.
+
+## Graph-as-Tool (C5)
+
+`GraphTool` wraps a `CompiledGraph` as a `BaseTool`, so a ReAct or
+function-calling agent can invoke a whole graph as one function.
+
+```rust
+use langchainrust::{BaseTool, GraphTool};
+
+let tool: Arc<dyn BaseTool> = Arc::new(GraphTool::for_agent_state(
+    "research_graph",
+    "Run the research graph. Input: objective string.",
+    graph,
+));
+```
+
+`GraphTool::for_agent_state` accepts a JSON string or `{"input": "..."}` and
+returns the graph's `output` (falling back to rendered messages). For other
+state types use `GraphTool::new` with explicit JSON→state and state→text
+mappers. The graph runs through `invoke`; a suspension surfaces as a tool error
+unless the caller drives resume separately.
+
+## Unified Command & Time Travel (C6)
+
+`interrupt(payload)` is the node-side convenience for
+`GraphError::InterruptRequest`. Outside the graph, `Command` is the single entry
+point for the two control operations:
+
+```rust
+use langchainrust::{interrupt, Command};
+
+// inside a node
+return Err(interrupt(json!({"question": "approve?"})));
+
+// resume an interrupted node (optionally pin the exact checkpoint)
+let result = compiled
+    .invoke_command(
+        Command::resume("approval", json!({"answer": "yes"}))
+            .with_checkpoint(payload["__checkpoint_id"].as_str().unwrap()),
+    )
+    .await?;
+
+// time travel: fork from an old checkpoint, optionally replacing the state
+let forked = compiled
+    .invoke_command(
+        Command::fork(checkpoint_id, "finish")
+            .with_state(serde_json::to_value(AgentState::new("forked"))?),
+    )
+    .await?;
+```
+
+A `Command` must carry exactly one of `resume` / `fork`; both or neither is an
+error. The underlying `resume_with_value`, `resume_from_interrupt`,
+`get_state_history`, and `fork_from` remain available for finer control.
+
+## Remote Graph (C5)
+
+`RemoteGraphClient` and `handle_invoke` split client and server without binding
+either to an HTTP framework. The wire format is
+`{"state": ...}` → `{"state": ..., "recursion_count": N}`.
+
+```rust
+use langchainrust::{handle_invoke, RemoteGraphClient, RemoteGraphTransport};
+
+// Server side (wire into axum/actix/hyper):
+let body = handle_invoke(&graph, &request_body).await?;
+
+// Client side: implement the transport, or use HttpRemoteGraphTransport
+// (feature `remote-graph`) for reqwest.
+let client = RemoteGraphClient::new(transport, "https://graph.example");
+let (state, recursion) = client.invoke(&state).await?;
+```
+
+Only state and the recursion count cross the wire; steps/checkpoints stay on
+the server. The reqwest transport is optional so the default build stays
+network-free.

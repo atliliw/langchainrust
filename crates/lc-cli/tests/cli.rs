@@ -67,12 +67,18 @@ fn init_rejects_non_empty_directory() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("keep.txt"), "x").unwrap();
 
-    let out = bin().args(["init", dir.to_str().unwrap()]).output().unwrap();
+    let out = bin()
+        .args(["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
     assert!(
         !out.status.success(),
         "init must refuse to overwrite a non-empty directory"
     );
-    assert!(dir.join("keep.txt").exists(), "existing file must not be removed");
+    assert!(
+        dir.join("keep.txt").exists(),
+        "existing file must not be removed"
+    );
 }
 
 #[test]

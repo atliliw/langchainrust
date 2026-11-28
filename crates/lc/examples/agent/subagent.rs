@@ -25,12 +25,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tools.clone(),
             Some("You are a careful calculator. Use the tool.".to_string()),
         );
-        Ok(Arc::new(AgentExecutor::new(Arc::new(agent), tools).with_max_iterations(5)))
+        Ok(Arc::new(
+            AgentExecutor::new(Arc::new(agent), tools).with_max_iterations(5),
+        ))
     });
 
     let subagent = SubagentTool::new(
-        SubagentConfig::new("calculator", "Delegate arithmetic to a child agent")
-            .with_max_depth(1),
+        SubagentConfig::new("calculator", "Delegate arithmetic to a child agent").with_max_depth(1),
         factory,
     );
 

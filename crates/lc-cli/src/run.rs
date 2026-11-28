@@ -35,9 +35,7 @@ fn locate_manifest() -> Result<PathBuf, Box<dyn std::error::Error>> {
             return Ok(candidate);
         }
         if !dir.pop() {
-            return Err(
-                "no Cargo.toml found in this directory or any parent".into(),
-            );
+            return Err("no Cargo.toml found in this directory or any parent".into());
         }
     }
 }

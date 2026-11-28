@@ -5,6 +5,147 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — Capability roadmap
+
+### Added
+
+- **ReflexionAgent (`lc-agents`)**: act → evaluate → self-reflect → retry loop.
+  Keeps every attempt (answer, verdict, score, feedback, reflection) and feeds
+  accumulated reflections into later attempts. `ReflexionConfig::new(n)` bounds
+  the loop; `Orchestrator` returns the final answer.
+- **`agent_reflexion` example**: runnable offline with mock actor/evaluator/reflector.
+- **`TreeOfThoughts` (`lc-agents`)**: breadth-first thought search. A generator
+  proposes `breadth` candidates per expansion, an evaluator scores them, and only
+  the `beam_width` best states are expanded at each depth (`max_nodes` caps the
+  tree). `TotResult` returns the best leaf, its root-to-leaf path, and every
+  explored state. `TotConfig` / `ThoughtState` / `TotResult`; JSON and
+  `<<<THOUGHT>>>` parsing (`parse_thoughts`, `parse_tot_score`).
+- **`Swarm` (`lc-agents`)**: decentralized handoff. Each `SwarmAgent` answers or
+  hands control to an allowed peer via `{"handoff":"...","context":{...}}`
+  (delimiter fallback), with context variables carried across hops.
+  Construction validates duplicate names, the entry agent, and every target;
+  `max_handoffs` bounds loops, and failures keep the agent name and round.
+- **`SelfDiscoverAgent` (`lc-agents`)**: a composer adapts reasoning modules into
+  task-specific `DiscoveredStructure`s, then a solver executes the first one.
+  `SelfDiscoverConfig` caps structures; unparseable composer output is an error.
+- **`ReWooAgent` (`lc-agents`)**: planner emits a `ReWooPlan` of `ReWooStep`s once,
+  the executor runs independent steps in parallel with `#E1` substitution through
+  the `ReWooToolExecutor` trait, and a solver sees every observation once.
+  Plans reject empty/duplicate/unknown/cyclic dependencies; `ReWooConfig`
+  bounds per-step retries.
+- **`LatsAgent` (`lc-agents`)**: MCTS over actions (select by UCT / expand /
+  simulate / backpropagate) against a `LatsEnvironment` whose state is a pure
+  function of the action path. Returns the best terminal-success path, or the
+  highest-average node when nothing succeeded. `LatsConfig` bounds iterations,
+  depth, children, and exploration; action parsing accepts JSON and
+  `<<<ACTION>>>` delimiters.
+- **`RaptorIndex` / `RaptorRetriever` (`lc-rag`)**: RAPTOR recursive summary tree.
+  Leaves are clustered by token-set Jaccard (`cluster_size`) and summarized level
+  by level through `RaptorSummarizer` (`levels`, failures propagate). Retrieval
+  supports `RaptorSearchMode::Collapsed` (leaves + summaries scored together) and
+  `TreeTraversal { beam }` (descend best summaries, return matched leaves plus
+  ancestor summaries). Scoring reuses crate BM25 — no embeddings or network.
+  Results carry `raptor_level` / `raptor_summary` / `raptor_node_id` metadata.
+- **Contextual Retrieval example + recall assertion (`lc-rag`)**: an offline mock
+  model demonstrates that the index-time context prefix moves an ambiguous chunk
+  from a retrieval miss to the top hit; the same comparison is a unit test.
+- **Preset agent graphs (`lc-langgraph`)**: `create_react_agent`,
+  `create_supervisor`, and `create_swarm` assemble ordinary `StateGraph`s (tool
+  loop, named-worker routing, peer handoff) behind `ReactDecider` / `ReactTool`,
+  `SupervisorDecider` / `SupervisorWorker`, and `SwarmPresetAgent` traits.
+  ReAct feeds tool errors back as observations; unknown routes and reserved names
+  are rejected; iteration / round / handoff budgets bound each preset.
+- **Streaming modes (`lc-langgraph`)**: `stream_with_modes` / `stream_mode`
+  expose `StreamMode::{Values, Updates, Messages, Custom}` with `ModeStreamEvent`.
+  Node writers queued at completion are drained, so message/custom events are not
+  lost to the `select!` race.
+- **`Send` map-reduce (`lc-langgraph`)**: `Send` + `SendRouter` fan out a
+  runtime-decided branch count, merge per-branch JSON input patches onto the
+  state, honor `with_max_concurrency`, and reduce in send declaration order.
+  `declared_targets` lets validation see dynamic targets.
+- **Extended loaders (`lc-rag`)**: `XlsxLoader` (shared/inline strings, one doc
+  per row), `PptxLoader` (paragraph-aware, one doc per slide), `EpubLoader`
+  (container → OPF spine order, HTML stripped), `EmailLoader` (EML/MBOX,
+  quoted-printable/base64, multipart preferring text/plain), `SqlDumpLoader`
+  (comment-aware statement splitting, keyword filter), `GitRepoLoader`
+  (working-tree walk with skip dirs and file caps). No new default dependencies.
+- **Connectors (`lc-rag`)**: `S3ObjectLoader` (public/presigned URL),
+  `GcsObjectLoader` (optional bearer token), `NotionLoader`,
+  `ConfluenceLoader`; pure `parse_notion_blocks` / `parse_confluence_content`
+  parsers; all HTTP routed through `lc_core::ssrf` (new
+  `guarded_get_with_headers` preserves checks while allowing auth headers).
+- **Visualization (`lc-langgraph`)**: `GraphFormat::Graphviz` +
+  `visualize_graphviz`, Mermaid IDs sanitized, conditional router/route labels,
+  dashed default edges, and subgraph clusters via `GraphNode::subgraph_nodes`.
+- **Graph-as-Tool (`lc-agents`)**: `GraphTool` implements `BaseTool` over any
+  `CompiledGraph`, with `for_agent_state` convenience and JSON→state/state→text
+  mappers.
+- **HITL/time travel (`lc-langgraph`)**: `interrupt(payload)` helper and unified
+  `Command::{resume, with_checkpoint, fork, with_state}` +
+  `CompiledGraph::invoke_command` (exactly one action per command).
+- **Providers (D1)**: `TogetherChat`, `FireworksChat`, `HuggingFaceChat` (router),
+  `LlamaCppChat` (keyless local), and `VertexChat` (OAuth access token,
+  project/location base URL) as presets over the shared
+  `OpenAICompatibleChat` transport, with env loaders and offline cassette tests.
+- **Browser automation (D2)**: `CdpBrowser` gains `click`, `type_into`,
+  `press_key`, `screenshot`, `wait_for`, and `close`; `ChromeLauncher` /
+  `ChromeSession` start and stop a local headless Chrome with a temporary
+  profile. Loopback CDP clients bypass system proxies (`.no_proxy()`), fixing
+  HTTP 502 responses from proxies intercepting the debugger.
+- **Connector tools (D4)**: `S3GetTool`, `GcsGetTool`, and `GitFilesTool`
+  (offline working-tree reader) over the shared SSRF guard.
+- **Vector stores (D5)**: `PineconeStore::with_namespace` scopes upsert / query /
+  delete / stats to a Pinecone namespace. `MilvusVectorStore` implements the
+  Milvus v2 REST API (lazy collection creation, insert/search/query/delete,
+  count/clear) with distance-to-score semantics documented per metric.
+- **Write & SaaS tools (D4)**: `S3PutTool` (SigV4, verified against the AWS
+  published signature vector), `GcsPutTool` (media upload), Slack/Discord
+  webhook tools, and `NotionPageTool` / `ConfluencePageTool` with pure
+  JSON→text parsers. All HTTP goes through the SSRF guard.
+- **GraphRAG persistence (B4)**: `GraphPersistence` trait with
+  `FileGraphPersistence`, `MemoryGraphPersistence`, `Neo4jGraphPersistence`
+  (HTTP transactional Cypher), and `PostgresGraphPersistence` (feature
+  `graph-postgres`); `GraphRAG::{persist, restore}` plus JSON snapshot
+  helpers (atomic replace, adjacency rebuilt). Multi-round gleaning extraction
+  (`GraphRAGConfig::with_gleaning_rounds`) merges missed entities/relations
+  without duplicates.
+- **Index structures (B5)**: `SummaryIndex`, `KeywordTableIndex`, and
+  `HierarchicalNodeIndex` with matching `RetrieverTrait` implementations and
+  offline lexical tests.
+- **Chunk preprocessing (B6)**: `ContextualHeaderTransformer` (deterministic
+  title/section/source prefixes) and `PropositionChunker` (LLM rewrite into
+  atomic propositions, JSON/delimiter parsing).
+- **Retrievers (B7)**: `RecursiveRetriever` (depth-bounded `DocumentResolver`
+  expansion) and `EnsembleRetriever` (weighted RRF across retrievers).
+- **Email tool (D4)**: `EmailTool` reads `.eml`/`.mbox` with header unfolding,
+  quoted-printable/base64, and multipart text extraction.
+- **Computer-use mock backend (D3)**: `ScreenBackend` is injectable via
+  `ComputerUseTool::new_with_backend`; the native executor is the default
+  backend, and tests drive a recording mock through a full action sequence.
+- **Remote graph (C5)**: `RemoteGraphClient` + `RemoteGraphTransport` +
+  `handle_invoke` (transport-agnostic), with an optional reqwest transport
+  behind `remote-graph`.
+- **Examples**: `agent_tree_of_thoughts`, `agent_swarm`, `agent_self_discover`,
+  `agent_rewoo`, `agent_lats`, `rag_raptor`, `rag_contextual_retrieval`,
+  `rag_new_loaders`, `langgraph_presets`, `langgraph_modes_and_send`,
+  `langgraph_hitl_command`, `langgraph_graph_as_tool` — all runnable offline with
+  mocks.
+
+## [Unreleased] — v0.32.0 GroupChat
+
+### Added
+
+- **GroupChat (`lc-agents`)**: multi-round roundtable orchestration with a shared
+  transcript that every participant sees. Speaker selection via
+  `SpeakerSelector::{RoundRobin, Keyword, Llm}`; termination via
+  `Termination::{MaxRounds, ModeratorFinish, Consensus}` (first to fire wins).
+  LLM decisions parse as JSON (`{"next":"..."}` / `{"next":"FINISH","answer":"..."}`)
+  with a `<<<NEXT>>>` delimiter fallback. Workers stay leaf orchestrators behind
+  the `Orchestrator` trait; failures keep the `speaker` and `round`.
+  `GroupChatResult` exposes both the final answer and the transcript.
+- **`agent_group_chat` example**: a runnable offline roundtable using mock agents,
+  wired through the `langchainrust` facade.
+
 ## [Unreleased] — v0.31.0 facade main-path convergence
 
 ### Changed (breaking)

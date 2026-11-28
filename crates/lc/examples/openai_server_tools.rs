@@ -34,6 +34,7 @@ impl ChatBackend for ToolDemoBackend {
                 token_usage: None,
                 tool_calls: Some(vec![call]),
                 thinking_content: None,
+                finish_reason: None,
             })
         } else {
             Ok(LLMResult {
@@ -42,6 +43,7 @@ impl ChatBackend for ToolDemoBackend {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }

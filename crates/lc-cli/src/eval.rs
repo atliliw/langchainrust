@@ -35,18 +35,28 @@ pub async fn run(
         if line.trim().is_empty() {
             continue;
         }
-        let rec: EvalLine = serde_json::from_str(line)
-            .map_err(|e| format!("line {}: {e}", idx + 1))?;
+        let rec: EvalLine =
+            serde_json::from_str(line).map_err(|e| format!("line {}: {e}", idx + 1))?;
         let prediction = match rec.actual {
             Some(a) => a,
-            None => llm.invoke(vec![Message::human(rec.input.clone())], None).await?.content,
+            None => {
+                llm.invoke(vec![Message::human(rec.input.clone())], None)
+                    .await?
+                    .content
+            }
         };
 
         let score = match scorer {
-            "distance" => StringDistance
-                .eval(&rec.input, &prediction, &rec.expected)
-                .await?,
-            _ => ExactMatch.eval(&rec.input, &prediction, &rec.expected).await?,
+            "distance" => {
+                StringDistance
+                    .eval(&rec.input, &prediction, &rec.expected)
+                    .await?
+            }
+            _ => {
+                ExactMatch
+                    .eval(&rec.input, &prediction, &rec.expected)
+                    .await?
+            }
         };
         if score.value >= 0.999 {
             passed += 1;

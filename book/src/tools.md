@@ -17,7 +17,37 @@ LangChainRust ships with 12+ built-in tools and a `#[tool]` macro for custom too
 | HTTP | `HTTPTool` | `http_request` | `url`, `method`, `body` |
 | SQL | `SQLTool` | `sql_query` | SQL string |
 | Computer Use | `ComputerUseTool` | `computer_use` | `action`, `coordinate` |
+| Email | `EmailTool` | `email_read` | `path` (`.eml` / `.mbox`) |
 | Sandbox | `SandboxTool<S>` | `code_interpreter` | `code: String` |
+| S3 object (read) | `S3GetTool` | `s3_get` | `url` (public/presigned) |
+| S3 object (write) | `S3PutTool` | `s3_put` | `bucket`, `key`, `body` (SigV4) |
+| GCS object (write) | `GcsPutTool` | `gcs_put` | `bucket`, `object`, `body` |
+| Slack webhook | `SlackWebhookTool` | `slack_webhook` | `text` |
+| Discord webhook | `DiscordWebhookTool` | `discord_webhook` | `content` |
+| Notion page | `NotionPageTool` | `notion_page` | `page_id` |
+| Confluence page | `ConfluencePageTool` | `confluence_page` | `content_id` |
+| GCS object (read) | `GcsGetTool` | `gcs_get` | `bucket`, `object` |
+| Git working tree | `GitFilesTool` | `git_files` | `path`, `extensions` |
+| CDP browser (feature `browser-cdp`) | `CdpBrowserTool` | `browser_cdp` | `operation`, `url`, `selector`, `text`, `key` |
+
+### Browser actions
+
+The CDP tool supports `navigate`, `extract_text`, `extract_links`, `metadata`,
+`click`, `type`, `key_press`, `screenshot`, `wait_for`, and `close`.
+`ChromeLauncher` starts a local headless Chrome with a temporary profile and a
+free debugger port, then `ChromeSession::close` kills it and removes the profile:
+
+```rust
+use langchainrust::{BrowserInput, CdpBrowserTool, ChromeLauncher};
+
+let session = ChromeLauncher::find().unwrap().with_headless(true).launch().await?;
+let tool = CdpBrowserTool::connect(session.debugger_url()).await?;
+tool.invoke(BrowserInput { operation: "click".into(), selector: Some("#go".into()), ..Default::default() }).await?;
+session.close().await?;
+```
+
+The debugger probe bypasses system proxies (`.no_proxy()`): a proxy answering
+502 for loopback would otherwise look like a broken CDP endpoint.
 
 ## Using Tools with Agents
 
@@ -62,6 +92,13 @@ let tool = SandboxTool::new(LocalSandbox::new(), Language::Python).with_timeout(
 ```
 
 ## Computer Use
+
+`ComputerUseTool::new_with_backend(w, h, Arc<dyn ScreenBackend>)` injects a mock
+or remote screen backend. The default `NativeScreenBackend` drives the real
+desktop (feature `computer-native`); a recording backend makes action-sequence
+tests deterministic without touching a display.
+
+
 
 ```rust
 use langchainrust::tools::ComputerUseTool;

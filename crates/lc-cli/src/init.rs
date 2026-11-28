@@ -138,11 +138,7 @@ fn ensure_directory(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if dir.exists() {
         let non_empty = fs::read_dir(dir)?.next().is_some();
         if non_empty {
-            return Err(format!(
-                "{} is not empty; refusing to overwrite it",
-                dir.display()
-            )
-            .into());
+            return Err(format!("{} is not empty; refusing to overwrite it", dir.display()).into());
         }
     } else {
         fs::create_dir_all(dir)?;
