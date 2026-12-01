@@ -42,6 +42,9 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::ssrf::url_points_to_private_ip;
 use lc_core::tools::{BaseTool, Tool, ToolError};
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::process::{Child, Command as ProcessCommand};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -94,6 +97,9 @@ impl CdpBrowser {
             // a redirect can bounce to an internal address and leak into the browser's
             // navigation. Same policy as lc-rag's guarded fetch path.
             .redirect(reqwest::redirect::Policy::none())
+            // The debugger is always loopback. A system proxy would otherwise
+            // intercept these requests and answer 502 instead of Chrome.
+            .no_proxy()
             .build()
             .map_err(|e| ToolError::ExecutionFailed(format!("CDP HTTP client error: {e}")))?;
 
@@ -107,54 +113,80 @@ impl CdpBrowser {
             .send()
             .await
             .ok();
-        let ws_url = match target {
+        let mut diagnostics: Vec<String> = Vec::new();
+        let mut ws_url = match target {
             Some(resp) if resp.status().is_success() => {
-                let body: serde_json::Value = resp.json().await.map_err(|e| {
-                    ToolError::ExecutionFailed(format!("CDP /json/new parse failed: {e}"))
-                })?;
-                body.get("webSocketDebuggerUrl")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        ToolError::ExecutionFailed(
-                            "CDP /json/new response lacks webSocketDebuggerUrl".to_string(),
-                        )
-                    })?
-                    .to_string()
+                let body = resp.text().await.unwrap_or_default();
+                serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| page_websocket(&value))
             }
-            _ => {
-                // Fallback: reuse an existing page target.
-                let resp = http.get(format!("{base}/json")).send().await.map_err(|e| {
-                    ToolError::ExecutionFailed(format!(
-                        "CDP discovery failed (PUT /json/new unavailable): {e}"
-                    ))
-                })?;
-                let targets: serde_json::Value = resp.json().await.map_err(|e| {
-                    ToolError::ExecutionFailed(format!("CDP /json parse failed: {e}"))
-                })?;
-                targets
-                    .as_array()
-                    .and_then(|arr| {
-                        arr.iter().find(|t| {
-                            t.get("type").and_then(|v| v.as_str()) == Some("page")
-                                && t.get("webSocketDebuggerUrl")
-                                    .and_then(|v| v.as_str())
-                                    .is_some()
-                        })
-                    })
-                    .and_then(|t| {
-                        t.get("webSocketDebuggerUrl")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    })
-                    .ok_or_else(|| {
-                        ToolError::ExecutionFailed(
-                            "CDP endpoint exposes no usable page target (start Chrome with \
-                             --remote-debugging-port=... --remote-allow-origins=*)"
-                                .to_string(),
-                        )
-                    })?
+            Some(resp) => {
+                diagnostics.push(format!("/json/new: HTTP {}", resp.status()));
+                None
+            }
+            None => {
+                diagnostics.push("/json/new: request failed".to_string());
+                None
             }
         };
+        if ws_url.is_none() {
+            // Fallback: reuse an existing page target. Chrome exposes both
+            // `/json/list` and `/json`; some hardened builds answer only one.
+            for path in ["/json/list", "/json"] {
+                let Ok(resp) = http.get(format!("{base}{path}")).send().await else {
+                    diagnostics.push(format!("{path}: request failed"));
+                    continue;
+                };
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    diagnostics.push(format!("{path}: HTTP {status}"));
+                    continue;
+                }
+                match serde_json::from_str::<serde_json::Value>(&body) {
+                    Ok(targets) => {
+                        diagnostics.push(format!(
+                            "{path}: HTTP {status}, {} bytes, {} target(s)",
+                            body.len(),
+                            targets.as_array().map(Vec::len).unwrap_or(0)
+                        ));
+                        ws_url = page_websocket(&targets);
+                    }
+                    Err(error) => diagnostics.push(format!(
+                        "{path}: HTTP {status}, non-JSON body ({} bytes): {error}; body={:?}",
+                        body.len(),
+                        body.chars().take(120).collect::<String>()
+                    )),
+                }
+                if ws_url.is_some() {
+                    break;
+                }
+            }
+        }
+        if ws_url.is_none() {
+            // Last resort: create a tab with the raw (unencoded) target once the
+            // browser has had a moment to finish starting.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Ok(resp) = http
+                .put(format!("{base}/json/new?about:blank"))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    ws_url = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|value| page_websocket(&value));
+                }
+            }
+        }
+        let ws_url = ws_url.ok_or_else(|| {
+            ToolError::ExecutionFailed(format!(
+                "CDP endpoint exposes no usable page target: {}",
+                diagnostics.join("; ")
+            ))
+        })?;
 
         let (ws, _) = connect_async(ws_url).await.map_err(|e| {
             ToolError::ExecutionFailed(format!("CDP websocket connect failed: {e}"))
@@ -333,14 +365,10 @@ impl CdpBrowser {
                         break;
                     };
                     let Message::Text(text) = msg else { continue };
-                    let Ok(value) =
-                        serde_json::from_str::<serde_json::Value>(text.as_str())
-                    else {
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
                         continue;
                     };
-                    if value.get("method").and_then(|v| v.as_str())
-                        == Some("Fetch.requestPaused")
-                    {
+                    if value.get("method").and_then(|v| v.as_str()) == Some("Fetch.requestPaused") {
                         // Ignore a failed hop reply here: the only realistic failure is the
                         // websocket send itself (i.e. the connection is already gone), and the
                         // settle window is hard-bounded above regardless.
@@ -352,9 +380,7 @@ impl CdpBrowser {
         }
         // Disarm interception on every exit path — including timeout and error —
         // so a later `Runtime.evaluate` is not stalled on pending pauses.
-        let _ = self
-            .command("Fetch.disable", serde_json::json!({}))
-            .await;
+        let _ = self.command("Fetch.disable", serde_json::json!({})).await;
         result?;
         Ok(())
     }
@@ -362,11 +388,7 @@ impl CdpBrowser {
     /// Validate one `Fetch.requestPaused` hop against the SSRF policy and continue or fail it
     /// in place (V0.27 #200). Shared by the top-level navigation loop and the post-load settle
     /// drain (R-7) so both use the same decision rule.
-    async fn resolve_hop(
-        &self,
-        ws: &mut Ws,
-        value: &serde_json::Value,
-    ) -> Result<(), ToolError> {
+    async fn resolve_hop(&self, ws: &mut Ws, value: &serde_json::Value) -> Result<(), ToolError> {
         let request_id = value
             .pointer("/params/requestId")
             .and_then(|v| v.as_str())
@@ -387,7 +409,10 @@ impl CdpBrowser {
                 }),
             )
         } else {
-            ("Fetch.continueRequest", serde_json::json!({ "requestId": request_id }))
+            (
+                "Fetch.continueRequest",
+                serde_json::json!({ "requestId": request_id }),
+            )
         };
         let hop_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         ws.send(Message::Text(
@@ -511,6 +536,380 @@ impl CdpBrowser {
         let value = self.evaluate("location.href").await?;
         Ok(value.as_str().map(str::to_string).unwrap_or_default())
     }
+
+    /// Clicks the first element matching `selector` (scrolls it into view).
+    pub async fn click(&self, selector: &str) -> Result<(), ToolError> {
+        let selector = serde_json::to_string(selector)
+            .map_err(|e| ToolError::InvalidInput(format!("invalid selector: {e}")))?;
+        let expression = format!(
+            "(() => {{ const el = document.querySelector({selector});              if (!el) return 'not-found';              el.scrollIntoView({{block:'center',inline:'center'}});              el.click(); return 'ok'; }})()"
+        );
+        match self.evaluate(&expression).await?.as_str() {
+            Some("ok") => Ok(()),
+            Some("not-found") => Err(ToolError::ExecutionFailed(format!(
+                "click: no element matches {selector}"
+            ))),
+            other => Err(ToolError::ExecutionFailed(format!(
+                "click: unexpected page result {other:?}"
+            ))),
+        }
+    }
+
+    /// Focuses the element, sets its value, and fires `input` / `change`.
+    pub async fn type_into(&self, selector: &str, text: &str) -> Result<(), ToolError> {
+        let selector = serde_json::to_string(selector)
+            .map_err(|e| ToolError::InvalidInput(format!("invalid selector: {e}")))?;
+        let text = serde_json::to_string(text)
+            .map_err(|e| ToolError::InvalidInput(format!("invalid text: {e}")))?;
+        let expression = format!(
+            "(() => {{ const el = document.querySelector({selector});              if (!el) return 'not-found';              el.focus();              if (el.isContentEditable) {{ el.textContent = {text}; }} else {{                const proto = el instanceof HTMLTextAreaElement                  ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;                const setter = Object.getOwnPropertyDescriptor(proto, 'value');                if (setter && setter.set) {{ setter.set.call(el, {text}); }} else {{ el.value = {text}; }}              }}              el.dispatchEvent(new Event('input', {{bubbles:true}}));              el.dispatchEvent(new Event('change', {{bubbles:true}}));              return 'ok'; }})()"
+        );
+        match self.evaluate(&expression).await?.as_str() {
+            Some("ok") => Ok(()),
+            Some("not-found") => Err(ToolError::ExecutionFailed(format!(
+                "type: no element matches {selector}"
+            ))),
+            other => Err(ToolError::ExecutionFailed(format!(
+                "type: unexpected page result {other:?}"
+            ))),
+        }
+    }
+
+    /// Presses one key through `Input.dispatchKeyEvent` (keyDown + keyUp).
+    pub async fn press_key(&self, key: &str) -> Result<(), ToolError> {
+        let (code, virtual_key, text) = key_descriptor(key);
+        for event in ["keyDown", "keyUp"] {
+            let mut params = serde_json::json!({
+                "type": event,
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": virtual_key,
+            });
+            if event == "keyDown" && !text.is_empty() {
+                params["text"] = serde_json::json!(text);
+            }
+            self.command("Input.dispatchKeyEvent", params).await?;
+        }
+        Ok(())
+    }
+
+    /// Captures a screenshot and returns its base64 payload.
+    pub async fn screenshot(&self, format: &str, full_page: bool) -> Result<String, ToolError> {
+        let format = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
+            "jpeg"
+        } else {
+            "png"
+        };
+        let result = self
+            .command(
+                "Page.captureScreenshot",
+                serde_json::json!({
+                    "format": format,
+                    "captureBeyondViewport": full_page,
+                }),
+            )
+            .await?;
+        result
+            .get("data")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ToolError::ExecutionFailed("screenshot: CDP returned no data".to_string())
+            })
+    }
+
+    /// Polls until the selector exists and/or the body contains `text`.
+    ///
+    /// Both conditions must hold when both are supplied. Returns `false` when
+    /// the timeout elapses without them becoming true.
+    pub async fn wait_for(
+        &self,
+        selector: Option<&str>,
+        text: Option<&str>,
+        timeout: Duration,
+    ) -> Result<bool, ToolError> {
+        if selector.is_none() && text.is_none() {
+            return Err(ToolError::InvalidInput(
+                "wait_for requires a selector or text".to_string(),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut ready = true;
+            if let Some(selector) = selector {
+                let selector = serde_json::to_string(selector)
+                    .map_err(|e| ToolError::InvalidInput(format!("invalid selector: {e}")))?;
+                let expression = format!("!!document.querySelector({selector})");
+                ready &= self.evaluate(&expression).await?.as_bool().unwrap_or(false);
+            }
+            if let Some(text) = text {
+                let text = serde_json::to_string(text)
+                    .map_err(|e| ToolError::InvalidInput(format!("invalid text: {e}")))?;
+                let expression =
+                    format!("(document.body ? document.body.innerText.includes({text}) : false)");
+                ready &= self.evaluate(&expression).await?.as_bool().unwrap_or(false);
+            }
+            if ready {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Closes the browser via `Browser.close` (locally launched Chrome exits).
+    pub async fn close(&self) -> Result<(), ToolError> {
+        self.command("Browser.close", serde_json::json!({})).await?;
+        Ok(())
+    }
+}
+
+/// Maps a key name to (DOM code, Windows virtual key, printable text).
+fn key_descriptor(key: &str) -> (String, i64, String) {
+    match key {
+        "Enter" => ("Enter".to_string(), 13, String::new()),
+        "Tab" => ("Tab".to_string(), 9, String::new()),
+        "Escape" | "Esc" => ("Escape".to_string(), 27, String::new()),
+        "Backspace" => ("Backspace".to_string(), 8, String::new()),
+        "Delete" => ("Delete".to_string(), 46, String::new()),
+        "ArrowUp" => ("ArrowUp".to_string(), 38, String::new()),
+        "ArrowDown" => ("ArrowDown".to_string(), 40, String::new()),
+        "ArrowLeft" => ("ArrowLeft".to_string(), 37, String::new()),
+        "ArrowRight" => ("ArrowRight".to_string(), 39, String::new()),
+        " " | "Space" => ("Space".to_string(), 32, " ".to_string()),
+        single if single.chars().count() == 1 => (single.to_string(), 0, single.to_string()),
+        other => (other.to_string(), 0, String::new()),
+    }
+}
+
+/// Launches a local Chrome/Chromium with the debugging port enabled.
+///
+/// ```no_run
+/// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+/// use lc_tools::browser::{ChromeLauncher, CdpBrowserTool};
+///
+/// let session = ChromeLauncher::find()
+///     .ok_or("install Chrome or set CHROME_PATH")?
+///     .with_headless(true)
+///     .launch()
+///     .await?;
+/// let mut tool = CdpBrowserTool::connect(session.debugger_url()).await?;
+/// # let _ = &mut tool;
+/// session.close().await?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct ChromeLauncher {
+    executable: PathBuf,
+    port: Option<u16>,
+    headless: bool,
+    user_data_dir: Option<PathBuf>,
+}
+
+impl ChromeLauncher {
+    /// Finds a Chrome/Chromium binary (or `CHROME_PATH`).
+    pub fn find() -> Option<Self> {
+        Self::find_chrome().map(Self::new)
+    }
+
+    /// Returns a Chrome/Chromium executable path from `CHROME_PATH` or common
+    /// installation locations.
+    pub fn find_chrome() -> Option<PathBuf> {
+        if let Ok(path) = std::env::var("CHROME_PATH") {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        let candidates: &[&str] = if cfg!(target_os = "windows") {
+            &[
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            ]
+        } else if cfg!(target_os = "macos") {
+            &[
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ]
+        } else {
+            &[
+                "/usr/bin/google-chrome",
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/snap/bin/chromium",
+            ]
+        };
+        let mut paths: Vec<PathBuf> = candidates.iter().map(PathBuf::from).collect();
+        if cfg!(target_os = "windows") {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                paths.push(PathBuf::from(local).join(r"Google\Chrome\Application\chrome.exe"));
+            }
+        }
+        paths.into_iter().find(|path| path.is_file())
+    }
+
+    /// Uses an explicit executable.
+    pub fn new(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            port: None,
+            headless: true,
+            user_data_dir: None,
+        }
+    }
+
+    /// Uses a fixed debugging port (default: a free local port).
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = Some(port);
+        self
+    }
+
+    /// Headless mode (default `true`).
+    pub fn with_headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
+        self
+    }
+
+    /// Uses a fixed user-data directory (default: a fresh temp directory).
+    pub fn with_user_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.user_data_dir = Some(dir.into());
+        self
+    }
+
+    /// Spawns the browser and waits until the debugger endpoint answers.
+    pub async fn launch(self) -> Result<ChromeSession, ToolError> {
+        if !self.executable.is_file() {
+            return Err(ToolError::ExecutionFailed(format!(
+                "browser executable not found: {}",
+                self.executable.display()
+            )));
+        }
+        let port = self.port.unwrap_or_else(free_port);
+        let user_data_dir = self.user_data_dir.unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "lc-chrome-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ))
+        });
+        std::fs::create_dir_all(&user_data_dir).map_err(|e| {
+            ToolError::ExecutionFailed(format!("cannot create Chrome profile dir: {e}"))
+        })?;
+
+        let mut command = ProcessCommand::new(&self.executable);
+        command
+            .arg(format!("--remote-debugging-port={port}"))
+            .arg(format!("--user-data-dir={}", user_data_dir.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--remote-allow-origins=*")
+            .arg("--disable-background-networking");
+        if self.headless {
+            command.arg("--headless=new");
+        }
+        command
+            .arg("about:blank")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|e| ToolError::ExecutionFailed(format!("failed to launch browser: {e}")))?;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(1))
+            .redirect(reqwest::redirect::Policy::none())
+            // Loopback probe: bypass any system proxy (a proxy answers 502).
+            .no_proxy()
+            .build()
+            .map_err(|e| ToolError::ExecutionFailed(format!("browser probe client: {e}")))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(response) = client
+                .get(format!("http://127.0.0.1:{port}/json/version"))
+                .send()
+                .await
+            {
+                if response.status().is_success() {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = std::fs::remove_dir_all(&user_data_dir);
+                return Err(ToolError::ExecutionFailed(format!(
+                    "browser did not expose the debugger on port {port} within 10s"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        Ok(ChromeSession {
+            child,
+            debugger_url: format!("http://127.0.0.1:{port}"),
+            user_data_dir,
+        })
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .map(|addr| addr.port())
+        .unwrap_or(9222)
+}
+
+/// A launched browser process.
+pub struct ChromeSession {
+    child: Child,
+    debugger_url: String,
+    user_data_dir: PathBuf,
+}
+
+impl ChromeSession {
+    /// Debugger HTTP endpoint (e.g. `http://127.0.0.1:9222`).
+    pub fn debugger_url(&self) -> &str {
+        &self.debugger_url
+    }
+
+    /// Connects a [`CdpBrowser`] to this session.
+    pub async fn connect(&self) -> Result<CdpBrowser, ToolError> {
+        CdpBrowser::connect(&self.debugger_url).await
+    }
+
+    /// Kills the process and removes the temporary profile directory.
+    pub async fn close(mut self) -> Result<(), ToolError> {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        let _ = std::fs::remove_dir_all(&self.user_data_dir);
+        Ok(())
+    }
+}
+
+/// Picks a page target's websocket URL from a `/json` list or a single
+/// `/json/new` object.
+fn page_websocket(value: &serde_json::Value) -> Option<String> {
+    let target = match value {
+        serde_json::Value::Array(targets) => targets.iter().find(|target| {
+            target.get("type").and_then(|v| v.as_str()) == Some("page")
+                && target
+                    .get("webSocketDebuggerUrl")
+                    .and_then(|v| v.as_str())
+                    .is_some()
+        })?,
+        single if single.get("webSocketDebuggerUrl").is_some() => single,
+        _ => return None,
+    };
+    target
+        .get("webSocketDebuggerUrl")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
 }
 
 /// Deserializes a by-value CDP result. Pages return these as JSON strings
@@ -555,15 +954,38 @@ pub struct PageMetadata {
 }
 
 /// Tool input for the CDP browser.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct BrowserInput {
-    /// Operation: `navigate`, `extract_text`, `extract_links`, or `metadata`.
+    /// Operation: `navigate`, `extract_text`, `extract_links`, `metadata`,
+    /// `click`, `type`, `key_press`, `screenshot`, `wait_for`, or `close`.
     pub operation: String,
-    /// The page URL (http/https). Intranet addresses are blocked unless the
-    /// tool was built with `with_allow_private_urls(true)`.
+    /// Page URL. Required by the navigation/extraction operations; actions may
+    /// pass an empty string to act on the current page. Private addresses are
+    /// blocked unless the tool was built with `with_allow_private_urls(true)`.
+    #[serde(default)]
     pub url: String,
     /// Extra settle time after the load event, in milliseconds (max 10000).
+    #[serde(default)]
     pub wait_ms: Option<u64>,
+    /// CSS selector for `click` / `type` / `wait_for`.
+    #[serde(default)]
+    pub selector: Option<String>,
+    /// Text to type (`type`).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Key name for `key_press` (`Enter`, `Tab`, `Escape`, `ArrowDown`, or a
+    /// single character).
+    #[serde(default)]
+    pub key: Option<String>,
+    /// `wait_for` timeout in milliseconds (default 5000, max 30000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Screenshot format: `png` (default) or `jpeg`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Capture the full page (screenshot).
+    #[serde(default)]
+    pub full_page: Option<bool>,
 }
 
 /// Typed output of the CDP browser tool.
@@ -581,6 +1003,10 @@ pub struct BrowserOutput {
     pub links: Option<Vec<PageLink>>,
     /// Meta description (`metadata`).
     pub description: Option<String>,
+    /// Base64 screenshot data (`screenshot`).
+    pub screenshot_base64: Option<String>,
+    /// Whether a `wait_for` condition was met.
+    pub found: Option<bool>,
 }
 
 /// Browser tool driving a local Chrome via CDP.
@@ -654,6 +1080,18 @@ async fn block_request_hop(url: &str, allow_private: bool) -> Result<bool, ToolE
     url_points_to_private_ip(url).await
 }
 
+/// Requires a non-empty CSS selector for selector-driven operations.
+fn require_selector(input: &BrowserInput) -> Result<&str, ToolError> {
+    input
+        .selector
+        .as_deref()
+        .map(str::trim)
+        .filter(|selector| !selector.is_empty())
+        .ok_or_else(|| {
+            ToolError::InvalidInput("this operation requires a 'selector' field".to_string())
+        })
+}
+
 /// Scheme + SSRF validation shared by the tool and tests.
 async fn validate_navigation_url(url: &str, allow_private: bool) -> Result<(), ToolError> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -675,7 +1113,21 @@ impl Tool for CdpBrowserTool {
     type Output = BrowserOutput;
 
     async fn invoke(&self, input: Self::Input) -> Result<Self::Output, ToolError> {
-        self.validate_target(&input.url).await?;
+        let navigation_op = matches!(
+            input.operation.as_str(),
+            "navigate" | "extract_text" | "extract_links" | "metadata"
+        );
+        if navigation_op || !input.url.is_empty() {
+            if input.url.is_empty() {
+                return Err(ToolError::InvalidInput(
+                    "url is required for this operation".to_string(),
+                ));
+            }
+            self.validate_target(&input.url).await?;
+        }
+        if !input.url.is_empty() && !navigation_op {
+            self.browser.goto(&input.url, input.wait_ms).await?;
+        }
         let output = match input.operation.as_str() {
             "navigate" => {
                 let info = self.browser.navigate(&input.url, input.wait_ms).await?;
@@ -686,6 +1138,8 @@ impl Tool for CdpBrowserTool {
                     text: None,
                     links: None,
                     description: None,
+                    screenshot_base64: None,
+                    found: None,
                 }
             }
             "extract_text" => {
@@ -697,6 +1151,8 @@ impl Tool for CdpBrowserTool {
                     text: Some(text),
                     links: None,
                     description: None,
+                    screenshot_base64: None,
+                    found: None,
                 }
             }
             "extract_links" => {
@@ -708,6 +1164,8 @@ impl Tool for CdpBrowserTool {
                     text: None,
                     links: Some(links),
                     description: None,
+                    screenshot_base64: None,
+                    found: None,
                 }
             }
             "metadata" => {
@@ -719,11 +1177,107 @@ impl Tool for CdpBrowserTool {
                     text: None,
                     links: None,
                     description: Some(meta.description),
+                    screenshot_base64: None,
+                    found: None,
+                }
+            }
+            "click" => {
+                let selector = require_selector(&input)?;
+                self.browser.click(selector).await?;
+                BrowserOutput {
+                    operation: "click".into(),
+                    url: input.url,
+                    title: None,
+                    text: None,
+                    links: None,
+                    description: None,
+                    screenshot_base64: None,
+                    found: None,
+                }
+            }
+            "type" => {
+                let selector = require_selector(&input)?;
+                let text = input.text.as_deref().ok_or_else(|| {
+                    ToolError::InvalidInput("type requires a 'text' field".to_string())
+                })?;
+                self.browser.type_into(selector, text).await?;
+                BrowserOutput {
+                    operation: "type".into(),
+                    url: input.url,
+                    title: None,
+                    text: None,
+                    links: None,
+                    description: None,
+                    screenshot_base64: None,
+                    found: None,
+                }
+            }
+            "key_press" => {
+                let key = input.key.as_deref().ok_or_else(|| {
+                    ToolError::InvalidInput("key_press requires a 'key' field".to_string())
+                })?;
+                self.browser.press_key(key).await?;
+                BrowserOutput {
+                    operation: "key_press".into(),
+                    url: input.url,
+                    title: None,
+                    text: None,
+                    links: None,
+                    description: None,
+                    screenshot_base64: None,
+                    found: None,
+                }
+            }
+            "screenshot" => {
+                let format = input.format.as_deref().unwrap_or("png");
+                let data = self
+                    .browser
+                    .screenshot(format, input.full_page.unwrap_or(false))
+                    .await?;
+                BrowserOutput {
+                    operation: "screenshot".into(),
+                    url: input.url,
+                    title: None,
+                    text: None,
+                    links: None,
+                    description: None,
+                    screenshot_base64: Some(data),
+                    found: None,
+                }
+            }
+            "wait_for" => {
+                let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(5_000).min(30_000));
+                let found = self
+                    .browser
+                    .wait_for(input.selector.as_deref(), input.text.as_deref(), timeout)
+                    .await?;
+                BrowserOutput {
+                    operation: "wait_for".into(),
+                    url: input.url,
+                    title: None,
+                    text: None,
+                    links: None,
+                    description: None,
+                    screenshot_base64: None,
+                    found: Some(found),
+                }
+            }
+            "close" => {
+                self.browser.close().await?;
+                BrowserOutput {
+                    operation: "close".into(),
+                    url: input.url,
+                    title: None,
+                    text: None,
+                    links: None,
+                    description: None,
+                    screenshot_base64: None,
+                    found: None,
                 }
             }
             other => {
                 return Err(ToolError::InvalidInput(format!(
-                    "unsupported operation: {other}, use: navigate, extract_text, extract_links, metadata"
+                    "unsupported operation: {other}, use: navigate, extract_text, extract_links, metadata, click, type, key_press, screenshot, wait_for, close"
                 )))
             }
         };
@@ -733,6 +1287,9 @@ impl Tool for CdpBrowserTool {
         // meta-refresh to a private address that the one-time check never saw.
         // Re-read the landed URL and reject it if private. Non-http final URLs
         // (about:blank, data:, blob:) are not a network SSRF vector, so skip.
+        if !navigation_op {
+            return Ok(output);
+        }
         let landed = self.browser.current_url().await?;
         if landed.starts_with("http://") || landed.starts_with("https://") {
             validate_navigation_url(&landed, self.allow_private_urls).await?;
@@ -771,6 +1328,12 @@ impl BaseTool for CdpBrowserTool {
             for (i, link) in links.iter().enumerate() {
                 text.push_str(&format!("{}. {} → {}\n", i + 1, link.text, link.href));
             }
+        }
+        if let Some(found) = output.found {
+            text.push_str(&format!("\nwait result: {found}\n"));
+        }
+        if let Some(data) = output.screenshot_base64 {
+            text.push_str(&format!("\nscreenshot: {} bytes (base64)\n", data.len()));
         }
         Ok(text)
     }
@@ -867,7 +1430,13 @@ mod tests {
                             .pointer("/params/expression")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        let value = if expr.contains("querySelectorAll") {
+                        let value = if expr.contains("click()") || expr.contains("el.focus()") {
+                            serde_json::json!("ok")
+                        } else if expr.contains("!!document.querySelector") {
+                            serde_json::json!(true)
+                        } else if expr.contains("innerText.includes") {
+                            serde_json::json!(true)
+                        } else if expr.contains("querySelectorAll") {
                             serde_json::json!(r#"[{"text":"A","href":"https://a.example/"}]"#)
                         } else if expr.trim() == "location.href" {
                             // Bare `location.href` (used by the per-hop SSRF
@@ -884,6 +1453,9 @@ mod tests {
                             serde_json::json!("Fake Title")
                         };
                         serde_json::json!({"id": id, "result": {"result": {"type": "string", "value": value}}})
+                    }
+                    "Page.captureScreenshot" => {
+                        serde_json::json!({"id": id, "result": {"data": "aGVsbG8="}})
                     }
                     _ => serde_json::json!({"id": id, "result": {}}),
                 };
@@ -948,7 +1520,7 @@ mod tests {
         let input = BrowserInput {
             operation: "navigate".into(),
             url: "http://1.1.1.1:1/".into(),
-            wait_ms: None,
+            ..Default::default()
         };
         let err = tool.invoke(input).await.unwrap_err();
         assert!(
@@ -963,7 +1535,7 @@ mod tests {
         let input = BrowserInput {
             operation: "navigate".into(),
             url: "http://1.1.1.1:1/".into(),
-            wait_ms: None,
+            ..Default::default()
         };
         assert!(tool.invoke(input).await.is_ok());
     }
@@ -985,10 +1557,80 @@ mod tests {
         assert!(out.contains("https://a.example/"));
 
         let bad_op = tool
-            .run(format!(r#"{{"operation":"click","url":"{target}"}}"#))
+            .run(format!(r#"{{"operation":"fly","url":"{target}"}}"#))
             .await
             .unwrap_err();
         assert!(bad_op.to_string().contains("unsupported operation"));
+    }
+
+    #[tokio::test]
+    async fn browser_actions_run_against_fake_cdp() {
+        use std::time::Duration;
+
+        let browser = connect_fake().await;
+        browser.click("#go").await.unwrap();
+        browser.type_into("#q", "rust").await.unwrap();
+        browser.press_key("Enter").await.unwrap();
+        assert_eq!(browser.screenshot("png", true).await.unwrap(), "aGVsbG8=");
+        assert!(browser
+            .wait_for(Some("#go"), Some("hello"), Duration::from_millis(200))
+            .await
+            .unwrap());
+        browser.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_exposes_actions_and_requires_their_arguments() {
+        let tool = CdpBrowserTool::from_browser(Arc::new(connect_fake().await))
+            .with_allow_private_urls(true);
+
+        let shot = tool
+            .invoke(BrowserInput {
+                operation: "screenshot".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(shot.screenshot_base64.as_deref(), Some("aGVsbG8="));
+
+        let clicked = tool
+            .invoke(BrowserInput {
+                operation: "click".into(),
+                selector: Some("#go".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(clicked.operation, "click");
+
+        let missing_selector = tool
+            .invoke(BrowserInput {
+                operation: "click".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(missing_selector.to_string().contains("selector"));
+
+        let waited = tool
+            .invoke(BrowserInput {
+                operation: "wait_for".into(),
+                selector: Some("#go".into()),
+                timeout_ms: Some(200),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(waited.found, Some(true));
+    }
+
+    #[tokio::test]
+    async fn launcher_rejects_a_missing_executable() {
+        let error = crate::browser::ChromeLauncher::new("definitely-not-chrome")
+            .launch()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
     }
 
     #[tokio::test]
@@ -1022,7 +1664,9 @@ mod tests {
         use std::net::{IpAddr, Ipv4Addr};
         // Private IP literals are rejected (no DNS round-trip, stays offline).
         assert!(
-            block_request_hop("http://127.0.0.1:1/x", false).await.unwrap(),
+            block_request_hop("http://127.0.0.1:1/x", false)
+                .await
+                .unwrap(),
             "loopback must be blocked"
         );
         assert!(
@@ -1032,113 +1676,117 @@ mod tests {
             "private RFC1918 must be blocked"
         );
         assert!(
-            block_request_hop("http://10.0.0.5:1/x", false).await.unwrap(),
+            block_request_hop("http://10.0.0.5:1/x", false)
+                .await
+                .unwrap(),
             "private 10/8 must be blocked"
         );
         // Non-network URLs carry no SSRF vector and are never blocked.
-        assert!(!block_request_hop("data:text/plain,hi", false).await.unwrap());
+        assert!(!block_request_hop("data:text/plain,hi", false)
+            .await
+            .unwrap());
         assert!(!block_request_hop("about:blank", false).await.unwrap());
         assert!(!block_request_hop("", false).await.unwrap());
         // Private opt-in lets a loopback hop through.
-        assert!(!block_request_hop("http://127.0.0.1:1/x", true).await.unwrap());
+        assert!(!block_request_hop("http://127.0.0.1:1/x", true)
+            .await
+            .unwrap());
         // A public IP literal is allowed (lc-core considers non-private).
         let ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
         assert!(!lc_core::ssrf::is_private_ip(&ip));
     }
 
     /// A fake CDP ws that, during `Page.navigate`, pauses a **private** hop
-/// (`Fetch.requestPaused` for a loopback URL) before firing the load event, and
-/// records how the client answered it. The client must `Fetch.failRequest` the
-/// hop and never `Fetch.continueRequest`.
-async fn spawn_intercepting_cdp_ws() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
-    use std::sync::Mutex;
-    use tokio::net::TcpListener;
-    let decisions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let recorder = decisions.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-        while let Some(Ok(Message::Text(raw))) = ws.next().await {
-            let msg: serde_json::Value = match serde_json::from_str(raw.as_str()) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
-            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
-            let ack = || {
-                serde_json::json!({"id": id, "result": {}}).to_string()
-            };
-            match method {
-                "Fetch.enable" | "Fetch.disable" => {
-                    let _ = ws.send(Message::Text(ack().into())).await;
-                }
-                "Fetch.failRequest" | "Fetch.continueRequest" => {
-                    recorder.lock().unwrap().push(method.to_string());
-                    let _ = ws.send(Message::Text(ack().into())).await;
-                }
-                "Page.navigate" => {
-                    let _ = ws.send(Message::Text(ack().into())).await;
-                    // A loopback hop is paused while navigating.
-                    let _ = ws
-                        .send(Message::Text(
-                            serde_json::json!({
-                                "method": "Fetch.requestPaused",
-                                "params": {
-                                    "requestId": "req-private-1",
-                                    "request": {"url": "http://127.0.0.1:1/"},
-                                }
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await;
-                    let _ = ws
-                        .send(Message::Text(
-                            serde_json::json!({"method": "Page.loadEventFired", "params": {}})
+    /// (`Fetch.requestPaused` for a loopback URL) before firing the load event, and
+    /// records how the client answered it. The client must `Fetch.failRequest` the
+    /// hop and never `Fetch.continueRequest`.
+    async fn spawn_intercepting_cdp_ws() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+        let decisions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = decisions.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let msg: serde_json::Value = match serde_json::from_str(raw.as_str()) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let ack = || serde_json::json!({"id": id, "result": {}}).to_string();
+                match method {
+                    "Fetch.enable" | "Fetch.disable" => {
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                    }
+                    "Fetch.failRequest" | "Fetch.continueRequest" => {
+                        recorder.lock().unwrap().push(method.to_string());
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                    }
+                    "Page.navigate" => {
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                        // A loopback hop is paused while navigating.
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "req-private-1",
+                                        "request": {"url": "http://127.0.0.1:1/"},
+                                    }
+                                })
                                 .to_string()
                                 .into(),
-                        ))
-                        .await;
-                }
-                _ => {
-                    let _ = ws.send(Message::Text(ack().into())).await;
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({"method": "Page.loadEventFired", "params": {}})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                    _ => {
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                    }
                 }
             }
-        }
-    });
-    (format!("ws://{addr}"), decisions)
-}
+        });
+        (format!("ws://{addr}"), decisions)
+    }
 
-#[tokio::test]
-async fn per_hop_interception_sends_failrequest_for_private() {
-    // End-to-end over a mock CDP exchange: connect through the fake HTTP
-    // discovery, then navigate. The paused loopback hop must be answered with
-    // Fetch.failRequest (default SSRF posture), not continueRequest.
-    let (ws_url, decisions) = spawn_intercepting_cdp_ws().await;
-    let http_url = spawn_fake_cdp_http(ws_url).await;
-    let browser = CdpBrowser::connect(http_url).await.unwrap();
+    #[tokio::test]
+    async fn per_hop_interception_sends_failrequest_for_private() {
+        // End-to-end over a mock CDP exchange: connect through the fake HTTP
+        // discovery, then navigate. The paused loopback hop must be answered with
+        // Fetch.failRequest (default SSRF posture), not continueRequest.
+        let (ws_url, decisions) = spawn_intercepting_cdp_ws().await;
+        let http_url = spawn_fake_cdp_http(ws_url).await;
+        let browser = CdpBrowser::connect(http_url).await.unwrap();
 
-    browser.goto("http://1.1.1.1:1/", None).await.unwrap();
+        browser.goto("http://1.1.1.1:1/", None).await.unwrap();
 
-    let got = decisions.lock().unwrap();
-    assert_eq!(got.as_slice(), &["Fetch.failRequest".to_string()]);
+        let got = decisions.lock().unwrap();
+        assert_eq!(got.as_slice(), &["Fetch.failRequest".to_string()]);
 
-    // Opting into private URLs lets the same loopback hop through.
-    let (ws_url, decisions) = spawn_intercepting_cdp_ws().await;
-    let http_url = spawn_fake_cdp_http(ws_url).await;
-    let browser = CdpBrowser::connect(http_url).await.unwrap();
-    browser.set_allow_private_urls(true);
+        // Opting into private URLs lets the same loopback hop through.
+        let (ws_url, decisions) = spawn_intercepting_cdp_ws().await;
+        let http_url = spawn_fake_cdp_http(ws_url).await;
+        let browser = CdpBrowser::connect(http_url).await.unwrap();
+        browser.set_allow_private_urls(true);
 
-    browser.goto("http://1.1.1.1:1/", None).await.unwrap();
+        browser.goto("http://1.1.1.1:1/", None).await.unwrap();
 
-    let got = decisions.lock().unwrap();
-    assert_eq!(got.as_slice(), &["Fetch.continueRequest".to_string()]);
-}
+        let got = decisions.lock().unwrap();
+        assert_eq!(got.as_slice(), &["Fetch.continueRequest".to_string()]);
+    }
 
-#[tokio::test]
-async fn connect_failure_is_surfaced() {
+    #[tokio::test]
+    async fn connect_failure_is_surfaced() {
         let err = CdpBrowser::connect("http://127.0.0.1:1").await.unwrap_err();
         // Either discovery transport failure or a CDP-labeled message.
         let text = err.to_string();

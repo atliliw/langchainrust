@@ -76,9 +76,12 @@ impl<L: BaseChatModel> TokenTrackingLLM<L> {
         }
     }
 
-    /// Wraps with a Tiktoken (cl100k_base) counter
+    /// Wraps with a model-aware Tiktoken counter.
+    ///
+    /// `gpt-4o` / `gpt-5` / o-series models are counted with `o200k_base`;
+    /// other models keep `cl100k_base`.
     pub fn for_openai(llm: L) -> Result<Self, TokenCounterError> {
-        let counter = TiktokenCounter::new()?;
+        let counter = TiktokenCounter::for_model(llm.model_name())?;
         Ok(Self::new(llm, Arc::new(counter)))
     }
 
@@ -253,6 +256,7 @@ where
                 token_usage: chunk.token_usage,
                 tool_calls: chunk.tool_calls,
                 thinking_content: None,
+                finish_reason: None,
             }),
             Err(e) => Err(e),
         });
@@ -564,6 +568,7 @@ mod tests {
                 token_usage: self.chat_usage.clone(),
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
 
@@ -574,29 +579,31 @@ mod tests {
         ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
         {
             let chunks: Vec<Result<StreamChunk, Self::Error>> = if self.stream_usage_every_chunk {
-            // F-15: 10 deltas, every one carrying the same usage (as some
-            // compatible endpoints report per chunk).
-            (0..10_u32)
-                .map(|_| {
+                // F-15: 10 deltas, every one carrying the same usage (as some
+                // compatible endpoints report per chunk).
+                (0..10_u32)
+                    .map(|_| {
+                        Ok(StreamChunk {
+                            thinking_content: None,
+                            text: "x".to_string(),
+                            token_usage: self.stream_usage.clone(),
+                            tool_calls: None,
+                            finish_reason: None,
+                        })
+                    })
+                    .collect()
+            } else {
+                vec![
+                    Ok(StreamChunk::new("hello")),
                     Ok(StreamChunk {
                         thinking_content: None,
-                        text: "x".to_string(),
+                        text: " world".to_string(),
                         token_usage: self.stream_usage.clone(),
                         tool_calls: None,
-                    })
-                })
-                .collect()
-        } else {
-            vec![
-                Ok(StreamChunk::new("hello")),
-                Ok(StreamChunk {
-                    thinking_content: None,
-                    text: " world".to_string(),
-                    token_usage: self.stream_usage.clone(),
-                    tool_calls: None,
-                }),
-            ]
-        };
+                        finish_reason: None,
+                    }),
+                ]
+            };
             Ok(Box::pin(futures_util::stream::iter(chunks)))
         }
 

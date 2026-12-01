@@ -1,0 +1,9 @@
+[package]
+name = "bench-lc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[workspace]
+[dependencies]
+langchainrust = { path = "../../../../crates/lc" }
+tokio = { version = "1", features = ["full"] }

@@ -95,6 +95,10 @@ use crate::semconv::{
 /// Default cap (chars) for message bodies recorded as span events.
 const DEFAULT_MAX_MESSAGE_CHARS: usize = 2048;
 
+/// Bound on concurrently-active spans/inputs; prevents an unclosed-run leak from
+/// growing without limit.
+const DEFAULT_MAX_ACTIVE_SPANS: usize = 4096;
+
 /// OpenTelemetry callback handler: converts execution events into OTel spans
 ///
 /// Uses a HashMap keyed by run ID instead of a stack, so spans are
@@ -105,6 +109,8 @@ pub struct OtelHandler {
     tracer: BoxedTracer,
     /// Active spans keyed by run ID, supporting non-strictly-nested lifecycles.
     spans: Arc<Mutex<HashMap<String, BoxedSpan>>>,
+    /// Maximum number of concurrently-active spans (FIFO-ish eviction).
+    max_active_spans: usize,
     /// Maximum message-body length recorded in span events.
     max_message_chars: usize,
     /// Opt-in (2026 semconv): record `gen_ai.tool.call.arguments` /
@@ -126,6 +132,7 @@ impl OtelHandler {
         Self {
             tracer,
             spans: Arc::new(Mutex::new(HashMap::new())),
+            max_active_spans: DEFAULT_MAX_ACTIVE_SPANS,
             max_message_chars: DEFAULT_MAX_MESSAGE_CHARS,
             record_tool_payloads: false,
             record_details_event: false,
@@ -161,6 +168,12 @@ impl OtelHandler {
     /// `gen_ai.*.message` events are emitted either way.
     pub fn with_operation_details_event(mut self, enabled: bool) -> Self {
         self.record_details_event = enabled;
+        self
+    }
+
+    /// Sets the bound on concurrently-active spans (default 4096).
+    pub fn with_max_active_spans(mut self, max: usize) -> Self {
+        self.max_active_spans = max.max(1);
         self
     }
 
@@ -213,6 +226,18 @@ impl OtelHandler {
         if spans.contains_key(&key) {
             // A concurrent start won this round; drop this span instead of overwriting.
             return;
+        }
+        if spans.len() >= self.max_active_spans {
+            if let Some(oldest) = spans.keys().next().cloned() {
+                if let Some(mut evicted) = spans.remove(&oldest) {
+                    evicted.end();
+                }
+                log::warn!(
+                    target: "lc_callbacks::otel",
+                    "active span cap ({}) reached; evicted run {oldest}",
+                    self.max_active_spans
+                );
+            }
         }
         spans.insert(key, span);
     }

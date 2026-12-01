@@ -37,7 +37,31 @@ use sqlx::types::Json;
 use sqlx::{query, query_scalar, Row};
 use uuid::Uuid;
 
-use crate::{Document, FilterOp, MetadataFilter, SearchResult, VectorStore, VectorStoreError};
+use crate::batch::VectorStoreBatch;
+use crate::{
+    namespaced_storage_key, validate_namespace, Document, FilterOp, MetadataFilter, SearchResult,
+    VectorStore, VectorStoreError,
+};
+
+/// Strips a namespace prefix from a raw storage id.
+///
+/// Namespaced rows store `{namespace}{U+001F}{id}` in the `id` column (the
+/// table's primary key and its HNSW index are unchanged). Plain rows store the
+/// logical id, which is returned unchanged.
+fn logical_storage_id(raw: &str) -> &str {
+    raw.split_once(crate::NAMESPACE_SEPARATOR)
+        .map(|(_, id)| id)
+        .unwrap_or(raw)
+}
+
+/// Maps raw rows from a namespaced query back to their logical document ids.
+fn strip_result_ids(results: &mut [SearchResult]) {
+    for result in results {
+        if let Some(id) = &result.document.id {
+            result.document.id = Some(logical_storage_id(id).to_string());
+        }
+    }
+}
 
 static TABLE_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-zA-Z_][a-zA-Z0-9_]*$").expect("static regex literal must compile")
@@ -548,6 +572,54 @@ impl PGVectorStore {
     }
 }
 
+impl PGVectorStore {
+    /// Inserts one batch into `tx`, using `namespace`'s storage-key prefix.
+    async fn insert_batch_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        if documents.len() != embeddings.len() {
+            return Err(VectorStoreError::StorageError(
+                "document count and embedding count mismatch".to_string(),
+            ));
+        }
+        for emb in &embeddings {
+            if emb.len() != self.dim {
+                return Err(VectorStoreError::ConfigError(format!(
+                    "embedding dimension {} does not match store dimension {}",
+                    emb.len(),
+                    self.dim
+                )));
+            }
+        }
+
+        let mut ids = Vec::with_capacity(documents.len());
+        let sql = format!(
+            "INSERT INTO {} (id, content, metadata, embedding) VALUES ($1, $2, $3::jsonb, $4) \
+             ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content, \
+             metadata = EXCLUDED.metadata, embedding = EXCLUDED.embedding",
+            self.table
+        );
+        for (doc, emb) in documents.into_iter().zip(embeddings) {
+            let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+            let storage_id = namespaced_storage_key(namespace, &id);
+            query(&sql)
+                .bind(&storage_id)
+                .bind(&doc.content)
+                .bind(Json(doc.metadata))
+                .bind(Vector::from(emb))
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+}
+
 #[async_trait]
 impl VectorStore for PGVectorStore {
     async fn add_documents(
@@ -680,6 +752,277 @@ impl VectorStore for PGVectorStore {
         let sql = format!("DELETE FROM {}", self.table);
         query(&sql).execute(&self.pool).await.map_err(map_sqlx)?;
         Ok(())
+    }
+
+    async fn add_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let ids = self
+            .insert_batch_tx(&mut tx, documents, embeddings, namespace)
+            .await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(ids)
+    }
+
+    async fn upsert_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        // PG's INSERT … ON CONFLICT (id) upsert already gives idempotency, so
+        // this is the same statement as `add_documents_in_namespace`.
+        self.add_documents_in_namespace(documents, embeddings, namespace)
+            .await
+    }
+
+    async fn search_in_namespace(
+        &self,
+        query_embedding: &[f32],
+        k: usize,
+        namespace: &str,
+    ) -> Result<Vec<SearchResult>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        if query_embedding.len() != self.dim {
+            return Err(VectorStoreError::ConfigError(format!(
+                "query embedding dimension {} does not match store dimension {}",
+                query_embedding.len(),
+                self.dim
+            )));
+        }
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Namespaces are a key prefix (`{ns}{U+001F}`), so no schema migration
+        // is needed: `starts_with` matches the tenant, and the un-namespaced
+        // namespace matches rows with no separator at all.
+        let sql = if namespace.is_empty() {
+            format!(
+                "SELECT id, content, metadata, (1 - (embedding <=> $1)) AS score FROM {} \
+                 WHERE strpos(id, $2) = 0 ORDER BY score DESC LIMIT $3",
+                self.table
+            )
+        } else {
+            format!(
+                "SELECT id, content, metadata, (1 - (embedding <=> $1)) AS score FROM {} \
+                 WHERE starts_with(id, $2) ORDER BY score DESC LIMIT $3",
+                self.table
+            )
+        };
+        let prefix = if namespace.is_empty() {
+            crate::NAMESPACE_SEPARATOR.to_string()
+        } else {
+            namespaced_storage_key(namespace, "")
+        };
+        let rows = query(&sql)
+            .bind(Vector::from(query_embedding.to_vec()))
+            .bind(prefix)
+            .bind(k as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        let mut results = rows_to_results(rows)?;
+        strip_result_ids(&mut results);
+        Ok(results)
+    }
+
+    async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
+        validate_namespace(namespace)?;
+        let storage_id = namespaced_storage_key(namespace, id);
+        let sql = format!("DELETE FROM {} WHERE id = $1", self.table);
+        let result = query(&sql)
+            .bind(storage_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        if result.rows_affected() == 0 {
+            return Err(VectorStoreError::DocumentNotFound(format!(
+                "{id} (namespace '{namespace}')"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        let sql = format!(
+            "SELECT id, content, metadata FROM {} ORDER BY id",
+            self.table
+        );
+        let rows = query(&sql).fetch_all(&self.pool).await.map_err(map_sqlx)?;
+        rows.into_iter()
+            .map(|row| {
+                let raw_id: String = row.try_get("id").map_err(map_decode)?;
+                let content: String = row.try_get("content").map_err(map_decode)?;
+                let metadata_json: Json<Value> = row.try_get("metadata").map_err(map_decode)?;
+                let metadata: HashMap<String, Value> = serde_json::from_value(metadata_json.0)
+                    .map_err(|e| {
+                        VectorStoreError::StorageError(format!("invalid metadata JSONB: {e}"))
+                    })?;
+                Ok(Document {
+                    id: Some(logical_storage_id(&raw_id).to_string()),
+                    content,
+                    metadata,
+                })
+            })
+            .collect()
+    }
+
+    async fn scan_after(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Document>, Option<String>), VectorStoreError> {
+        if limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        // The cursor is the raw (possibly namespace-prefixed) storage id, an
+        // opaque value the caller only echoes back.
+        let (sql, bind_cursor) = match cursor {
+            Some(_) => (
+                format!(
+                    "SELECT id, content, metadata FROM {} WHERE id > $1 ORDER BY id LIMIT $2",
+                    self.table
+                ),
+                true,
+            ),
+            None => (
+                format!(
+                    "SELECT id, content, metadata FROM {} ORDER BY id LIMIT $1",
+                    self.table
+                ),
+                false,
+            ),
+        };
+        let mut q = query(&sql);
+        if bind_cursor {
+            q = q.bind(cursor.unwrap_or_default());
+            q = q.bind(limit as i64);
+        } else {
+            q = q.bind(limit as i64);
+        }
+        let rows = q.fetch_all(&self.pool).await.map_err(map_sqlx)?;
+
+        let mut documents = Vec::with_capacity(rows.len());
+        let mut raw_ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let raw_id: String = row.try_get("id").map_err(map_decode)?;
+            let content: String = row.try_get("content").map_err(map_decode)?;
+            let metadata_json: Json<Value> = row.try_get("metadata").map_err(map_decode)?;
+            let metadata: HashMap<String, Value> = serde_json::from_value(metadata_json.0)
+                .map_err(|e| {
+                    VectorStoreError::StorageError(format!("invalid metadata JSONB: {e}"))
+                })?;
+            raw_ids.push(raw_id.clone());
+            documents.push(Document {
+                id: Some(logical_storage_id(&raw_id).to_string()),
+                content,
+                metadata,
+            });
+        }
+        let next = if documents.len() == limit {
+            raw_ids.last().cloned()
+        } else {
+            None
+        };
+        Ok((documents, next))
+    }
+
+    async fn begin_batch(&self) -> Result<Box<dyn VectorStoreBatch + '_>, VectorStoreError> {
+        let tx = self.pool.begin().await.map_err(map_sqlx)?;
+        Ok(Box::new(PgVectorBatch {
+            tx: Some(tx),
+            table: self.table.clone(),
+            dim: self.dim,
+        }))
+    }
+}
+
+/// Native [`VectorStoreBatch`] over one PostgreSQL transaction.
+struct PgVectorBatch<'a> {
+    tx: Option<sqlx::Transaction<'a, sqlx::Postgres>>,
+    table: String,
+    dim: usize,
+}
+
+impl<'a> PgVectorBatch<'a> {
+    fn tx(&mut self) -> Result<&mut sqlx::Transaction<'a, sqlx::Postgres>, VectorStoreError> {
+        self.tx.as_mut().ok_or_else(|| {
+            VectorStoreError::StorageError("batch transaction is already finished".to_string())
+        })
+    }
+}
+
+#[async_trait]
+impl VectorStoreBatch for PgVectorBatch<'_> {
+    async fn add(
+        &mut self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        if documents.len() != embeddings.len() {
+            return Err(VectorStoreError::StorageError(
+                "document count and embedding count mismatch".to_string(),
+            ));
+        }
+        for emb in &embeddings {
+            if emb.len() != self.dim {
+                return Err(VectorStoreError::ConfigError(format!(
+                    "embedding dimension {} does not match store dimension {}",
+                    emb.len(),
+                    self.dim
+                )));
+            }
+        }
+        let mut ids = Vec::with_capacity(documents.len());
+        let sql = format!(
+            "INSERT INTO {} (id, content, metadata, embedding) VALUES ($1, $2, $3::jsonb, $4) \
+             ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content, \
+             metadata = EXCLUDED.metadata, embedding = EXCLUDED.embedding",
+            self.table
+        );
+        for (doc, emb) in documents.into_iter().zip(embeddings) {
+            let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+            query(&sql)
+                .bind(&id)
+                .bind(&doc.content)
+                .bind(Json(doc.metadata))
+                .bind(Vector::from(emb))
+                .execute(&mut **self.tx()?)
+                .await
+                .map_err(map_sqlx)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    async fn delete(&mut self, id: &str) -> Result<(), VectorStoreError> {
+        let sql = format!("DELETE FROM {} WHERE id = $1", self.table);
+        query(&sql)
+            .bind(id)
+            .execute(&mut **self.tx()?)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn commit(mut self: Box<Self>) -> Result<(), VectorStoreError> {
+        let tx = self.tx.take().ok_or_else(|| {
+            VectorStoreError::StorageError("batch transaction is already finished".to_string())
+        })?;
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn rollback(mut self: Box<Self>) -> Result<(), VectorStoreError> {
+        let tx = self.tx.take().ok_or_else(|| {
+            VectorStoreError::StorageError("batch transaction is already finished".to_string())
+        })?;
+        tx.rollback().await.map_err(map_sqlx)
     }
 }
 

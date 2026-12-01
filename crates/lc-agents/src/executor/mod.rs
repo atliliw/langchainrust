@@ -184,6 +184,7 @@ mod compaction;
 mod engine;
 mod file_memory_tool;
 mod hooks;
+mod run_checkpoint;
 mod semantic_memory;
 mod stream;
 #[cfg(test)]
@@ -197,3 +198,6 @@ pub use compaction::{
 };
 pub use engine::AgentExecutor;
 pub use file_memory_tool::{mount, FileMemoryTool};
+pub use run_checkpoint::{
+    AgentRunState, FileRunCheckpointer, MemoryRunCheckpointer, RunCheckpointer,
+};

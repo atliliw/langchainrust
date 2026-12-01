@@ -126,15 +126,34 @@ struct Namespace {
 ///
 /// Cheap to clone-contained-share: wrap in `Arc` when several components need the same
 /// registry. All operations take `&self`; a `RwLock` guards the store.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PromptRegistry {
     namespaces: RwLock<BTreeMap<String, Namespace>>,
+    max_versions_per_namespace: usize,
+}
+
+/// Default cap on retained versions per namespace (oldest evicted).
+const DEFAULT_MAX_VERSIONS_PER_NAMESPACE: usize = 128;
+
+impl Default for PromptRegistry {
+    fn default() -> Self {
+        Self {
+            namespaces: RwLock::new(BTreeMap::new()),
+            max_versions_per_namespace: DEFAULT_MAX_VERSIONS_PER_NAMESPACE,
+        }
+    }
 }
 
 impl PromptRegistry {
     /// Creates an empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Caps retained versions per namespace (oldest evicted; <=0 clamps to 1).
+    pub fn with_max_versions_per_namespace(mut self, max_versions: usize) -> Self {
+        self.max_versions_per_namespace = max_versions.max(1);
+        self
     }
 
     /// Registers a new prompt version under `namespace`.
@@ -179,6 +198,21 @@ impl PromptRegistry {
         };
         entry.hashes.entry(hash).or_default().push(version);
         entry.versions.insert(version, record.clone());
+        // Bound the registry: evict the oldest versions (and their hash index
+        // entries) once the per-namespace cap is exceeded.
+        while entry.versions.len() > self.max_versions_per_namespace {
+            let Some((&oldest, _)) = entry.versions.iter().next() else {
+                break;
+            };
+            if let Some(removed) = entry.versions.remove(&oldest) {
+                if let Some(list) = entry.hashes.get_mut(&removed.hash) {
+                    list.retain(|v| *v != oldest);
+                    if list.is_empty() {
+                        entry.hashes.remove(&removed.hash);
+                    }
+                }
+            }
+        }
         Ok(record)
     }
 

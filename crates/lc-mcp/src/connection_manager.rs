@@ -696,7 +696,10 @@ mod tests {
         server.breaker.lock().await.force_half_open();
 
         // A plain client() acquisition is local (no network I/O) and is served…
-        server.client().await.expect("half-open local acquisition served");
+        server
+            .client()
+            .await
+            .expect("half-open local acquisition served");
 
         // …and MUST NOT leave a probe marked in flight (the F-20 bug did).
         {

@@ -119,11 +119,7 @@ fn is_out_of_fuel(e: &wasmi::Error) -> bool {
 }
 
 /// Read a `u32` (little-endian) from guest memory at `offset`, else a WASI errno.
-fn read_u32(
-    mem: &wasmi::Memory,
-    ctx: impl wasmi::AsContextMut,
-    offset: usize,
-) -> Result<u32, i32> {
+fn read_u32(mem: &wasmi::Memory, ctx: impl wasmi::AsContextMut, offset: usize) -> Result<u32, i32> {
     let mut b = [0u8; 4];
     mem.read(ctx, offset, &mut b).map_err(|_| EIO_ERRNO)?;
     Ok(u32::from_le_bytes(b))
@@ -145,7 +141,9 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
          iovs_len: i32,
          nwritten: i32|
          -> i32 {
-            let Some(mem) = caller.get_export("memory").and_then(wasmi::Extern::into_memory)
+            let Some(mem) = caller
+                .get_export("memory")
+                .and_then(wasmi::Extern::into_memory)
             else {
                 return EIO_ERRNO;
             };
@@ -183,7 +181,10 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
                 _ => return EIO_ERRNO,
             }
             let count = bytes.len() as u32;
-            if mem.write(&mut caller, nwritten as usize, &count.to_le_bytes()).is_err() {
+            if mem
+                .write(&mut caller, nwritten as usize, &count.to_le_bytes())
+                .is_err()
+            {
                 return EIO_ERRNO;
             }
             0
@@ -192,33 +193,46 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
 
     // fd_close(_fd) -> errno: this host exposes no open fds beyond stdio, so it's a no-op
     // success for the descriptors we hand out.
-    linker.func_wrap(WASI_PV1, "fd_close", |_: wasmi::Caller<'_, WasiState>, _fd: i32| -> i32 {
-        0
-    })?;
+    linker.func_wrap(
+        WASI_PV1,
+        "fd_close",
+        |_: wasmi::Caller<'_, WasiState>, _fd: i32| -> i32 { 0 },
+    )?;
 
     // proc_exit(code): capture the exit code; the guest is expected to return afterwards
     // (a well-formed `_start` ends right after calling it).
-    linker.func_wrap(WASI_PV1, "proc_exit", |mut caller: wasmi::Caller<'_, WasiState>, code: i32| {
-        caller.data_mut().exit_code = code;
-    })?;
+    linker.func_wrap(
+        WASI_PV1,
+        "proc_exit",
+        |mut caller: wasmi::Caller<'_, WasiState>, code: i32| {
+            caller.data_mut().exit_code = code;
+        },
+    )?;
 
     // args_sizes_get(argc_out, argv_buf_size_out) -> errno
     linker.func_wrap(
         WASI_PV1,
         "args_sizes_get",
         |mut caller: wasmi::Caller<'_, WasiState>, argc_out: i32, buf_size_out: i32| -> i32 {
-            let Some(mem) =
-                caller.get_export("memory").and_then(wasmi::Extern::into_memory)
+            let Some(mem) = caller
+                .get_export("memory")
+                .and_then(wasmi::Extern::into_memory)
             else {
                 return EIO_ERRNO;
             };
             let args = caller.data().args.clone();
             let argc = args.len() as u32;
             let buf_size: u32 = args.iter().fold(0, |acc, a| acc + a.len() as u32 + 1);
-            if mem.write(&mut caller, argc_out as usize, &argc.to_le_bytes()).is_err() {
+            if mem
+                .write(&mut caller, argc_out as usize, &argc.to_le_bytes())
+                .is_err()
+            {
                 return EIO_ERRNO;
             }
-            if mem.write(&mut caller, buf_size_out as usize, &buf_size.to_le_bytes()).is_err() {
+            if mem
+                .write(&mut caller, buf_size_out as usize, &buf_size.to_le_bytes())
+                .is_err()
+            {
                 return EIO_ERRNO;
             }
             0
@@ -230,8 +244,9 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
         WASI_PV1,
         "args_get",
         |mut caller: wasmi::Caller<'_, WasiState>, argv_out: i32, argv_buf: i32| -> i32 {
-            let Some(mem) =
-                caller.get_export("memory").and_then(wasmi::Extern::into_memory)
+            let Some(mem) = caller
+                .get_export("memory")
+                .and_then(wasmi::Extern::into_memory)
             else {
                 return EIO_ERRNO;
             };
@@ -241,12 +256,18 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
             let mut data_cursor = argv_buf as usize;
             for (i, a) in args.iter().enumerate() {
                 if mem.write(&mut caller, data_cursor, a).is_err()
-                    || mem.write(&mut caller, data_cursor + a.len(), &[0u8]).is_err()
+                    || mem
+                        .write(&mut caller, data_cursor + a.len(), &[0u8])
+                        .is_err()
                 {
                     return EIO_ERRNO;
                 }
                 if mem
-                    .write(&mut caller, argv_out as usize + i * 4, &(data_cursor as u32).to_le_bytes())
+                    .write(
+                        &mut caller,
+                        argv_out as usize + i * 4,
+                        &(data_cursor as u32).to_le_bytes(),
+                    )
                     .is_err()
                 {
                     return EIO_ERRNO;
@@ -262,8 +283,9 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
         WASI_PV1,
         "environ_sizes_get",
         |mut caller: wasmi::Caller<'_, WasiState>, envc_out: i32, buf_out: i32| -> i32 {
-            let Some(mem) =
-                caller.get_export("memory").and_then(wasmi::Extern::into_memory)
+            let Some(mem) = caller
+                .get_export("memory")
+                .and_then(wasmi::Extern::into_memory)
             else {
                 return EIO_ERRNO;
             };
@@ -272,16 +294,21 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
             0
         },
     )?;
-    linker.func_wrap(WASI_PV1, "environ_get", |_: wasmi::Caller<'_, WasiState>, _: i32, _: i32| -> i32 {
-        0
-    })?;
+    linker.func_wrap(
+        WASI_PV1,
+        "environ_get",
+        |_: wasmi::Caller<'_, WasiState>, _: i32, _: i32| -> i32 { 0 },
+    )?;
 
     // random_get(buf, len) -> errno: deterministic xorshift fill.
     linker.func_wrap(
         WASI_PV1,
         "random_get",
         |mut caller: wasmi::Caller<'_, WasiState>, buf: i32, len: i32| -> i32 {
-            let Some(mem) = caller.get_export("memory").and_then(wasmi::Extern::into_memory) else {
+            let Some(mem) = caller
+                .get_export("memory")
+                .and_then(wasmi::Extern::into_memory)
+            else {
                 return EIO_ERRNO;
             };
             // F-32 (MED): `len` is guest-controlled up to `u32::MAX`; the byte-fill loop below
@@ -313,7 +340,10 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
         WASI_PV1,
         "clock_time_get",
         |mut caller: wasmi::Caller<'_, WasiState>, _id: i32, _precision: i32, out: i32| -> i32 {
-            let Some(mem) = caller.get_export("memory").and_then(wasmi::Extern::into_memory) else {
+            let Some(mem) = caller
+                .get_export("memory")
+                .and_then(wasmi::Extern::into_memory)
+            else {
                 return EIO_ERRNO;
             };
             let nanos = SystemTime::now()
@@ -330,7 +360,10 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
         WASI_PV1,
         "clock_res_get",
         |mut caller: wasmi::Caller<'_, WasiState>, _id: i32, out: i32| -> i32 {
-            let Some(mem) = caller.get_export("memory").and_then(wasmi::Extern::into_memory) else {
+            let Some(mem) = caller
+                .get_export("memory")
+                .and_then(wasmi::Extern::into_memory)
+            else {
                 return EIO_ERRNO;
             };
             let _ = mem.write(&mut caller, out as usize, &1_000_000u64.to_le_bytes());
@@ -356,15 +389,14 @@ impl CodeSandbox for WasmSandbox {
         let start = Instant::now();
 
         // `wat` accepts both text (`(module ...)`) and already-binary wasm.
-        let wasm_bytes =
-            wat::parse_str(code).map_err(|e| SandboxError::Runtime(format!("invalid wasm: {e}")))?;
+        let wasm_bytes = wat::parse_str(code)
+            .map_err(|e| SandboxError::Runtime(format!("invalid wasm: {e}")))?;
         let module = wasmi::Module::new(&self.engine, &mut &wasm_bytes[..])
             .map_err(|e| SandboxError::Runtime(format!("wasm compile: {e}")))?;
 
         let mut store = wasmi::Store::new(&self.engine, WasiState::new());
         let mut linker = wasmi::Linker::<WasiState>::new(&self.engine);
-        register_wasi(&mut linker)
-            .map_err(|e| SandboxError::Runtime(format!("wasi link: {e}")))?;
+        register_wasi(&mut linker).map_err(|e| SandboxError::Runtime(format!("wasi link: {e}")))?;
 
         let instance = linker
             .instantiate(&mut store, &module)
@@ -452,7 +484,8 @@ mod tests {
     "#;
 
     /// Busy-loop that burns fuel forever → must surface as Timeout.
-    const LOOP_WAT: &str = r#"(module (func $_start (loop $l (br $l))) (export "_start" (func $_start)))"#;
+    const LOOP_WAT: &str =
+        r#"(module (func $_start (loop $l (br $l))) (export "_start" (func $_start)))"#;
 
     /// F-05: a 1-page (64 KB) module that asks `fd_write` for a `len ≈ 0xFFFF_FFF0` (~4 GiB).
     /// The iovec len stored as the i32 constant `-16` at offset 4. Before the fix this sized a
@@ -558,7 +591,9 @@ mod tests {
     #[tokio::test]
     async fn huge_fd_write_len_is_rejected_not_allocated() {
         let sandbox = WasmSandbox::new();
-        let result = sandbox.run(HUGE_FDWRITE_LEN_WAT, Language::Wasm, 1_000).await;
+        let result = sandbox
+            .run(HUGE_FDWRITE_LEN_WAT, Language::Wasm, 1_000)
+            .await;
         let run = result.expect("module should run (host rejects the oversized write)");
         assert_eq!(run.exit_code, 0);
         assert_eq!(run.stdout, "");
@@ -572,10 +607,15 @@ mod tests {
     #[tokio::test]
     async fn huge_random_get_len_is_rejected() {
         let sandbox = WasmSandbox::new();
-        let result = sandbox.run(HUGE_RANDOM_GET_LEN_WAT, Language::Wasm, 1_000).await;
+        let result = sandbox
+            .run(HUGE_RANDOM_GET_LEN_WAT, Language::Wasm, 1_000)
+            .await;
         let run = result.expect("module should run (host rejects the oversized random_get)");
         assert_eq!(run.exit_code, 0);
         assert_eq!(run.stdout, "");
-        assert!(run.execution_time_ms < 1_000, "oversized random_get was slow");
+        assert!(
+            run.execution_time_ms < 1_000,
+            "oversized random_get was slow"
+        );
     }
 }

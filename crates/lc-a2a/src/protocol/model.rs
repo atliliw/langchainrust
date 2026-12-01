@@ -548,8 +548,12 @@ impl TaskPushNotification {
     pub fn with_context_id(mut self, context_id: impl Into<String>) -> Self {
         let context_id = context_id.into();
         match &mut self {
-            TaskPushNotification::StatusUpdate { context_id: slot, .. }
-            | TaskPushNotification::ArtifactUpdate { context_id: slot, .. } => {
+            TaskPushNotification::StatusUpdate {
+                context_id: slot, ..
+            }
+            | TaskPushNotification::ArtifactUpdate {
+                context_id: slot, ..
+            } => {
                 *slot = Some(context_id);
             }
         }

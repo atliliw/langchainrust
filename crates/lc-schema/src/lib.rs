@@ -5,6 +5,6 @@
 pub mod messages;
 
 pub use messages::{
-    AudioContent, FileContent, ImageContent, MediaPart, Message, MessageError, MessageType,
-    Modality, VideoContent,
+    AudioContent, ContentPart, FileContent, ImageContent, MediaPart, Message, MessageError,
+    MessageType, Modality, VideoContent,
 };

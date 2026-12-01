@@ -33,19 +33,19 @@ pub mod token_counter;
 pub mod tools;
 
 // Re-export key types at crate root for convenience
-pub use crypto::constant_time_eq;
 pub use cost::{
     CostError, CostRecord, CostReport, CostTracker, CostType, ModelPrice, ModelSpend, PricingTable,
     ScopeCosts,
 };
+pub use crypto::constant_time_eq;
 pub use json_parse::{parse_llm_json, parse_llm_json_with_retry, LlmJsonParseError};
 pub use model_registry::{ModelCapabilities, ModelInfo, ModelRegistry};
 
 pub use judge::{structured_call, truncate, StructuredJudgeError};
 
 pub use http::{
-    normalize_base_url, BoundedResponse, HttpClient, HttpClientBuilder, HttpError, Profile,
-    RequestOptions, RetryPolicy, SseStream, TransportRetryMode,
+    normalize_base_url, ApiError, BoundedResponse, HttpClient, HttpClientBuilder, HttpError,
+    Profile, RequestOptions, RetryPolicy, SseStream, TransportRetryMode,
 };
 
 pub use language_models::{
@@ -60,9 +60,9 @@ pub use prompt_cache::PromptCache;
 pub use runnables::{
     into_runnable_any, CancellationToken, LcelError, RetryConfig, RetryOn, Runnable, RunnableAny,
     RunnableAnyWrapper, RunnableAssign, RunnableBinding, RunnableBranch, RunnableConfig,
-    RunnableConfigurable, RunnableConfigurableFields, RunnableExt, RunnableLambda,
-    RunnableParallel, RunnablePassthrough, RunnablePick, RunnableRetry, RunnableSequence,
-    RunnableWithFallbacks,
+    RunnableConfigurable, RunnableConfigurableFields, RunnableEvent, RunnableEventStream,
+    RunnableExt, RunnableLambda, RunnableParallel, RunnablePassthrough, RunnablePick,
+    RunnableRetry, RunnableSequence, RunnableWithFallbacks,
 };
 pub use sensitive::SensitiveString;
 pub use structured_output::{

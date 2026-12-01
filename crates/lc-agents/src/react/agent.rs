@@ -437,6 +437,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -485,6 +486,7 @@ mod tests {
                         ..TokenUsage::default()
                     }),
                     tool_calls: None,
+                    finish_reason: None,
                 }),
             ];
             Ok(Box::pin(futures_util::stream::iter(chunks)))

@@ -4,6 +4,7 @@
 //! Contains configuration, error types, API response structures,
 //! and streaming event types used by the Responses API model.
 
+use lc_core::tools::ToolDefinition;
 use lc_core::SensitiveString;
 use serde::Deserialize;
 use serde_json::json;
@@ -81,6 +82,9 @@ pub struct ResponsesConfig {
     pub top_p: Option<f32>,
     /// Built-in tools to include in every request.
     pub builtin_tools: Vec<BuiltinTool>,
+    /// Locally-executed function tools bound via
+    /// [`ResponsesModel::bind_tools`](crate::openai::responses::model::ResponsesModel::bind_tools).
+    pub tools: Vec<ToolDefinition>,
 }
 
 impl Default for ResponsesConfig {
@@ -93,6 +97,7 @@ impl Default for ResponsesConfig {
             max_tokens: None,
             top_p: None,
             builtin_tools: Vec::new(),
+            tools: Vec::new(),
         }
     }
 }

@@ -4,10 +4,11 @@
 use super::graph::CompiledGraph;
 use super::types::{ExecutionStep, GraphExecution, GraphInvocation, ParallelBranch};
 use crate::errors::{GraphError, GraphResult};
-use crate::node::{NodeConfig, INTERRUPT_RESUME_KEY};
+use crate::node::{NodeConfig, INTERRUPT_PAYLOAD_KEY, INTERRUPT_RESUME_KEY};
 use crate::state::{StateSchema, StateUpdate};
 use crate::END;
 use std::collections::HashMap;
+use uuid::Uuid;
 
 impl<S: StateSchema> CompiledGraph<S> {
     /// Resolve the recursion budget a run should use from an optional caller
@@ -44,7 +45,68 @@ impl<S: StateSchema> CompiledGraph<S> {
             recursion_limit: limit,
             debug: base.debug,
             metadata,
+            stream_writer: None,
         }
+    }
+
+    /// AGENT-08: persist a pending-task record immediately before `node` runs.
+    ///
+    /// This is best-effort crash visibility, not a lock: backends that do not
+    /// implement [`Checkpointer::save_pending_task`](crate::checkpointer::Checkpointer::save_pending_task)
+    /// (the trait default) simply
+    /// no-op. The record is cleared by
+    /// [`clear_pending_task_record`](Self::clear_pending_task_record) once the
+    /// checkpoint capturing the node's effect is persisted.
+    pub(super) async fn save_pending_task_record(
+        &self,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        if let Some(ref cp) = self.checkpointer {
+            let guard = cp.lock().await;
+            let thread = guard.legacy_thread().await;
+            guard.save_pending_task(&thread, node, run_id, seq).await?;
+        }
+        Ok(())
+    }
+
+    /// AGENT-08: clear the pending-task record after the checkpoint capturing
+    /// the node's effect has been persisted.
+    pub(super) async fn clear_pending_task_record(&self, run_id: &str) -> GraphResult<()> {
+        if let Some(ref cp) = self.checkpointer {
+            let guard = cp.lock().await;
+            let thread = guard.legacy_thread().await;
+            guard.clear_pending_task(&thread, run_id).await?;
+        }
+        Ok(())
+    }
+
+    /// AGENT-08: at resume time, read any leftover pending-task record and warn
+    /// that the recorded node may execute again.
+    ///
+    /// A record is left behind only when the process died between "node
+    /// started" and "checkpoint saved" (or the node requested an interrupt,
+    /// which re-enters it on resume). The engine therefore gives an
+    /// **at-least-once** guarantee for node bodies, never exactly-once; node
+    /// authors should make side effects idempotent when that matters.
+    pub(super) async fn warn_pending_task_on_resume(&self, resume_node: &str) -> GraphResult<()> {
+        let Some(ref cp) = self.checkpointer else {
+            return Ok(());
+        };
+        let guard = cp.lock().await;
+        let thread = guard.legacy_thread().await;
+        if let Some(pending) = guard.pending_task(&thread).await? {
+            eprintln!(
+                "[lc-langgraph] WARNING: pending node '{}' (run {}, seq {}) had not been \
+                 checkpointed when resuming '{}' on thread '{}'. It may have partially executed \
+                 before the interruption and will execute again: resume is at-least-once, not \
+                 exactly-once. Make node side effects idempotent or key them by run id.",
+                pending.node, pending.run_id, pending.seq, resume_node, thread
+            );
+            guard.clear_pending_task(&thread, &pending.run_id).await?;
+        }
+        Ok(())
     }
 
     /// Run a single node, translating a runtime [`GraphError::InterruptRequest`]
@@ -132,6 +194,8 @@ impl<S: StateSchema> CompiledGraph<S> {
         let mut current_node = self.entry_point.clone();
         let mut steps: Vec<ExecutionStep> = Vec::new();
         let mut recursion_count = 0;
+        // AGENT-08: correlates the pending-task records written during this run.
+        let run_id = Uuid::new_v4().to_string();
 
         if let Some(ref checkpointer) = self.checkpointer {
             let checkpoint_id = checkpointer.lock().await.save(&state, 0).await?;
@@ -163,6 +227,12 @@ impl<S: StateSchema> CompiledGraph<S> {
             // silently skipped). START is a virtual entry — never executed.
             if current_node != crate::START {
                 recursion_count += 1;
+
+                // AGENT-08: record the node as pending before its body runs.
+                // Left in place if the node errors or requests an interrupt;
+                // cleared once the following checkpoint is saved.
+                self.save_pending_task_record(&current_node, &run_id, recursion_count)
+                    .await?;
 
                 let update = self
                     .run_node(
@@ -201,11 +271,51 @@ impl<S: StateSchema> CompiledGraph<S> {
                             format!("after_{}", current_node),
                         ));
                     }
+                    // AGENT-08: the node's effect is checkpointed, so the
+                    // pending record can be cleared.
+                    self.clear_pending_task_record(&run_id).await?;
                     return Err(GraphError::ExecutionInterrupted(format!(
                         "after_{}",
                         current_node
                     )));
                 }
+            }
+
+            // C3 Send: runtime-decided fan-out. The branch count comes from the
+            // router's view of the post-node state; branch states are reduced in
+            // send declaration order, so the merge is deterministic.
+            if let Some((router, join)) = self.send_route(&current_node) {
+                recursion_count += 1;
+                let sends = router.routes(&state).await?;
+                if !sends.is_empty() {
+                    let results = self
+                        .execute_sends(&sends, &state, recursion_count, limit, &config)
+                        .await?;
+                    for (index, (send, _)) in results.iter().enumerate() {
+                        let mut metadata = HashMap::new();
+                        metadata.insert("send_index".to_string(), serde_json::json!(index));
+                        metadata.insert("send_node".to_string(), serde_json::json!(send.node));
+                        steps.push(ExecutionStep::ParallelNode {
+                            branch: send.node.clone(),
+                            metadata,
+                        });
+                    }
+                    let base = state.clone();
+                    let branches: Vec<ParallelBranch<S>> =
+                        results.into_iter().map(|(_send, branch)| branch).collect();
+                    state = self.merge_parallel_states(&branches, &base)?;
+                }
+                if let Some(ref checkpointer) = self.checkpointer {
+                    let checkpoint_id = checkpointer
+                        .lock()
+                        .await
+                        .save(&state, recursion_count)
+                        .await?;
+                    steps.push(ExecutionStep::checkpoint(checkpoint_id, join.clone()));
+                }
+                self.clear_pending_task_record(&run_id).await?;
+                current_node = join;
+                continue;
             }
 
             // FanOut: after the source node has run, execute all branches in
@@ -254,6 +364,8 @@ impl<S: StateSchema> CompiledGraph<S> {
                         current_node.clone(),
                     ));
                 }
+                // AGENT-08: fan-out result is checkpointed.
+                self.clear_pending_task_record(&run_id).await?;
                 continue;
             }
 
@@ -268,6 +380,8 @@ impl<S: StateSchema> CompiledGraph<S> {
                 steps.push(ExecutionStep::checkpoint(checkpoint_id, next_node.clone()));
             }
 
+            // AGENT-08: node effect is checkpointed; the pending slot is free.
+            self.clear_pending_task_record(&run_id).await?;
             current_node = next_node;
         }
 
@@ -279,6 +393,16 @@ impl<S: StateSchema> CompiledGraph<S> {
     }
 
     /// Continue execution from a saved [`GraphExecution`] (e.g. after an interrupt).
+    ///
+    /// # At-least-once resume
+    ///
+    /// Resuming is **at-least-once**, not exactly-once: if the process died (or
+    /// the node requested an interrupt) after a node started but before its
+    /// checkpoint was persisted, that node runs again. Checkpointers that
+    /// persist a [`PendingTask`](crate::checkpointer::PendingTask) record make
+    /// this observable — a warning is logged — but it cannot be undone. Make
+    /// node side effects idempotent (or key them by a stable run id) when
+    /// duplicate execution would be harmful.
     pub async fn invoke_with_execution(
         &self,
         execution: GraphExecution<S>,
@@ -291,7 +415,12 @@ impl<S: StateSchema> CompiledGraph<S> {
             || !execution.interrupted_at.starts_with("after_");
         let mut steps = execution.steps;
         let mut recursion_count = execution.recursion_count;
-        let mut resume_value = execution.pending_interrupt.map(|p| p.value);
+        // AGENT-08: correlates the pending-task records written during this run.
+        let run_id = Uuid::new_v4().to_string();
+        let (mut resume_value, mut resume_payload) = match execution.pending_interrupt {
+            Some(pending) => (Some(pending.value), pending.payload),
+            None => (None, None),
+        };
 
         let mut current_node = if rerun_interrupted {
             execution.current_node
@@ -326,6 +455,12 @@ impl<S: StateSchema> CompiledGraph<S> {
         };
         let first_node = current_node.clone();
 
+        // AGENT-08: a pending record still on disk means the previous process
+        // died between node start and checkpoint save. Warn that the node may be
+        // re-executed (at-least-once) and clear the stale record so later
+        // resumes are not warned about it forever.
+        self.warn_pending_task_on_resume(&first_node).await?;
+
         loop {
             if current_node == END {
                 break;
@@ -351,18 +486,27 @@ impl<S: StateSchema> CompiledGraph<S> {
 
             recursion_count += 1;
 
-            // Only the resume target node receives the injected decision.
+            // Only the resume target node receives the injected decision (and,
+            // when the resume carried one, the original interrupt payload — a
+            // `SubgraphNode` needs it to resume the nested run at the exact
+            // checkpoint that suspended).
+            // AGENT-08: record the node as pending before its body runs.
+            self.save_pending_task_record(&current_node, &run_id, recursion_count)
+                .await?;
+
             let inject = resume_value.take();
+            let mut resume_base = NodeConfig::default();
+            if let Some(payload) = resume_payload.take() {
+                resume_base
+                    .metadata
+                    .insert(INTERRUPT_PAYLOAD_KEY.to_string(), payload);
+            }
             let update = self
                 .run_node(
                     &state,
                     &current_node,
                     recursion_count,
-                    self.node_config(
-                        self.recursion_limit,
-                        &NodeConfig::default(),
-                        inject.as_ref(),
-                    ),
+                    self.node_config(self.recursion_limit, &resume_base, inject.as_ref()),
                 )
                 .await?;
 
@@ -394,6 +538,8 @@ impl<S: StateSchema> CompiledGraph<S> {
                         format!("after_{}", current_node),
                     ));
                 }
+                // AGENT-08: the node's effect is checkpointed.
+                self.clear_pending_task_record(&run_id).await?;
                 return Err(GraphError::ExecutionInterrupted(format!(
                     "after_{}",
                     current_node
@@ -437,6 +583,8 @@ impl<S: StateSchema> CompiledGraph<S> {
                         current_node.clone(),
                     ));
                 }
+                // AGENT-08: fan-out result is checkpointed.
+                self.clear_pending_task_record(&run_id).await?;
                 continue;
             }
 
@@ -451,6 +599,8 @@ impl<S: StateSchema> CompiledGraph<S> {
                 steps.push(ExecutionStep::checkpoint(checkpoint_id, next_node.clone()));
             }
 
+            // AGENT-08: node effect is checkpointed; the pending slot is free.
+            self.clear_pending_task_record(&run_id).await?;
             current_node = next_node;
         }
 
@@ -482,6 +632,13 @@ impl<S: StateSchema> CompiledGraph<S> {
     /// the "start from an arbitrary node" path. Parallel FanOut branches call
     /// this with the main path's current count so their depth stays visible to
     /// the shared `recursion_limit` budget instead of restarting from zero.
+    ///
+    /// AGENT-08 note: this path deliberately does **not** write pending-task
+    /// records. Fan-out branches run concurrently over one shared checkpointer
+    /// and a backend has a single pending slot per thread, so concurrent
+    /// branch saves would overwrite each other. The top-level `invoke` /
+    /// `invoke_with_execution` / `stream` loops (which are sequential per
+    /// thread) do record them.
     pub(super) async fn invoke_from_node_with_count(
         &self,
         start_node: String,

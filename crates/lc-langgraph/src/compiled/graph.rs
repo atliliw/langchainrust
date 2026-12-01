@@ -9,6 +9,7 @@ use crate::checkpointer::{
 use crate::edge::{ConditionalEdge, GraphEdge};
 use crate::errors::{GraphError, GraphResult};
 use crate::node::GraphNode;
+use crate::send::SendRouter;
 use crate::state::{Reducer, StateSchema};
 use crate::subgraph::SubgraphNode;
 use std::collections::HashMap;
@@ -61,6 +62,8 @@ pub struct CompiledGraph<S: StateSchema> {
     pub(super) runtime_edges: Arc<RwLock<Vec<GraphEdge>>>,
     pub(super) runtime_conditional_routers:
         Arc<RwLock<HashMap<String, Arc<dyn ConditionalEdge<S>>>>>,
+    /// C3 `Send` routes: source node → (runtime router, join node).
+    pub(super) send_routes: HashMap<String, (Arc<dyn SendRouter<S>>, String)>,
     pub(super) task_inbox: Arc<Mutex<Vec<DynamicTask>>>,
 }
 
@@ -104,12 +107,27 @@ impl<S: StateSchema> CompiledGraph<S> {
             runtime_nodes: Arc::new(RwLock::new(HashMap::new())),
             runtime_edges: Arc::new(RwLock::new(Vec::new())),
             runtime_conditional_routers: Arc::new(RwLock::new(HashMap::new())),
+            send_routes: HashMap::new(),
             task_inbox: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     pub(crate) fn add_router(&mut self, name: String, router: Arc<dyn ConditionalEdge<S>>) {
         self.conditional_routers.insert(name, router);
+    }
+
+    pub(crate) fn add_send_route(
+        &mut self,
+        source: String,
+        router: Arc<dyn SendRouter<S>>,
+        join: String,
+    ) {
+        self.send_routes.insert(source, (router, join));
+    }
+
+    /// Returns the `Send` router and join node registered for `current`.
+    pub(super) fn send_route(&self, current: &str) -> Option<(Arc<dyn SendRouter<S>>, String)> {
+        self.send_routes.get(current).cloned()
     }
 
     /// Attach a checkpointer to this graph for state persistence.
@@ -125,9 +143,8 @@ impl<S: StateSchema> CompiledGraph<S> {
     pub fn with_checkpointer<C: Checkpointer<S> + 'static>(mut self, checkpointer: C) -> Self {
         let retention = self.retention;
         let inner: Arc<Mutex<dyn Checkpointer<S> + Send>> = Arc::new(Mutex::new(checkpointer));
-        let mut wrapped: Arc<Mutex<dyn Checkpointer<S> + Send>> = Arc::new(Mutex::new(
-            RetainingCheckpointer::new(inner, retention),
-        ));
+        let mut wrapped: Arc<Mutex<dyn Checkpointer<S> + Send>> =
+            Arc::new(Mutex::new(RetainingCheckpointer::new(inner, retention)));
         // Territorial isolation composes regardless of whether `with_territory` was
         // called before or after this: a previously-set namespace is re-applied here
         // so `.with_territory(ns).with_checkpointer(cp)` does not silently drop it.
@@ -153,8 +170,7 @@ impl<S: StateSchema> CompiledGraph<S> {
         self.territory = Some(namespace.clone());
         if let Some(cp) = self.checkpointer.take() {
             self.checkpointer = Some(Arc::new(Mutex::new(TerritoryCheckpointer::new(
-                cp,
-                namespace,
+                cp, namespace,
             ))));
         }
         self
@@ -219,9 +235,11 @@ impl<S: StateSchema> CompiledGraph<S> {
         self
     }
 
-    /// Return the names of all static nodes registered in the graph.
+    /// Return the names of all static nodes, sorted for stable visualization.
     pub fn node_names(&self) -> Vec<String> {
-        self.nodes.keys().cloned().collect()
+        let mut names: Vec<String> = self.nodes.keys().cloned().collect();
+        names.sort();
+        names
     }
 
     /// Return the graph's fixed edges.
@@ -247,6 +265,36 @@ impl<S: StateSchema> CompiledGraph<S> {
     /// Return the nodes that interrupt execution after running.
     pub fn interrupt_after(&self) -> &[String] {
         &self.interrupt_after
+    }
+
+    /// Crate-internal: the checkpointer handle currently attached (if any).
+    ///
+    /// [`crate::subgraph::SubgraphNode`] uses this to wrap a nested graph's
+    /// checkpointer in a [`TerritoryCheckpointer`] so the subgraph's checkpoints
+    /// live in their own namespaced thread and can never advance (or be confused
+    /// with) the parent's checkpoint history.
+    pub(crate) fn checkpointer_handle(&self) -> Option<Arc<Mutex<dyn Checkpointer<S> + Send>>> {
+        self.checkpointer.clone()
+    }
+
+    /// Crate-internal: replace the attached checkpointer handle.
+    ///
+    /// Used by [`crate::subgraph::SubgraphNode`] to install the territorial
+    /// wrapper around the nested graph's checkpointer at construction time
+    /// (without wrapping the caller's original graph).
+    pub(crate) fn set_checkpointer_handle(
+        &mut self,
+        checkpointer: Option<Arc<Mutex<dyn Checkpointer<S> + Send>>>,
+    ) {
+        self.checkpointer = checkpointer;
+    }
+
+    /// Crate-internal: record the territory this graph's checkpointer was
+    /// wrapped under (used when [`crate::subgraph::SubgraphNode`] installs the
+    /// territory wrapper), so checkpoint lookups can recognize their own
+    /// namespaced thread.
+    pub(crate) fn set_territory(&mut self, namespace: impl Into<String>) {
+        self.territory = Some(namespace.into());
     }
 
     /// Get the last checkpoint state (for interrupt recovery), together with the
@@ -415,6 +463,20 @@ impl<S: StateSchema> CompiledGraph<S> {
             .ok()?
             .map(|(thread, _)| thread)
             .unwrap_or_else(|| crate::checkpointer::DEFAULT_THREAD.to_string());
+        // A subgraph's checkpoints live in their own `lc-subgraph::<node>`
+        // territory. Unless this graph IS that territory (i.e. we are resolving
+        // the nested graph's own checkpoint), refuse it: the state belongs to
+        // the nested graph, so a parent must resume from its own checkpoint and
+        // let the `SubgraphNode` continue the nested run from this one.
+        let own_territory_thread = self
+            .territory
+            .as_ref()
+            .map(|ns| format!("{}::{}", ns, crate::checkpointer::DEFAULT_THREAD));
+        if crate::subgraph::is_subgraph_territory(&thread)
+            && own_territory_thread.as_deref() != Some(thread.as_str())
+        {
+            return None;
+        }
         guard
             .snapshots_threaded(&thread)
             .await
@@ -455,6 +517,7 @@ impl<S: StateSchema> CompiledGraph<S> {
         execution.pending_interrupt = Some(PendingInterrupt {
             id: interrupted_node.to_string(),
             value,
+            payload: None,
         });
         self.invoke_with_execution(execution).await
     }
@@ -475,7 +538,22 @@ impl<S: StateSchema> CompiledGraph<S> {
         payload: &serde_json::Value,
         value: serde_json::Value,
     ) -> GraphResult<GraphInvocation<S>> {
-        let checkpoint_id = payload.get("__checkpoint_id").and_then(|v| v.as_str());
+        // A subgraph interrupt carries the SUBGRAPH's checkpoint id under
+        // `__checkpoint_id` (see `SubgraphNode`). That id lives in the
+        // subgraph's own checkpoint territory and its state is the subgraph's
+        // state, not this graph's — resolving it here would resume the parent
+        // from the wrong (possibly differently-typed) state. The parent's own
+        // checkpoint for this node is the last one it saved before entering the
+        // subgraph, so resume from that instead and let the `SubgraphNode`
+        // resume the nested run from the stamped subgraph checkpoint.
+        let is_subgraph_interrupt = payload
+            .get(crate::subgraph::SUBGRAPH_TERRITORY_KEY)
+            .is_some();
+        let checkpoint_id = if is_subgraph_interrupt {
+            None
+        } else {
+            payload.get("__checkpoint_id").and_then(|v| v.as_str())
+        };
         let mut execution = self
             .create_resume_execution(interrupted_node, checkpoint_id)
             .await
@@ -488,6 +566,13 @@ impl<S: StateSchema> CompiledGraph<S> {
         execution.pending_interrupt = Some(PendingInterrupt {
             id: interrupted_node.to_string(),
             value,
+            // Forwarded to the resumed node's config so a `SubgraphNode` can
+            // continue the nested run at the exact checkpoint it suspended on
+            // (`resume_with_value`, which carries no payload, relies on the
+            // node's in-process bookkeeping instead). Only nested-graph
+            // interrupts need it; a plain node-resume keeps its metadata
+            // unchanged.
+            payload: is_subgraph_interrupt.then(|| payload.clone()),
         });
         self.invoke_with_execution(execution).await
     }
@@ -532,6 +617,9 @@ impl<S: StateSchema> CompiledGraph<S> {
             pending_interrupt: Some(PendingInterrupt {
                 id: interrupted_node.to_string(),
                 value,
+                // No `DynamicInterrupt` payload is available on this entry point;
+                // a subgraph node falls back to its in-process bookkeeping.
+                payload: None,
             }),
         };
         self.invoke_with_execution(execution).await

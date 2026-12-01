@@ -108,6 +108,29 @@ impl<S: StateSchema> CompiledGraph<S> {
             }
         }
 
+        for (source, (router, join)) in &self.send_routes {
+            if !self.nodes.contains_key(source) {
+                return Err(GraphError::ValidationError(format!(
+                    "Send source node '{}' not found",
+                    source
+                )));
+            }
+            if join != END && !self.nodes.contains_key(join) {
+                return Err(GraphError::ValidationError(format!(
+                    "Send join node '{}' not found",
+                    join
+                )));
+            }
+            for target in router.declared_targets() {
+                if target != END && !self.nodes.contains_key(&target) {
+                    return Err(GraphError::ValidationError(format!(
+                        "Send target node '{}' not found",
+                        target
+                    )));
+                }
+            }
+        }
+
         self.validate_duplicate_edges()?;
         self.validate_unreachable_nodes()?;
         self.validate_cycles()?;
@@ -207,6 +230,19 @@ impl<S: StateSchema> CompiledGraph<S> {
                     }
                 }
             }
+
+            // C3: a Send source reaches its join node and every statically
+            // declared dispatch target even though no edge expresses them.
+            if let Some((router, join)) = self.send_routes.get(&current) {
+                if join != END && !reachable.contains(join) {
+                    to_visit.push(join.clone());
+                }
+                for target in router.declared_targets() {
+                    if target != END && !reachable.contains(&target) {
+                        to_visit.push(target);
+                    }
+                }
+            }
         }
         reachable
     }
@@ -275,6 +311,30 @@ impl<S: StateSchema> CompiledGraph<S> {
                             }
                         }
                     }
+                }
+            }
+
+            // C3: a Send source reaches END when its join does (or any declared
+            // target does). Dispatch targets themselves reach END through the
+            // join — they have no ordinary outgoing edge.
+            for (source, (router, join)) in &self.send_routes {
+                let join_reaches = join == END || end_reachable.contains(join);
+                let declared = router.declared_targets();
+                let declared_reaches = declared.is_empty()
+                    || declared
+                        .iter()
+                        .any(|target| target == END || end_reachable.contains(target));
+                if join_reaches {
+                    for target in &declared {
+                        if target != END && !end_reachable.contains(target) {
+                            end_reachable.insert(target.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                if (join_reaches || declared_reaches) && !end_reachable.contains(source) {
+                    end_reachable.insert(source.clone());
+                    changed = true;
                 }
             }
         }

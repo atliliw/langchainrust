@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -31,6 +31,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{oneshot, Mutex};
 
+use crate::client_request::{answer_client_request, ClientRequestHandler};
 use crate::protocol::{
     notification_message, JsonRpcId, MCPError, MCPRequest, MCPResponse, MCP_ERROR_REQUEST_TIMEOUT,
 };
@@ -97,7 +98,6 @@ impl StdioCommand {
 
 /// Shared transport state (held behind [`Arc`] so the reader/writer tasks and
 /// the public handle share one session).
-#[derive(Debug)]
 struct Inner {
     /// Outgoing-frame channel sender; `None` after shutdown (channel closed).
     out_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
@@ -106,6 +106,36 @@ struct Inner {
     next_id: AtomicU64,
     child: Mutex<Option<Child>>,
     closed: AtomicBool,
+    /// Optional handler for server-initiated requests (PROTO-03). `None` keeps
+    /// the historical behavior: only `ping` is answered, everything else is
+    /// rejected with `-32601`.
+    request_handler: RwLock<Option<Arc<dyn ClientRequestHandler>>>,
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inner")
+            .field("next_id", &self.next_id)
+            .field("closed", &self.closed)
+            .field("has_request_handler", &self.has_request_handler())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Inner {
+    fn has_request_handler(&self) -> bool {
+        self.request_handler
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn request_handler(&self) -> Option<Arc<dyn ClientRequestHandler>> {
+        self.request_handler
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// MCP stdio transport: one spawned subprocess, newline-delimited JSON-RPC.
@@ -120,6 +150,23 @@ impl StdioTransport {
     /// Failure to spawn (missing executable, etc.) returns an
     /// [`MCPError::connection_lost`]-class error without any task running.
     pub fn spawn(command: StdioCommand) -> Result<Self, MCPError> {
+        Self::spawn_inner(command, None)
+    }
+
+    /// Like [`StdioTransport::spawn`], but registers a handler for
+    /// server-initiated requests (`sampling/createMessage`, `roots/list`,
+    /// `elicitation/create`, `ping`) before the reader task starts (PROTO-03).
+    pub fn spawn_with_handler(
+        command: StdioCommand,
+        handler: Arc<dyn ClientRequestHandler>,
+    ) -> Result<Self, MCPError> {
+        Self::spawn_inner(command, Some(handler))
+    }
+
+    fn spawn_inner(
+        command: StdioCommand,
+        request_handler: Option<Arc<dyn ClientRequestHandler>>,
+    ) -> Result<Self, MCPError> {
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args)
             .envs(command.envs.iter().cloned())
@@ -162,6 +209,7 @@ impl StdioTransport {
             next_id: AtomicU64::new(1),
             child: Mutex::new(Some(child)),
             closed: AtomicBool::new(false),
+            request_handler: RwLock::new(request_handler),
         });
 
         tokio::spawn(stdout_reader(inner.clone(), stdout));
@@ -169,6 +217,26 @@ impl StdioTransport {
         tokio::spawn(stderr_pump(stderr));
 
         Ok(Self { inner })
+    }
+
+    /// Registers (or replaces) the handler for server-initiated requests
+    /// (PROTO-03). Takes effect for requests arriving after this call.
+    pub fn set_request_handler(&self, handler: Arc<dyn ClientRequestHandler>) {
+        *self
+            .inner
+            .request_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    /// Removes the server-request handler, restoring the default `-32601`
+    /// behavior for every method except `ping`.
+    pub fn clear_request_handler(&self) {
+        *self
+            .inner
+            .request_handler
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Sends one JSON-RPC request and waits for the matching response.
@@ -386,7 +454,9 @@ async fn read_next_frame<R: tokio::io::AsyncBufRead + Unpin>(
 
 /// Consumes (without buffering) everything up to and including the next `\n`,
 /// so the reader resumes on a frame boundary after skipping an oversized frame.
-async fn drain_to_newline<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Result<()> {
+async fn drain_to_newline<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<()> {
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -441,21 +511,47 @@ async fn handle_line(inner: &Arc<Inner>, line: &str) {
     }
 
     if is_server_request {
-        // The client advertises no sampling/roots/elicitation capabilities.
-        // Answer server pings (liveness) and refuse anything else.
         let id = message.get("id").cloned().unwrap_or(Value::Null);
-        let method = message.get("method").and_then(|m| m.as_str()).unwrap_or("");
-        let frame = if method == "ping" {
-            json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string()
-        } else {
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": "Method not found (client exposes no server-request capabilities)"},
-            })
-            .to_string()
-        };
-        enqueue_best_effort(inner, frame).await;
+        let method = message
+            .get("method")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string();
+        let params = message.get("params").cloned();
+
+        // `ping` is liveness and needs no handler (historical behavior).
+        if method == "ping" {
+            let frame = json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string();
+            enqueue_best_effort(inner, frame).await;
+            return;
+        }
+
+        match inner.request_handler() {
+            Some(handler) => {
+                // Run the handler off the reader task: sampling inference can
+                // take a long time and must not stall unrelated responses.
+                let inner = inner.clone();
+                tokio::spawn(async move {
+                    let outcome =
+                        answer_client_request(handler.as_ref(), &method, params.as_ref()).await;
+                    let frame = match outcome {
+                        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                        Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                    };
+                    enqueue_best_effort(&inner, frame.to_string()).await;
+                });
+            }
+            None => {
+                // No handler registered: preserve the default -32601 answer.
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": "Method not found (client exposes no server-request capabilities)"},
+                })
+                .to_string();
+                enqueue_best_effort(inner, frame).await;
+            }
+        }
         return;
     }
 
@@ -574,18 +670,24 @@ mod tests {
 
         assert!(
             matches!(
-                read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES).await.unwrap(),
+                read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES)
+                    .await
+                    .unwrap(),
                 Frame::OversizeSkipped
             ),
             "oversized frame must be skipped, not fatal"
         );
-        let frame = read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES).await.unwrap();
+        let frame = read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES)
+            .await
+            .unwrap();
         if let Frame::Line(line) = frame {
             assert_eq!(line.trim_end(), "{\"id\":1}");
         } else {
             panic!("first valid frame must be read after the oversized one, got {frame:?}");
         }
-        let frame = read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES).await.unwrap();
+        let frame = read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES)
+            .await
+            .unwrap();
         if let Frame::Line(line) = frame {
             assert_eq!(line.trim_end(), "{\"id\":2}");
         } else {
@@ -593,7 +695,9 @@ mod tests {
         }
         assert!(
             matches!(
-                read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES).await.unwrap(),
+                read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES)
+                    .await
+                    .unwrap(),
                 Frame::Eof
             ),
             "all frames consumed; the reader must then observe EOF, not fail"
@@ -612,10 +716,14 @@ mod tests {
         let mut reader = BufReader::new(Cursor::new(data));
 
         assert!(matches!(
-            read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES).await.unwrap(),
+            read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES)
+                .await
+                .unwrap(),
             Frame::OversizeSkipped
         ));
-        let frame = read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES).await.unwrap();
+        let frame = read_next_frame(&mut reader, MAX_STDIO_LINE_BYTES)
+            .await
+            .unwrap();
         if let Frame::Line(line) = frame {
             assert_eq!(line.trim_end(), "{\"id\":9}");
         } else {

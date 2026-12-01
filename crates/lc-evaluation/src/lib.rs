@@ -31,8 +31,8 @@ mod export;
 mod faithfulness;
 #[cfg(feature = "hallucination-spans")]
 pub mod hallucination;
-mod pairwise;
 pub mod judge_reliability;
+mod pairwise;
 pub mod price;
 mod ragas;
 mod results;

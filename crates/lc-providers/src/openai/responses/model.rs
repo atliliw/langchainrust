@@ -16,7 +16,7 @@ use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
 use lc_core::runnables::{run_tree_from_config, Runnable};
-use lc_core::tools::ToolCall;
+use lc_core::tools::{ToolCall, ToolDefinition};
 use lc_core::RunnableConfig;
 use lc_schema::Message;
 
@@ -74,14 +74,16 @@ impl ResponsesModel {
     /// Returns an error when the configured API key is empty (fail-fast before
     /// the wire instead of a silent 401).
     fn request_options(&self) -> Result<lc_core::http::RequestOptions, ResponsesError> {
-        provider_request_options(true, self.config.api_key.expose_secret(), &[]).map_err(ResponsesError::Api)
+        provider_request_options(true, self.config.api_key.expose_secret(), &[])
+            .map_err(ResponsesError::Api)
     }
 
     /// Maps a unified-layer error onto the Responses error enum while keeping
     /// the `HTTP {status}: {body}` message shape.
     fn map_http_error(err: lc_core::http::HttpError) -> ResponsesError {
         match err {
-            lc_core::http::HttpError::Status { status, body } => {
+            lc_core::http::HttpError::Status { status, body }
+            | lc_core::http::HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
                 ResponsesError::Api(format!("HTTP {status}: {body}"))
             }
             other => ResponsesError::Http(other.to_string()),
@@ -99,20 +101,48 @@ impl ResponsesModel {
         self
     }
 
+    /// Bind locally-executed function tools, returning a new model instance.
+    ///
+    /// The Responses API declares function tools flat (`type: "function"`,
+    /// `name`, `description`, `parameters`) rather than under a nested
+    /// `function` object as Chat Completions does, so the mapping is explicit.
+    pub fn bind_tools(&self, tools: Vec<ToolDefinition>) -> Self {
+        let mut config = self.config.clone();
+        config.tools = tools;
+        Self {
+            config,
+            http_api: self.http_api.clone(),
+            http_sse: self.http_sse.clone(),
+        }
+    }
+
     // -- Message conversion --------------------------------------------------
 
-    /// Convert a `Message` to the Responses API input format.
+    /// Converts a [`Message`] into the **input item** (or items) the Responses
+    /// API expects.
     ///
-    /// The Responses API accepts an `input` array where each element is
-    /// either a simple message object or a more structured item.  For
-    /// standard chat we use the simple message format.
-    pub(crate) fn message_to_input(message: &Message) -> serde_json::Value {
+    /// Unlike Chat Completions, an assistant turn that requested tool calls is
+    /// represented as separate `function_call` items (one per call) with
+    /// `call_id`/`name`/`arguments`, **not** as a `tool_calls` array on the
+    /// assistant message. Tool results replay as `function_call_output` items.
+    pub(crate) fn message_to_input_items(message: &Message) -> Vec<serde_json::Value> {
         match &message.message_type {
-            lc_schema::MessageType::System => json!({
+            lc_schema::MessageType::System => vec![json!({
                 "role": "system",
-                "content": message.content,
-            }),
+                "content": crate::media::message_text_projection(message),
+            })],
             lc_schema::MessageType::Human => {
+                // SCHEMA-01: ordered parts win when present. Each part maps to
+                // its native Responses input item; parts without a native form
+                // become deterministic `input_text` fallbacks.
+                if !message.content_parts.is_empty() {
+                    let content: Vec<serde_json::Value> = message
+                        .content_parts
+                        .iter()
+                        .map(Self::human_part_to_content)
+                        .collect();
+                    return vec![json!({"role": "user", "content": content})];
+                }
                 if message.has_images() {
                     let mut content = vec![json!({"type": "input_text", "text": &message.content})];
                     for img in &message.images {
@@ -121,28 +151,181 @@ impl ResponsesModel {
                             "image_url": &img.url,
                         }));
                     }
-                    json!({"role": "user", "content": content})
+                    vec![json!({"role": "user", "content": content})]
                 } else {
-                    json!({"role": "user", "content": message.content})
+                    vec![json!({"role": "user", "content": message.content})]
                 }
             }
             lc_schema::MessageType::AI => {
-                let mut msg = json!({
-                    "role": "assistant",
-                    "content": message.content,
-                });
-                if let Some(tool_calls) = &message.tool_calls {
-                    msg["tool_calls"] =
-                        serde_json::to_value(tool_calls).unwrap_or(serde_json::Value::Null);
+                if !message.content_parts.is_empty() {
+                    let mut items = Vec::new();
+                    let mut part_calls = 0usize;
+                    for part in &message.content_parts {
+                        match part {
+                            lc_schema::ContentPart::Text { text } if text.is_empty() => {}
+                            lc_schema::ContentPart::Text { text } => items.push(json!({
+                                "role": "assistant",
+                                "content": text,
+                            })),
+                            lc_schema::ContentPart::ToolUse { id, name, input } => {
+                                part_calls += 1;
+                                items.push(json!({
+                                    "type": "function_call",
+                                    "call_id": id,
+                                    "name": name,
+                                    "arguments": input.to_string(),
+                                }));
+                            }
+                            lc_schema::ContentPart::ToolResult {
+                                tool_use_id,
+                                content,
+                            } => items.push(json!({
+                                "type": "function_call_output",
+                                "call_id": tool_use_id,
+                                "output": content,
+                            })),
+                            other => items.push(json!({
+                                "role": "assistant",
+                                "content": crate::media::content_part_text_fallback(other),
+                            })),
+                        }
+                    }
+                    if part_calls == 0 {
+                        if let Some(tool_calls) = &message.tool_calls {
+                            for call in tool_calls {
+                                items.push(json!({
+                                    "type": "function_call",
+                                    "call_id": call.id,
+                                    "name": call.function.name,
+                                    "arguments": call.function.arguments,
+                                }));
+                            }
+                        }
+                    }
+                    // An empty, tool-less assistant turn still needs one item so
+                    // the conversation shape does not collapse.
+                    if items.is_empty() {
+                        items.push(json!({
+                            "role": "assistant",
+                            "content": message.content,
+                        }));
+                    }
+                    return items;
                 }
-                msg
+                let mut items = Vec::new();
+                if !message.content.is_empty() {
+                    items.push(json!({
+                        "role": "assistant",
+                        "content": message.content,
+                    }));
+                }
+                if let Some(tool_calls) = &message.tool_calls {
+                    for call in tool_calls {
+                        items.push(json!({
+                            "type": "function_call",
+                            "call_id": call.id,
+                            "name": call.function.name,
+                            "arguments": call.function.arguments,
+                        }));
+                    }
+                }
+                // An empty, tool-less assistant turn still needs one item so
+                // the conversation shape does not collapse.
+                if items.is_empty() {
+                    items.push(json!({
+                        "role": "assistant",
+                        "content": message.content,
+                    }));
+                }
+                items
             }
-            lc_schema::MessageType::Tool { tool_call_id } => json!({
-                "type": "function_call_output",
-                "call_id": tool_call_id,
-                "output": message.content,
+            lc_schema::MessageType::Tool { tool_call_id } => {
+                // SCHEMA-01: ToolResult parts each become their own
+                // `function_call_output`, preserving the call pairing.
+                if !message.content_parts.is_empty() {
+                    let outputs: Vec<serde_json::Value> = message
+                        .content_parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            lc_schema::ContentPart::ToolResult {
+                                tool_use_id,
+                                content,
+                            } => Some(json!({
+                                "type": "function_call_output",
+                                "call_id": tool_use_id,
+                                "output": content,
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    if !outputs.is_empty() {
+                        return outputs;
+                    }
+                }
+                vec![json!({
+                    "type": "function_call_output",
+                    "call_id": tool_call_id,
+                    "output": message.content,
+                })]
+            }
+        }
+    }
+
+    /// Maps one ordered part to a Responses API user content item.
+    ///
+    /// Text, images, base64 audio, and PDF files are native. Everything else
+    /// (unresolved audio, video, tool blocks, thinking) becomes a deterministic
+    /// `input_text` item so it is not silently dropped.
+    fn human_part_to_content(part: &lc_schema::ContentPart) -> serde_json::Value {
+        use lc_schema::ContentPart;
+
+        match part {
+            ContentPart::Text { text } => json!({"type": "input_text", "text": text}),
+            ContentPart::Image { image } => {
+                json!({"type": "input_image", "image_url": image.url})
+            }
+            ContentPart::Audio { audio } => match crate::media::data_uri_parts(&audio.url) {
+                Some((mime, data)) => {
+                    let format = crate::media::openai_audio_format(mime).unwrap_or("wav");
+                    json!({
+                        "type": "input_audio",
+                        "input_audio": {"data": data, "format": format},
+                    })
+                }
+                None => json!({
+                    "type": "input_text",
+                    "text": crate::media::content_part_text_fallback(part),
+                }),
+            },
+            ContentPart::File { file } => {
+                let filename = file
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| crate::media::filename_from_url(&file.url, "document.pdf"));
+                json!({
+                    "type": "input_file",
+                    "file_data": file.url,
+                    "filename": filename,
+                })
+            }
+            ContentPart::Video { .. }
+            | ContentPart::ToolUse { .. }
+            | ContentPart::ToolResult { .. }
+            | ContentPart::Thinking { .. } => json!({
+                "type": "input_text",
+                "text": crate::media::content_part_text_fallback(part),
             }),
         }
+    }
+
+    /// Single-item view of [`Self::message_to_input_items`], retained for
+    /// callers/tests that only need the first item.
+    #[allow(dead_code)] // test-facing single-item view
+    pub(crate) fn message_to_input(message: &Message) -> serde_json::Value {
+        Self::message_to_input_items(message)
+            .into_iter()
+            .next()
+            .unwrap_or(serde_json::Value::Null)
     }
 
     // -- Request body --------------------------------------------------------
@@ -153,7 +336,10 @@ impl ResponsesModel {
         messages: Vec<Message>,
         stream: bool,
     ) -> serde_json::Value {
-        let input: Vec<serde_json::Value> = messages.iter().map(Self::message_to_input).collect();
+        let input: Vec<serde_json::Value> = messages
+            .iter()
+            .flat_map(Self::message_to_input_items)
+            .collect();
 
         let mut body = json!({
             "model": self.config.model,
@@ -173,13 +359,29 @@ impl ResponsesModel {
             body["top_p"] = json!(top_p);
         }
 
-        if !self.config.builtin_tools.is_empty() {
-            let tools: Vec<serde_json::Value> = self
+        if !self.config.builtin_tools.is_empty() || !self.config.tools.is_empty() {
+            let mut tools: Vec<serde_json::Value> = self
                 .config
                 .builtin_tools
                 .iter()
                 .map(|t| t.to_api_value())
                 .collect();
+            for tool in &self.config.tools {
+                let mut value = json!({
+                    "type": "function",
+                    "name": tool.function.name,
+                });
+                if let Some(description) = &tool.function.description {
+                    value["description"] = json!(description);
+                }
+                if let Some(parameters) = &tool.function.parameters {
+                    value["parameters"] = parameters.clone();
+                }
+                if let Some(strict) = tool.function.strict {
+                    value["strict"] = json!(strict);
+                }
+                tools.push(value);
+            }
             body["tools"] = json!(tools);
         }
 
@@ -332,7 +534,8 @@ impl ResponsesModel {
             prompt_tokens: u.input_tokens,
             completion_tokens: u.output_tokens,
             total_tokens: u.total_tokens,
-        ..TokenUsage::default()});
+            ..TokenUsage::default()
+        });
 
         Ok(LLMResult {
             content,
@@ -340,14 +543,27 @@ impl ResponsesModel {
             token_usage,
             tool_calls: Self::extract_tool_calls(&api_response.output),
             thinking_content: None,
+            finish_reason: None,
         })
     }
 
     // -- Internal stream -----------------------------------------------------
 
+    #[allow(dead_code)] // in-crate tests still call the no-token variant
     pub(crate) async fn stream_chat_internal(
         &self,
         messages: Vec<Message>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<StreamChunk, ResponsesError>> + Send>>,
+        ResponsesError,
+    > {
+        self.stream_chat_internal_with_cancel(messages, None).await
+    }
+
+    pub(crate) async fn stream_chat_internal_with_cancel(
+        &self,
+        messages: Vec<Message>,
+        cancel: Option<lc_core::runnables::CancellationToken>,
     ) -> Result<
         Pin<Box<dyn Stream<Item = Result<StreamChunk, ResponsesError>> + Send>>,
         ResponsesError,
@@ -375,6 +591,8 @@ impl ResponsesModel {
             use futures_util::StreamExt;
 
             let mut byte_stream = byte_stream;
+            // CORE-05: race each read against caller cancellation; returning
+            // drops the response and closes the connection.
             // 0.22.0 audit fix (Medium): `[DONE]` must exit the outer loop.
             let mut done = false;
             // 0.25.0: require a terminal marker — response.completed,
@@ -382,7 +600,16 @@ impl ResponsesModel {
             // connection that closes first delivered a truncated answer;
             // reporting it as complete silently dropped model output.
             let mut saw_terminal = false;
-            while let Some(chunk_result) = byte_stream.next().await {
+            loop {
+                let next = if let Some(token) = cancel.as_ref() {
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        next = byte_stream.next() => next,
+                    }
+                } else {
+                    byte_stream.next().await
+                };
+                let Some(chunk_result) = next else { break };
                 let chunk_bytes = match chunk_result {
                     Ok(bytes) => bytes,
                     Err(e) => {
@@ -443,6 +670,7 @@ impl ResponsesModel {
                                             text: String::new(),
                                             token_usage: None,
                                             tool_calls: Some(tool_calls),
+                                            finish_reason: None,
                                         }))
                                         .await
                                         .is_err()
@@ -459,13 +687,15 @@ impl ResponsesModel {
                                         prompt_tokens: usage.input_tokens,
                                         completion_tokens: usage.output_tokens,
                                         total_tokens: usage.total_tokens,
-                                    ..TokenUsage::default()};
+                                        ..TokenUsage::default()
+                                    };
                                     if tx
                                         .send(Ok(StreamChunk {
                                             thinking_content: None,
                                             text: String::new(),
                                             token_usage: Some(token_usage),
                                             tool_calls: None,
+                                            finish_reason: None,
                                         }))
                                         .await
                                         .is_err()
@@ -587,7 +817,10 @@ impl Runnable<Vec<Message>, LLMResult> for ResponsesModel {
         // and stream disagreed on the same config. Apply them like `stream_chat`.
         let effective = crate::sampling::with_sampling_overrides(self, &config);
         let model = effective.config.model.clone();
-        let token_stream = effective.stream_chat_internal(input).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let token_stream = effective
+            .stream_chat_internal_with_cancel(input, cancel)
+            .await?;
 
         // 0.25.0: pass chunks through as they arrive instead of folding the
         // whole stream into one buffered LLMResult (the old fold also dropped
@@ -599,6 +832,7 @@ impl Runnable<Vec<Message>, LLMResult> for ResponsesModel {
                 token_usage: chunk.token_usage,
                 tool_calls: chunk.tool_calls,
                 thinking_content: chunk.thinking_content,
+                finish_reason: chunk.finish_reason,
             })
         });
 
@@ -744,7 +978,10 @@ impl BaseChatModel for ResponsesModel {
         // M-13: apply per-invocation sampling overrides on the streaming path too.
         let effective = crate::sampling::with_sampling_overrides(self, &config);
 
-        let stream = effective.stream_chat_internal(messages).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let stream = effective
+            .stream_chat_internal_with_cancel(messages, cancel)
+            .await?;
 
         let callbacks = config.and_then(|c| c.callbacks);
         let stream = stream.then(move |token_result| {
@@ -763,5 +1000,12 @@ impl BaseChatModel for ResponsesModel {
         });
 
         Ok(Box::pin(stream))
+    }
+
+    fn bind_tools(
+        &self,
+        tools: Vec<ToolDefinition>,
+    ) -> Option<Box<dyn BaseChatModel<Error = Self::Error> + Send + Sync>> {
+        Some(Box::new(ResponsesModel::bind_tools(self, tools)))
     }
 }

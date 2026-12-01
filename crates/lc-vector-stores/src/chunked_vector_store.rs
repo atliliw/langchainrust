@@ -218,21 +218,18 @@ impl VectorStore for ChunkedVectorStore {
 
         // Batch-prefetch (map step): fetch the top-k chunk documents in parallel —
         // one latency turn instead of O(top-k) serial round trips.
-        let search_results: Vec<SearchResult> = future::join_all(
-            top_k_ids
-                .iter()
-                .map(|(chunk_id, score)| async move {
-                    let doc = self.fetch_chunk_document(chunk_id).await;
-                    doc.map(|d| SearchResult {
-                        document: d,
-                        score: *score,
-                    })
-                }),
-        )
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+        let search_results: Vec<SearchResult> =
+            future::join_all(top_k_ids.iter().map(|(chunk_id, score)| async move {
+                let doc = self.fetch_chunk_document(chunk_id).await;
+                doc.map(|d| SearchResult {
+                    document: d,
+                    score: *score,
+                })
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
 
         Ok(search_results)
     }
@@ -275,16 +272,15 @@ impl VectorStore for ChunkedVectorStore {
         // 2. map: batch-prefetch every candidate's document in parallel (one latency
         //    turn instead of O(candidates) serial round trips). Missing documents / read
         //    failures are logged and dropped, as before.
-        let fetched: HashMap<String, Document> = future::join_all(scored.iter().map(
-            |(chunk_id, _score)| async move {
+        let fetched: HashMap<String, Document> =
+            future::join_all(scored.iter().map(|(chunk_id, _score)| async move {
                 let doc = self.fetch_chunk_document(chunk_id).await;
                 doc.map(|d| (chunk_id.clone(), d))
-            },
-        ))
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
 
         // 3. reduce: scan descending, filter by metadata, stop once k items are
         //    collected — preserves the top-k-by-similarity-after-filter guarantee.
@@ -441,7 +437,10 @@ mod tests {
 
         let (parent_id, chunk_ids) = doc_store.add_parent_document(doc, 15).await.unwrap();
         assert_eq!(parent_id, "parent-9");
-        assert!(chunk_ids.len() > 1, "expected auto-split into multiple chunks");
+        assert!(
+            chunk_ids.len() > 1,
+            "expected auto-split into multiple chunks"
+        );
         for (i, cid) in chunk_ids.iter().enumerate() {
             assert_eq!(*cid, crate::chunk_id(&parent_id, i), "chunk #{i} id");
         }

@@ -33,6 +33,7 @@
 
 pub mod auth;
 pub mod client_capabilities;
+pub mod client_request;
 pub mod client_stateless;
 pub mod client_stdio;
 pub mod client_streamable;
@@ -54,6 +55,7 @@ pub mod roots;
 pub mod sampling;
 pub mod sandbox;
 pub mod server;
+pub mod skills;
 pub mod subscriptions;
 pub mod tasks;
 pub mod tenant;
@@ -77,6 +79,7 @@ pub use auth::{
     TokenValidator,
 };
 pub use client_capabilities::McpCapabilityClient;
+pub use client_request::{answer_client_request, capabilities_for_handler, ClientRequestHandler};
 pub use client_stateless::{
     CannedAnswerProvider, MrtrAnswerProvider, MrtrConfig, StatelessMcpClient,
 };
@@ -97,9 +100,7 @@ pub use gateway::{
 pub use health::{probe_health, BreakerState, CircuitBreaker, HealthStatus, ServerHealth};
 #[cfg(feature = "opentelemetry")]
 pub use instrument::McpInstrumentation;
-pub use logging::{
-    LogLevel, LogSink, SetLevelParams, LOGGING_SETLEVEL, NOTIFICATIONS_MESSAGE,
-};
+pub use logging::{LogLevel, LogSink, SetLevelParams, LOGGING_SETLEVEL, NOTIFICATIONS_MESSAGE};
 pub use oauth2::{
     discover_authorization_server, discover_authorization_server_config,
     discover_authorization_server_with, discover_protected_resource,
@@ -134,6 +135,8 @@ pub use sandbox::{
     AuditRecord, EgressPolicy, ParamRule, ParamRuleError, SandboxError, ServerSandbox, ToolAcl,
 };
 pub use server::MCPServer;
+pub use skills::McpSkill;
+pub use skills::{SkillBody, SkillDescriptor};
 pub use subscriptions::{
     ResourcePushSink, ResourceSubscribeParams, ResourceSubscriptions,
     NOTIFICATIONS_RESOURCES_LIST_CHANGED, NOTIFICATIONS_RESOURCES_UPDATED, RESOURCES_SUBSCRIBE,

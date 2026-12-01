@@ -10,6 +10,8 @@
 
 pub mod anthropic;
 pub mod azure;
+#[cfg(feature = "bedrock")]
+pub mod bedrock;
 pub mod cohere;
 pub mod deepseek;
 pub mod gemini;
@@ -23,7 +25,12 @@ pub use anthropic::{
     AnthropicStructuredOutputMethod, AnthropicUsage, ThinkingConfig, ThinkingType,
     ANTHROPIC_BASE_URL, CLAUDE_MODELS,
 };
-pub use azure::{AzureOpenAIChat, AzureOpenAIConfig, AzureOpenAIError, AZURE_DEFAULT_API_VERSION};
+pub use azure::{
+    AzureOpenAIChat, AzureOpenAIConfig, AzureOpenAIError, AzureStructuredOutput,
+    AZURE_DEFAULT_API_VERSION,
+};
+#[cfg(feature = "bedrock")]
+pub use bedrock::{BedrockChat, BedrockConfig, BedrockError, BedrockStructuredOutput};
 pub use cohere::{CohereChat, CohereConfig, CohereError, COHERE_BASE_URL, COHERE_MODELS};
 pub use deepseek::{DeepSeekChat, DeepSeekConfig, DEEPSEEK_BASE_URL, DEEPSEEK_MODELS};
 pub use gemini::{

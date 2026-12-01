@@ -89,7 +89,7 @@ impl TokenBucket {
     /// Refill is computed lazily from elapsed time on entry. If a token is ready the
     /// call returns immediately; otherwise it sleeps for exactly the time the next
     /// token needs to refill. F-01: a burst-only bucket (`refill_per_sec == 0.0`)
-    /// that has exhausted its one-time grant returns [`TokenBucketError::Exhausted`]
+    /// that has exhausted its one-time grant returns `TokenBucketError::Exhausted`
     /// immediately instead of spinning forever — a deficit it can never close.
     pub async fn acquire(&self) -> Result<(), TokenBucketError> {
         loop {
@@ -145,7 +145,7 @@ mod tests {
         b.acquire().await.expect("3rd consumes the last token");
     }
 
-    /// Beyond `capacity` the acquire fails fast with [`TokenBucketError::Exhausted`]
+    /// Beyond `capacity` the acquire fails fast with `TokenBucketError::Exhausted`
     /// — exactly the configured number slip through (the "并发" cap), the rest error
     /// rather than hang forever.
     #[tokio::test]
@@ -163,7 +163,6 @@ mod tests {
         for h in handles {
             match h.await.expect("acquire task should not panic") {
                 Ok(()) => granted += 1,
-                Err(TokenBucketError::Exhausted) => exhausted += 1,
                 Err(_) => exhausted += 1,
             }
         }
@@ -180,7 +179,9 @@ mod tests {
     #[tokio::test]
     async fn burst_only_exhausted_fails_immediately() {
         let b = TokenBucket::new(1, 0.0);
-        b.acquire().await.expect("first acquire consumes the lone token");
+        b.acquire()
+            .await
+            .expect("first acquire consumes the lone token");
         assert_eq!(
             b.acquire().await,
             Err(TokenBucketError::Exhausted),
@@ -238,7 +239,10 @@ mod tests {
                 Err(_) => exhausted += 1,
             }
         }
-        assert_eq!(granted, 3, "shared bucket funds all consumers up to capacity");
+        assert_eq!(
+            granted, 3,
+            "shared bucket funds all consumers up to capacity"
+        );
         assert_eq!(exhausted, 1, "the one over-capacity consumer fails fast");
     }
 }

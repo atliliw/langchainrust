@@ -305,7 +305,10 @@ fn capture_primary_screenshot() -> Result<Vec<u8>, ToolError> {
 /// refresh must never turn that success into an error; it only annotates the
 /// result. A `screenshot` action's own return value *is* the feedback, so it is
 /// left untouched to avoid a redundant second capture.
-fn close_feedback(out: ComputerUseOutput, refresh: Result<Vec<u8>, ToolError>) -> ComputerUseOutput {
+fn close_feedback(
+    out: ComputerUseOutput,
+    refresh: Result<Vec<u8>, ToolError>,
+) -> ComputerUseOutput {
     let mut out = out;
     if out.action == "screenshot" {
         return out;
@@ -533,7 +536,8 @@ mod tests {
         );
         assert_eq!(failed.screenshot_base64, None);
         assert!(
-            failed.result.contains("screen refresh failed:") && failed.result.contains("no display"),
+            failed.result.contains("screen refresh failed:")
+                && failed.result.contains("no display"),
             "message should surface the capture failure, got: {}",
             failed.result
         );
@@ -579,5 +583,20 @@ mod tests {
             duration_ms: None,
         };
         assert!(validate_native(&input, 1920, 1080).is_err());
+    }
+}
+
+/// Default [`ScreenBackend`](super::ScreenBackend) over the real desktop.
+pub(crate) struct NativeScreenBackend;
+
+#[async_trait::async_trait]
+impl super::ScreenBackend for NativeScreenBackend {
+    async fn execute(
+        &self,
+        input: &ComputerUseInput,
+        width: u32,
+        height: u32,
+    ) -> Result<ComputerUseOutput, ToolError> {
+        NativeComputer { width, height }.execute(input).await
     }
 }

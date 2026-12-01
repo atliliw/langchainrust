@@ -1282,20 +1282,22 @@ async fn fleet_routes_send_task_to_the_relevant_agent() {
     let summarizer_url = spawn_fleet_agent(hits_summarizer.clone()).await;
 
     let mut fleet = AgentFleet::new();
-    fleet.register(AgentCard::new("retriever", "doc search", retriever_url.clone()).with_skill(
-        AgentSkill::new(
-            "retrieve",
-            "retrieve",
-            "retrieve relevant documents from the corpus",
+    fleet.register(
+        AgentCard::new("retriever", "doc search", retriever_url.clone()).with_skill(
+            AgentSkill::new(
+                "retrieve",
+                "retrieve",
+                "retrieve relevant documents from the corpus",
+            ),
         ),
-    ));
-    fleet.register(AgentCard::new("summarizer", "text", summarizer_url.clone()).with_skill(
-        AgentSkill::new(
+    );
+    fleet.register(
+        AgentCard::new("summarizer", "text", summarizer_url.clone()).with_skill(AgentSkill::new(
             "summarize",
             "summarize",
             "condense long documents into a short summary",
-        ),
-    ));
+        )),
+    );
 
     let client = A2AClient::builder("http://localhost:1")
         .fleet(std::sync::Arc::new(fleet))
@@ -1337,11 +1339,13 @@ async fn fleet_skips_a_tripped_agent_through_the_send_path() {
         open_duration: std::time::Duration::from_secs(30),
     });
     for (name, url) in [("a", &primary), ("b", &secondary)] {
-        fleet.register(AgentCard::new(name, "doc", url.clone()).with_skill(AgentSkill::new(
-            "retrieve",
-            "retrieve",
-            "retrieve relevant documents from the corpus",
-        )));
+        fleet.register(
+            AgentCard::new(name, "doc", url.clone()).with_skill(AgentSkill::new(
+                "retrieve",
+                "retrieve",
+                "retrieve relevant documents from the corpus",
+            )),
+        );
     }
     let client = A2AClient::builder("http://localhost:1")
         .fleet(std::sync::Arc::new(fleet))
@@ -1392,13 +1396,13 @@ async fn fleet_delegation_enforces_the_hierarchy_and_hops() {
         .with_orchestrator("http://orch")
         .with_worker(worker.clone())
         .with_max_hops(2);
-    fleet.register(AgentCard::new("worker", "doc", worker.clone()).with_skill(
-        AgentSkill::new(
+    fleet.register(
+        AgentCard::new("worker", "doc", worker.clone()).with_skill(AgentSkill::new(
             "retrieve",
             "retrieve",
             "retrieve relevant documents from the corpus",
-        ),
-    ));
+        )),
+    );
     let client = A2AClient::builder("http://localhost:1")
         .fleet(std::sync::Arc::new(fleet))
         .build()
@@ -1406,14 +1410,26 @@ async fn fleet_delegation_enforces_the_hierarchy_and_hops() {
 
     // An orchestrator may delegate within the hop budget.
     let routed = client
-        .delegate_task("parent-task", "http://orch", 1, "retrieve documents", A2AMessage::user("hi"))
+        .delegate_task(
+            "parent-task",
+            "http://orch",
+            1,
+            "retrieve documents",
+            A2AMessage::user("hi"),
+        )
         .await
         .unwrap();
     assert_eq!(routed.agent_url, worker);
 
     // A worker may not delegate (hierarchy rule surfaces as NoRoute).
     let err = client
-        .delegate_task("parent-task", &worker, 1, "retrieve documents", A2AMessage::user("hi"))
+        .delegate_task(
+            "parent-task",
+            &worker,
+            1,
+            "retrieve documents",
+            A2AMessage::user("hi"),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1423,7 +1439,13 @@ async fn fleet_delegation_enforces_the_hierarchy_and_hops() {
 
     // Exceeding the hop budget is refused before any routing.
     let err = client
-        .delegate_task("parent-task", "http://orch", 3, "retrieve documents", A2AMessage::user("hi"))
+        .delegate_task(
+            "parent-task",
+            "http://orch",
+            3,
+            "retrieve documents",
+            A2AMessage::user("hi"),
+        )
         .await
         .unwrap_err();
     assert!(

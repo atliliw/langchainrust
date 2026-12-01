@@ -213,20 +213,20 @@ impl ConversationChain {
             .ok_or_else(|| ChainError::MissingInput(self.input_key.clone()))?;
 
         if self.verbose {
-            println!("\n=== ConversationChain execution ===");
-            println!("User input: {}", input);
+            log::debug!("\n=== ConversationChain execution ===");
+            log::debug!("User input: {}", input);
         }
 
         let history_messages = self.load_history(input).await?;
 
         if self.verbose && !history_messages.is_empty() {
-            println!("History message count: {}", history_messages.len());
+            log::debug!("History message count: {}", history_messages.len());
         }
 
         let messages = self.prepare_messages(input, &history_messages);
 
         if self.verbose {
-            println!("Total message count: {}", messages.len());
+            log::debug!("Total message count: {}", messages.len());
         }
 
         let result = self
@@ -238,13 +238,13 @@ impl ConversationChain {
         let output = result.content;
 
         if self.verbose {
-            println!("AI response: {}", output);
+            log::debug!("AI response: {}", output);
         }
 
         self.save_context(input, &output).await?;
 
         if self.verbose {
-            println!("=== ConversationChain complete ===\n");
+            log::debug!("=== ConversationChain complete ===\n");
         }
 
         let mut result = HashMap::new();
@@ -343,10 +343,7 @@ impl BaseChain for ConversationChain {
 
     /// Config-less invoke: chain-callback dispatch is skipped, so the LLM call
     /// runs with no config (matching the permissive direct-`invoke` contract).
-    async fn invoke(
-        &self,
-        inputs: HashMap<String, Value>,
-    ) -> Result<ChainResult, ChainError> {
+    async fn invoke(&self, inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
         self.invoke_inner(inputs, None).await
     }
 
@@ -379,9 +376,13 @@ impl BaseChain for ConversationChain {
     ) -> Result<ChainStream, ChainError> {
         let inner = config.clone();
         let output_key = Some(self.output_key.clone());
-        stream_chain_with_callbacks(self.name(), inputs, config, output_key, |inputs| async move {
-            self.stream_inner(inputs, inner.as_ref()).await
-        })
+        stream_chain_with_callbacks(
+            self.name(),
+            inputs,
+            config,
+            output_key,
+            |inputs| async move { self.stream_inner(inputs, inner.as_ref()).await },
+        )
         .await
     }
 

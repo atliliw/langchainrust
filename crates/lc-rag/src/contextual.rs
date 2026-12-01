@@ -315,6 +315,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -573,6 +574,7 @@ mod tests {
                     token_usage: None,
                     tool_calls: None,
                     thinking_content: None,
+                    finish_reason: None,
                 })
             }
         }
@@ -627,6 +629,53 @@ mod tests {
         assert!(
             state.max_seen.load(Ordering::SeqCst) <= 1,
             "max_concurrency=1 must serialize calls"
+        );
+    }
+
+    /// End-to-end B2 acceptance: the context prefix makes a ambiguous chunk
+    /// retrievable. The raw chunk cannot answer "Acme division revenue"; the
+    /// same chunk with its situating context outranks the decoy.
+    ///
+    /// Uses a deterministic mock model and the synchronous BM25 retriever, so
+    /// the assertion is offline and stable.
+    #[tokio::test]
+    async fn contextual_prefix_improves_retrieval() {
+        use crate::bm25::ChunkedBM25Retriever;
+        use lc_vector_stores::ChunkedDocumentStore;
+
+        let ambiguous = Document::new("It grew 3% year over year.").with_id("ambiguous");
+        let decoy = Document::new("Acme division is a large organization.").with_id("decoy");
+
+        // The mock model replies with the missing subject, then echoes the
+        // prompt; the subject is what the query matches.
+        let enhancer = ContextualEnhancer::new(MockChat::new(
+            "This chunk reports Acme division revenue for Q3.",
+        ));
+        let enhanced = enhancer
+            .enhance_documents(std::slice::from_ref(&ambiguous))
+            .await
+            .into_iter()
+            .next()
+            .unwrap();
+
+        let store = Arc::new(ChunkedDocumentStore::new());
+        let mut raw = ChunkedBM25Retriever::new(store.clone());
+        raw.add_documents(vec![ambiguous, decoy.clone()]).unwrap();
+        let raw_hits = raw.search("Acme division revenue", 2);
+
+        let mut with_context = ChunkedBM25Retriever::new(store);
+        with_context.add_documents(vec![enhanced, decoy]).unwrap();
+        let context_hits = with_context.search("Acme division revenue", 2);
+
+        assert_eq!(
+            raw_hits[0].content(),
+            "Acme division is a large organization.",
+            "without context the decoy wins"
+        );
+        assert!(
+            context_hits[0].content().contains("It grew 3%"),
+            "with context the ambiguous chunk wins: {:?}",
+            context_hits[0].content()
         );
     }
 }

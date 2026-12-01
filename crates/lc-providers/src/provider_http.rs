@@ -21,15 +21,6 @@ pub(crate) const PROVIDER_API_TOTAL_TIMEOUT: Duration = Duration::from_secs(180)
 /// unbounded — only its establishment may fail/retry.
 pub(crate) const PROVIDER_SSE_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Idle (silence) budget for an established SSE stream. Some providers drive
-/// streaming through a bare `client.post(...).send()` + `bytes_stream()`
-/// (Gemini, Anthropic, Ollama) that never arms a total-timeout, so a peer that
-/// stops sending and never closes would hang forever. Wrapping each stream
-/// `next()` in this timeout turns "no bytes for IDLE" into a
-/// `StreamInterrupted` error instead of an unbounded park. The timer resets on
-/// every received chunk, so it stays a true idle guard, not a wall-clock cap.
-pub(crate) const PROVIDER_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Buffered JSON client for provider API calls (10 MiB response cap, retries
 /// per the core default policy).
 pub(crate) fn provider_api_client() -> HttpClient {
@@ -40,6 +31,11 @@ pub(crate) fn provider_api_client() -> HttpClient {
 }
 
 /// Streaming client for provider SSE calls (response body never buffered).
+///
+/// The per-chunk idle guard ([`lc_core::http::DEFAULT_SSE_IDLE_TIMEOUT`]) is
+/// applied inside `HttpClient::open_sse`, so every provider stream — including
+/// Anthropic/Gemini/Ollama, which previously read a raw `bytes_stream()` —
+/// inherits the same protection.
 pub(crate) fn provider_sse_client() -> HttpClient {
     HttpClient::builder(Profile::Sse)
         .timeouts(PROVIDER_CONNECT_TIMEOUT, PROVIDER_SSE_ESTABLISH_TIMEOUT)

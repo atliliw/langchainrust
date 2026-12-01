@@ -12,6 +12,23 @@ pub mod native;
 pub use actions::{ComputerMode, ComputerUseInput, ComputerUseOutput};
 pub use screen::ComputerUseTool;
 
+/// Pluggable screen backend for `ComputerMode::Native`.
+///
+/// The default native backend drives the real desktop; tests and integrations
+/// can inject a mock/remote backend through
+/// [`ComputerUseTool::new_with_backend`], which makes the action sequence
+/// verifiable without touching a real display.
+#[async_trait::async_trait]
+pub trait ScreenBackend: Send + Sync {
+    /// Executes one computer-use action.
+    async fn execute(
+        &self,
+        input: &ComputerUseInput,
+        width: u32,
+        height: u32,
+    ) -> Result<ComputerUseOutput, lc_core::tools::ToolError>;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -361,5 +378,68 @@ mod tests {
         assert_eq!(body["model"], "claude-sonnet-4-20250514");
         assert!(body["tools"].is_array());
         assert_eq!(body["tools"][0]["type"], "computer_20250124");
+    }
+}
+
+#[cfg(test)]
+mod mock_backend_tests {
+    use super::*;
+    use lc_core::tools::{BaseTool, ToolError};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RecordingScreen {
+        actions: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ScreenBackend for RecordingScreen {
+        async fn execute(
+            &self,
+            input: &ComputerUseInput,
+            width: u32,
+            height: u32,
+        ) -> Result<ComputerUseOutput, ToolError> {
+            self.actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(input.action.clone());
+            Ok(ComputerUseOutput {
+                action: input.action.clone(),
+                result: format!("mock {width}x{height}"),
+                screenshot_base64: (input.action == "screenshot").then(|| "bW9jaw==".to_string()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_screen_runs_a_full_action_sequence() {
+        let backend = Arc::new(RecordingScreen::default());
+        let tool = ComputerUseTool::new_with_backend(800, 600, backend.clone());
+
+        for action in [
+            r#"{"action":"screenshot"}"#,
+            r#"{"action":"click","coordinate":[10,20]}"#,
+            r#"{"action":"type","text":"hello"}"#,
+            r#"{"action":"key_press","keys":["Enter"]}"#,
+            r#"{"action":"wait","duration_ms":1}"#,
+        ] {
+            tool.run(action.to_string()).await.expect("mock action");
+        }
+
+        assert_eq!(
+            backend
+                .actions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_slice(),
+            ["screenshot", "click", "type", "key_press", "wait"]
+        );
+
+        let screenshot = tool
+            .run(r#"{"action":"screenshot"}"#.to_string())
+            .await
+            .unwrap();
+        assert!(screenshot.contains("bW9jaw=="), "{screenshot}");
     }
 }

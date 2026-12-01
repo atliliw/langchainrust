@@ -35,7 +35,7 @@ const SEARCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Executes search queries in parallel across all configured search tools.
 ///
-/// F-22: every individual request is bounded by [`SEARCH_REQUEST_TIMEOUT`], so a
+/// F-22: every individual request is bounded by `SEARCH_REQUEST_TIMEOUT`, so a
 /// hung search tool degrades to a soft failure (its result is skipped, with a
 /// warning) rather than stalling the whole `join_all` — and the research run
 /// with it — forever.
@@ -85,11 +85,11 @@ async fn search_with_timeout(
                     // F-22: bound each single request. A timed-out request becomes a
                     // soft `ToolError::Timeout`, routed through the same skip-with-
                     // warning path as any other tool error below.
-                    let output = match tokio::time::timeout(request_timeout, searcher.run(input)).await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(ToolError::Timeout(request_timeout.as_secs().max(1))),
-                    };
+                    let output =
+                        match tokio::time::timeout(request_timeout, searcher.run(input)).await {
+                            Ok(r) => r,
+                            Err(_) => Err(ToolError::Timeout(request_timeout.as_secs().max(1))),
+                        };
                     (query, output)
                 }
             })

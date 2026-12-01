@@ -1,0 +1,5 @@
+# Default code owner for every path in the repository.
+# GitHub requests a review from the owner on pull requests that touch these
+# paths. Keep this file small; add path-specific entries only when a surface
+# has a distinct owner.
+* @atliliw

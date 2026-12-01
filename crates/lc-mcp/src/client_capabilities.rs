@@ -55,9 +55,8 @@ pub trait McpCapabilityClient: Send + Sync {
         cursor: Option<String>,
     ) -> Result<ListPromptsResult, MCPError> {
         let params = ListPromptsParams { cursor };
-        let params = serde_json::to_value(&params).map_err(|e| {
-            MCPError::new(-1, format!("failed to encode prompts/list params: {e}"))
-        })?;
+        let params = serde_json::to_value(&params)
+            .map_err(|e| MCPError::new(-1, format!("failed to encode prompts/list params: {e}")))?;
         let result = self.send_capability("prompts/list", Some(params)).await?;
         serde_json::from_value(result)
             .map_err(|e| MCPError::new(-1, format!("failed to parse prompt list: {e}")))
@@ -140,9 +139,7 @@ pub trait McpCapabilityClient: Send + Sync {
 
     /// `tasks/get` (T3 Tasks extension): polls a durable task handle.
     async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError> {
-        let params = GetTaskParams {
-            id: id.to_string(),
-        };
+        let params = GetTaskParams { id: id.to_string() };
         let params = serde_json::to_value(&params)
             .map_err(|e| MCPError::new(-1, format!("failed to encode tasks/get params: {e}")))?;
         let result = self.send_capability("tasks/get", Some(params)).await?;
@@ -153,9 +150,7 @@ pub trait McpCapabilityClient: Send + Sync {
     /// `tasks/cancel` (T3 Tasks extension): cancels a running/queued task,
     /// returning whether it was actually cancelled.
     async fn cancel_task(&self, id: &str) -> Result<bool, MCPError> {
-        let params = CancelTaskParams {
-            id: id.to_string(),
-        };
+        let params = CancelTaskParams { id: id.to_string() };
         let params = serde_json::to_value(&params)
             .map_err(|e| MCPError::new(-1, format!("failed to encode tasks/cancel params: {e}")))?;
         let result = self.send_capability("tasks/cancel", Some(params)).await?;

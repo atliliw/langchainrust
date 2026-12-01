@@ -433,7 +433,10 @@ impl OpenAIAssistant {
         let resp = client
             .post(url)
             .timeout(request_timeout)
-            .header("Authorization", format!("Bearer {}", config.api_key.expose_secret()))
+            .header(
+                "Authorization",
+                format!("Bearer {}", config.api_key.expose_secret()),
+            )
             .header("OpenAI-Beta", "assistants=v2")
             .json(&body)
             .send()
@@ -451,7 +454,10 @@ impl OpenAIAssistant {
         let resp = client
             .get(url)
             .timeout(request_timeout)
-            .header("Authorization", format!("Bearer {}", config.api_key.expose_secret()))
+            .header(
+                "Authorization",
+                format!("Bearer {}", config.api_key.expose_secret()),
+            )
             .header("OpenAI-Beta", "assistants=v2")
             .send()
             .await

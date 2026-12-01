@@ -4,14 +4,67 @@
 //! Stores documents and vectors in memory, suitable for small-scale data and tests.
 
 use crate::{
-    cosine_similarity, Document, MetadataFilter, SearchResult, VectorDocument, VectorStore,
-    VectorStoreError,
+    cosine_similarity, namespaced_storage_key, validate_namespace, Document, MetadataFilter,
+    SearchResult, VectorDocument, VectorStore, VectorStoreError,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+/// Rejects a batch whose embeddings disagree on dimension (F-28).
+fn validate_batch_dimensions(embeddings: &[Vec<f32>]) -> Result<(), VectorStoreError> {
+    if let Some(expected) = embeddings.first().map(|e| e.len()) {
+        if let Some((i, emb)) = embeddings
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.len() != expected)
+        {
+            return Err(VectorStoreError::StorageError(format!(
+                "embedding dimension mismatch: expected {}, got {} at index {}",
+                expected,
+                emb.len(),
+                i
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates and inserts one batch into the storage map under `namespace`.
+fn insert_batch(
+    store: &mut HashMap<String, VectorDocument>,
+    documents: Vec<Document>,
+    embeddings: Vec<Vec<f32>>,
+    namespace: &str,
+) -> Result<Vec<String>, VectorStoreError> {
+    if documents.len() != embeddings.len() {
+        return Err(VectorStoreError::StorageError(
+            "document count and embedding count mismatch".to_string(),
+        ));
+    }
+    validate_batch_dimensions(&embeddings)?;
+
+    let mut ids = Vec::new();
+    for (doc, embedding) in documents.into_iter().zip(embeddings) {
+        let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+        let storage_key = namespaced_storage_key(namespace, &id);
+        store.insert(
+            storage_key,
+            VectorDocument {
+                document: Document {
+                    id: Some(id.clone()),
+                    content: doc.content,
+                    metadata: doc.metadata,
+                },
+                embedding,
+            },
+        );
+        ids.push(id);
+    }
+    Ok(ids)
+}
 
 /// In-memory vector store
 pub struct InMemoryVectorStore {
@@ -62,50 +115,45 @@ impl VectorStore for InMemoryVectorStore {
         documents: Vec<Document>,
         embeddings: Vec<Vec<f32>>,
     ) -> Result<Vec<String>, VectorStoreError> {
+        // F-28: `insert_batch` rejects a mismatched batch up front instead of
+        // silently storing vectors that a later search would mismatch.
+        let mut store = self.documents.write().await;
+        insert_batch(&mut store, documents, embeddings, "")
+    }
+
+    async fn add_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let mut store = self.documents.write().await;
+        insert_batch(&mut store, documents, embeddings, namespace)
+    }
+
+    async fn upsert_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
         if documents.len() != embeddings.len() {
             return Err(VectorStoreError::StorageError(
                 "document count and embedding count mismatch".to_string(),
             ));
         }
-
-        // F-28: reject a batch whose embeddings disagree on dimension up front,
-        // instead of silently storing vectors that later cosine-search would
-        // mismatch (which the old code papered over with `.unwrap_or(0.0)`).
-        if let Some(expected) = embeddings.first().map(|e| e.len()) {
-            if let Some((i, emb)) = embeddings
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.len() != expected)
-            {
-                return Err(VectorStoreError::StorageError(format!(
-                    "embedding dimension mismatch: expected {}, got {} at index {}",
-                    expected,
-                    emb.len(),
-                    i
-                )));
+        // Validate before deleting anything so a bad batch cannot erase the
+        // previous versions and then fail.
+        validate_batch_dimensions(&embeddings)?;
+        let mut store = self.documents.write().await;
+        for document in &documents {
+            if let Some(id) = &document.id {
+                store.remove(&namespaced_storage_key(namespace, id));
             }
         }
-
-        let mut store = self.documents.write().await;
-        let mut ids = Vec::new();
-
-        for (doc, embedding) in documents.into_iter().zip(embeddings) {
-            let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
-
-            let vector_doc = VectorDocument {
-                document: Document {
-                    id: Some(id.clone()),
-                    content: doc.content,
-                    metadata: doc.metadata,
-                },
-                embedding,
-            };
-
-            store.insert(id.clone(), vector_doc);
-            ids.push(id);
-        }
-
-        Ok(ids)
+        insert_batch(&mut store, documents, embeddings, namespace)
     }
 
     async fn similarity_search(
@@ -189,6 +237,106 @@ impl VectorStore for InMemoryVectorStore {
         });
 
         Ok(results.into_iter().take(k).collect())
+    }
+
+    async fn search_in_namespace(
+        &self,
+        query_embedding: &[f32],
+        k: usize,
+        namespace: &str,
+    ) -> Result<Vec<SearchResult>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let store = self.documents.read().await;
+
+        let in_namespace = |key: &str| -> bool {
+            if namespace.is_empty() {
+                !key.contains(crate::NAMESPACE_SEPARATOR)
+            } else {
+                key.strip_prefix(namespace)
+                    .is_some_and(|rest| rest.starts_with(crate::NAMESPACE_SEPARATOR))
+            }
+        };
+
+        // Validate the query dimension against the first document that is
+        // actually visible in this namespace (not against another tenant).
+        if let Some((_, first)) = store.iter().find(|(key, _)| in_namespace(key)) {
+            if query_embedding.len() != first.embedding.len() {
+                return Err(VectorStoreError::StorageError(format!(
+                    "query embedding dimension {} does not match stored dimension {}",
+                    query_embedding.len(),
+                    first.embedding.len()
+                )));
+            }
+        }
+
+        let mut results: Vec<SearchResult> = store
+            .iter()
+            .filter(|(key, _)| in_namespace(key))
+            .map(|(_, vd)| SearchResult {
+                document: vd.document.clone(),
+                score: cosine_similarity(query_embedding, &vd.embedding).unwrap_or(0.0),
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(results.into_iter().take(k).collect())
+    }
+
+    async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
+        validate_namespace(namespace)?;
+        let mut store = self.documents.write().await;
+        let key = namespaced_storage_key(namespace, id);
+        if store.remove(&key).is_none() {
+            return Err(VectorStoreError::DocumentNotFound(format!(
+                "{id} (namespace '{namespace}')"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        let store = self.documents.read().await;
+        let mut entries: Vec<(&String, &VectorDocument)> = store.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        Ok(entries
+            .into_iter()
+            .map(|(_, vd)| vd.document.clone())
+            .collect())
+    }
+
+    async fn scan_after(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Document>, Option<String>), VectorStoreError> {
+        if limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let store = self.documents.read().await;
+        let mut entries: Vec<(&String, &VectorDocument)> = store.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        // Keyset pagination over the storage key: the cursor is opaque to the
+        // caller and also disambiguates the same logical id in two namespaces.
+        let start = match cursor {
+            Some(cursor) => entries.partition_point(|(key, _)| key.as_str() <= cursor),
+            None => 0,
+        };
+        let end = start.saturating_add(limit).min(entries.len());
+        let page: Vec<Document> = entries[start..end]
+            .iter()
+            .map(|(_, vd)| vd.document.clone())
+            .collect();
+        let next = if end < entries.len() {
+            Some(entries[end - 1].0.clone())
+        } else {
+            None
+        };
+        Ok((page, next))
     }
 
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
@@ -319,17 +467,11 @@ mod tests {
     async fn test_search_rejects_dimension_mismatch() {
         let store = InMemoryVectorStore::new();
         store
-            .add_documents(
-                vec![Document::new("rust doc")],
-                vec![vec![1.0, 0.0, 0.0]],
-            )
+            .add_documents(vec![Document::new("rust doc")], vec![vec![1.0, 0.0, 0.0]])
             .await
             .unwrap();
 
-        let err = store
-            .similarity_search(&[1.0, 0.0], 1)
-            .await
-            .unwrap_err();
+        let err = store.similarity_search(&[1.0, 0.0], 1).await.unwrap_err();
         assert!(
             err.to_string().contains("dimension"),
             "unexpected error: {err}"

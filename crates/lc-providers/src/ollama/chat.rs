@@ -19,6 +19,7 @@ use crate::openai::sse::{SSEParser, SseByteFramer, StreamToolCallAccumulator};
 use crate::sampling::SamplingOverride;
 use crate::ProviderError;
 use lc_callbacks::RunType;
+use lc_core::http::HttpClient;
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
@@ -44,7 +45,10 @@ use lc_schema::Message;
 #[derive(Clone, Debug)]
 pub struct OllamaChat {
     config: OllamaConfig,
-    client: reqwest::Client,
+    /// Buffered client for non-streaming calls (unified HTTP layer).
+    http_api: HttpClient,
+    /// SSE-profile client for streaming calls (establishment retries only).
+    http_sse: HttpClient,
 }
 
 impl SamplingOverride for OllamaChat {
@@ -68,8 +72,8 @@ impl OllamaChat {
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             config: OllamaConfig::new(model),
-            // 0.22.0 audit fix (H-P1): shared client with a connect timeout.
-            client: crate::retry::default_client(),
+            http_api: crate::provider_http::provider_api_client(),
+            http_sse: crate::provider_http::provider_sse_client(),
         }
     }
 
@@ -80,8 +84,8 @@ impl OllamaChat {
     pub fn with_config(config: OllamaConfig) -> Self {
         Self {
             config,
-            // 0.22.0 audit fix (H-P1): shared client with a connect timeout.
-            client: crate::retry::default_client(),
+            http_api: crate::provider_http::provider_api_client(),
+            http_sse: crate::provider_http::provider_sse_client(),
         }
     }
 
@@ -91,13 +95,21 @@ impl OllamaChat {
         Ok(Self::with_config(config))
     }
 
+    /// SCHEMA-01: ordered `content_parts` are authoritative when non-empty.
+    /// The Ollama OpenAI shim accepts `text` / `image_url` user blocks; other
+    /// parts become deterministic text fallbacks (and audio/video/files are
+    /// rejected earlier by `resolve_message_media(Ollama)`).
     fn message_to_openai_format(message: &Message) -> serde_json::Value {
         match &message.message_type {
             lc_schema::MessageType::System => json!({
                 "role": "system",
-                "content": message.content,
+                "content": crate::media::message_text_projection(message),
             }),
             lc_schema::MessageType::Human => {
+                if !message.content_parts.is_empty() {
+                    let blocks = Self::content_parts_to_blocks(&message.content_parts, false);
+                    return json!({"role": "user", "content": blocks});
+                }
                 // B7: shared multimodal block builder. The Ollama shim accepts
                 // image blocks; non-image attachments are rejected up front by
                 // resolve_message_media(Ollama).
@@ -108,6 +120,38 @@ impl OllamaChat {
                 }
             }
             lc_schema::MessageType::AI => {
+                if !message.content_parts.is_empty() {
+                    // ToolUse parts are surfaced natively as `tool_calls`
+                    // below; exclude them from the text projection so a call is
+                    // not duplicated as visible content.
+                    let content: String = message
+                        .content_parts
+                        .iter()
+                        .filter(|part| !matches!(part, lc_schema::ContentPart::ToolUse { .. }))
+                        .map(crate::media::content_part_text_fallback)
+                        .collect();
+                    let mut msg = json!({
+                        "role": "assistant",
+                        "content": content,
+                    });
+                    let part_calls: Vec<serde_json::Value> = message
+                        .content_parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            lc_schema::ContentPart::ToolUse { id, name, input } => {
+                                Some(crate::media::openai_tool_call_value(id, name, input))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !part_calls.is_empty() {
+                        msg["tool_calls"] = json!(part_calls);
+                    } else if let Some(tool_calls) = &message.tool_calls {
+                        msg["tool_calls"] = serde_json::to_value(tool_calls)
+                            .unwrap_or_else(|_| serde_json::json!([]));
+                    }
+                    return msg;
+                }
                 let mut msg = json!({
                     "role": "assistant",
                     "content": message.content,
@@ -118,12 +162,71 @@ impl OllamaChat {
                 }
                 msg
             }
-            lc_schema::MessageType::Tool { tool_call_id } => json!({
-                "role": "tool",
-                "tool_call_id": tool_call_id,
-                "content": message.content,
-            }),
+            lc_schema::MessageType::Tool { tool_call_id } => {
+                if !message.content_parts.is_empty() {
+                    let results: Vec<(&str, &str)> = message
+                        .content_parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            lc_schema::ContentPart::ToolResult {
+                                tool_use_id,
+                                content,
+                            } => Some((tool_use_id.as_str(), content.as_str())),
+                            _ => None,
+                        })
+                        .collect();
+                    if !results.is_empty() {
+                        let id = results[0].0;
+                        let id = if id.is_empty() {
+                            tool_call_id.as_str()
+                        } else {
+                            id
+                        };
+                        let content = results
+                            .iter()
+                            .map(|(_, content)| *content)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": content,
+                        });
+                    }
+                }
+                json!({
+                    "role": "tool",
+                    "tool_call_id": tool_call_id,
+                    "content": message.content,
+                })
+            }
         }
+    }
+
+    /// Maps ordered parts to OpenAI-compatible content blocks with a
+    /// deterministic text fallback for anything the shim cannot express.
+    ///
+    /// `skip_tool_use` drops ToolUse parts from the content blocks: assistant
+    /// turns surface them natively as `tool_calls`, so a textual fallback would
+    /// duplicate the call.
+    fn content_parts_to_blocks(
+        parts: &[lc_schema::ContentPart],
+        skip_tool_use: bool,
+    ) -> Vec<serde_json::Value> {
+        parts
+            .iter()
+            .filter(|part| {
+                !(skip_tool_use && matches!(part, lc_schema::ContentPart::ToolUse { .. }))
+            })
+            .map(|part| {
+                crate::media::openai_part_block(part).unwrap_or_else(|| {
+                    json!({
+                        "type": "text",
+                        "text": crate::media::content_part_text_fallback(part),
+                    })
+                })
+            })
+            .collect()
     }
 
     fn build_request_body(&self, messages: Vec<Message>, stream: bool) -> serde_json::Value {
@@ -189,7 +292,8 @@ impl OllamaChat {
         };
         Self {
             config,
-            client: self.client.clone(),
+            http_api: self.http_api.clone(),
+            http_sse: self.http_sse.clone(),
         }
     }
 
@@ -236,7 +340,7 @@ impl OllamaChat {
 
         OllamaStructuredOutput {
             config,
-            client: self.client.clone(),
+            http: self.http_api.clone(),
             _phantom: PhantomData,
         }
     }
@@ -250,30 +354,16 @@ impl OllamaChat {
         let body = self.build_request_body(messages, false);
 
         // 0.22.0 audit fix (H-P2): retry transient failures (429/5xx/network).
-        // A14: non-idempotent POST — see retry::TransportRetryMode; use
-        // retry::SAFE_RETRY to forbid replaying a possibly-dispatched request.
-        let response = crate::retry::send_with_retry(
-            || {
-                self.client
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .json(&body)
-            },
-            &crate::retry::SAFE_RETRY,
-        )
-        .await
-        .map_err(|e| OllamaError::Http(e.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(OllamaError::Api(format!("HTTP {}: {}", status, error_text)));
-        }
-
-        let chat_response: OllamaChatResponse = response
-            .json()
+        // A14: non-idempotent POST — the unified client's default
+        // `PreDispatchOnly` mode forbids replaying a possibly-dispatched request.
+        let response = self
+            .http_api
+            .post_json_with(&url, &body, lc_core::http::RequestOptions::new())
             .await
-            .map_err(|e| OllamaError::Parse(e.to_string()))?;
+            .map_err(Self::map_http_error)?;
+
+        let chat_response: OllamaChatResponse =
+            serde_json::from_str(&response.body).map_err(|e| OllamaError::Parse(e.to_string()))?;
 
         let choice = chat_response
             .choices
@@ -288,15 +378,40 @@ impl OllamaChat {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
                 total_tokens: u.total_tokens,
-            ..TokenUsage::default()}),
+                ..TokenUsage::default()
+            }),
             tool_calls: message.tool_calls.clone(),
             thinking_content: None,
+            finish_reason: choice.finish_reason.clone(),
         })
     }
 
+    /// Maps the unified HTTP error onto the Ollama error enum.
+    fn map_http_error(err: lc_core::http::HttpError) -> OllamaError {
+        match err {
+            lc_core::http::HttpError::Api(e) => {
+                OllamaError::Api(format!("HTTP {}: {}", e.status, e.body))
+            }
+            lc_core::http::HttpError::Status { status, body } => {
+                OllamaError::Api(format!("HTTP {status}: {body}"))
+            }
+            other => OllamaError::Http(other.to_string()),
+        }
+    }
+
+    #[allow(dead_code)] // in-crate tests still call the no-token variant
     async fn stream_chat_internal(
         &self,
         messages: Vec<Message>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, OllamaError>> + Send>>, OllamaError>
+    {
+        self.stream_chat_internal_with_cancel(messages, None).await
+    }
+
+    async fn stream_chat_internal_with_cancel(
+        &self,
+        messages: Vec<Message>,
+        cancel: Option<lc_core::runnables::CancellationToken>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, OllamaError>> + Send>>, OllamaError>
     {
         let url = format!("{}/chat/completions", self.config.base_url);
@@ -306,22 +421,11 @@ impl OllamaChat {
             .map_err(|e| OllamaError::Api(e.to_string()))?;
         let body = self.build_request_body(messages, true);
 
-        let response = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
+        let byte_stream = self
+            .http_sse
+            .open_sse(&url, Some(&body), lc_core::http::RequestOptions::new())
             .await
-            .map_err(|e| OllamaError::Http(e.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(OllamaError::Api(format!("HTTP {}: {}", status, error_text)));
-        }
-
-        let byte_stream = response.bytes_stream();
+            .map_err(Self::map_http_error)?;
         let parser = Arc::new(Mutex::new((SSEParser::new(), SseByteFramer::new())));
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamChunk, OllamaError>>(64);
 
@@ -346,42 +450,28 @@ impl OllamaChat {
             // on a terminal usage chunk — guards the end-of-stream flush so a
             // provider that sends usage (and thus the calls) does not double them.
             let mut tool_calls_emitted = false;
+            // CORE-05: race each read with caller cancellation; returning drops
+            // the response and closes the connection.
+            let mut finish_reason: Option<String> = None;
             loop {
-                // 0.26.0 review 3.5: bare `bytes_stream()` has no idle guard. A
-                // peer that stops sending without closing would hang forever —
-                // wrap each read in PROVIDER_SSE_IDLE_TIMEOUT (resets per chunk)
-                // and surface the freeze as a StreamInterrupted, not a park.
-                let chunk = tokio::time::timeout(
-                    crate::provider_http::PROVIDER_SSE_IDLE_TIMEOUT,
-                    byte_stream.next(),
-                )
-                .await;
+                let next = if let Some(token) = cancel.as_ref() {
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        next = byte_stream.next() => next,
+                    }
+                } else {
+                    byte_stream.next().await
+                };
                 // H2 fix: propagate network errors outside the mutex scope
-                let chunk_bytes = match chunk {
-                    Ok(Some(cr)) => match cr {
+                let chunk_bytes = match next {
+                    Some(cr) => match cr {
                         Ok(bytes) => bytes,
                         Err(e) => {
                             let _ = tx.send(Err(OllamaError::Http(e.to_string()))).await;
                             return;
                         }
                     },
-                    Ok(None) => break,
-                    Err(_) => {
-                        // M2 (0.27.x): a 60s idle timeout firing AFTER a terminal
-                        // marker ([DONE] / finish_reason) was already observed is a
-                        // clean end — treat it as such instead of reporting an
-                        // interruption. Only when no terminal marker was seen is the
-                        // freeze a genuine truncation to surface as an error.
-                        if saw_terminal {
-                            break;
-                        }
-                        let _ = tx
-                            .send(Err(OllamaError::StreamInterrupted(
-                                "stream idle timeout (no data for 60s)".to_string(),
-                            )))
-                            .await;
-                        return;
-                    }
+                    None => break,
                 };
 
                 let mut overflow: Option<String> = None;
@@ -421,7 +511,8 @@ impl OllamaChat {
                                 // Some OpenAI-compatible servers (incl. Ollama's
                                 // /v1/chat/completions) may drop [DONE] and signal
                                 // completion only via a non-null finish_reason.
-                                if choice.finish_reason.is_some() {
+                                if let Some(reason) = choice.finish_reason.clone() {
+                                    finish_reason = Some(reason);
                                     saw_terminal = true;
                                 }
                                 if let Some(content) = &choice.delta.content {
@@ -446,6 +537,7 @@ impl OllamaChat {
                                             thinking_content: Some(reasoning.to_string()),
                                             token_usage: None,
                                             tool_calls: None,
+                                            finish_reason: None,
                                         }))
                                         .await
                                         .is_err()
@@ -470,7 +562,8 @@ impl OllamaChat {
                                     prompt_tokens: usage.prompt_tokens,
                                     completion_tokens: usage.completion_tokens,
                                     total_tokens: usage.total_tokens,
-                                ..TokenUsage::default()};
+                                    ..TokenUsage::default()
+                                };
                                 let calls = tool_acc.build();
                                 if !calls.is_empty() {
                                     tool_calls_emitted = true;
@@ -480,6 +573,7 @@ impl OllamaChat {
                                     text: String::new(),
                                     token_usage: Some(token_usage),
                                     tool_calls: (!calls.is_empty()).then_some(calls),
+                                    finish_reason: finish_reason.clone(),
                                 };
                                 if tx.send(Ok(final_chunk)).await.is_err() {
                                     return;
@@ -524,6 +618,7 @@ impl OllamaChat {
                             text: String::new(),
                             token_usage: None,
                             tool_calls: Some(calls),
+                            finish_reason: finish_reason.clone(),
                         }))
                         .await;
                 }
@@ -691,7 +786,10 @@ impl Runnable<Vec<Message>, LLMResult> for OllamaChat {
 
         let model = self.config.model.clone();
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let token_stream = effective.stream_chat_internal(input).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let token_stream = effective
+            .stream_chat_internal_with_cancel(input, cancel)
+            .await?;
 
         // H4: True streaming — emit one LLMResult per token
         let stream = token_stream.map(move |token_result| match token_result {
@@ -702,6 +800,7 @@ impl Runnable<Vec<Message>, LLMResult> for OllamaChat {
                 // 0.22.0 C2: accumulated tool calls surface on the streaming path
                 tool_calls: chunk.tool_calls,
                 thinking_content: None,
+                finish_reason: chunk.finish_reason,
             }),
             Err(e) => Err(e),
         });
@@ -842,9 +941,14 @@ impl BaseChatModel for OllamaChat {
         }
 
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let stream = effective.stream_chat_internal(messages).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let stream = effective
+            .stream_chat_internal_with_cancel(messages, cancel.clone())
+            .await?;
 
         let callbacks = config.and_then(|c| c.callbacks);
+        let finalize_callbacks = callbacks.clone();
+        let finalize_run = run.clone();
         let stream = stream.then(move |token_result| {
             let cbs = callbacks.clone();
             let run = run.clone();
@@ -860,7 +964,12 @@ impl BaseChatModel for OllamaChat {
             }
         });
 
-        Ok(Box::pin(stream))
+        Ok(crate::stream_finalize::finalize_stream(
+            Box::pin(stream),
+            finalize_run,
+            finalize_callbacks,
+            cancel,
+        ))
     }
 
     fn bind_tools(
@@ -926,7 +1035,11 @@ struct OllamaChatResponse {
 struct OllamaChoice {
     index: i32,
     message: OllamaMessage,
-    finish_reason: String,
+    /// OpenAI-compatible shape (`finish_reason`); Ollama's native API calls
+    /// the same fact `done_reason`. Optional so a partial gateway payload
+    /// still deserializes.
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -950,7 +1063,7 @@ struct OllamaUsage {
 /// Structured output wrapper for Ollama chat models, parsing chat responses into a typed value.
 pub struct OllamaStructuredOutput<T: DeserializeOwned + JsonSchema> {
     config: OllamaConfig,
-    client: reqwest::Client,
+    http: HttpClient,
     _phantom: PhantomData<T>,
 }
 
@@ -959,7 +1072,8 @@ impl<T: DeserializeOwned + JsonSchema> OllamaStructuredOutput<T> {
     pub async fn invoke(&self, messages: Vec<Message>) -> Result<T, OllamaError> {
         let chat = OllamaChat {
             config: self.config.clone(),
-            client: self.client.clone(),
+            http_api: self.http.clone(),
+            http_sse: crate::provider_http::provider_sse_client(),
         };
 
         let result = chat.chat_internal(messages).await?;
@@ -1101,7 +1215,8 @@ mod null_content_tests {
         let method = chat.with_structured_output::<Out>();
         let inner = OllamaChat {
             config: method.config.clone(),
-            client: chat.client.clone(),
+            http_api: chat.http_api.clone(),
+            http_sse: chat.http_sse.clone(),
         };
         let body = inner.build_request_body(vec![], false);
         assert_eq!(

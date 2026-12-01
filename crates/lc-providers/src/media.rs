@@ -23,7 +23,7 @@
 //! see normalized values and stay side-effect free (and unit-testable).
 
 use base64::Engine;
-use lc_schema::{MediaPart, Message};
+use lc_schema::{ContentPart, MediaPart, Message};
 use serde_json::{json, Value};
 
 /// Maximum size of a single fetched attachment (20 MiB).
@@ -158,7 +158,7 @@ pub(crate) fn filename_from_url(url: &str, fallback: &str) -> String {
 }
 
 /// Maps an audio MIME type to the OpenAI `input_audio.format` wire value.
-fn openai_audio_format(mime: &str) -> Option<&'static str> {
+pub(crate) fn openai_audio_format(mime: &str) -> Option<&'static str> {
     Some(match mime {
         "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
         "audio/mpeg" | "audio/mp3" => "mp3",
@@ -306,11 +306,69 @@ async fn normalize_reference(
     )))
 }
 
+/// Normalizes one image reference for `policy`.
+async fn resolve_image_url(url: &mut String, policy: MediaPolicy) -> Result<(), MediaError> {
+    let fetch = matches!(policy, MediaPolicy::Anthropic | MediaPolicy::Gemini);
+    normalize_reference(url, fetch, matches!(policy, MediaPolicy::Gemini)).await
+}
+
+/// Normalizes one audio reference for `policy`.
+async fn resolve_audio_url(url: &mut String, policy: MediaPolicy) -> Result<(), MediaError> {
+    match policy {
+        MediaPolicy::OpenAi => normalize_reference(url, true, false).await,
+        MediaPolicy::Gemini => normalize_reference(url, true, true).await,
+        MediaPolicy::Anthropic | MediaPolicy::Ollama => Err(MediaError::Unsupported(format!(
+            "{} does not support audio input in chat messages",
+            policy.provider_name()
+        ))),
+    }
+}
+
+/// Normalizes one video reference for `policy`.
+async fn resolve_video_url(url: &mut String, policy: MediaPolicy) -> Result<(), MediaError> {
+    match policy {
+        // input_video takes an https URL/file_id; data URIs pass through too.
+        MediaPolicy::OpenAi => normalize_reference(url, false, false).await,
+        MediaPolicy::Gemini => normalize_reference(url, true, true).await,
+        MediaPolicy::Anthropic | MediaPolicy::Ollama => Err(MediaError::Unsupported(format!(
+            "{} does not support video input in chat messages",
+            policy.provider_name()
+        ))),
+    }
+}
+
+/// Validates a file reference (PDF only) and normalizes it for `policy`.
+async fn resolve_file_url(
+    url: &mut String,
+    mime: Option<&str>,
+    policy: MediaPolicy,
+) -> Result<(), MediaError> {
+    if !is_pdf_reference(url, mime) {
+        return Err(MediaError::Unsupported(format!(
+            "{} only supports PDF file attachments (got {:?})",
+            policy.provider_name(),
+            mime
+        )));
+    }
+    match policy {
+        MediaPolicy::OpenAi | MediaPolicy::Anthropic => normalize_reference(url, true, false).await,
+        MediaPolicy::Gemini => normalize_reference(url, true, true).await,
+        MediaPolicy::Ollama => Err(MediaError::Unsupported(
+            "Ollama does not support file/document attachments".to_string(),
+        )),
+    }
+}
+
 /// Rewrites every attachment in `messages` according to the provider policy.
 ///
 /// Call this at the top of a chat entry point, before building the request
 /// body. It performs all network I/O and validation; the sync mappers only
 /// handle the normalized result.
+///
+/// SCHEMA-01: both the legacy parallel vectors (`images`/`audio`/`videos`/
+/// `files`) and media carried inside ordered [`Message::content_parts`] are
+/// normalized identically, so an http(s) URL in a part is SSRF-fetched and
+/// inlined exactly like the same URL in the legacy fields.
 ///
 /// HTTP fetches go through `lc_core::ssrf::guarded_get`, which builds its own
 /// per-request client with validated, pinned DNS answers (A3), so no caller
@@ -321,62 +379,150 @@ pub(crate) async fn resolve_message_media(
 ) -> Result<(), MediaError> {
     for message in messages.iter_mut() {
         for image in &mut message.images {
-            let fetch = matches!(policy, MediaPolicy::Anthropic | MediaPolicy::Gemini);
-            normalize_reference(&mut image.url, fetch, matches!(policy, MediaPolicy::Gemini))
-                .await?;
+            resolve_image_url(&mut image.url, policy).await?;
         }
-
         for audio in &mut message.audio {
-            match policy {
-                MediaPolicy::OpenAi => normalize_reference(&mut audio.url, true, false).await?,
-                MediaPolicy::Gemini => normalize_reference(&mut audio.url, true, true).await?,
-                MediaPolicy::Anthropic | MediaPolicy::Ollama => {
-                    return Err(MediaError::Unsupported(format!(
-                        "{} does not support audio input in chat messages",
-                        policy.provider_name()
-                    )));
-                }
-            }
+            resolve_audio_url(&mut audio.url, policy).await?;
         }
-
         for video in &mut message.videos {
-            match policy {
-                MediaPolicy::OpenAi => {
-                    // input_video takes an https URL/file_id; data URIs pass through too.
-                    normalize_reference(&mut video.url, false, false).await?
-                }
-                MediaPolicy::Gemini => normalize_reference(&mut video.url, true, true).await?,
-                MediaPolicy::Anthropic | MediaPolicy::Ollama => {
-                    return Err(MediaError::Unsupported(format!(
-                        "{} does not support video input in chat messages",
-                        policy.provider_name()
-                    )));
-                }
-            }
+            resolve_video_url(&mut video.url, policy).await?;
+        }
+        for file in &mut message.files {
+            resolve_file_url(&mut file.url, file.mime_type.as_deref(), policy).await?;
         }
 
-        for file in &mut message.files {
-            if !is_pdf_reference(&file.url, file.mime_type.as_deref()) {
-                return Err(MediaError::Unsupported(format!(
-                    "{} only supports PDF file attachments (got {:?})",
-                    policy.provider_name(),
-                    file.mime_type
-                )));
-            }
-            match policy {
-                MediaPolicy::OpenAi | MediaPolicy::Anthropic => {
-                    normalize_reference(&mut file.url, true, false).await?
+        // SCHEMA-01: ordered parts carry their own media references; they must
+        // go through the same policy as the legacy vectors above.
+        for part in &mut message.content_parts {
+            match part {
+                ContentPart::Image { image } => resolve_image_url(&mut image.url, policy).await?,
+                ContentPart::Audio { audio } => resolve_audio_url(&mut audio.url, policy).await?,
+                ContentPart::Video { video } => resolve_video_url(&mut video.url, policy).await?,
+                ContentPart::File { file } => {
+                    // Clone so the immutable MIME borrow does not overlap the
+                    // mutable URL borrow.
+                    let mime = file.mime_type.clone();
+                    resolve_file_url(&mut file.url, mime.as_deref(), policy).await?;
                 }
-                MediaPolicy::Gemini => normalize_reference(&mut file.url, true, true).await?,
-                MediaPolicy::Ollama => {
-                    return Err(MediaError::Unsupported(
-                        "Ollama does not support file/document attachments".to_string(),
-                    ));
-                }
+                ContentPart::Text { .. }
+                | ContentPart::ToolUse { .. }
+                | ContentPart::ToolResult { .. }
+                | ContentPart::Thinking { .. } => {}
             }
         }
     }
     Ok(())
+}
+
+/// Short human-readable label for a media reference.
+///
+/// Data URIs may embed megabytes of payload; they are reduced to a stable
+/// placeholder so a deterministic text fallback stays bounded.
+fn reference_label(url: &str) -> &str {
+    if url.starts_with("data:") {
+        "<inline-data>"
+    } else {
+        url
+    }
+}
+
+/// Deterministic textual rendering of one [`ContentPart`] for providers that
+/// have no native wire shape for it (SCHEMA-01).
+///
+/// This is the explicit fallback that keeps unsupported parts from being
+/// silently dropped: the model sees a stable, tagged projection instead.
+pub(crate) fn content_part_text_fallback(part: &ContentPart) -> String {
+    match part {
+        ContentPart::Text { text } => text.clone(),
+        ContentPart::Image { image } => format!("[image: {}]", reference_label(&image.url)),
+        ContentPart::Audio { audio } => format!("[audio: {}]", reference_label(&audio.url)),
+        ContentPart::Video { video } => format!("[video: {}]", reference_label(&video.url)),
+        ContentPart::File { file } => {
+            let name = file
+                .name
+                .as_deref()
+                .unwrap_or_else(|| reference_label(&file.url));
+            match file.mime_type.as_deref() {
+                Some(mime) => format!("[file: {name} ({mime})]"),
+                None => format!("[file: {name}]"),
+            }
+        }
+        ContentPart::ToolUse { id, name, input } => {
+            format!("[tool_use id={id} name={name} input={input}]")
+        }
+        ContentPart::ToolResult {
+            tool_use_id,
+            content,
+        } => format!("[tool_result id={tool_use_id}] {content}"),
+        ContentPart::Thinking { text, .. } => format!("[thinking] {text}"),
+    }
+}
+
+/// Deterministic textual projection of an ordered part list.
+pub(crate) fn content_parts_text_fallback(parts: &[ContentPart]) -> String {
+    parts.iter().map(content_part_text_fallback).collect()
+}
+
+/// Text projection of a message: `content` for the legacy path (byte-identical
+/// when no parts are set) or a deterministic rendering of `content_parts`.
+pub(crate) fn message_text_projection(message: &Message) -> String {
+    if message.content_parts.is_empty() {
+        message.content.clone()
+    } else {
+        content_parts_text_fallback(&message.content_parts)
+    }
+}
+
+/// Maps one ordered part to an OpenAI Chat Completions content block.
+///
+/// Returns `None` for parts that OpenAI chat-completions content blocks cannot
+/// express (ToolUse / ToolResult / Thinking, and audio whose reference was not
+/// inlined into a data URI). Callers substitute
+/// [`content_part_text_fallback`] so the part is not silently dropped.
+pub(crate) fn openai_part_block(part: &ContentPart) -> Option<Value> {
+    match part {
+        ContentPart::Text { text } => Some(json!({"type": "text", "text": text})),
+        ContentPart::Image { image } => {
+            Some(json!({"type": "image_url", "image_url": {"url": image.url}}))
+        }
+        ContentPart::Audio { audio } => {
+            let (mime, data) = data_uri_parts(&audio.url)?;
+            let format = openai_audio_format(mime).unwrap_or("wav");
+            Some(json!({
+                "type": "input_audio",
+                "input_audio": {"data": data, "format": format},
+            }))
+        }
+        ContentPart::Video { video } => Some(json!({
+            "type": "input_video",
+            "input_video": {"url": video.url},
+        })),
+        ContentPart::File { file } => {
+            let filename = file
+                .name
+                .clone()
+                .unwrap_or_else(|| filename_from_url(&file.url, "document.pdf"));
+            Some(json!({
+                "type": "file",
+                "file": {"file_data": file.url, "filename": filename},
+            }))
+        }
+        ContentPart::ToolUse { .. }
+        | ContentPart::ToolResult { .. }
+        | ContentPart::Thinking { .. } => None,
+    }
+}
+
+/// OpenAI Chat Completions `tool_calls` entry for a [`ContentPart::ToolUse`].
+pub(crate) fn openai_tool_call_value(id: &str, name: &str, input: &Value) -> Value {
+    json!({
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": input.to_string(),
+        },
+    })
 }
 
 /// Builds the OpenAI Chat Completions user `content` blocks for a multimodal

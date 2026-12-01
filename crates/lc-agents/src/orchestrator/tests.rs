@@ -938,3 +938,44 @@ fn test_supervisor_envelope_carries_objective_workers_and_history() {
     assert_eq!(v["results"][0]["worker"], "a");
     assert_eq!(v["results"][0]["output"], "a-output");
 }
+
+/// C4: a worker that reports exact usage must be recorded as-is, not as a
+/// `chars/4` estimate.
+struct UsageReportingOrch;
+
+#[async_trait]
+impl Orchestrator for UsageReportingOrch {
+    type Input = String;
+    type Output = String;
+
+    async fn run_with_context(
+        &self,
+        input: Self::Input,
+        _ctx: &RunContext,
+    ) -> Result<Self::Output, AgentError> {
+        Ok(format!("done: {input}"))
+    }
+
+    fn last_usage(&self) -> Option<RunUsage> {
+        Some(RunUsage {
+            tokens: Some(42),
+            cost_usd: Some(0.5),
+        })
+    }
+}
+
+#[tokio::test]
+async fn task_adapter_records_exact_usage() {
+    let governor = Arc::new(RunGovernor::new().with_max_total_tokens(1_000));
+    let ctx = RunContext::new("usage-trace").with_governor(governor.clone());
+    let adapter = TaskAdapter::new(Arc::new(UsageReportingOrch));
+
+    let output = adapter
+        .run_with_context(AgentTask::new("x".repeat(10_000)), &ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(output, format!("done: {}", "x".repeat(10_000)));
+    assert_eq!(governor.used_tokens(), 42);
+    assert!((governor.used_cost_usd() - 0.5).abs() < 1e-9);
+}

@@ -25,7 +25,11 @@ fn facade_default_main_path_builds_agent() {
         .expect("default main path must build a FunctionCallingAgent");
 
     // The agent is fully wired: it knows its one tool and its system prompt.
-    assert_eq!(agent.tools_count(), 1, "the main-path agent should have its one tool");
+    assert_eq!(
+        agent.tools_count(),
+        1,
+        "the main-path agent should have its one tool"
+    );
     assert_eq!(
         agent.system_prompt(),
         Some("You are a concise assistant."),
@@ -34,7 +38,11 @@ fn facade_default_main_path_builds_agent() {
     // It must also be usable as an opaque `BaseAgent` — the main path is not a
     // dead end; the built agent slots straight into an executor.
     use crate::agents::BaseAgent;
-    assert_eq!(BaseAgent::max_iterations(&agent), Some(10), "default max_iterations=10");
+    assert_eq!(
+        BaseAgent::max_iterations(&agent),
+        Some(10),
+        "default max_iterations=10"
+    );
 }
 
 #[test]

@@ -38,7 +38,7 @@ pub fn parse_template(template: &str) -> Vec<TemplateSegment> {
 /// error on the first malformed one (`{` without a matching `}`, or a name
 /// inside `{...}` that is not a valid variable name).
 ///
-/// This is the strict counterpart to [`parse_template`], which deliberately
+/// This is the strict counterpart to `parse_template`, which deliberately
 /// falls back to literal text. Call it at construction time to catch template
 /// typos early rather than emitting stray `{` into prompts.
 pub fn validate_template(template: &str) -> Result<(), PromptsError> {
@@ -46,7 +46,7 @@ pub fn validate_template(template: &str) -> Result<(), PromptsError> {
 }
 
 /// Result of a single scan of a template: the lenient segment list plus any
-/// malformed places encountered. One scanner serves both [`parse_template`]
+/// malformed places encountered. One scanner serves both `parse_template`
 /// (which ignores the issues) and [`validate_template`] (which surfaces them),
 /// so the lenient and strict behaviors can never drift apart.
 struct TemplateScan {
@@ -148,11 +148,26 @@ fn scan_template(template: &str) -> TemplateScan {
 pub trait TemplateVars {
     /// Looks up a variable's value by name.
     fn get(&self, name: &str) -> Option<&str>;
+
+    /// Copies every supplied variable into `out`.
+    ///
+    /// Renderers that need a materialized context (the Jinja renderer passes an
+    /// owned map to `minijinja`) use this instead of a per-call intermediate
+    /// reference map.
+    ///
+    /// Only the feature-gated Jinja renderer materializes a context, so the
+    /// method is dead code in a default build.
+    #[cfg_attr(not(feature = "jinja"), allow(dead_code))]
+    fn extend_into(&self, out: &mut HashMap<String, String>);
 }
 
 impl TemplateVars for HashMap<String, String> {
     fn get(&self, name: &str) -> Option<&str> {
         self.get(name).map(String::as_str)
+    }
+
+    fn extend_into(&self, out: &mut HashMap<String, String>) {
+        out.extend(self.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 }
 
@@ -160,21 +175,43 @@ impl TemplateVars for HashMap<&str, &str> {
     fn get(&self, name: &str) -> Option<&str> {
         self.get(name).copied()
     }
+
+    fn extend_into(&self, out: &mut HashMap<String, String>) {
+        out.extend(
+            self.iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        );
+    }
 }
 
-/// Formats pre-parsed segments, substituting variables from `variables`.
+/// A view over two [`TemplateVars`] sources.
 ///
-/// Returns an error listing the first missing variable.
-pub fn format_template(
-    template: &str,
-    segments: &[TemplateSegment],
-    variables: &HashMap<&str, &str>,
-) -> Result<String, PromptsError> {
-    format_template_vars(template, segments, variables)
+/// `primary` wins; `fallback` (the variables pre-filled by
+/// [`PromptTemplate::partial`](crate::PromptTemplate::partial)) supplies any
+/// name the caller omitted. This is what lets a partial template be rendered
+/// with only the remaining variables.
+pub struct LayeredVars<'a, V: ?Sized> {
+    /// Caller-supplied variables, consulted first.
+    pub primary: &'a V,
+    /// Pre-filled defaults, consulted second.
+    pub fallback: &'a HashMap<String, String>,
 }
 
-/// Formats from any [`TemplateVars`] source (owned or borrowed), avoiding the
-/// intermediate map allocation that the ref-based [`format_template`] implies.
+impl<V: TemplateVars + ?Sized> TemplateVars for LayeredVars<'_, V> {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.primary
+            .get(name)
+            .or_else(|| self.fallback.get(name).map(String::as_str))
+    }
+
+    fn extend_into(&self, out: &mut HashMap<String, String>) {
+        self.fallback.extend_into(out);
+        self.primary.extend_into(out);
+    }
+}
+
+/// Formats from any [`TemplateVars`] source (owned or borrowed), avoiding an
+/// intermediate map allocation on the borrowed path.
 pub fn format_template_vars<V: TemplateVars>(
     template: &str,
     segments: &[TemplateSegment],
@@ -275,7 +312,7 @@ mod tests {
         let mut vars = HashMap::new();
         vars.insert("x", "X");
         vars.insert("y", "Y");
-        let out = format_template("{{a}} {x} }} b {y}", &segments, &vars).unwrap();
+        let out = format_template_vars("{{a}} {x} }} b {y}", &segments, &vars).unwrap();
         assert_eq!(out, "{a} X } b Y");
     }
 
@@ -284,7 +321,7 @@ mod tests {
         let segments = parse_template("{x} {missing}");
         let mut vars = HashMap::new();
         vars.insert("x", "X");
-        let err = format_template("{x} {missing}", &segments, &vars).unwrap_err();
+        let err = format_template_vars("{x} {missing}", &segments, &vars).unwrap_err();
         assert!(err.to_string().contains("missing"));
     }
 

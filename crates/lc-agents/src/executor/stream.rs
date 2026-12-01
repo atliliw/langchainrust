@@ -13,8 +13,8 @@ use super::budget::{budget_cost_gate, budget_iteration_gate, budget_token_gate, 
 use super::engine::{build_plan_config, AgentExecutor, MaxIterationsPolicy};
 use super::hooks::{run_after_completion_hooks, run_before_completion_hooks};
 use super::semantic_memory::SEMANTIC_MEMORY_INPUT_KEY;
-use super::tool_gate::{ToolGate, ToolOutcome};
-use super::tools::{denied_observation, is_non_execution_observation, tool_error_observation};
+use super::tool_gate::ToolGate;
+use super::tools::tool_error_observation;
 use super::AgentError;
 use crate::hooks::{HookError, StreamAction};
 use crate::metrics::AgentMetrics;
@@ -171,6 +171,8 @@ impl AgentExecutor {
         // B5: the stream path now runs the shared tool gate (hooks + approval +
         // callbacks + tool-level RunTree), so it needs the pieces the gate holds.
         let approval = self.approval.clone();
+        let approval_timeout = self.approval_timeout;
+        let cancellation_token = self.cancellation_token.clone();
         let tool_policy = self.tool_policy.clone();
         let budget = self.budget.clone();
         let compaction = self.compaction.clone();
@@ -200,6 +202,8 @@ impl AgentExecutor {
             tools_by_name,
             hooks.clone(),
             approval,
+            approval_timeout,
+            cancellation_token,
             tool_policy.clone(),
             callbacks.clone(),
             rule_of_two,
@@ -584,15 +588,17 @@ impl AgentExecutor {
                         // path an approval **Deny** is a soft observation the model can
                         // re-plan around (same as invoke); only a framework guardrail
                         // error ends the stream hard.
-                        let observation =
+                        let (observation, executed) =
                             match gate.execute_one(&action, &root_run, None, None).await {
-                                Ok(ToolOutcome::Done(text)) => text,
-                                Ok(ToolOutcome::Denied { reason }) => denied_observation(&reason),
+                                Ok(outcome) => {
+                                    let executed = outcome.executed();
+                                    (outcome.into_observation(), executed)
+                                }
                                 Err(e @ AgentError::ToolExecutionError(_)) => {
-                                    tool_error_observation(&e)
+                                    (tool_error_observation(&e), false)
                                 }
                                 Err(AgentError::ToolNotFound(name)) => {
-                                    format!("[Tool not found: {name}]")
+                                    (format!("[Tool not found: {name}]"), false)
                                 }
                                 Err(e) => {
                                     let msg = e.to_string();
@@ -616,9 +622,9 @@ impl AgentExecutor {
                                 }
                             };
 
-                        // stage-G G6 / H2: count the call only when it actually executed; a
-                        // denied / unregistered call otherwise consumes `max_tool_calls`.
-                        if !is_non_execution_observation(&observation) {
+                        // stage-G G6 / H2: count only a real execution (typed outcome;
+                        // tool output cannot spoof it).
+                        if executed {
                             metrics.tool_calls += 1;
                         }
 
@@ -700,7 +706,7 @@ impl AgentExecutor {
                             return;
                         }
 
-                        let observations = match gate
+                        let (observations, executed) = match gate
                             .execute_many(
                                 &actions,
                                 &root_run,
@@ -710,7 +716,7 @@ impl AgentExecutor {
                             )
                             .await
                         {
-                            Ok(obs) => obs,
+                            Ok(pair) => pair,
                             // A-H1 (0.20.0) / B5: a framework guardrail in any one tool
                             // of the batch ends the stream hard (batch aborted, matching
                             // invoke-parallel). Tool-execution failures / unknown names
@@ -750,12 +756,7 @@ impl AgentExecutor {
                             }
                         };
 
-                        // stage-G G6 / H2: count only the batch members that actually executed;
-                        // denied / not-found members never consume `max_tool_calls`.
-                        let executed = observations
-                            .iter()
-                            .filter(|o| !is_non_execution_observation(o))
-                            .count();
+                        // Typed executed count from the gate; no string sniffing.
                         metrics.tool_calls += executed;
 
                         // zip 第二参数收 IntoIterator,去掉多余 .into_iter()
@@ -944,8 +945,7 @@ mod tests {
     /// bounded wrapper makes the producer return within the stale window instead.
     #[tokio::test]
     async fn stream_send_bounds_when_consumer_stops_polling() {
-        let (tx, rx) =
-            tokio::sync::mpsc::channel::<Result<AgentStreamEvent, AgentError>>(8);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentStreamEvent, AgentError>>(8);
         let tx = StreamTx {
             inner: tx,
             stale: Duration::from_millis(20),

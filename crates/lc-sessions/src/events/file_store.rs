@@ -1,0 +1,747 @@
+//! Durable, file-backed [`EventStore`].
+//!
+//! Layout: one JSONL file per `(session_id, branch)` under
+//! `<root>/<hex(session_id)>/<hex(branch)>.jsonl`, plus an advisory lock file
+//! at `<root>/<hex(session_id)>/<hex(branch)>.lock`. Components are
+//! hex-encoded so an arbitrary session/branch name can never escape the root
+//! directory (no `/`, `..`, or platform separators).
+//!
+//! ## Multi-process safety (C2)
+//!
+//! Every *mutating* operation (`append`, `append_batch`, `delete_before`,
+//! `fork`'s writes into the destination branch) takes an **exclusive advisory
+//! lock** on the per-`(session, branch)` lock file for the whole
+//! read-modify-write window. Locking granularity is one lock per
+//! `(session_id, branch)` pair: different branches and different sessions
+//! never contend. The lock is an OS advisory record lock (via [`fs4`]: `flock`
+//! on Unix, `LockFileEx` on Windows), so it is honoured across processes, not
+//! just across `FileEventStore` instances in one process.
+//!
+//! `append` under the lock is `lock → read the branch → skip an already
+//! present id → append line → sync_data → unlock`. That makes the
+//! latest-id check and the write atomic with respect to any other process
+//! appending to the same branch. Reads (`read`, `read_turns_range`,
+//! `latest_id`) stay lock-free: they observe either the old file or a
+//! prefix-complete append, and a torn trailing line is ignored.
+//!
+//! Bounded waits: lock acquisition retries with a deadline
+//! ([`LOCK_TIMEOUT`]) instead of blocking forever; a timeout surfaces as
+//! [`SessionError::StoreError`]. The blocking lock + file IO run inside
+//! [`tokio::task::spawn_blocking`], so the async runtime is never blocked.
+//!
+//! Writes remain append-only (`OpenOptions::append` + `sync_data`), and each
+//! event id is written once: `append` skips ids already present at or below
+//! the current latest id, which makes a crash replay idempotent. A torn
+//! trailing line (crash mid-write) is ignored on read instead of failing the
+//! whole session.
+//!
+//! Limits (documented intentionally):
+//! - `delete_before` rewrites the file (compaction is rare); ordinary appends
+//!   never rewrite.
+//! - `clear_session` removes the whole session directory without taking every
+//!   branch lock; it is a teardown operation and should not race live writers.
+//! - Lock files are deliberately never deleted: removing a lock file while
+//!   another process waits on it would let a later creator lock a different
+//!   inode and break mutual exclusion. They are empty and tiny.
+//! - `latest_id` then `append` as two *separate* calls is a snapshot followed
+//!   by a write: `append` re-reads the true latest under the lock, so no
+//!   corruption occurs, but an id computed from a stale `latest_id` may be
+//!   skipped as already-present. Cross-process `EventSessionManager::chat`
+//!   turns therefore need a shared database-backed store (or one writer
+//!   process per session); direct event appends are safe.
+//! - Advisory locks require all writers to cooperate (same store type) and a
+//!   filesystem with working record locks; NFS setups vary by mount options.
+
+use super::model::SessionEvent;
+use super::store::EventStore;
+use crate::store::SessionError;
+use async_trait::async_trait;
+use fs4::{FileExt, TryLockError};
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+type SessionBranch = (String, String);
+type SessionLocks = StdMutex<HashMap<SessionBranch, Arc<Mutex<()>>>>;
+
+/// Maximum time to wait for another process to release a branch lock.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to sleep between non-blocking lock attempts.
+const LOCK_RETRY: Duration = Duration::from_millis(5);
+
+/// Monotonic suffix keeping compaction temp files distinct across processes
+/// and concurrent compactions of the same branch are already excluded by the
+/// branch lock.
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// File-backed event store. Construct with [`FileEventStore::new`].
+///
+/// Safe to share across tasks and across processes (see the module docs for
+/// the lock protocol).
+pub struct FileEventStore {
+    root: PathBuf,
+    /// F-09: striped locks exposed via [`EventStore::session_lock`], shared by
+    /// every manager over this store. These serialize a manager's
+    /// `chat()`/`record_tool_use()` sequence in-process; they are *separate*
+    /// from the internal IO locks so a manager holding one can still call
+    /// `append` without deadlocking.
+    session_locks: SessionLocks,
+    /// In-process fast-path locks around each mutating store operation. These
+    /// avoid making two local tasks in the same process contend on the OS
+    /// file lock; cross-process correctness comes from the lock file itself.
+    io_locks: SessionLocks,
+}
+
+impl FileEventStore {
+    /// Creates a store rooted at `root` (created lazily on first write).
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            session_locks: StdMutex::new(HashMap::new()),
+            io_locks: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    /// The directory this store writes to.
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    fn component(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len() * 2);
+        for byte in raw.as_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
+    fn path(&self, session_id: &str, branch: &str) -> PathBuf {
+        self.root
+            .join(Self::component(session_id))
+            .join(format!("{}.jsonl", Self::component(branch)))
+    }
+
+    fn lock_path(&self, session_id: &str, branch: &str) -> PathBuf {
+        self.root
+            .join(Self::component(session_id))
+            .join(format!("{}.lock", Self::component(branch)))
+    }
+
+    fn session_lock_for(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry((session_id.to_string(), branch.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn io_lock_for(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.io_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry((session_id.to_string(), branch.to_string()))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn read_all(
+        &self,
+        session_id: &str,
+        branch: &str,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        let path = self.path(session_id, branch);
+        tokio::task::spawn_blocking(move || read_events_file(&path))
+            .await
+            .map_err(|error| SessionError::StoreError(format!("read task join: {error}")))?
+    }
+
+    /// Append a group of events that all belong to the same
+    /// `(session_id, branch)`, holding that branch's IO gate and file lock.
+    async fn append_group(
+        &self,
+        key: &SessionBranch,
+        events: Vec<SessionEvent>,
+    ) -> Result<(), SessionError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let (session_id, branch) = key;
+        let io_lock = self.io_lock_for(session_id, branch);
+        let _guard = io_lock.lock().await;
+        let data_path = self.path(session_id, branch);
+        let lock_path = self.lock_path(session_id, branch);
+        tokio::task::spawn_blocking(move || append_group_blocking(&data_path, &lock_path, &events))
+            .await
+            .map_err(|error| SessionError::StoreError(format!("append task join: {error}")))?
+    }
+}
+
+/// How a branch file's tail must be repaired before the next append.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailFix {
+    /// File is empty or ends with `\n`; write straight through.
+    None,
+    /// Last line is valid JSON but lacks the trailing newline.
+    Newline,
+    /// Last line is a torn write; truncate the file to this byte offset.
+    Truncate(u64),
+}
+
+/// Reads a branch file and reports how its tail must be repaired before an
+/// append. A missing file is an empty branch; only the trailing torn line is
+/// tolerated.
+fn read_events_with_tail(path: &Path) -> Result<(Vec<SessionEvent>, TailFix), SessionError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), TailFix::None))
+        }
+        Err(error) => {
+            return Err(SessionError::StoreError(format!(
+                "read {}: {error}",
+                path.display()
+            )))
+        }
+    };
+
+    let mut events = Vec::new();
+    let mut torn = false;
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SessionEvent>(line) {
+            Ok(event) => events.push(event),
+            // A crash during an append can leave a torn final line. Ignore
+            // only the trailing one; corruption in the middle is an error.
+            Err(error) if lines.peek().is_none() => {
+                torn = true;
+                log::warn!(
+                    target: "lc_sessions::events::file_store",
+                    "ignoring torn trailing event in {}: {error}",
+                    path.display()
+                );
+            }
+            Err(error) => {
+                return Err(SessionError::StoreError(format!(
+                    "parse {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    events.sort_by_key(|event| event.id);
+
+    let tail = if text.is_empty() || text.ends_with('\n') {
+        TailFix::None
+    } else if torn {
+        // Drop the torn bytes, keeping every complete line.
+        let keep = text
+            .as_bytes()
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map(|position| position as u64 + 1)
+            .unwrap_or(0);
+        TailFix::Truncate(keep)
+    } else {
+        // Valid final event without a newline: add a separator so the next
+        // event does not concatenate onto it.
+        TailFix::Newline
+    };
+    Ok((events, tail))
+}
+
+/// Reads and parses one branch file (lock-free).
+fn read_events_file(path: &Path) -> Result<Vec<SessionEvent>, SessionError> {
+    Ok(read_events_with_tail(path)?.0)
+}
+
+fn open_lock_file(path: &Path) -> Result<std::fs::File, SessionError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            SessionError::StoreError(format!("create {}: {error}", parent.display()))
+        })?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| SessionError::StoreError(format!("open lock {}: {error}", path.display())))
+}
+
+/// Acquires an exclusive advisory lock, polling until [`LOCK_TIMEOUT`].
+fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<(), SessionError> {
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        match FileExt::try_lock(file) {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(SessionError::StoreError(format!(
+                        "timed out after {LOCK_TIMEOUT:?} waiting for branch lock {}",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(SessionError::StoreError(format!(
+                    "lock {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+}
+
+/// Writes events as JSONL lines, appending and syncing once.
+///
+/// `leading_newline` is set when the existing file's final (valid) line lost
+/// its terminating newline, so the first appended event starts on its own
+/// line instead of concatenating onto it.
+fn write_events_append(
+    path: &Path,
+    events: &[SessionEvent],
+    leading_newline: bool,
+) -> Result<(), SessionError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut body = String::new();
+    if leading_newline {
+        body.push('\n');
+    }
+    for event in events {
+        body.push_str(
+            &serde_json::to_string(event)
+                .map_err(|error| SessionError::StoreError(format!("serialize event: {error}")))?,
+        );
+        body.push('\n');
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| SessionError::StoreError(format!("open {}: {error}", path.display())))?;
+    file.write_all(body.as_bytes())
+        .map_err(|error| SessionError::StoreError(format!("append {}: {error}", path.display())))?;
+    file.sync_data()
+        .map_err(|error| SessionError::StoreError(format!("sync {}: {error}", path.display())))?;
+    Ok(())
+}
+
+/// Repairs a torn/missing-newline tail, then appends under the held lock.
+fn repair_tail(path: &Path, fix: TailFix) -> Result<bool, SessionError> {
+    match fix {
+        TailFix::None => Ok(false),
+        TailFix::Newline => Ok(true),
+        TailFix::Truncate(keep) => {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(|error| {
+                    SessionError::StoreError(format!("open {}: {error}", path.display()))
+                })?;
+            file.set_len(keep).map_err(|error| {
+                SessionError::StoreError(format!("truncate {}: {error}", path.display()))
+            })?;
+            file.sync_data().map_err(|error| {
+                SessionError::StoreError(format!("sync {}: {error}", path.display()))
+            })?;
+            Ok(false)
+        }
+    }
+}
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let serial = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("jsonl.{}.{serial}.tmp", std::process::id()))
+}
+
+/// Replaces the branch file with `events` (compaction), atomically via rename.
+fn rewrite_events(path: &Path, events: &[SessionEvent]) -> Result<(), SessionError> {
+    let mut body = String::new();
+    for event in events {
+        body.push_str(
+            &serde_json::to_string(event)
+                .map_err(|error| SessionError::StoreError(format!("serialize event: {error}")))?,
+        );
+        body.push('\n');
+    }
+    let tmp = unique_tmp_path(path);
+    std::fs::write(&tmp, body)
+        .map_err(|error| SessionError::StoreError(format!("write {}: {error}", tmp.display())))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|error| SessionError::StoreError(format!("rename {}: {error}", path.display())))
+}
+
+/// Appends under an already-held branch lock: reads the true latest id,
+/// repairs a torn/missing-newline tail, then writes the idempotent suffix.
+/// Returns the number of events written.
+fn append_locked(data_path: &Path, events: &[SessionEvent]) -> Result<usize, SessionError> {
+    let (existing, tail) = read_events_with_tail(data_path)?;
+    let mut latest = existing.last().map(|event| event.id).unwrap_or(0);
+    let mut to_write = Vec::new();
+    for event in events {
+        // Idempotency: an id already covered by the log is a no-op.
+        if event.id <= latest {
+            continue;
+        }
+        latest = event.id;
+        to_write.push(event.clone());
+    }
+    if to_write.is_empty() {
+        return Ok(0);
+    }
+    let leading_newline = repair_tail(data_path, tail)?;
+    write_events_append(data_path, &to_write, leading_newline)?;
+    Ok(to_write.len())
+}
+
+/// The locked append body. `latest` is read *under the branch lock*, so the
+/// idempotency check and the append are atomic across processes.
+fn append_group_blocking(
+    data_path: &Path,
+    lock_path: &Path,
+    events: &[SessionEvent],
+) -> Result<(), SessionError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let lock_file = open_lock_file(lock_path)?;
+    lock_exclusive(&lock_file, lock_path)?;
+    let result = append_locked(data_path, events).map(|_| ());
+    // Release as soon as the read-modify-write window ends (drop would also
+    // release it). Ignore unlock errors: the operation result is what matters.
+    let _ = FileExt::unlock(&lock_file);
+    result
+}
+
+fn delete_before_blocking(
+    data_path: &Path,
+    lock_path: &Path,
+    before_id: u64,
+) -> Result<(), SessionError> {
+    if before_id == 0 {
+        return Ok(());
+    }
+    let lock_file = open_lock_file(lock_path)?;
+    lock_exclusive(&lock_file, lock_path)?;
+    let result: Result<(), SessionError> = {
+        let mut events = read_events_file(data_path)?;
+        let before = events.len();
+        events.retain(|event| event.id >= before_id);
+        if events.len() != before {
+            rewrite_events(data_path, &events)?;
+        }
+        Ok(())
+    };
+    let _ = FileExt::unlock(&lock_file);
+    result
+}
+
+fn fork_blocking(
+    src_path: &Path,
+    dst_path: &Path,
+    dst_lock_path: &Path,
+    dst_branch: &str,
+    until_id: Option<u64>,
+) -> Result<usize, SessionError> {
+    // Source reads stay lock-free; only the destination writes take the lock.
+    let source = read_events_file(src_path)?;
+
+    let lock_file = open_lock_file(dst_lock_path)?;
+    lock_exclusive(&lock_file, dst_lock_path)?;
+    let result: Result<usize, SessionError> = {
+        let mut candidates = Vec::new();
+        for mut event in source {
+            if let Some(until) = until_id {
+                if event.id > until {
+                    break;
+                }
+            }
+            event.branch = dst_branch.to_string();
+            candidates.push(event);
+        }
+        // `append_locked` re-reads the destination latest under the lock and
+        // applies the same idempotency rule as a direct append.
+        append_locked(dst_path, &candidates)
+    };
+    let _ = FileExt::unlock(&lock_file);
+    result
+}
+
+#[async_trait]
+impl EventStore for FileEventStore {
+    async fn append(&self, event: &SessionEvent) -> Result<(), SessionError> {
+        let key = (event.session_id.clone(), event.branch.clone());
+        self.append_group(&key, vec![event.clone()]).await
+    }
+
+    async fn append_batch(&self, batch: &[SessionEvent]) -> Result<(), SessionError> {
+        // Group events by branch (first-seen order) so a {user, assistant}
+        // pair takes the branch lock once, not twice.
+        let mut groups: Vec<(SessionBranch, Vec<SessionEvent>)> = Vec::new();
+        for event in batch {
+            match groups
+                .iter()
+                .position(|((s, b), _)| s == &event.session_id && b == &event.branch)
+            {
+                Some(index) => groups[index].1.push(event.clone()),
+                None => groups.push((
+                    (event.session_id.clone(), event.branch.clone()),
+                    vec![event.clone()],
+                )),
+            }
+        }
+        for (key, events) in groups {
+            self.append_group(&key, events).await?;
+        }
+        Ok(())
+    }
+
+    async fn read(
+        &self,
+        session_id: &str,
+        branch: &str,
+        after: Option<u64>,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        let after = after.unwrap_or(0);
+        Ok(self
+            .read_all(session_id, branch)
+            .await?
+            .into_iter()
+            .filter(|event| event.id > after)
+            .collect())
+    }
+
+    async fn read_turns_range(
+        &self,
+        session_id: &str,
+        branch: &str,
+        from_turn: u64,
+        to_turn: u64,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        Ok(self
+            .read_all(session_id, branch)
+            .await?
+            .into_iter()
+            .filter(|event| event.turn_index >= from_turn && event.turn_index <= to_turn)
+            .collect())
+    }
+
+    async fn fork(
+        &self,
+        session_id: &str,
+        src_branch: &str,
+        dst_branch: &str,
+        until_id: Option<u64>,
+    ) -> Result<usize, SessionError> {
+        let io_lock = self.io_lock_for(session_id, dst_branch);
+        let _guard = io_lock.lock().await;
+        let src_path = self.path(session_id, src_branch);
+        let dst_path = self.path(session_id, dst_branch);
+        let dst_lock_path = self.lock_path(session_id, dst_branch);
+        let dst_branch = dst_branch.to_string();
+        tokio::task::spawn_blocking(move || {
+            fork_blocking(&src_path, &dst_path, &dst_lock_path, &dst_branch, until_id)
+        })
+        .await
+        .map_err(|error| SessionError::StoreError(format!("fork task join: {error}")))?
+    }
+
+    async fn latest_id(&self, session_id: &str, branch: &str) -> Result<u64, SessionError> {
+        // Read-only and lock-free: a snapshot of the highest present id. The
+        // append path re-reads this under the branch lock, so a stale value
+        // here can never corrupt the log.
+        let path = self.path(session_id, branch);
+        tokio::task::spawn_blocking(move || {
+            read_events_file(&path).map(|events| events.last().map(|event| event.id).unwrap_or(0))
+        })
+        .await
+        .map_err(|error| SessionError::StoreError(format!("latest task join: {error}")))?
+    }
+
+    async fn clear_session(&self, session_id: &str) -> Result<(), SessionError> {
+        let path = self.root.join(Self::component(session_id));
+        match tokio::fs::remove_dir_all(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SessionError::StoreError(format!(
+                    "remove {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_before(
+        &self,
+        session_id: &str,
+        branch: &str,
+        before_id: u64,
+    ) -> Result<(), SessionError> {
+        if before_id == 0 {
+            return Ok(());
+        }
+        let io_lock = self.io_lock_for(session_id, branch);
+        let _guard = io_lock.lock().await;
+        let data_path = self.path(session_id, branch);
+        let lock_path = self.lock_path(session_id, branch);
+        tokio::task::spawn_blocking(move || {
+            delete_before_blocking(&data_path, &lock_path, before_id)
+        })
+        .await
+        .map_err(|error| SessionError::StoreError(format!("delete task join: {error}")))?
+    }
+
+    fn session_lock(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
+        self.session_lock_for(session_id, branch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::model::EventPayload;
+    use std::collections::HashSet;
+    use tokio::io::AsyncWriteExt;
+
+    fn event(id: u64, session: &str, branch: &str, turn: u64) -> SessionEvent {
+        SessionEvent::now(
+            id,
+            session,
+            turn,
+            branch,
+            EventPayload::UserMessage {
+                content: format!("message {id}"),
+            },
+        )
+    }
+
+    fn temp_root() -> PathBuf {
+        std::env::temp_dir().join(format!("lc-events-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn persists_across_instances_and_is_idempotent() {
+        let root = temp_root();
+        let first = FileEventStore::new(&root);
+        first.append(&event(1, "s1", "main", 0)).await.unwrap();
+        first.append(&event(2, "s1", "main", 1)).await.unwrap();
+        // Replay of an existing id is a no-op.
+        first.append(&event(2, "s1", "main", 1)).await.unwrap();
+
+        let second = FileEventStore::new(&root);
+        let events = second.read("s1", "main", None).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(second.latest_id("s1", "main").await.unwrap(), 2);
+        assert_eq!(
+            second
+                .read_turns_range("s1", "main", 1, 1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn fork_and_delete_before() {
+        let root = temp_root();
+        let store = FileEventStore::new(&root);
+        store.append(&event(1, "s1", "main", 0)).await.unwrap();
+        store.append(&event(2, "s1", "main", 1)).await.unwrap();
+        store.append(&event(3, "s1", "main", 2)).await.unwrap();
+
+        assert_eq!(
+            store.fork("s1", "main", "branch-a", Some(2)).await.unwrap(),
+            2
+        );
+        let forked = store.read("s1", "branch-a", None).await.unwrap();
+        assert_eq!(forked.len(), 2);
+        assert!(forked.iter().all(|event| event.branch == "branch-a"));
+
+        store.delete_before("s1", "main", 3).await.unwrap();
+        let remaining = store.read("s1", "main", None).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, 3);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn torn_trailing_line_is_ignored() {
+        let root = temp_root();
+        let store = FileEventStore::new(&root);
+        store.append(&event(1, "s1", "main", 0)).await.unwrap();
+
+        let path = store.path("s1", "main");
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .unwrap();
+        file.write_all(b"{\"id\":2,\"torn\":").await.unwrap();
+        file.sync_data().await.unwrap();
+
+        let reopened = FileEventStore::new(&root);
+        let events = reopened.read("s1", "main", None).await.unwrap();
+        assert_eq!(events.len(), 1);
+
+        // A later append must repair the torn tail (truncate it) instead of
+        // concatenating the next event onto the partial bytes.
+        reopened.append(&event(2, "s1", "main", 1)).await.unwrap();
+        let after_repair = FileEventStore::new(&root)
+            .read("s1", "main", None)
+            .await
+            .unwrap();
+        assert_eq!(after_repair.len(), 2);
+        assert_eq!(after_repair[1].id, 2);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// C2: two independent store instances (simulating two processes over the
+    /// same directory) append the same 100 ids concurrently. The branch lock
+    /// plus idempotent append must leave every id present exactly once.
+    #[tokio::test]
+    async fn concurrent_instances_append_all_ids_exactly_once() {
+        let root = temp_root();
+        let first = Arc::new(FileEventStore::new(&root));
+        let second = Arc::new(FileEventStore::new(&root));
+
+        let mut handles = Vec::new();
+        for store in [first.clone(), second.clone()] {
+            handles.push(tokio::spawn(async move {
+                for id in 1..=100u64 {
+                    store.append(&event(id, "s1", "main", id)).await.unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        // Reopen: neither instance's in-memory state is consulted.
+        let reopened = FileEventStore::new(&root);
+        let events = reopened.read("s1", "main", None).await.unwrap();
+        let ids: HashSet<u64> = events.iter().map(|event| event.id).collect();
+        assert_eq!(events.len(), 100, "no duplicated or lost events");
+        assert_eq!(ids.len(), 100, "every id present exactly once");
+        assert_eq!(ids, (1..=100u64).collect::<HashSet<_>>());
+        assert_eq!(reopened.latest_id("s1", "main").await.unwrap(), 100);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+}

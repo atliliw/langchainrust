@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
 
-use super::base::{serialize_message_to_prompt, BaseChatMemory, BaseMemory, ChatMessageHistory, MemoryError};
+use super::base::{
+    serialize_message_to_prompt, BaseChatMemory, BaseMemory, ChatMessageHistory, MemoryError,
+};
 use lc_core::language_models::BaseChatModel;
 use lc_core::language_models::LLMResult;
 use lc_core::runnables::Runnable;
@@ -485,7 +487,9 @@ mod tests {
         let messages = memory_variables_to_messages(&vars);
         assert_eq!(messages.len(), 1);
         assert!(
-            messages[0].content.contains("the summary of our talk so far"),
+            messages[0]
+                .content
+                .contains("the summary of our talk so far"),
             "summary must reach the messages path, got: {:?}",
             messages[0].content
         );

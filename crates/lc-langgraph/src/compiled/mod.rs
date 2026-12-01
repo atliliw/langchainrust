@@ -4,6 +4,7 @@
 pub mod graph;
 pub mod invoke;
 pub mod parallel;
+pub mod send_exec;
 pub mod stream;
 pub mod types;
 pub mod validate;
@@ -15,6 +16,6 @@ mod tests;
 pub use graph::CompiledGraph;
 pub use types::{
     DynamicInjection, DynamicPlanner, DynamicTask, ExecutionStep, GraphExecution, GraphInvocation,
-    ParallelBranch, ParallelInvocation, PendingInterrupt, StreamEvent,
+    ModeStreamEvent, ParallelBranch, ParallelInvocation, PendingInterrupt, StreamEvent, StreamMode,
 };
 pub use visualize::GraphFormat;

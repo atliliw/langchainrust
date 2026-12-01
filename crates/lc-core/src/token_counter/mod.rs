@@ -8,7 +8,7 @@ pub mod tiktoken;
 pub mod tracker;
 
 pub use counter::{CharRatioCounter, TokenCounter, TrackerTokenUsage};
-pub use tiktoken::TiktokenCounter;
+pub use tiktoken::{encoding_for_model, TiktokenCounter, TiktokenEncoding};
 pub use tracker::{ModelPricing, TokenTrackingLLM};
 
 use std::sync::LazyLock;

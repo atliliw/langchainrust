@@ -19,7 +19,7 @@ pub mod langfuse_sink;
 
 pub use batch::{
     trace_event, BatchExporter, BatchSink, ExportError, ExportEvent, FlushOutcome, RetryPolicy,
-    DEFAULT_BATCH_SIZE, TRACE_EVENT_KIND,
+    DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL, TRACE_EVENT_KIND,
 };
 pub use edge_buffer::{EdgeBuffer, DEFAULT_BUFFER_ENTRIES};
 pub use langfuse_sink::{

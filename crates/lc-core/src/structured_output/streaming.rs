@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::language_models::BaseChatModel;
+use crate::runnables::RunnableConfig;
 use lc_schema::Message;
 
 use super::extract::{build_structured_system_prompt, StructuredOutputError};
@@ -51,6 +52,24 @@ pub trait StreamingStructuredOutputExt: BaseChatModel {
         T: DeserializeOwned + Serialize + Clone + PartialEq + Unpin + Send + Sync + 'static,
     {
         stream_structured_output(self, schema, prompt).await
+    }
+
+    /// [`stream_structured_output`](Self::stream_structured_output) with an
+    /// explicit [`RunnableConfig`], so the setup `stream_chat` call carries
+    /// tracing callbacks, cancellation and sampling overrides.
+    async fn stream_structured_output_with_config<T>(
+        &self,
+        schema: Value,
+        prompt: &str,
+        config: Option<RunnableConfig>,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<T, StructuredOutputError>> + Send>>,
+        StructuredOutputError,
+    >
+    where
+        T: DeserializeOwned + Serialize + Clone + PartialEq + Unpin + Send + Sync + 'static,
+    {
+        stream_structured_output_with_config(self, schema, prompt, config).await
     }
 }
 
@@ -159,7 +178,36 @@ where
     T: DeserializeOwned + Serialize + Clone + PartialEq + Unpin + Send + Sync + 'static,
     M: BaseChatModel + ?Sized,
 {
-    stream_structured_output_with_hooks(llm, schema, prompt, StreamHooks::default()).await
+    stream_structured_output_with_config(llm, schema, prompt, None).await
+}
+
+/// Same as [`stream_structured_output`], but threads an explicit
+/// [`RunnableConfig`] into the setup `stream_chat` call.
+///
+/// The config carries tracing callbacks, the cancellation token and sampling
+/// overrides, so a cancelled run stops before the stream is even established
+/// (and providers observe callbacks for the streamed call).
+pub async fn stream_structured_output_with_config<T, M>(
+    llm: &M,
+    schema: Value,
+    prompt: &str,
+    config: Option<RunnableConfig>,
+) -> Result<
+    Pin<Box<dyn Stream<Item = Result<T, StructuredOutputError>> + Send>>,
+    StructuredOutputError,
+>
+where
+    T: DeserializeOwned + Serialize + Clone + PartialEq + Unpin + Send + Sync + 'static,
+    M: BaseChatModel + ?Sized,
+{
+    stream_structured_output_with_hooks_and_config(
+        llm,
+        schema,
+        prompt,
+        StreamHooks::default(),
+        config,
+    )
+    .await
 }
 
 /// Same as [`stream_structured_output`], but accepts [`StreamHooks`] to observe
@@ -167,12 +215,34 @@ where
 ///
 /// Hooks never change the yielded values — they are notifications only.
 /// Pass [`StreamHooks::default`] for behavior identical to
-/// [`stream_structured_output`].
+/// [`stream_structured_output`]. No [`RunnableConfig`] is forwarded.
 pub async fn stream_structured_output_with_hooks<T, M>(
     llm: &M,
     schema: Value,
     prompt: &str,
     hooks: StreamHooks<T>,
+) -> Result<
+    Pin<Box<dyn Stream<Item = Result<T, StructuredOutputError>> + Send>>,
+    StructuredOutputError,
+>
+where
+    T: DeserializeOwned + Serialize + Clone + PartialEq + Unpin + Send + Sync + 'static,
+    M: BaseChatModel + ?Sized,
+{
+    stream_structured_output_with_hooks_and_config(llm, schema, prompt, hooks, None).await
+}
+
+/// The full form: [`StreamHooks`] **and** an explicit [`RunnableConfig`].
+///
+/// The config is passed straight to [`BaseChatModel::stream_chat`], so tracing
+/// callbacks and the cancellation token apply to the streamed call. The other
+/// constructors delegate here with `None`.
+pub async fn stream_structured_output_with_hooks_and_config<T, M>(
+    llm: &M,
+    schema: Value,
+    prompt: &str,
+    hooks: StreamHooks<T>,
+    config: Option<RunnableConfig>,
 ) -> Result<
     Pin<Box<dyn Stream<Item = Result<T, StructuredOutputError>> + Send>>,
     StructuredOutputError,
@@ -196,8 +266,10 @@ where
 
     // Start the stream. We need to erase the model's error type by mapping
     // it to StructuredOutputError before passing to the stream processor.
+    // The config is forwarded unchanged so tracing callbacks, its cancellation
+    // token and sampling overrides reach the provider.
     let token_stream = llm
-        .stream_chat(messages, None)
+        .stream_chat(messages, config)
         .await
         .map_err(|e| StructuredOutputError::LLMError(e.to_string()))?;
 

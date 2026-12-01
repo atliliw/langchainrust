@@ -37,7 +37,8 @@ use crate::base::{
 /// 追加在提示词末尾的 JSON 单对象指令;默认开启,可用 [`with_json_directive`] 关闭。
 ///
 /// [`with_json_directive`]: StructuredOutputChain::with_json_directive
-const JSON_ONLY_DIRECTIVE: &str = "回复必须是单个合法 JSON 对象,不要用 markdown 围栏,不要写任何解释性文字。";
+const JSON_ONLY_DIRECTIVE: &str =
+    "Reply with a single valid JSON object only; do not use markdown fences and do not add explanatory text.";
 
 /// 结构化输出免 schema 链。
 ///
@@ -230,10 +231,10 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use futures_util::Stream;
-    use serde_json::json;
     use lc_core::language_models::{LLMResult, StreamChunk};
     use lc_core::runnables::RunnableConfig;
     use lc_core::{BaseLanguageModel, Runnable};
+    use serde_json::json;
     use std::pin::Pin;
 
     /// 桩 LLM:返回可配置的 `reply`,其它三态全部走打包模式(复制自 stuff.rs 的
@@ -256,6 +257,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -289,6 +291,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
         async fn stream_chat(
@@ -308,8 +311,8 @@ mod tests {
         let stub = StubChat {
             reply: "```json\n{\"summaries\":[\"a\",\"b\"],\"meta\":{\"k\":1}}\n```",
         };
-        let chain =
-            StructuredOutputChain::new(stub, "输出关于「{topic}」的 JSON。").with_input_key("topic");
+        let chain = StructuredOutputChain::new(stub, "Output JSON about \"{topic}\".")
+            .with_input_key("topic");
 
         let mut inputs = HashMap::new();
         inputs.insert("topic".to_string(), "Rust".into());

@@ -15,9 +15,7 @@
 //! [`best_of_n`] scores a batch of candidates and returns the winner.
 
 use async_trait::async_trait;
-use lc_core::language_models::{
-    BaseChatModel, LogprobChatModel, LogprobResult, TokenLogprob,
-};
+use lc_core::language_models::{BaseChatModel, LogprobChatModel, LogprobResult, TokenLogprob};
 use lc_schema::Message;
 
 use crate::EvalError;
@@ -61,11 +59,7 @@ impl VerificationScore {
 #[async_trait]
 pub trait Verifier: Send + Sync {
     /// Returns a fine-grained score for `candidate` on `task`.
-    async fn verify(
-        &self,
-        task: &str,
-        candidate: &str,
-    ) -> Result<VerificationScore, EvalError>;
+    async fn verify(&self, task: &str, candidate: &str) -> Result<VerificationScore, EvalError>;
 }
 
 /// Verifier backed by a model that exposes token log-probabilities.
@@ -124,11 +118,7 @@ where
     M: LogprobChatModel + Send + Sync,
     M::Error: std::fmt::Display,
 {
-    async fn verify(
-        &self,
-        task: &str,
-        candidate: &str,
-    ) -> Result<VerificationScore, EvalError> {
+    async fn verify(&self, task: &str, candidate: &str) -> Result<VerificationScore, EvalError> {
         let result: LogprobResult = self
             .model
             .chat_with_logprobs(
@@ -188,11 +178,7 @@ where
     M: BaseChatModel + Send + Sync,
     M::Error: std::fmt::Display,
 {
-    async fn verify(
-        &self,
-        task: &str,
-        candidate: &str,
-    ) -> Result<VerificationScore, EvalError> {
+    async fn verify(&self, task: &str, candidate: &str) -> Result<VerificationScore, EvalError> {
         let prompt = format!(
             "{}\n\nScore the candidate from 0 to {}.\n\
              Reply with ONE integer only.\n\nTASK:\n{}\n\nCANDIDATE:\n{}",
@@ -372,8 +358,16 @@ mod tests {
     #[test]
     fn logprob_expectation_beats_argmax() {
         // Both candidates would argmax to "9", but the distributions differ.
-        let sharp = vec![token("9", 1.0f64.ln(), &[("9", 1.0f64.ln()), ("8", 0.3f64.ln())])];
-        let flat = vec![token("9", 1.0f64.ln(), &[("9", 0.2f64.ln()), ("8", 0.55f64.ln())])];
+        let sharp = vec![token(
+            "9",
+            1.0f64.ln(),
+            &[("9", 1.0f64.ln()), ("8", 0.3f64.ln())],
+        )];
+        let flat = vec![token(
+            "9",
+            1.0f64.ln(),
+            &[("9", 0.2f64.ln()), ("8", 0.55f64.ln())],
+        )];
 
         let s1 = score_from_logprobs(&sharp, 9).unwrap();
         let s2 = score_from_logprobs(&flat, 9).unwrap();
@@ -419,7 +413,11 @@ mod tests {
 
     #[async_trait]
     impl Verifier for FixedVerifier {
-        async fn verify(&self, _task: &str, candidate: &str) -> Result<VerificationScore, EvalError> {
+        async fn verify(
+            &self,
+            _task: &str,
+            candidate: &str,
+        ) -> Result<VerificationScore, EvalError> {
             let idx: usize = candidate.parse().unwrap();
             Ok(VerificationScore {
                 score: self.0[idx],

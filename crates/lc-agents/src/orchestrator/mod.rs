@@ -28,22 +28,67 @@ use serde_json::Value;
 
 use crate::AgentError;
 
+mod executor_orchestrator;
 mod fan_out_fan_in;
+mod governor;
+mod group_chat;
+mod group_chat_store;
 mod impls;
+mod lats;
+mod reflexion;
 mod review;
+mod rewoo;
+mod self_discover;
 mod sequential;
 mod supervisor;
+mod swarm;
 mod task_adapter;
 #[cfg(test)]
 mod tests;
+mod tree_of_thoughts;
 
+pub use executor_orchestrator::ExecutorOrchestrator;
 pub use fan_out_fan_in::FanOutFanIn;
+pub use governor::{governor, RunGovernor};
+pub use group_chat::{
+    consensus_score, group_chat_envelope, parse_group_chat_decision, worker_failure_content,
+    GroupChat, GroupChatConfig, GroupChatDecision, GroupChatError, GroupChatResult, GroupMessage,
+    GroupParticipant, SpeakerSelector, Termination, CONSENSUS_PASS_MARKER, GROUP_CHAT_FINISH,
+};
+pub use group_chat_store::{
+    FileGroupChatTranscriptStore, GroupChatTranscriptStore, MemoryGroupChatTranscriptStore,
+};
+pub use lats::{
+    lats_evaluate_envelope, lats_expand_envelope, parse_lats_actions, LatsAgent, LatsConfig,
+    LatsEnvironment, LatsNode, LatsResult, LatsStep, LatsStepResult,
+};
+pub use reflexion::{
+    reflexion_actor_envelope, reflexion_eval_envelope, reflexion_reflect_envelope, ReflexionAgent,
+    ReflexionAttempt, ReflexionConfig, ReflexionResult,
+};
 pub use review::{parse_review_verdict, review_envelope, ReviewOrchestrator, ReviewVerdict};
+pub use rewoo::{
+    parse_rewoo_plan, rewoo_plan_envelope, rewoo_solve_envelope, ReWooAgent, ReWooConfig,
+    ReWooError, ReWooObservation, ReWooPlan, ReWooResult, ReWooStep, ReWooToolExecutor,
+};
+pub use self_discover::{
+    default_reasoning_modules, parse_structures, self_discover_envelope,
+    self_discover_solve_envelope, DiscoveredStructure, ReasoningModule, SelfDiscoverAgent,
+    SelfDiscoverConfig, SelfDiscoverResult,
+};
 pub use sequential::SequentialPipeline;
 pub use supervisor::{
     parse_supervisor_decision, supervisor_envelope, Supervisor, SupervisorNext, SUPERVISOR_FINISH,
 };
+pub use swarm::{
+    parse_swarm_decision, swarm_envelope, Swarm, SwarmAgent, SwarmConfig, SwarmDecision,
+    SwarmError, SwarmHandoff, SwarmResult, SWARM_HANDOFF,
+};
 pub use task_adapter::{task_adapter, TaskAdapter};
+pub use tree_of_thoughts::{
+    parse_thoughts, parse_tot_score, tot_evaluate_envelope, tot_generate_envelope, ThoughtState,
+    TotConfig, TotResult, TreeOfThoughts,
+};
 
 /// Common trait for high-level orchestrators.
 ///
@@ -64,6 +109,13 @@ pub trait Orchestrator: Send + Sync {
         input: Self::Input,
         ctx: &RunContext,
     ) -> Result<Self::Output, AgentError>;
+
+    /// Exact usage of the most recent run, when the implementation can report it.
+    ///
+    /// The default is `None`; adapters then fall back to a coarse estimate.
+    fn last_usage(&self) -> Option<RunUsage> {
+        None
+    }
 }
 
 /// Orchestrator run context.
@@ -76,6 +128,17 @@ pub struct RunContext {
     pub trace_id: String,
     /// Workspace shared across steps (optional).
     pub shared_state: Option<Arc<Mutex<Value>>>,
+    /// Optional run-level deadline/cancellation shared by orchestrators.
+    pub governor: Option<Arc<RunGovernor>>,
+}
+
+/// Exact usage reported by a worker after one run.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RunUsage {
+    /// Total input + output tokens, when the worker can report them.
+    pub tokens: Option<usize>,
+    /// Total USD cost, when the worker can report it.
+    pub cost_usd: Option<f64>,
 }
 
 /// Generates a lightweight trace_id (hex timestamp).
@@ -94,6 +157,7 @@ impl RunContext {
         Self {
             trace_id: trace_id.into(),
             shared_state: None,
+            governor: None,
         }
     }
 
@@ -105,6 +169,13 @@ impl RunContext {
     /// Carries the shared workspace.
     pub fn with_shared_state(mut self, shared_state: Arc<Mutex<Value>>) -> Self {
         self.shared_state = Some(shared_state);
+        self
+    }
+
+    /// Attaches a run-level deadline/cancellation governor shared by every
+    /// orchestrator in this run (AGENT-09).
+    pub fn with_governor(mut self, governor: Arc<RunGovernor>) -> Self {
+        self.governor = Some(governor);
         self
     }
 

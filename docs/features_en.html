@@ -568,6 +568,7 @@
                 <a href="#computer-use" class="nav-item new">🖱️ ComputerUseTool v0.4.1</a>
                 <a href="#deep-research" class="nav-item">🔬 Deep Research</a>
                 <a href="#subagent" class="nav-item new">🧩 Subagent v0.30.0</a>
+                <a href="#group-chat" class="nav-item new">🗣️ GroupChat v0.32.0</a>
                 </div>
 
                 <div class="nav-section">
@@ -2048,6 +2049,49 @@ graph.validate()?;
                     <div class="feature-card"><h3>Summary only</h3><p>Returns only {status, summary}; no intermediate_steps cross the boundary</p></div>
                     <div class="feature-card"><h3>Depth cap</h3><p>max_depth defaults to 2; exceeding it returns an explicit error, never a panic</p></div>
                     <div class="feature-card"><h3>No privilege escalation</h3><p>Tool subset / budget / approval belong to the executor built by the factory</p></div>
+                </div>
+                <hr class="divider">
+            </section>
+
+            <section class="module" id="group-chat" style="animation-delay: 0.85s;">
+                <div class="module-header">
+                    <span class="module-icon">🗣️</span>
+                    <h2>5.9 GroupChat <span class="badge new">v0.32.0</span></h2>
+                </div>
+                <div class="card">
+                    <p><strong>A multi-round roundtable where every participant sees the whole conversation.</strong><code>Supervisor</code> feeds worker results back into a private router scratchpad; <code>GroupChat</code> shares one transcript instead — planning, research, critique and writing can genuinely respond to each other, which suits role-play, debate and iterative refinement.</p>
+                </div>
+                <div class="card-grid">
+                    <div class="feature-card"><h3>Shared transcript</h3><p>Each turn is appended; the next speaker's prompt carries the full history</p></div>
+                    <div class="feature-card"><h3>Three selectors</h3><p>RoundRobin, Keyword rules (round-robin fallback), or an LLM router (JSON with a delimiter fallback)</p></div>
+                    <div class="feature-card"><h3>Three stop conditions</h3><p>max_rounds hard cap, moderator FINISH, or Consensus (PASS marker / last two messages agree); first to fire wins</p></div>
+                    <div class="feature-card"><h3>Attributable errors</h3><p>UnknownSpeaker / SelectorFailed / WorkerFailed{speaker, round}; no silent fallback, no swallowed errors</p></div>
+                </div>
+                <div class="code-block">
+                    <div class="code-header">
+                        <span class="code-lang">rust</span>
+                        <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+                    </div>
+                    <pre><code><span class="kw">use</span> langchainrust::{GroupChat, GroupChatConfig, GroupParticipant, SpeakerSelector, Termination};
+
+<span class="kw">let</span> chat = GroupChat::new(
+    vec![
+        GroupParticipant::new(<span class="str">"Planner"</span>, planner).with_role(<span class="str">"break the objective into steps"</span>),
+        GroupParticipant::new(<span class="str">"Researcher"</span>, researcher).with_role(<span class="str">"supply facts"</span>),
+        GroupParticipant::new(<span class="str">"Critic"</span>, critic).with_role(<span class="str">"find weaknesses"</span>),
+        GroupParticipant::new(<span class="str">"Writer"</span>, writer).with_role(<span class="str">"write the final answer"</span>),
+    ],
+    GroupChatConfig {
+        max_rounds: <span class="num">6</span>,
+        selector: SpeakerSelector::RoundRobin,
+        termination: Termination::Consensus { threshold: <span class="num">1.0</span> },
+    },
+)?;
+
+<span class="kw">let</span> result = chat.run_detailed(AgentTask::new(<span class="str">"Should we add a reranker?"</span>), &amp;ctx).await?;
+<span class="kw">for</span> m <span class="kw">in</span> &amp;result.transcript {
+    <span class="fn">println!</span>(<span class="str">"[round {}] {}: {}"</span>, m.round, m.speaker, m.content);
+}</code></pre>
                 </div>
                 <hr class="divider">
             </section>

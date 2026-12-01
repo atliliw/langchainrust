@@ -219,15 +219,15 @@ impl StuffDocumentsChain {
         let context = self.format_documents(&documents);
 
         if self.verbose {
-            println!("\n=== StuffDocumentsChain ===");
-            println!("Document count: {}", documents.len());
-            println!("Context length: {} characters", context.len());
+            log::debug!("\n=== StuffDocumentsChain ===");
+            log::debug!("Document count: {}", documents.len());
+            log::debug!("Context length: {} characters", context.len());
         }
 
         let prompt = self.build_prompt(&context, input);
 
         if self.verbose {
-            println!("Prompt length: {} characters", prompt.len());
+            log::debug!("Prompt length: {} characters", prompt.len());
         }
 
         let messages = vec![Message::human(&prompt)];
@@ -240,8 +240,8 @@ impl StuffDocumentsChain {
         let output = response.content;
 
         if self.verbose {
-            println!("Output: {}", output);
-            println!("=== StuffDocumentsChain complete ===\n");
+            log::debug!("Output: {}", output);
+            log::debug!("=== StuffDocumentsChain complete ===\n");
         }
 
         Ok(output)
@@ -345,6 +345,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -379,6 +380,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
         async fn stream_chat(

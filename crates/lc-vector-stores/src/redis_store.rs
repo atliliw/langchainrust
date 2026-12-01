@@ -3,9 +3,11 @@
 
 use async_trait::async_trait;
 use lc_shared::splitter::{RecursiveCharacterSplitter, TextSplitter};
+use std::sync::Arc;
 
 use crate::document_store::{ChunkDocument, ChunkedDocumentStoreTrait, DocumentStore};
-use crate::{Document, VectorStoreError};
+use crate::namespaced_document_store::NamespacedDocumentStore;
+use crate::{validate_namespace, Document, VectorStoreError};
 
 /// Redis document store configuration
 #[derive(Debug, Clone)]
@@ -65,7 +67,9 @@ fn redis_release(
     pool: &std::sync::Mutex<std::collections::VecDeque<redis::Connection>>,
     conn: redis::Connection,
 ) {
-    pool.lock().unwrap_or_else(|e| e.into_inner()).push_back(conn);
+    pool.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(conn);
 }
 
 /// Redis document store implementation
@@ -114,6 +118,24 @@ impl RedisDocumentStore {
     }
     fn all_chunks_key(&self) -> String {
         format!("{}:all_chunks", self.config.key_prefix)
+    }
+
+    /// Document key for a namespace. The empty namespace keeps the legacy key
+    /// shape so un-namespaced data written by older versions stays addressable.
+    fn ns_doc_key(&self, namespace: &str, id: &str) -> String {
+        if namespace.is_empty() {
+            self.doc_key(id)
+        } else {
+            format!("{}:ns:{}:doc:{}", self.config.key_prefix, namespace, id)
+        }
+    }
+
+    fn ns_doc_ids_key(&self, namespace: &str) -> String {
+        if namespace.is_empty() {
+            self.doc_ids_key()
+        } else {
+            format!("{}:ns:{}:doc_ids", self.config.key_prefix, namespace)
+        }
     }
 }
 
@@ -199,7 +221,6 @@ impl DocumentStore for RedisDocumentStore {
 
 impl RedisDocumentStore {
     async fn get_str(&self, key: &str) -> Result<Option<String>, VectorStoreError> {
-        let config = self.config.clone();
         let client = self.client.clone();
         let pool = self.pool.clone();
         let key = key.to_string();
@@ -217,7 +238,6 @@ impl RedisDocumentStore {
     }
 
     async fn del(&self, key: &str) -> Result<(), VectorStoreError> {
-        let config = self.config.clone();
         let client = self.client.clone();
         let pool = self.pool.clone();
         let key = key.to_string();
@@ -235,7 +255,6 @@ impl RedisDocumentStore {
     }
 
     async fn srem(&self, key: &str, member: &str) -> Result<(), VectorStoreError> {
-        let config = self.config.clone();
         let client = self.client.clone();
         let pool = self.pool.clone();
         let (k, m) = (key.to_string(), member.to_string());
@@ -254,7 +273,6 @@ impl RedisDocumentStore {
     }
 
     async fn smembers(&self, key: &str) -> Result<Vec<String>, VectorStoreError> {
-        let config = self.config.clone();
         let client = self.client.clone();
         let pool = self.pool.clone();
         let key = key.to_string();
@@ -272,7 +290,6 @@ impl RedisDocumentStore {
     }
 
     async fn scard(&self, key: &str) -> Result<usize, VectorStoreError> {
-        let config = self.config.clone();
         let client = self.client.clone();
         let pool = self.pool.clone();
         let key = key.to_string();
@@ -336,7 +353,6 @@ impl RedisDocumentStore {
     /// removed from the trait; Redis persistence is a whole-database RDB snapshot unrelated to any
     /// file path, so this is now a parameterless inherent method.
     pub async fn save_to_disk(&self) -> Result<(), VectorStoreError> {
-        let config = self.config.clone();
         let client = self.client.clone();
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || -> Result<(), VectorStoreError> {
@@ -600,5 +616,162 @@ impl ChunkedDocumentStoreTrait for RedisDocumentStore {
         Err(VectorStoreError::StorageError(
             "blocking not supported, use async API".to_string(),
         ))
+    }
+}
+
+#[async_trait]
+impl NamespacedDocumentStore for RedisDocumentStore {
+    async fn add_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        let mut ids = Vec::with_capacity(documents.len());
+        let mut payloads = Vec::with_capacity(documents.len());
+        for document in documents {
+            let id = document
+                .id
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let json = serde_json::to_string(&Document {
+                id: Some(id.clone()),
+                ..document
+            })
+            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+            ids.push(id);
+            payloads.push(json);
+        }
+
+        let config = self.config.clone();
+        let client = self.client.clone();
+        let pool = self.pool.clone();
+        let namespace = namespace.to_string();
+        let ids_for_write = ids.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), VectorStoreError> {
+            let mut conn = redis_checkout(&client, &pool)?;
+            let ids_key = if namespace.is_empty() {
+                format!("{}:doc_ids", config.key_prefix)
+            } else {
+                format!("{}:ns:{}:doc_ids", config.key_prefix, namespace)
+            };
+            for (id, json) in ids_for_write.iter().zip(payloads) {
+                let key = if namespace.is_empty() {
+                    format!("{}:doc:{}", config.key_prefix, id)
+                } else {
+                    format!("{}:ns:{}:doc:{}", config.key_prefix, namespace, id)
+                };
+                redis::cmd("SET")
+                    .arg(&key)
+                    .arg(json)
+                    .query::<()>(&mut conn)
+                    .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+                redis::cmd("SADD")
+                    .arg(&ids_key)
+                    .arg(id)
+                    .query::<()>(&mut conn)
+                    .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+            }
+            redis_release(&pool, conn);
+            Ok(())
+        })
+        .await
+        .map_err(|e| VectorStoreError::StorageError(e.to_string()))??;
+
+        Ok(ids)
+    }
+
+    async fn get_document_in_namespace(
+        &self,
+        id: &str,
+        namespace: &str,
+    ) -> Result<Option<Document>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        match self.get_str(&self.ns_doc_key(namespace, id)).await? {
+            Some(json) => match serde_json::from_str(&json) {
+                Ok(doc) => Ok(Some(doc)),
+                Err(e) => {
+                    log::error!(
+                        "failed to parse stored payload for document `{}` in namespace `{}`: {}",
+                        id,
+                        namespace,
+                        e
+                    );
+                    Ok(None)
+                }
+            },
+            None => Ok(None),
+        }
+    }
+
+    async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
+        validate_namespace(namespace)?;
+        let key = self.ns_doc_key(namespace, id);
+        if self.get_str(&key).await?.is_none() {
+            return Err(VectorStoreError::DocumentNotFound(format!(
+                "{id} (namespace '{namespace}')"
+            )));
+        }
+        self.del(&key).await?;
+        self.srem(&self.ns_doc_ids_key(namespace), id).await
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        let config = self.config.clone();
+        let client = self.client.clone();
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<Document>, VectorStoreError> {
+            let mut conn = redis_checkout(&client, &pool)?;
+            let mut keys = Vec::new();
+            // Legacy/default keys plus every namespace's document keys.
+            for pattern in [
+                format!("{}:doc:*", config.key_prefix),
+                format!("{}:ns:*:doc:*", config.key_prefix),
+            ] {
+                let mut cursor: u64 = 0;
+                loop {
+                    let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
+                        .arg(cursor)
+                        .arg("MATCH")
+                        .arg(&pattern)
+                        .arg("COUNT")
+                        .arg(100)
+                        .query(&mut conn)
+                        .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+                    keys.extend(found);
+                    cursor = next;
+                    if cursor == 0 {
+                        break;
+                    }
+                }
+            }
+
+            let mut docs = Vec::with_capacity(keys.len());
+            for key in keys {
+                let json: Option<String> = redis::cmd("GET")
+                    .arg(&key)
+                    .query(&mut conn)
+                    .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+                if let Some(json) = json {
+                    match serde_json::from_str::<Document>(&json) {
+                        Ok(doc) => docs.push(doc),
+                        Err(e) => log::error!(
+                            "Redis scan: skipping unparseable document at `{}`: {}",
+                            key,
+                            e
+                        ),
+                    }
+                }
+            }
+            redis_release(&pool, conn);
+            docs.sort_by(|a, b| {
+                a.id.as_deref()
+                    .unwrap_or("")
+                    .cmp(b.id.as_deref().unwrap_or(""))
+            });
+            Ok(docs)
+        })
+        .await
+        .map_err(|e| VectorStoreError::StorageError(e.to_string()))?
     }
 }

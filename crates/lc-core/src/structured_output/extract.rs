@@ -100,6 +100,58 @@ where
     T: DeserializeOwned + Serialize + Send + Sync + 'static,
     M: BaseChatModel + ?Sized,
 {
+    with_structured_output_with_config(llm, schema, prompt, None).await
+}
+
+/// [`with_structured_output`] with an explicit
+/// [`RunnableConfig`](crate::runnables::RunnableConfig), so the
+/// extraction call carries tracing callbacks, cancellation and sampling
+/// overrides instead of silently dropping them.
+pub async fn with_structured_output_with_config<T, M>(
+    llm: &M,
+    schema: Value,
+    prompt: &str,
+    config: Option<crate::runnables::RunnableConfig>,
+) -> Result<T, StructuredOutputError>
+where
+    T: DeserializeOwned + Serialize + Send + Sync + 'static,
+    M: BaseChatModel + ?Sized,
+{
+    with_structured_output_with_repair(llm, schema, prompt, config, 0).await
+}
+
+/// Maximum number of bytes of the previous response echoed back to the model
+/// during a repair attempt, so the repair prompt stays bounded even when the
+/// model produced a very long malformed answer.
+const MAX_REPAIR_ECHO_BYTES: usize = 2_000;
+
+/// [`with_structured_output_with_config`] plus bounded output-repair retries.
+///
+/// When parsing fails, the original conversation is extended with the model's
+/// previous answer (bounded to `MAX_REPAIR_ECHO_BYTES`) and a user message
+/// carrying the parse error plus that excerpt, asking for JSON only. This
+/// repeats up to `repair_retries` times, so the total number of `chat` calls is
+/// at most `1 + repair_retries`. `0` disables repair and is exactly
+/// [`with_structured_output_with_config`].
+///
+/// The final error returned is the last parse failure (after the retry budget
+/// is exhausted).
+///
+/// # Errors
+///
+/// Same as [`with_structured_output_with_config`], plus the accumulated
+/// failure after all repair attempts.
+pub async fn with_structured_output_with_repair<T, M>(
+    llm: &M,
+    schema: Value,
+    prompt: &str,
+    config: Option<crate::runnables::RunnableConfig>,
+    repair_retries: usize,
+) -> Result<T, StructuredOutputError>
+where
+    T: DeserializeOwned + Serialize + Send + Sync + 'static,
+    M: BaseChatModel + ?Sized,
+{
     // Validate the schema is an object
     if !schema.is_object() {
         return Err(StructuredOutputError::SchemaError(format!(
@@ -111,16 +163,120 @@ where
     // Build the system prompt with schema and format instructions
     let system_prompt = build_structured_system_prompt(&schema);
 
-    let messages = vec![Message::system(system_prompt), Message::human(prompt)];
+    let mut messages = vec![Message::system(system_prompt), Message::human(prompt)];
 
-    // Call the LLM
-    let result: LLMResult = llm
-        .chat(messages, None)
+    let mut repairs_used = 0usize;
+    loop {
+        // Call the LLM. The config (tracing callbacks, cancellation token,
+        // sampling overrides) is forwarded on every attempt.
+        let result: LLMResult = llm
+            .chat(messages.clone(), config.clone())
+            .await
+            .map_err(|e| StructuredOutputError::LLMError(e.to_string()))?;
+
+        match parse_structured_response::<T>(&result.content).await {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                if repairs_used >= repair_retries {
+                    return Err(err);
+                }
+                repairs_used += 1;
+                // Echo the previous answer (bounded) so the model can see what
+                // it produced, then ask it to repair the JSON.
+                messages.push(Message::ai(
+                    truncate_at_char_boundary(&result.content, MAX_REPAIR_ECHO_BYTES).to_string(),
+                ));
+                messages.push(Message::human(build_repair_prompt(&err, &result.content)));
+            }
+        }
+    }
+}
+
+/// Builds the user message for an output-repair attempt.
+fn build_repair_prompt(error: &StructuredOutputError, original: &str) -> String {
+    let excerpt = truncate_at_char_boundary(original, MAX_REPAIR_ECHO_BYTES);
+    format!(
+        "Your previous response could not be parsed into the required JSON.\n\
+         \n\
+         Parse error:\n\
+         {error}\n\
+         \n\
+         Your previous response was:\n\
+         ```text\n\
+         {excerpt}\n\
+         ```\n\
+         \n\
+         Respond again with ONLY a valid JSON object that conforms to the schema. \
+         Do not include markdown fences, explanations, or any text outside the JSON."
+    )
+}
+
+/// Builder for a structured-output request with an explicit
+/// [`RunnableConfig`](crate::runnables::RunnableConfig) and bounded
+/// output-repair retries.
+///
+/// ```ignore
+/// let person: Person = StructuredOutputBuilder::new(&llm, schema, "Tell me about Alice")
+///     .with_config(Some(config))
+///     .with_repair_retries(2)
+///     .run()
+///     .await?;
+/// ```
+pub struct StructuredOutputBuilder<'a, M: BaseChatModel + ?Sized> {
+    llm: &'a M,
+    schema: Value,
+    prompt: String,
+    config: Option<crate::runnables::RunnableConfig>,
+    repair_retries: usize,
+}
+
+impl<'a, M: BaseChatModel + ?Sized> StructuredOutputBuilder<'a, M> {
+    /// Starts a structured-output request.
+    pub fn new(llm: &'a M, schema: Value, prompt: impl Into<String>) -> Self {
+        Self {
+            llm,
+            schema,
+            prompt: prompt.into(),
+            config: None,
+            repair_retries: 0,
+        }
+    }
+
+    /// Attaches a [`RunnableConfig`](crate::runnables::RunnableConfig) so the
+    /// call carries tracing callbacks, cancellation and sampling overrides.
+    pub fn with_config(mut self, config: Option<crate::runnables::RunnableConfig>) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Sets the number of **additional** attempts after the first parse
+    /// failure (`0` disables repair; total calls are `1 + retries`).
+    ///
+    /// Each retry re-prompts with the parse error and a bounded excerpt of the
+    /// original response.
+    pub fn with_repair_retries(mut self, retries: usize) -> Self {
+        self.repair_retries = retries;
+        self
+    }
+
+    /// Runs the request and returns the parsed value.
+    ///
+    /// # Errors
+    ///
+    /// See [`with_structured_output_with_repair`].
+    pub async fn run<T>(self) -> Result<T, StructuredOutputError>
+    where
+        T: DeserializeOwned + Serialize + Send + Sync + 'static,
+    {
+        with_structured_output_with_repair(
+            self.llm,
+            self.schema,
+            &self.prompt,
+            self.config,
+            self.repair_retries,
+        )
         .await
-        .map_err(|e| StructuredOutputError::LLMError(e.to_string()))?;
-
-    // Parse the response
-    parse_structured_response::<T>(&result.content).await
+    }
 }
 
 /// Build a system prompt that instructs the LLM to output JSON conforming to the schema.
@@ -166,4 +322,30 @@ pub(crate) async fn parse_structured_response<
             truncate_at_char_boundary(content, 200)
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_prompt_carries_the_error_and_the_original_text() {
+        let err = StructuredOutputError::ParseError("expected `,` at line 1".to_string());
+        let prompt = build_repair_prompt(&err, "{\"name\": \"Alice\"");
+
+        assert!(prompt.contains("expected `,` at line 1"));
+        assert!(prompt.contains("{\"name\": \"Alice\""));
+        assert!(prompt.contains("ONLY a valid JSON object"));
+    }
+
+    #[test]
+    fn repair_prompt_bounds_the_echoed_text() {
+        let err = StructuredOutputError::ParseError("bad".to_string());
+        let huge = "x".repeat(MAX_REPAIR_ECHO_BYTES * 3);
+        let prompt = build_repair_prompt(&err, &huge);
+
+        // The excerpt is capped; the prompt stays far below the original size.
+        assert!(prompt.len() < MAX_REPAIR_ECHO_BYTES * 2);
+        assert!(prompt.contains("bad"));
+    }
 }

@@ -33,12 +33,92 @@ pub trait GraphNode<S: StateSchema>: Send + Sync + 'static {
 
     /// Get node name
     fn name(&self) -> &str;
+
+    /// Child node names when this node wraps a nested graph.
+    ///
+    /// Used by visualization (C4) to render a subgraph block instead of an
+    /// opaque node. The default is `None`; [`SubgraphNode`](crate::SubgraphNode)
+    /// overrides it.
+    fn subgraph_nodes(&self) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// Metadata key the compiled graph uses to inject the human's decision into a
 /// node that is being resumed after a runtime [`crate::errors::GraphError::InterruptRequest`].
 /// A resume-aware node reads the value under this key from its `NodeConfig.metadata`.
 pub const INTERRUPT_RESUME_KEY: &str = "__lc_interrupt_resume";
+
+/// Metadata key the compiled graph uses to forward the *payload* of the
+/// [`crate::errors::GraphError::DynamicInterrupt`] being resumed to the node
+/// that requested it.
+///
+/// On a resume driven by
+/// [`CompiledGraph::resume_from_interrupt`](crate::compiled::CompiledGraph::resume_from_interrupt)
+/// the resumed node receives the payload under this key in its
+/// `NodeConfig.metadata`, in addition to the human's decision under
+/// [`INTERRUPT_RESUME_KEY`]. A [`crate::subgraph::SubgraphNode`] uses it to
+/// resume the nested graph at the checkpoint that actually suspended, instead
+/// of replaying the nested graph from its entry point.
+pub const INTERRUPT_PAYLOAD_KEY: &str = "__lc_interrupt_payload";
+
+/// Event a node can push into a running graph stream.
+#[derive(Debug, Clone)]
+pub enum CustomStreamItem {
+    /// A token produced by an LLM call inside the node.
+    Token {
+        /// Node that emitted it.
+        node: String,
+        /// Token text.
+        delta: String,
+    },
+    /// An application-defined progress event.
+    Custom {
+        /// Node that emitted it.
+        node: String,
+        /// Arbitrary payload.
+        payload: serde_json::Value,
+    },
+}
+
+/// Handle a node uses to emit [`CustomStreamItem`]s while the graph is streaming.
+///
+/// Only present when the graph is driven by `CompiledGraph::stream`; plain
+/// `invoke` runs carry `None` (emitting is a no-op).
+#[derive(Debug, Clone)]
+pub struct StreamWriter {
+    node: String,
+    tx: tokio::sync::mpsc::UnboundedSender<CustomStreamItem>,
+}
+
+impl StreamWriter {
+    /// Creates a writer for `node` bound to the stream channel.
+    pub fn new(
+        node: impl Into<String>,
+        tx: tokio::sync::mpsc::UnboundedSender<CustomStreamItem>,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            tx,
+        }
+    }
+
+    /// Emits a token delta.
+    pub fn token(&self, delta: impl Into<String>) {
+        let _ = self.tx.send(CustomStreamItem::Token {
+            node: self.node.clone(),
+            delta: delta.into(),
+        });
+    }
+
+    /// Emits an application-defined event.
+    pub fn custom(&self, payload: serde_json::Value) {
+        let _ = self.tx.send(CustomStreamItem::Custom {
+            node: self.node.clone(),
+            payload,
+        });
+    }
+}
 
 /// Node configuration
 #[derive(Debug, Clone, Default)]
@@ -51,6 +131,9 @@ pub struct NodeConfig {
 
     /// Enable debug tracing
     pub debug: bool,
+
+    /// Token/custom event sink for streaming runs (`None` during `invoke`).
+    pub stream_writer: Option<StreamWriter>,
 }
 
 /// Node execution result (alias for clarity)

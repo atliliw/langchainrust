@@ -77,7 +77,11 @@ pub struct ListPromptsResult {
     pub prompts: Vec<Prompt>,
     /// Opaque pagination cursor; present when there are more results to fetch
     /// (pass it back in the `cursor` param of `prompts/list` to continue).
-    #[serde(rename = "nextCursor", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "nextCursor",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_cursor: Option<String>,
 }
 

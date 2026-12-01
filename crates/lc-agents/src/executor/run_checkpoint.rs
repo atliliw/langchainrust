@@ -1,0 +1,199 @@
+//! Per-step agent-run checkpointing (AGENT-02).
+//!
+//! The approval [`ResumeStore`](crate::resume::ResumeStore) only persists a
+//! *suspended approval*. If a ReAct / FunctionCalling run crashes between
+//! steps, the completed `intermediate_steps` and the LLM calls that produced
+//! them are lost, and a restarted run replays everything from scratch (and
+//! re-pays for every model call).
+//!
+//! This module adds a run-level checkpoint: [`AgentRunState`] captures the
+//! inputs, completed steps, iteration and budget counters; a
+//! [`RunCheckpointer`] persists it after every planning round. Re-invoking the
+//! same `thread_id` resumes from the saved state instead of starting over.
+//!
+//! Semantics are **at-least-once** for the in-flight step: the checkpoint is
+//! written before the next planning round, so a crash during a tool call
+//! replays that call (unless the approval journal in [`crate::resume`] already
+//! recorded its observation).
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::resume::ResumeError;
+use crate::types::AgentStep;
+
+/// Serializable state of an in-progress agent run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunState {
+    /// Prompt variables (including `input`).
+    pub inputs: HashMap<String, String>,
+    /// Completed tool actions + observations.
+    pub steps: Vec<AgentStep>,
+    /// Next iteration index (0-based).
+    pub iteration: usize,
+    /// Tool calls consumed so far.
+    pub tool_calls: usize,
+    /// Tokens consumed so far, when the agent reports usage.
+    pub tokens: Option<usize>,
+}
+
+/// Persists [`AgentRunState`] for one logical conversation thread.
+#[async_trait]
+pub trait RunCheckpointer: Send + Sync {
+    /// Saves the current run state (overwrites the previous one).
+    async fn save(&self, thread_id: &str, state: &AgentRunState) -> Result<(), ResumeError>;
+    /// Loads a saved run state, if any.
+    async fn load(&self, thread_id: &str) -> Result<Option<AgentRunState>, ResumeError>;
+    /// Clears a run state (the run completed successfully).
+    async fn clear(&self, thread_id: &str) -> Result<(), ResumeError>;
+}
+
+/// File-backed checkpoint store: one JSON file per thread, atomic write.
+pub struct FileRunCheckpointer {
+    dir: PathBuf,
+}
+
+impl FileRunCheckpointer {
+    /// Creates the store, creating the directory if needed.
+    pub fn new(dir: impl Into<PathBuf>) -> Result<Self, ResumeError> {
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| ResumeError::Io(format!("create dir {}: {}", dir.display(), e)))?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self, thread_id: &str) -> PathBuf {
+        let key: String = thread_id
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.dir.join(format!("{key}.json"))
+    }
+}
+
+#[async_trait]
+impl RunCheckpointer for FileRunCheckpointer {
+    async fn save(&self, thread_id: &str, state: &AgentRunState) -> Result<(), ResumeError> {
+        let path = self.path(thread_id);
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec(state)
+            .map_err(|e| ResumeError::Serialize(format!("serialize run state: {e}")))?;
+        tokio::fs::write(&tmp, bytes)
+            .await
+            .map_err(|e| ResumeError::Io(format!("write {}: {}", tmp.display(), e)))?;
+        tokio::fs::rename(&tmp, &path)
+            .await
+            .map_err(|e| ResumeError::Io(format!("rename {}: {}", path.display(), e)))
+    }
+
+    async fn load(&self, thread_id: &str) -> Result<Option<AgentRunState>, ResumeError> {
+        let path = self.path(thread_id);
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(ResumeError::Io(format!("read {}: {}", path.display(), e))),
+        };
+        let state = serde_json::from_slice(&bytes)
+            .map_err(|e| ResumeError::Serialize(format!("parse {}: {}", path.display(), e)))?;
+        Ok(Some(state))
+    }
+
+    async fn clear(&self, thread_id: &str) -> Result<(), ResumeError> {
+        let path = self.path(thread_id);
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ResumeError::Io(format!("remove {}: {}", path.display(), e))),
+        }
+    }
+}
+
+/// In-memory checkpoint store (tests / single-process runs).
+#[derive(Default)]
+pub struct MemoryRunCheckpointer {
+    state: tokio::sync::Mutex<HashMap<String, AgentRunState>>,
+}
+
+impl MemoryRunCheckpointer {
+    /// Creates an empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl RunCheckpointer for MemoryRunCheckpointer {
+    async fn save(&self, thread_id: &str, state: &AgentRunState) -> Result<(), ResumeError> {
+        self.state
+            .lock()
+            .await
+            .insert(thread_id.to_string(), state.clone());
+        Ok(())
+    }
+
+    async fn load(&self, thread_id: &str) -> Result<Option<AgentRunState>, ResumeError> {
+        Ok(self.state.lock().await.get(thread_id).cloned())
+    }
+
+    async fn clear(&self, thread_id: &str) -> Result<(), ResumeError> {
+        self.state.lock().await.remove(thread_id);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{AgentAction, ToolInput};
+
+    fn state(iteration: usize) -> AgentRunState {
+        let mut inputs = HashMap::new();
+        inputs.insert("input".to_string(), "goal".to_string());
+        AgentRunState {
+            inputs,
+            steps: vec![AgentStep::new(
+                AgentAction {
+                    tool: "calc".to_string(),
+                    tool_input: ToolInput::Object {
+                        value: serde_json::json!({"expression": "1+1"}),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call_1".to_string()),
+                    server_executed: false,
+                },
+                "2",
+            )],
+            iteration,
+            tool_calls: 1,
+            tokens: Some(42),
+        }
+    }
+
+    #[tokio::test]
+    async fn file_checkpointer_round_trip() {
+        let dir = std::env::temp_dir().join(format!("lc-run-{}", uuid::Uuid::new_v4()));
+        let store = FileRunCheckpointer::new(&dir).unwrap();
+        assert!(store.load("thread-1").await.unwrap().is_none());
+        store.save("thread-1", &state(3)).await.unwrap();
+
+        let reopened = FileRunCheckpointer::new(&dir).unwrap();
+        let loaded = reopened.load("thread-1").await.unwrap().unwrap();
+        assert_eq!(loaded.iteration, 3);
+        assert_eq!(loaded.steps.len(), 1);
+        reopened.clear("thread-1").await.unwrap();
+        assert!(reopened.load("thread-1").await.unwrap().is_none());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn memory_checkpointer_round_trip() {
+        let store = MemoryRunCheckpointer::new();
+        store.save("t", &state(2)).await.unwrap();
+        assert_eq!(store.load("t").await.unwrap().unwrap().tokens, Some(42));
+        store.clear("t").await.unwrap();
+        assert!(store.load("t").await.unwrap().is_none());
+    }
+}

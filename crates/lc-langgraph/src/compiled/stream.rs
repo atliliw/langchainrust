@@ -3,7 +3,7 @@
 //! find_fan_in_target, and execute_parallel_branches methods
 
 use super::graph::CompiledGraph;
-use super::types::{GraphInvocation, ParallelBranch, StreamEvent};
+use super::types::{GraphInvocation, ModeStreamEvent, ParallelBranch, StreamEvent, StreamMode};
 use crate::edge::GraphEdge;
 use crate::errors::{GraphError, GraphResult};
 use crate::graph::END;
@@ -36,6 +36,8 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
             let mut state = input;
             let mut current_node = graph.entry_point.clone();
             let mut recursion_count = 0;
+            // AGENT-08: correlates the pending-task records written during this run.
+            let run_id = uuid::Uuid::new_v4().to_string();
 
             if tx
                 .send(Ok(StreamEvent::start(state.clone())))
@@ -89,13 +91,82 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
                         }
                     };
 
+                    // AGENT-06: nodes receive a writer so an LLM call inside the
+                    // node can forward tokens to the graph stream.
+                    let (custom_tx, mut custom_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<crate::node::CustomStreamItem>();
                     let config = NodeConfig {
                         recursion_limit: graph.recursion_limit,
                         debug: false,
                         metadata: HashMap::new(),
+                        stream_writer: Some(crate::node::StreamWriter::new(
+                            current_node.clone(),
+                            custom_tx,
+                        )),
                     };
 
-                    let update = match node.execute(&state, Some(config)).await {
+                    // AGENT-08: record the node as pending before its body runs.
+                    // Left in place on error / interrupt; cleared once the
+                    // following checkpoint is saved.
+                    if let Err(e) = graph
+                        .save_pending_task_record(&current_node, &run_id, recursion_count)
+                        .await
+                    {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
+
+                    // Scope the node future so its `&state` borrow ends before
+                    // the reducer reassigns `state`.
+                    let executed = {
+                        let mut node_fut = std::pin::pin!(node.execute(&state, Some(config)));
+                        let mut custom_open = true;
+                        let result = loop {
+                            tokio::select! {
+                                maybe = custom_rx.recv(), if custom_open => {
+                                    match maybe {
+                                        Some(crate::node::CustomStreamItem::Token { node, delta }) => {
+                                            if tx.send(Ok(StreamEvent::token(node, delta))).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        Some(crate::node::CustomStreamItem::Custom { node, payload }) => {
+                                            if tx.send(Ok(StreamEvent::custom(node, payload))).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        None => custom_open = false,
+                                    }
+                                }
+                                result = &mut node_fut => break result,
+                            }
+                        };
+                        // C2 fix: a node that emits tokens and then returns can
+                        // have those events queued when the future becomes ready;
+                        // `select!` may pick the future first. Drain the queue
+                        // before leaving so messages/custom events are not lost.
+                        while let Ok(item) = custom_rx.try_recv() {
+                            match item {
+                                crate::node::CustomStreamItem::Token { node, delta } => {
+                                    if tx.send(Ok(StreamEvent::token(node, delta))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                crate::node::CustomStreamItem::Custom { node, payload } => {
+                                    if tx
+                                        .send(Ok(StreamEvent::custom(node, payload)))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        result
+                    };
+
+                    let update = match executed {
                         Ok(u) => u,
                         // Surface a node-requested interrupt as the caller-facing
                         // error (matching the `invoke` path) instead of leaking the
@@ -183,6 +254,11 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
                                 return;
                             }
                         }
+                        // AGENT-08: the node's effect is checkpointed.
+                        if let Err(e) = graph.clear_pending_task_record(&run_id).await {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
                         let _ = tx
                             .send(Err(GraphError::ExecutionInterrupted(format!(
                                 "after_{}",
@@ -191,6 +267,84 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
                             .await;
                         return;
                     }
+                }
+
+                // C3 Send: runtime-decided fan-out. Branch completions and the
+                // merged state are emitted; execution then joins.
+                if let Some((router, join)) = graph.send_route(&current_node) {
+                    recursion_count += 1;
+                    let sends = match router.routes(&state).await {
+                        Ok(sends) => sends,
+                        Err(e) => {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
+                    };
+                    if !sends.is_empty() {
+                        let results = match graph
+                            .execute_sends(
+                                &sends,
+                                &state,
+                                recursion_count,
+                                graph.recursion_limit,
+                                &NodeConfig::default(),
+                            )
+                            .await
+                        {
+                            Ok(results) => results,
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
+                            }
+                        };
+                        for (index, (_send, branch)) in results.iter().enumerate() {
+                            let mut metadata = HashMap::new();
+                            metadata.insert("send_index".to_string(), serde_json::json!(index));
+                            let _ = tx
+                                .send(Ok(StreamEvent::node_complete(
+                                    branch.name.clone(),
+                                    crate::state::StateUpdate {
+                                        update: Some(branch.final_state.clone()),
+                                        metadata,
+                                    },
+                                )))
+                                .await;
+                        }
+                        let base = state.clone();
+                        let branches: Vec<ParallelBranch<S>> =
+                            results.into_iter().map(|(_send, branch)| branch).collect();
+                        state = match graph.merge_parallel_states(&branches, &base) {
+                            Ok(state) => state,
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
+                            }
+                        };
+                        if tx
+                            .send(Ok(StreamEvent::state_update(state.clone())))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    if let Some(ref checkpointer) = graph.checkpointer {
+                        if let Err(e) = checkpointer
+                            .lock()
+                            .await
+                            .save(&state, recursion_count)
+                            .await
+                        {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
+                    }
+                    if let Err(e) = graph.clear_pending_task_record(&run_id).await {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
+                    current_node = join;
+                    continue;
                 }
 
                 // C3: FanOut interception — same semantics as the invoke path:
@@ -256,6 +410,11 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
                             return;
                         }
                     }
+                    // AGENT-08: fan-out result is checkpointed.
+                    if let Err(e) = graph.clear_pending_task_record(&run_id).await {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
                     continue;
                 }
 
@@ -279,6 +438,11 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
                     }
                 }
 
+                // AGENT-08: node effect is checkpointed; the pending slot is free.
+                if let Err(e) = graph.clear_pending_task_record(&run_id).await {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
                 current_node = next_node;
             }
 
@@ -307,6 +471,86 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
     pub async fn stream_collected(&self, input: S) -> GraphResult<Vec<StreamEvent<S>>> {
         let mut events = Vec::new();
         let mut stream = self.stream(input);
+        while let Some(event) = stream.next().await {
+            events.push(event?);
+        }
+        Ok(events)
+    }
+
+    /// Stream only the event kinds selected by `modes` (C2 streaming modes).
+    ///
+    /// This wraps [`stream`](Self::stream) and tags every kept event with its
+    /// [`StreamMode`]:
+    ///
+    /// - `Values` ← `Start`, `StateUpdate`, `End`;
+    /// - `Updates` ← `NodeComplete`;
+    /// - `Messages` ← `Token`;
+    /// - `Custom` ← `Custom`.
+    ///
+    /// Errors pass through unchanged and are not filtered by mode. Asking for
+    /// the same mode twice does not duplicate events.
+    pub fn stream_with_modes(
+        &self,
+        input: S,
+        modes: &[StreamMode],
+    ) -> Pin<Box<dyn Stream<Item = Result<ModeStreamEvent<S>, GraphError>> + Send>> {
+        let modes = modes.to_vec();
+        let stream = self.stream(input);
+        Box::pin(stream.filter_map(move |item| {
+            let modes = modes.clone();
+            async move {
+                match item {
+                    Err(error) => Some(Err(error)),
+                    Ok(event) => {
+                        let mapped = match event {
+                            StreamEvent::Start(state)
+                            | StreamEvent::StateUpdate(state)
+                            | StreamEvent::End(state)
+                                if modes.contains(&StreamMode::Values) =>
+                            {
+                                Some(ModeStreamEvent::Values(state))
+                            }
+                            StreamEvent::NodeComplete(node, update)
+                                if modes.contains(&StreamMode::Updates) =>
+                            {
+                                Some(ModeStreamEvent::Updates { node, update })
+                            }
+                            StreamEvent::Token(node, delta)
+                                if modes.contains(&StreamMode::Messages) =>
+                            {
+                                Some(ModeStreamEvent::Messages { node, delta })
+                            }
+                            StreamEvent::Custom(node, payload)
+                                if modes.contains(&StreamMode::Custom) =>
+                            {
+                                Some(ModeStreamEvent::Custom { node, payload })
+                            }
+                            _ => None,
+                        };
+                        mapped.map(Ok)
+                    }
+                }
+            }
+        }))
+    }
+
+    /// Stream a single [`StreamMode`].
+    pub fn stream_mode(
+        &self,
+        input: S,
+        mode: StreamMode,
+    ) -> Pin<Box<dyn Stream<Item = Result<ModeStreamEvent<S>, GraphError>> + Send>> {
+        self.stream_with_modes(input, &[mode])
+    }
+
+    /// Collect the selected modes' events (test / batch helper).
+    pub async fn stream_modes_collected(
+        &self,
+        input: S,
+        modes: &[StreamMode],
+    ) -> GraphResult<Vec<ModeStreamEvent<S>>> {
+        let mut events = Vec::new();
+        let mut stream = self.stream_with_modes(input, modes);
         while let Some(event) = stream.next().await {
             events.push(event?);
         }

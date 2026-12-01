@@ -34,7 +34,7 @@
 //! 2. Only the child's final answer is returned, wrapped in a small JSON
 //!    envelope — no intermediate steps.
 //! 3. `depth` is capped by [`SubagentConfig::max_depth`]; exceeding it returns
-//!    a deterministic [`ToolError::ExecutionFailed`], never a panic.
+//!    a deterministic `ToolError::ExecutionFailed`, never a panic.
 //! 4. Tool subset / budget / approval belong to the factory: it constructs the
 //!    child executor, so the parent cannot silently grant more than it passes.
 
@@ -78,7 +78,10 @@ impl SubagentConfig {
 
 impl Default for SubagentConfig {
     fn default() -> Self {
-        Self::new("subagent", "Delegate a self-contained sub-task to a child agent")
+        Self::new(
+            "subagent",
+            "Delegate a self-contained sub-task to a child agent",
+        )
     }
 }
 
@@ -223,10 +226,8 @@ mod tests {
             &self,
             intermediate_steps: &[AgentStep],
             inputs: &HashMap<String, String>,
-            on_token: &mut (dyn FnMut(
-                String,
-            ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-                  + Send),
+            on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                      + Send),
             config: Option<&RunnableConfig>,
         ) -> Result<AgentOutput, AgentError> {
             let output = self.plan(intermediate_steps, inputs, config).await?;

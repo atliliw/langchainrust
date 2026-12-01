@@ -37,7 +37,10 @@ where
 {
     /// Builds a map step from an inner runnable and the output transform.
     pub fn new(inner: BoxRunnable, f: F) -> Self {
-        Self { inner, f: Arc::new(f) }
+        Self {
+            inner,
+            f: Arc::new(f),
+        }
     }
 }
 

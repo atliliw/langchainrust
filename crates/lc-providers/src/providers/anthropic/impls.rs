@@ -54,7 +54,10 @@ impl Runnable<Vec<Message>, LLMResult> for AnthropicChat {
 
         let model = self.config.model.clone();
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let token_stream = effective.stream_chat_internal(input).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let token_stream = effective
+            .stream_chat_internal_with_cancel(input, cancel)
+            .await?;
 
         // H4: True streaming — emit one LLMResult per token
         let stream = token_stream.map(move |token_result| match token_result {
@@ -64,6 +67,7 @@ impl Runnable<Vec<Message>, LLMResult> for AnthropicChat {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: Some(t),
+                finish_reason: None,
             }),
             Ok(AnthropicStreamToken::Text(t)) => Ok(LLMResult {
                 content: t,
@@ -71,6 +75,7 @@ impl Runnable<Vec<Message>, LLMResult> for AnthropicChat {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             }),
             Ok(AnthropicStreamToken::ToolCall(tc)) => Ok(LLMResult {
                 content: String::new(),
@@ -79,6 +84,7 @@ impl Runnable<Vec<Message>, LLMResult> for AnthropicChat {
                 // 0.22.0 C2: complete tool calls surface on the streaming path
                 tool_calls: Some(vec![tc]),
                 thinking_content: None,
+                finish_reason: None,
             }),
             Ok(AnthropicStreamToken::Usage(u)) => Ok(LLMResult {
                 content: String::new(),
@@ -87,9 +93,19 @@ impl Runnable<Vec<Message>, LLMResult> for AnthropicChat {
                     prompt_tokens: u.input_tokens,
                     completion_tokens: u.output_tokens,
                     total_tokens: u.input_tokens + u.output_tokens,
-                ..TokenUsage::default()}),
+                    ..TokenUsage::default()
+                }),
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
+            }),
+            Ok(AnthropicStreamToken::FinishReason(reason)) => Ok(LLMResult {
+                content: String::new(),
+                model: model.clone(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: Some(reason),
             }),
             Err(e) => Err(e),
         });
@@ -229,9 +245,14 @@ impl BaseChatModel for AnthropicChat {
         }
 
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let stream = effective.stream_chat_internal(messages).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let stream = effective
+            .stream_chat_internal_with_cancel(messages, cancel.clone())
+            .await?;
 
         let callbacks = config.and_then(|c| c.callbacks);
+        let finalize_callbacks = callbacks.clone();
+        let finalize_run = run.clone();
         let stream = stream.then(move |token_result| {
             let cbs = callbacks.clone();
             let run = run.clone();
@@ -253,6 +274,7 @@ impl BaseChatModel for AnthropicChat {
                     }
                     Ok(AnthropicStreamToken::Usage(_)) => {}
                     Ok(AnthropicStreamToken::ToolCall(_)) => {}
+                    Ok(AnthropicStreamToken::FinishReason(_)) => {}
                     Err(_) => {}
                 }
                 token_result
@@ -271,6 +293,7 @@ impl BaseChatModel for AnthropicChat {
                     text: String::new(),
                     token_usage: None,
                     tool_calls: None,
+                    finish_reason: None,
                 })],
                 Ok(AnthropicStreamToken::ToolCall(tc)) => vec![Ok(StreamChunk {
                     thinking_content: None,
@@ -278,6 +301,7 @@ impl BaseChatModel for AnthropicChat {
                     token_usage: None,
                     // 0.22.0 C2: complete tool calls surface on the streaming path
                     tool_calls: Some(vec![tc]),
+                    finish_reason: None,
                 })],
                 Ok(AnthropicStreamToken::Usage(usage)) => vec![Ok(StreamChunk {
                     thinking_content: None,
@@ -286,14 +310,28 @@ impl BaseChatModel for AnthropicChat {
                         prompt_tokens: usage.input_tokens,
                         completion_tokens: usage.output_tokens,
                         total_tokens: usage.input_tokens + usage.output_tokens,
-                    ..TokenUsage::default()}),
+                        ..TokenUsage::default()
+                    }),
                     tool_calls: None,
+                    finish_reason: None,
+                })],
+                Ok(AnthropicStreamToken::FinishReason(reason)) => vec![Ok(StreamChunk {
+                    thinking_content: None,
+                    text: String::new(),
+                    token_usage: None,
+                    tool_calls: None,
+                    finish_reason: Some(reason),
                 })],
                 Err(e) => vec![Err(e)],
             })
         });
 
-        Ok(Box::pin(stream))
+        Ok(crate::stream_finalize::finalize_stream(
+            Box::pin(stream),
+            finalize_run,
+            finalize_callbacks,
+            cancel,
+        ))
     }
 
     fn bind_tools(

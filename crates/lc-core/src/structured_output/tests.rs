@@ -50,6 +50,7 @@ impl Runnable<Vec<Message>, LLMResult> for MockChatModel {
             token_usage: None,
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 }
@@ -100,6 +101,7 @@ impl BaseChatModel for MockChatModel {
             token_usage: None,
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 
@@ -804,6 +806,7 @@ impl Runnable<Vec<Message>, LLMResult> for StreamingMockChatModel {
             token_usage: None,
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 }
@@ -855,6 +858,7 @@ impl BaseChatModel for StreamingMockChatModel {
             token_usage: None,
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 

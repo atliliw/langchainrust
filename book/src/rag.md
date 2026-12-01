@@ -191,6 +191,74 @@ let result = graph_rag.query("How does X relate to Y?", GraphQueryMode::Local).a
 // result.answer, result.sources, result.mode
 ```
 
+## RAPTOR: Recursive Summary Tree
+
+Short chunks retrieve badly when the answer needs the surrounding topic. RAPTOR
+keeps the leaves and adds summarized parents on top of them, so retrieval can
+match either the specific chunk or the theme above it.
+
+```rust
+use langchainrust::{
+    Document, RaptorConfig, RaptorIndex, RaptorRetriever, RaptorSearchMode,
+};
+use std::sync::Arc;
+
+let index = Arc::new(
+    RaptorIndex::build(
+        &documents,
+        summarizer,                       // Arc<dyn RaptorSummarizer>
+        RaptorConfig::new(4, 3),          // cluster_size, levels
+    )
+    .await?,
+);
+
+// Score leaves and summaries together.
+let collapsed = RaptorRetriever::new(index.clone());
+let hits = collapsed.search_with_scores("rust ownership memory", 5);
+
+// Descend the best summaries and return matched leaves + their ancestors.
+let traversal = RaptorRetriever::new(index)
+    .with_mode(RaptorSearchMode::TreeTraversal { beam: 2 });
+let hits = traversal.search_with_scores("rust ownership memory", 3);
+```
+
+- Building is offline: nodes are clustered by token-set Jaccard similarity (at
+  most `cluster_size` per cluster) and scored with the crate's BM25; no
+  embedding model is required.
+- `RaptorSummarizer` is the only model dependency: implement `summarize` with
+  any chat model. Summary failures propagate instead of producing a partial tree.
+- Results carry `raptor_level`, `raptor_summary`, and `raptor_node_id` metadata,
+  so callers can tell a generated summary from an original chunk.
+- `RaptorIndex` is immutable after build; `add_documents` returns
+  `RetrieverError::OperationNotSupported` — rebuild the index instead.
+
+## Contextual Retrieval
+
+Chunks lose their context when split out of a document: "It grew 3% year over
+year." does not say *what* grew. `ContextualEnhancer` asks a small model for one
+or two situating sentences per chunk at index time and indexes
+`context + original content`.
+
+```rust
+use langchainrust::{ContextualEnhancer, Document};
+
+let enhancer = ContextualEnhancer::new(small_llm)     // any BaseChatModel
+    .with_max_concurrency(4);
+let enhanced = enhancer.enhance_documents(&chunks).await;
+// enhanced[i].content = "<context>\n<original>"
+// enhanced[i].metadata["contextual_context"] = "<context>"
+```
+
+Properties:
+
+- **fail-open**: a failed generation logs a warning and keeps the original
+  content, so indexing never blocks on the enhancement;
+- **idempotent**: chunks that already carry `contextual_context` are passed
+  through, so re-running over an indexed corpus is a no-op;
+- bounded concurrency caps index-time cost;
+- the original content is preserved under the context prefix, and the context
+  stays auditable in metadata.
+
 ## Document Loaders
 
 | Loader | Format |
@@ -204,5 +272,83 @@ let result = graph_rag.query("How does X relate to Y?", GraphQueryMode::Local).a
 | `DocxLoader` | Word DOCX |
 | `WebScraperLoader` | Web pages |
 | `SitemapLoader` | Sitemap XML |
+| `XlsxLoader` | Excel workbooks (one document per non-empty row) |
+| `PptxLoader` | PowerPoint decks (one document per slide) |
+| `EpubLoader` | EPUB books (spine order, one document per chapter) |
+| `EmailLoader::eml` / `::mbox` | EML messages and mbox archives |
+| `SqlDumpLoader` | SQL dumps (comments stripped, one document per statement) |
+| `GitRepoLoader` | Checked-out repositories (text/source files) |
 
-All loaders implement `DocumentLoader` with `async fn load() -> Result<Vec<Document>, LoaderError>`.
+All loaders implement `DocumentLoader` with `async fn load() -> Result<Vec<Document>, LoaderError>`
+and the default `load_stream()` / `lazy_load()` replay path.
+
+### Object stores and SaaS connectors
+
+| Connector | Input |
+|---|---|
+| `S3ObjectLoader` | Public or presigned S3 object URL (SigV4 signing is not built in — presign instead) |
+| `GcsObjectLoader` | GCS bucket + object, optional bearer token |
+| `NotionLoader` | Notion page blocks (integration token) |
+| `ConfluenceLoader` | Confluence storage content (Bearer/Basic auth header) |
+
+Connectors go through the shared SSRF guard (private ranges rejected, IPs pinned,
+redirects capped, bodies size-capped). `parse_notion_blocks` and
+`parse_confluence_content` are pure JSON→text parsers and can be tested offline.
+
+## GraphRAG Persistence (B4)
+
+`GraphPersistence` snapshots entities, relations, communities, and summaries.
+Backends: `FileGraphPersistence` (atomic JSON), `MemoryGraphPersistence`,
+`Neo4jGraphPersistence` (one `LCGraphSnapshot` node over the HTTP transactional
+endpoint), and `PostgresGraphPersistence` (feature `graph-postgres`, one row).
+
+```rust
+let backend = langchainrust::FileGraphSnapshot::new("graph.json");
+graph.persist(&backend).await?;   // or graph.save_graph("graph.json")
+graph.restore(&backend).await?;   // adjacency rebuilt on load
+```
+
+Incremental ingestion dedupes entities by name; `GraphRAGConfig::with_gleaning_rounds(n)`
+adds `n` extra extraction rounds that ask the model for missed entities/relations
+(merged without duplicates; 0 disables).
+
+## Alternative Indexes (B5)
+
+| Index | Retrieval behaviour |
+|---|---|
+| `SummaryIndex` | Extractive summary per document (title + first N words); matches summaries, returns source docs |
+| `KeywordTableIndex` | Inverted keyword table; ranks documents by matching keyword count |
+| `HierarchicalNodeIndex` | Paragraph leaves under document parents; returns matched leaves plus parent docs |
+
+Each ships a `RetrieverTrait` implementation (`SummaryRetriever`,
+`KeywordTableRetriever`, `HierarchicalNodeRetriever`). All are lexical/BM25 and
+immutable after build.
+
+## Chunk Preprocessing (B6)
+
+```rust
+let headers = ContextualHeaderTransformer::new(
+    ContextualHeaderConfig::default().with_template("{title} | {section}"),
+);
+let chunk = headers.transform(&chunk); // deterministic prefix + metadata marker
+
+let chunker = PropositionChunker::new(llm, 12);
+let propositions = chunker.chunk(&document).await?; // one doc per proposition
+```
+
+`ContextualHeaderTransformer` needs no model; `PropositionChunker` accepts JSON
+(`{"propositions":[...]}`) or `<<<PROP>>>` delimiters and keeps the parent id in
+metadata.
+
+## Recursive & Ensemble Retrievers (B7)
+
+```rust
+let recursive = RecursiveRetriever::new(root, resolver, 2); // depth-bounded expansion
+let ensemble = EnsembleRetriever::new(vec![(bm25, 1.0), (vector, 1.0)]);
+```
+
+`RecursiveRetriever` expands each hit through a `DocumentResolver` (summary →
+source, parent → children) and halves the score per hop. `EnsembleRetriever`
+fuses rankings with weighted reciprocal-rank fusion; it is read-only, like the
+index retrievers. `LlmCompressor` already provides extractive/abstractive
+contextual compression.

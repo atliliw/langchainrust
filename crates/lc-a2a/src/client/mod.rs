@@ -797,7 +797,8 @@ impl A2AClient {
         sse_url: &str,
         message: A2AMessage,
     ) -> Result<A2ASubscription, A2AError> {
-        self.subscribe_with_context(sse_url, message, None, None).await
+        self.subscribe_with_context(sse_url, message, None, None)
+            .await
     }
 
     /// Subscribe to a task's lifecycle over `tasks/sendSubscribe`, optionally

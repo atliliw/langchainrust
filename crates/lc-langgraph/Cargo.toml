@@ -1,6 +1,6 @@
 [package]
 name = "lc-langgraph"
-version = "0.30.0"
+version = "0.32.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "LangGraph - Graph-based orchestration framework for building stateful LLM applications"
@@ -23,11 +23,19 @@ tempfile = "3.0"
 
 [features]
 default = []
+# C5: reqwest-backed transport for remote graph invocation.
+remote-graph = ["dep:reqwest"]
 mongodb-persistence = ["mongodb"]
 # Durable graph checkpointers (B2, 0.22.4)
 checkpoint-sqlite = ["dep:rusqlite"]
 checkpoint-postgres = ["dep:tokio-postgres"]
 checkpoint-redis = ["dep:redis"]
+
+[dependencies.reqwest]
+version = "0.12"
+default-features = false
+features = ["json", "rustls-tls"]
+optional = true
 
 [dependencies.mongodb]
 version = "2.8"

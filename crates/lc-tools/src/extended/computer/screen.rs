@@ -27,6 +27,9 @@ pub struct ComputerUseTool {
     pub(super) display_width: u32,
     pub(super) display_height: u32,
     pub(super) client: reqwest::Client,
+    /// Optional injected native backend (mock/remote); `None` falls back to the
+    /// feature-gated local executor.
+    pub(super) backend: Option<std::sync::Arc<dyn super::ScreenBackend>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -50,6 +53,7 @@ impl ComputerUseTool {
                 .timeout(Duration::from_secs(60))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
+            backend: None,
         }
     }
 
@@ -68,6 +72,27 @@ impl ComputerUseTool {
             display_width,
             display_height,
             client: reqwest::Client::new(),
+            backend: Some(std::sync::Arc::new(super::native::NativeScreenBackend)),
+        }
+    }
+
+    /// Creates a native-mode tool over an injected backend.
+    ///
+    /// This is how a mock screen (tests) or a remote screen service is wired
+    /// in without the `computer-native` feature or a real display.
+    pub fn new_with_backend(
+        display_width: u32,
+        display_height: u32,
+        backend: std::sync::Arc<dyn super::ScreenBackend>,
+    ) -> Self {
+        Self {
+            mode: ComputerMode::Native,
+            api_key: String::new(),
+            base_url: String::new(),
+            display_width,
+            display_height,
+            client: reqwest::Client::new(),
+            backend: Some(backend),
         }
     }
 
@@ -150,19 +175,30 @@ impl ComputerUseTool {
             ComputerMode::AnthropicApi => self.execute_anthropic(input).await,
             // V0.27 (Track 3): real local execution, feature-gated. Reaching
             // this branch requires an explicit `new_native()` construction.
-            #[cfg(feature = "computer-native")]
             ComputerMode::Native => {
-                super::native::NativeComputer {
-                    width: self.display_width,
-                    height: self.display_height,
+                if let Some(backend) = &self.backend {
+                    return backend
+                        .execute(input, self.display_width, self.display_height)
+                        .await;
                 }
-                .execute(input)
-                .await
+                #[cfg(feature = "computer-native")]
+                {
+                    super::native::NativeComputer {
+                        width: self.display_width,
+                        height: self.display_height,
+                    }
+                    .execute(input)
+                    .await
+                }
+                #[cfg(not(feature = "computer-native"))]
+                {
+                    Err(ToolError::InvalidInput(
+                        "native computer-use requires the `computer-native` feature or an \
+                         injected backend via new_with_backend"
+                            .to_string(),
+                    ))
+                }
             }
-            #[cfg(not(feature = "computer-native"))]
-            ComputerMode::Native => Err(ToolError::InvalidInput(
-                "native computer-use requires the `computer-native` feature".to_string(),
-            )),
         }
     }
 }

@@ -292,8 +292,7 @@ mod tests {
             "type": "object",
             "properties": {"name": {"type": "string"}}
         });
-        let output =
-            lc_core::JsonSchemaOutput::new("person", schema.clone()).with_strict(false);
+        let output = lc_core::JsonSchemaOutput::new("person", schema.clone()).with_strict(false);
         let value = serde_json::to_value(ResponseFormat::from_output(output)).unwrap();
         assert_eq!(value["json_schema"]["strict"], false);
         assert_eq!(value["json_schema"]["schema"], schema);

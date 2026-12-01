@@ -69,7 +69,8 @@ impl OpenAIChat {
     /// status code and (bounded) error body in the API variant.
     pub(crate) fn map_http_error(err: lc_core::http::HttpError) -> OpenAIError {
         match err {
-            lc_core::http::HttpError::Status { status, body } => {
+            lc_core::http::HttpError::Status { status, body }
+            | lc_core::http::HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
                 OpenAIError::Api(format!("HTTP {status}: {body}"))
             }
             other => OpenAIError::Http(other.to_string()),
@@ -101,6 +102,13 @@ impl OpenAIChat {
                 "content": message.content,
             }),
             lc_schema::MessageType::Human => {
+                // SCHEMA-01: explicit ordered parts are authoritative when they
+                // map to at least one content block; otherwise fall back to the
+                // legacy path below.
+                let ordered = Self::content_parts_to_openai_blocks(&message.content_parts);
+                if !ordered.is_empty() {
+                    return json!({"role": "user", "content": ordered});
+                }
                 // B7: one shared multimodal block builder (text + image/audio/
                 // video/PDF file); plain text keeps its string form so existing
                 // request bodies stay byte-identical.
@@ -111,6 +119,45 @@ impl OpenAIChat {
                 }
             }
             lc_schema::MessageType::AI => {
+                // SCHEMA-01: ordered parts (assistant replay). ToolUse parts are
+                // surfaced as `tool_calls` (Chat Completions has no tool-use
+                // content block); Thinking parts have no request equivalent and
+                // are skipped.
+                if !message.content_parts.is_empty() {
+                    let blocks = Self::content_parts_to_openai_blocks(&message.content_parts);
+                    let content = if blocks.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        json!(blocks)
+                    };
+                    let mut msg = json!({"role": "assistant", "content": content});
+                    let part_calls: Vec<serde_json::Value> = message
+                        .content_parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            lc_schema::ContentPart::ToolUse { id, name, input } => Some(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": input.to_string(),
+                                },
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    if !part_calls.is_empty() {
+                        msg["tool_calls"] = json!(part_calls);
+                    } else if let Some(tool_calls) = &message.tool_calls {
+                        msg["tool_calls"] = serde_json::to_value(tool_calls).unwrap_or_else(|e| {
+                            log::warn!(
+                                "OpenAI: failed to serialize tool_calls, omitting them: {e}"
+                            );
+                            serde_json::Value::Null
+                        });
+                    }
+                    return msg;
+                }
                 let mut msg = json!({
                     "role": "assistant",
                     "content": message.content,
@@ -129,6 +176,56 @@ impl OpenAIChat {
                 "content": message.content,
             }),
         }
+    }
+
+    /// Maps ordered [`lc_schema::ContentPart`]s onto OpenAI Chat Completions
+    /// content blocks, preserving caller order (SCHEMA-01).
+    ///
+    /// Text/image/audio/video/file parts use the same wire shapes as
+    /// [`crate::media::openai_user_blocks`]. ToolUse / ToolResult / Thinking
+    /// have no content-block form and are skipped here (assistant ToolUse parts
+    /// are surfaced as `tool_calls` by the AI arm). Returns an empty vector
+    /// when nothing maps, letting callers fall back to the legacy fields.
+    fn content_parts_to_openai_blocks(parts: &[lc_schema::ContentPart]) -> Vec<serde_json::Value> {
+        use lc_schema::ContentPart;
+
+        let mut blocks = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                ContentPart::Text { text } => blocks.push(json!({"type": "text", "text": text})),
+                ContentPart::Image { image } => {
+                    blocks.push(json!({"type": "image_url", "image_url": {"url": image.url}}))
+                }
+                ContentPart::Audio { audio } => {
+                    let Some((mime, data)) = crate::media::data_uri_parts(&audio.url) else {
+                        log::warn!("skipping audio content part with unresolved reference");
+                        continue;
+                    };
+                    let format = crate::media::openai_audio_format(mime).unwrap_or("wav");
+                    blocks.push(json!({
+                        "type": "input_audio",
+                        "input_audio": {"data": data, "format": format},
+                    }));
+                }
+                ContentPart::Video { video } => blocks.push(json!({
+                    "type": "input_video",
+                    "input_video": {"url": video.url},
+                })),
+                ContentPart::File { file } => {
+                    let filename = file.name.clone().unwrap_or_else(|| {
+                        crate::media::filename_from_url(&file.url, "document.pdf")
+                    });
+                    blocks.push(json!({
+                        "type": "file",
+                        "file": {"file_data": file.url, "filename": filename},
+                    }));
+                }
+                ContentPart::ToolUse { .. }
+                | ContentPart::ToolResult { .. }
+                | ContentPart::Thinking { .. } => {}
+            }
+        }
+        blocks
     }
 
     /// Builds the API request body.
@@ -249,10 +346,15 @@ impl OpenAIChat {
         &self,
     ) -> StructuredOutputMethod<T> {
         use schemars::schema_for;
-        let schema = serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| {
+        let mut schema = serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| {
             // H64: Schema generation should not silently produce null
             serde_json::json!({"type": "object", "properties": {}})
         });
+        // Strict tool calling requires `additionalProperties: false` and every
+        // property listed in `required`. Without this normalization the request
+        // is rejected by OpenAI even though `strict: true` is set (the native
+        // `json_schema` path always normalized; the tool path did not).
+        crate::openai::make_strict_schema(&mut schema);
 
         let tool = ToolDefinition::new("structured_output", "Return structured JSON output")
             .with_parameters(schema)
@@ -368,7 +470,10 @@ impl Runnable<Vec<Message>, LLMResult> for OpenAIChat {
 
         let model = self.config.model.clone();
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let token_stream = effective.stream_chat_internal(input).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let token_stream = effective
+            .stream_chat_internal_with_cancel(input, cancel)
+            .await?;
 
         // H4: True streaming — emit one LLMResult per token instead of
         // collecting all tokens first and emitting a single result.
@@ -381,6 +486,7 @@ impl Runnable<Vec<Message>, LLMResult> for OpenAIChat {
                 token_usage: chunk.token_usage,
                 tool_calls: chunk.tool_calls,
                 thinking_content: chunk.thinking_content,
+                finish_reason: chunk.finish_reason,
             }),
             Err(e) => Err(e),
         });
@@ -457,12 +563,15 @@ impl BaseChatModel for OpenAIChat {
         // Q4: honor `config.streaming` — aggregate the streaming token stream
         // into a single LLMResult instead of ignoring the field.
         let result = if effective.config.streaming {
-            let stream = effective.stream_chat_internal(messages.clone()).await?;
+            let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+            let stream = effective
+                .stream_chat_internal_with_cancel(messages.clone(), cancel)
+                .await?;
             // 0.22.0 audit fix (Medium): the aggregate path must carry
             // tool_calls and token_usage through from the stream's terminal
             // chunks, not just the text. 0.25.0: reasoning deltas
             // (StreamChunk::thinking_content) are concatenated too.
-            let (content, thinking_content, token_usage, tool_calls) =
+            let (content, thinking_content, token_usage, tool_calls, finish_reason) =
                 Self::aggregate_stream(stream).await?;
             Ok(LLMResult {
                 content,
@@ -470,6 +579,7 @@ impl BaseChatModel for OpenAIChat {
                 token_usage,
                 tool_calls,
                 thinking_content,
+                finish_reason,
             })
         } else {
             effective.chat_internal(messages.clone()).await
@@ -541,9 +651,14 @@ impl BaseChatModel for OpenAIChat {
         }
 
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let stream = effective.stream_chat_internal(messages).await?;
+        let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+        let stream = effective
+            .stream_chat_internal_with_cancel(messages, cancel.clone())
+            .await?;
 
         let callbacks = config.and_then(|c| c.callbacks);
+        let finalize_callbacks = callbacks.clone();
+        let finalize_run = run.clone();
         let stream = stream.then(move |token_result| {
             let cbs = callbacks.clone();
             let run = run.clone();
@@ -559,7 +674,12 @@ impl BaseChatModel for OpenAIChat {
             }
         });
 
-        Ok(Box::pin(stream))
+        Ok(crate::stream_finalize::finalize_stream(
+            Box::pin(stream),
+            finalize_run,
+            finalize_callbacks,
+            cancel,
+        ))
     }
 
     fn bind_tools(
@@ -691,6 +811,7 @@ impl OpenAIChat {
             message,
             chat_response.model,
             chat_response.usage,
+            choice.finish_reason.clone(),
         ))
     }
 
@@ -704,6 +825,7 @@ impl OpenAIChat {
         message: &OpenAIMessage,
         model: String,
         usage: Option<OpenAIUsage>,
+        finish_reason: Option<String>,
     ) -> LLMResult {
         let content = message
             .content
@@ -733,15 +855,33 @@ impl OpenAIChat {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
                 total_tokens: u.total_tokens,
-            ..TokenUsage::default()}),
+                ..TokenUsage::default()
+            }),
             tool_calls: message.tool_calls.clone(),
             thinking_content,
+            finish_reason,
         }
     }
 
-    async fn stream_chat_internal(
+    /// Internal streaming implementation without a cancellation token.
+    ///
+    /// Kept for in-crate callers/tests; the trait paths use
+    /// [`Self::stream_chat_internal_with_cancel`] so a caller-supplied
+    /// [`lc_core::runnables::CancellationToken`] aborts the read loop and drops
+    /// the HTTP response (closing the connection).
+    #[allow(dead_code)] // in-crate tests still call the no-token variant
+    pub(crate) async fn stream_chat_internal(
         &self,
         messages: Vec<Message>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, OpenAIError>> + Send>>, OpenAIError>
+    {
+        self.stream_chat_internal_with_cancel(messages, None).await
+    }
+
+    pub(crate) async fn stream_chat_internal_with_cancel(
+        &self,
+        messages: Vec<Message>,
+        cancel: Option<lc_core::runnables::CancellationToken>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, OpenAIError>> + Send>>, OpenAIError>
     {
         use super::sse::{SSEParser, SseByteFramer, StreamToolCallAccumulator};
@@ -772,11 +912,17 @@ impl OpenAIChat {
         tokio::spawn(async move {
             use futures_util::StreamExt;
             let mut byte_stream = byte_stream;
+            // CORE-05: a cancellation token supplied by the caller aborts the
+            // read loop; dropping `byte_stream` here drops the HTTP response,
+            // which closes the connection instead of draining it in background.
             // 0.20.0 S3.2: accumulate streaming tool_calls deltas so the terminal
             // chunk carries complete tool calls (previously dropped, which made
             // tool-call steps fall back to non-streaming plan() in lc-agents).
             let mut tool_acc = StreamToolCallAccumulator::default();
             let mut tool_calls_emitted = false;
+            // The provider reports why generation ended on a choice. Hold it so
+            // the terminal chunk (usage / flushed tool calls) can carry it too.
+            let mut finish_reason: Option<String> = None;
             // 0.22.0 audit fix (Medium): `[DONE]` must also exit the outer
             // byte-chunk loop, not just the inner event loop.
             let mut done = false;
@@ -788,7 +934,16 @@ impl OpenAIChat {
             // `finish_reason` alone keeps OpenAI-compatible providers that close the
             // body right after the terminal chunk (no `[DONE]`) working.
             let mut saw_terminal = false;
-            while let Some(chunk_result) = byte_stream.next().await {
+            loop {
+                let next = if let Some(token) = cancel.as_ref() {
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        next = byte_stream.next() => next,
+                    }
+                } else {
+                    byte_stream.next().await
+                };
+                let Some(chunk_result) = next else { break };
                 // H2 fix: propagate network errors to the consumer
                 // Must be done OUTSIDE the mutex scope to avoid Send issue
                 let chunk_bytes = match chunk_result {
@@ -856,6 +1011,7 @@ impl OpenAIChat {
                                             thinking_content: Some(reasoning.to_string()),
                                             token_usage: None,
                                             tool_calls: None,
+                                            finish_reason: None,
                                         }))
                                         .await
                                         .is_err()
@@ -873,7 +1029,10 @@ impl OpenAIChat {
                             // the model signalled the end of generation (`stop`,
                             // `tool_calls`, `length`, …). This is the fallback signal for
                             // OpenAI-compatible servers that omit `[DONE]`.
-                            if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
+                            if let Some(reason) =
+                                chunk.choices.iter().find_map(|c| c.finish_reason.clone())
+                            {
+                                finish_reason = Some(reason);
                                 saw_terminal = true;
                             }
                             // OpenAI carries usage at the end of the stream (usually in the
@@ -895,7 +1054,8 @@ impl OpenAIChat {
                                     prompt_tokens: usage.prompt_tokens,
                                     completion_tokens: usage.completion_tokens,
                                     total_tokens: usage.total_tokens,
-                                ..TokenUsage::default()};
+                                    ..TokenUsage::default()
+                                };
                                 // T5 (v0.23.0): surface reasoning-token spend on the
                                 // terminal usage chunk too, mirroring the non-stream path.
                                 if let Some(r) = usage.reasoning_tokens() {
@@ -913,6 +1073,7 @@ impl OpenAIChat {
                                     text: String::new(),
                                     token_usage: Some(token_usage),
                                     tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+                                    finish_reason: finish_reason.clone(),
                                 };
                                 if tx.send(Ok(final_chunk)).await.is_err() {
                                     return;
@@ -956,6 +1117,7 @@ impl OpenAIChat {
                             text: String::new(),
                             token_usage: None,
                             tool_calls: Some(tool_calls),
+                            finish_reason: finish_reason.clone(),
                         }))
                         .await;
                 }
@@ -968,7 +1130,8 @@ impl OpenAIChat {
 
     /// Aggregates a token stream into a single result payload (Q4).
     ///
-    /// Returns `(content, thinking_content, token_usage, tool_calls)`. This is
+    /// Returns `(content, thinking_content, token_usage, tool_calls,
+    /// finish_reason)`. This is
     /// the piece that makes `config.streaming` observable: the non-streaming
     /// `chat()` path consumes the token stream through here. Terminal chunks
     /// (usage / accumulated tool calls) are merged in so the aggregate path
@@ -981,6 +1144,7 @@ impl OpenAIChat {
             Option<String>,
             Option<TokenUsage>,
             Option<Vec<lc_core::tools::ToolCall>>,
+            Option<String>,
         ),
         OpenAIError,
     > {
@@ -989,6 +1153,7 @@ impl OpenAIChat {
         let mut thinking = String::new();
         let mut token_usage = None;
         let mut tool_calls = None;
+        let mut finish_reason = None;
         while let Some(item) = stream.next().await {
             let chunk = item?;
             content.push_str(&chunk.text);
@@ -1003,12 +1168,16 @@ impl OpenAIChat {
             if chunk.tool_calls.is_some() {
                 tool_calls = chunk.tool_calls;
             }
+            if chunk.finish_reason.is_some() {
+                finish_reason = chunk.finish_reason;
+            }
         }
         Ok((
             content,
             (!thinking.is_empty()).then_some(thinking),
             token_usage,
             tool_calls,
+            finish_reason,
         ))
     }
 }

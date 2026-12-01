@@ -125,7 +125,24 @@ run_soft "clippy --workspace --all-targets" cargo clippy --workspace --all-targe
 run "cargo test --workspace --no-fail-fast" cargo test --workspace --no-fail-fast -j "$JOBS"
 
 # ---- 5. rustdoc -----------------------------------------------------------
-run "rustdoc -D warnings --no-deps" env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps -j "$JOBS" "${FEATURES[@]}"
+# sqlx-postgres 0.8.0's rustdoc fails on recent rustc (E0277 `!: Decode`), and
+# sqlx cannot be pinned higher without a libsqlite3-sys links conflict with
+# rusqlite (see crates/lc/Cargo.toml). Only pgvector-storage /
+# checkpoint-postgres pull it in, forwarded through the facade's --all-features.
+# So in CI mode the facade and the two sqlx-pg owners are excluded from the
+# all-features workspace doc and documented separately with default features —
+# matching the docs.rs feature surface, which also excludes pgvector-storage.
+rustdoc_gate() {
+  if [ "$ALL_FEATURES" = true ]; then
+    env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps -j "$JOBS" --all-features \
+      --exclude langchainrust --exclude lc-vector-stores --exclude lc-langgraph
+    env RUSTDOCFLAGS="-D warnings" cargo doc -p langchainrust -p lc-vector-stores -p lc-langgraph \
+      --no-deps -j "$JOBS"
+  else
+    env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps -j "$JOBS"
+  fi
+}
+run "rustdoc -D warnings --no-deps" rustdoc_gate
 
 # ---- 6. semver-checks -----------------------------------------------------
 # Local mode uses --default-features: cargo-semver-checks re-resolves deps in a
@@ -137,11 +154,20 @@ run "rustdoc -D warnings --no-deps" env RUSTDOCFLAGS="-D warnings" cargo doc --w
 # feature-gated APIs.
 SEMVER_FEATURES=(--default-features)
 if [ "$ALL_FEATURES" = true ]; then SEMVER_FEATURES=(--all-features); fi
+# Under all-features, semver-checks docs every crate and trips on features that
+# cannot build on the runner / break rustdoc, none of which is semver-relevant:
+#   - pgvector-storage / checkpoint-postgres → sqlx-postgres 0.8.0 rustdoc E0277
+#     (sqlx cannot be pinned higher; same exclusion policy as the rustdoc step);
+#   - computer-native → libdbus-sys build fails (needs system dbus dev libs).
+SEMVER_EXCLUDE=()
+if [ "$ALL_FEATURES" = true ]; then
+  SEMVER_EXCLUDE=(--exclude-features pgvector-storage,checkpoint-postgres,computer-native)
+fi
 
 if [ "${SKIP_SEMVER:-0}" = "1" ]; then
   warn "SKIP_SEMVER=1: skipping semver-checks"
 elif command -v cargo-semver-checks >/dev/null 2>&1; then
-  run "semver-checks --baseline ${BASELINE}" cargo semver-checks --workspace --baseline-version "$BASELINE" "${SEMVER_FEATURES[@]}"
+  run "semver-checks --baseline ${BASELINE}" cargo semver-checks --workspace --exclude lc-cli --baseline-version "$BASELINE" "${SEMVER_FEATURES[@]}" "${SEMVER_EXCLUDE[@]}"
 else
   warn "cargo-semver-checks is not installed; skipping locally (CI pre-publish runs it). Install it or confirm with SKIP_SEMVER=1"
 fi

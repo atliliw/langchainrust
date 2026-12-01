@@ -18,6 +18,7 @@ use crate::gateway::MethodRateLimiter;
 use crate::protocol::{
     InputRequired, MCPError, MCPRequest, MrtrAnswer, MrtrQuestion, MrtrRoundTrip, RequestMeta,
 };
+use crate::skills::{SkillBody, SkillDescriptor};
 use crate::transport::stateless::{default_meta, StatelessTransport};
 use crate::types::{ListToolsParams, ListToolsResult, MCPToolDefinition, MCPToolResult};
 
@@ -111,10 +112,7 @@ impl crate::tool_client::McpToolClient for StatelessMcpClient {
         StatelessMcpClient::list_tools(self).await
     }
 
-    async fn list_tools_page(
-        &self,
-        cursor: Option<String>,
-    ) -> Result<ListToolsResult, MCPError> {
+    async fn list_tools_page(&self, cursor: Option<String>) -> Result<ListToolsResult, MCPError> {
         StatelessMcpClient::list_tools_page(self, cursor).await
     }
 
@@ -296,6 +294,24 @@ impl StatelessMcpClient {
         self.send("server/discover", None).await
     }
 
+    /// `skills/list` (SEP-2640): the manifest of skills the server ships.
+    pub async fn list_skills(&self) -> Result<Vec<SkillDescriptor>, MCPError> {
+        let result = self.send("skills/list", None).await?;
+        let list = result
+            .get("skills")
+            .ok_or_else(|| MCPError::new(-1, "skills/list response missing 'skills' field"))?;
+        serde_json::from_value(list.clone())
+            .map_err(|e| MCPError::new(-1, format!("failed to parse skill list: {e}")))
+    }
+
+    /// `skills/get` (SEP-2640): the full markdown body of one skill by name.
+    pub async fn get_skill(&self, name: &str) -> Result<SkillBody, MCPError> {
+        let params = json!({ "name": name });
+        let result = self.send("skills/get", Some(params)).await?;
+        serde_json::from_value(result)
+            .map_err(|e| MCPError::new(-1, format!("failed to parse skill body: {e}")))
+    }
+
     /// `tools/list` (uncached).
     pub async fn list_tools(&self) -> Result<Vec<MCPToolDefinition>, MCPError> {
         let result = self.send("tools/list", None).await?;
@@ -317,9 +333,8 @@ impl StatelessMcpClient {
         cursor: Option<String>,
     ) -> Result<ListToolsResult, MCPError> {
         let params = ListToolsParams { cursor };
-        let params = serde_json::to_value(&params).map_err(|e| {
-            MCPError::new(-1, format!("failed to encode tools/list params: {e}"))
-        })?;
+        let params = serde_json::to_value(&params)
+            .map_err(|e| MCPError::new(-1, format!("failed to encode tools/list params: {e}")))?;
         let result = self.send("tools/list", Some(params)).await?;
         serde_json::from_value(result)
             .map_err(|e| MCPError::new(-1, format!("failed to parse tool list: {e}")))

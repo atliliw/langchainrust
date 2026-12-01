@@ -563,9 +563,7 @@ mod tests {
     #[tokio::test]
     async fn test_busy_loop_timeout_reaps_child() {
         let sandbox = LocalSandbox::new();
-        let result = sandbox
-            .run("while True: pass", Language::Python, 200)
-            .await;
+        let result = sandbox.run("while True: pass", Language::Python, 200).await;
 
         match result {
             Err(SandboxError::Timeout(ms)) => assert_eq!(ms, 200),

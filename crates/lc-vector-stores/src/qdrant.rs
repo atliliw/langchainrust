@@ -2,7 +2,10 @@
 //! Qdrant vector store implementation
 
 use crate::hybrid_native::{NativeHybridQuery, NativeHybridSearch};
-use crate::{Document, FilterOp, MetadataFilter, SearchResult, VectorStore, VectorStoreError};
+use crate::{
+    validate_namespace, Document, FilterOp, MetadataFilter, SearchResult, VectorStore,
+    VectorStoreError,
+};
 use async_trait::async_trait;
 use qdrant_client::{
     qdrant::{
@@ -231,6 +234,81 @@ impl QdrantVectorStore {
             .map(scored_point_to_result)
             .collect())
     }
+
+    /// Writes a batch into one namespace.
+    ///
+    /// The namespace is stored as a reserved `namespace` payload field, and the
+    /// deterministic point id includes it so the same logical id can coexist in
+    /// different namespaces.
+    async fn add_documents_with_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        if documents.len() != embeddings.len() {
+            return Err(VectorStoreError::StorageError(
+                "document count and embedding count mismatch".to_string(),
+            ));
+        }
+        if documents.is_empty() {
+            return Ok(Vec::new());
+        }
+        for embedding in &embeddings {
+            if embedding.len() != self.config.vector_size {
+                return Err(VectorStoreError::StorageError(format!(
+                    "vector dimension mismatch: expected {}, got {}",
+                    self.config.vector_size,
+                    embedding.len()
+                )));
+            }
+        }
+
+        let mut ids = Vec::new();
+        let mut points = Vec::new();
+        for (doc, embedding) in documents.into_iter().zip(embeddings) {
+            let user_id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+            let internal_uuid =
+                deterministic_point_uuid(&self.config.collection_name, namespace, &user_id);
+            let point_id = PointId::from(internal_uuid.to_string());
+
+            let mut payload = Payload::new();
+            payload.insert("content", doc.content.clone());
+            payload.insert("doc_id", user_id.clone());
+            payload.insert("namespace", namespace.to_string());
+            for (key, value) in &doc.metadata {
+                if key == "content" || key == "doc_id" || key == "namespace" {
+                    continue;
+                }
+                payload.insert(key.clone(), value.clone());
+            }
+
+            points.push(PointStruct::new(point_id, embedding, payload));
+            ids.push(user_id);
+        }
+
+        self.client
+            .upsert_points(UpsertPointsBuilder::new(
+                &self.config.collection_name,
+                points,
+            ))
+            .await
+            .map_err(|e| {
+                VectorStoreError::StorageError(format!("failed to insert documents: {}", e))
+            })?;
+        Ok(ids)
+    }
+}
+
+/// Payload filter selecting exactly one namespace.
+fn namespace_filter(namespace: &str) -> Filter {
+    if namespace.is_empty() {
+        // Matches both an empty string and a missing field, so documents
+        // written before namespace support stay in the default namespace.
+        Filter::must([Condition::is_empty("namespace")])
+    } else {
+        Filter::must([Condition::matches("namespace", namespace.to_string())])
+    }
 }
 
 /// Converts a Qdrant payload [`Value`] to a [`serde_json::Value`].
@@ -266,7 +344,7 @@ pub(crate) fn scored_point_to_result(scored_point: ScoredPoint) -> SearchResult 
 
     let mut metadata = HashMap::new();
     for (key, value) in &payload {
-        if key != "content" && key != "doc_id" {
+        if key != "content" && key != "doc_id" && key != "namespace" {
             // M-21: preserve the original value (number / bool / object), not just
             // strings — previously numeric/bool metadata was silently dropped on
             // round-trip (server-side filtering matched, but the returned type was lost).
@@ -413,73 +491,73 @@ impl VectorStore for QdrantVectorStore {
         documents: Vec<Document>,
         embeddings: Vec<Vec<f32>>,
     ) -> Result<Vec<String>, VectorStoreError> {
-        if documents.len() != embeddings.len() {
-            return Err(VectorStoreError::StorageError(
-                "document count and embedding count mismatch".to_string(),
-            ));
+        // 0.22.0 C5: the internal point id is deterministic (UUIDv5 over the
+        // user doc id + namespace), so re-adding a document upserts it instead
+        // of creating parallel duplicates.
+        self.add_documents_with_namespace(documents, embeddings, "")
+            .await
+    }
+
+    async fn add_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        self.add_documents_with_namespace(documents, embeddings, namespace)
+            .await
+    }
+
+    async fn upsert_documents_in_namespace(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        // Qdrant point ids are deterministic, so an upsert is the same write.
+        self.add_documents_in_namespace(documents, embeddings, namespace)
+            .await
+    }
+
+    async fn search_in_namespace(
+        &self,
+        query_embedding: &[f32],
+        k: usize,
+        namespace: &str,
+    ) -> Result<Vec<SearchResult>, VectorStoreError> {
+        validate_namespace(namespace)?;
+        if query_embedding.len() != self.config.vector_size {
+            return Err(VectorStoreError::StorageError(format!(
+                "query vector dimension mismatch: expected {}, got {}",
+                self.config.vector_size,
+                query_embedding.len()
+            )));
         }
+        let builder = QueryPointsBuilder::new(&self.config.collection_name)
+            .query(query_embedding.to_vec())
+            .limit(k as u64)
+            .with_payload(true)
+            .filter(namespace_filter(namespace));
+        self.search_impl(builder).await
+    }
 
-        if documents.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        for embedding in &embeddings {
-            if embedding.len() != self.config.vector_size {
-                return Err(VectorStoreError::StorageError(format!(
-                    "vector dimension mismatch: expected {}, got {}",
-                    self.config.vector_size,
-                    embedding.len()
-                )));
-            }
-        }
-
-        let mut ids = Vec::new();
-        let mut points = Vec::new();
-
-        for (doc, embedding) in documents.into_iter().zip(embeddings) {
-            let user_id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
-
-            // 0.22.0 C5 fix: the internal point id is **deterministic** —
-            // UUIDv5 over the user doc id. Previously it was a fresh random
-            // UUID per insert, so re-adding the same document created parallel
-            // duplicate vectors that crowded out top-k (the payload `doc_id`
-            // alone cannot dedupe because point ids never match).
-            let internal_uuid = deterministic_point_uuid(&self.config.collection_name, &user_id);
-            let point_id = PointId::from(internal_uuid.to_string());
-
-            let mut payload = Payload::new();
-            payload.insert("content", doc.content.clone());
-            payload.insert("doc_id", user_id.clone()); // the user ID is stored in the payload
-
-            // H-2 (0.28 audit): never let user metadata silently overwrite the
-            // reserved `content` / `doc_id` payload keys — doing so replaced the
-            // stored text / id, so reads via `get_document` / `delete_document`
-            // by the original id stopped matching and the real content was lost.
-            // Metadata keys with these names are skipped (their payload slots are
-            // owned by the document body and identity, not free-form tags).
-            for (key, value) in &doc.metadata {
-                if key == "content" || key == "doc_id" {
-                    continue;
-                }
-                payload.insert(key.clone(), value.clone());
-            }
-
-            let point = PointStruct::new(point_id, embedding, payload);
-            points.push(point);
-            ids.push(user_id);
-        }
-
+    async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
+        validate_namespace(namespace)?;
+        let filter = Filter::must([
+            Condition::matches("doc_id", id.to_string()),
+            Condition::from(namespace_filter(namespace)),
+        ]);
         self.client
-            .upsert_points(UpsertPointsBuilder::new(
-                &self.config.collection_name,
-                points,
-            ))
+            .delete_points(DeletePointsBuilder::new(&self.config.collection_name).points(filter))
             .await
             .map_err(|e| {
-                VectorStoreError::StorageError(format!("failed to insert documents: {}", e))
+                VectorStoreError::StorageError(format!(
+                    "failed to delete document in namespace: {}",
+                    e
+                ))
             })?;
-
-        Ok(ids)
+        Ok(())
     }
 
     async fn similarity_search(
@@ -503,7 +581,12 @@ impl VectorStore for QdrantVectorStore {
     }
 
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
-        let filter = Filter::must([Condition::matches("doc_id", id.to_string())]);
+        // Only the default namespace: a namespaced document with the same
+        // logical id must not leak through the un-namespaced getter.
+        let filter = Filter::must([
+            Condition::matches("doc_id", id.to_string()),
+            Condition::from(namespace_filter("")),
+        ]);
 
         let results = self
             .client
@@ -536,7 +619,7 @@ impl VectorStore for QdrantVectorStore {
 
             let mut metadata = HashMap::new();
             for (key, value) in &payload_map {
-                if key != "content" && key != "doc_id" {
+                if key != "content" && key != "doc_id" && key != "namespace" {
                     // M-21: preserve original number/bool/object values, not only strings.
                     if let Some(json) = payload_value_to_json(value) {
                         metadata.insert(key.clone(), json);
@@ -555,7 +638,11 @@ impl VectorStore for QdrantVectorStore {
     }
 
     async fn get_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
-        let filter = Filter::must([Condition::matches("doc_id", id.to_string())]);
+        // Default namespace only (see `get_document`).
+        let filter = Filter::must([
+            Condition::matches("doc_id", id.to_string()),
+            Condition::from(namespace_filter("")),
+        ]);
 
         let results = self
             .client
@@ -582,7 +669,11 @@ impl VectorStore for QdrantVectorStore {
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
-        let filter = Filter::must([Condition::matches("doc_id", id.to_string())]);
+        // Default namespace only (see `get_document`).
+        let filter = Filter::must([
+            Condition::matches("doc_id", id.to_string()),
+            Condition::from(namespace_filter("")),
+        ]);
 
         self.client
             .delete_points(DeletePointsBuilder::new(&self.config.collection_name).points(filter))
@@ -636,11 +727,18 @@ impl VectorStore for QdrantVectorStore {
 /// `(collection_name, user_doc_id)` in a fixed namespace. Same document in
 /// the same collection always maps to the same point, so re-ingesting a
 /// document **upserts** it instead of creating parallel duplicate vectors.
-fn deterministic_point_uuid(collection: &str, doc_id: &str) -> Uuid {
+fn deterministic_point_uuid(collection: &str, namespace: &str, doc_id: &str) -> Uuid {
     // Fixed namespace (any constant UUID works; this one is a reserved
     // example namespace so we are not colliding with DNS/OID/URL names).
-    let namespace = uuid::uuid!("167f0e54-3d37-4a72-a58b-8b2a1c6d5f10");
-    Uuid::new_v5(&namespace, format!("{collection}:{doc_id}").as_bytes())
+    let uuid_namespace = uuid::uuid!("167f0e54-3d37-4a72-a58b-8b2a1c6d5f10");
+    // Keep the pre-namespace key for the default namespace so existing points
+    // keep the same id (re-ingest stays an upsert, not a duplicate).
+    let key = if namespace.is_empty() {
+        format!("{collection}:{doc_id}")
+    } else {
+        format!("{collection}:{namespace}:{doc_id}")
+    };
+    Uuid::new_v5(&uuid_namespace, key.as_bytes())
 }
 
 #[cfg(test)]

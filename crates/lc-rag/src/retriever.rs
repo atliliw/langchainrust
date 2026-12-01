@@ -36,6 +36,13 @@ pub enum RetrieverError {
     /// A document handed to a retriever is malformed for its modality
     /// (e.g. an image document missing its reference). B7 multimodal retrieval.
     InvalidDocument(String),
+
+    /// Streaming ingestion failed inside a [`crate::loaders::DocumentLoader`].
+    ///
+    /// `load_stream` surfaces loader failures on this unified retriever error so
+    /// callers can consume one error type whether the stream came from a store
+    /// or from a file loader.
+    LoaderError(String),
 }
 
 impl std::fmt::Display for RetrieverError {
@@ -50,6 +57,7 @@ impl std::fmt::Display for RetrieverError {
             }
             RetrieverError::NoResults => write!(f, "no relevant documents found"),
             RetrieverError::InvalidDocument(msg) => write!(f, "invalid document: {msg}"),
+            RetrieverError::LoaderError(msg) => write!(f, "loader error: {msg}"),
         }
     }
 }
@@ -59,6 +67,12 @@ impl std::error::Error for RetrieverError {}
 impl From<VectorStoreError> for RetrieverError {
     fn from(e: VectorStoreError) -> Self {
         RetrieverError::StoreError(e)
+    }
+}
+
+impl From<crate::loaders::LoaderError> for RetrieverError {
+    fn from(e: crate::loaders::LoaderError) -> Self {
+        RetrieverError::LoaderError(e.to_string())
     }
 }
 

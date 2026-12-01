@@ -13,6 +13,11 @@
 //!   for connection/timeout transport errors. `501` and `505` are returned
 //!   immediately — retrying a "not implemented"/"version unsupported" response
 //!   just hammers a server that can never succeed.
+//! - Retrying a status response is a *post-dispatch* retry: non-idempotent
+//!   methods (POST/PUT/PATCH/DELETE) default to
+//!   [`TransportRetryMode::PreDispatchOnly`], so such a response is returned to
+//!   the caller (as [`HttpError::Api`], carrying `Retry-After`) unless the
+//!   caller explicitly opts in with [`RequestOptions::retry_mode`].
 //! - `Retry-After` is honored in both its forms (delta-seconds **and**
 //!   IMF-fixdate, per RFC 9110) and is never truncated by the backoff cap.
 //! - Backoff uses full jitter; retry sleeps are cancellation-aware.
@@ -33,11 +38,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::{Stream, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
+use serde::Serialize;
 use serde_json::Value;
 use tracing::Instrument;
 
 use crate::runnables::CancellationToken;
-use crate::ssrf::read_body_bounded;
+use crate::ssrf::{read_body_bounded, read_body_bounded_bytes};
 
 /// Default TCP connect timeout for both profiles.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,6 +67,63 @@ pub const DEFAULT_SSE_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Upper bound read from an error response body so messages stay bounded.
 pub const ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Structured detail for a non-success HTTP response.
+///
+/// `HttpError::Api` carries the pieces a caller needs to decide whether (and
+/// when) to retry without re-parsing a display string: the numeric status, the
+/// bounded body, the server's `Retry-After` hint, and a correlation id when the
+/// server sent one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiError {
+    /// Numeric HTTP status code.
+    pub status: u16,
+    /// Bounded (truncated) response body.
+    pub body: String,
+    /// Parsed `Retry-After`, in either delta-seconds or IMF-fixdate form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<Duration>,
+    /// Server request/correlation id (`x-request-id` and common variants).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl ApiError {
+    /// Builds an error from a status and body, without header metadata.
+    pub fn new(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+            retry_after: None,
+            request_id: None,
+        }
+    }
+
+    /// Captures status, body, `Retry-After` and request id from a response.
+    pub fn from_response(status: StatusCode, headers: &HeaderMap, body: impl Into<String>) -> Self {
+        Self {
+            status: status.as_u16(),
+            body: body.into(),
+            retry_after: parse_retry_after(headers),
+            request_id: parse_request_id(headers),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP status {}: {}", self.status, self.body)?;
+        if let Some(after) = self.retry_after {
+            write!(f, " (retry after {after:?})")?;
+        }
+        if let Some(id) = &self.request_id {
+            write!(f, " (request id {id})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 /// Errors produced by the unified HTTP layer.
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +156,10 @@ pub enum HttpError {
         limit: usize,
     },
     /// A non-success HTTP status. Error bodies are read with a small bound.
+    ///
+    /// Kept for source compatibility with existing pattern matches. New
+    /// responses are reported as [`HttpError::Api`], which carries the same
+    /// status/body plus `Retry-After` and request-id metadata.
     #[error("HTTP status {status}: {body}")]
     Status {
         /// Numeric status code.
@@ -100,20 +167,62 @@ pub enum HttpError {
         /// Bounded response body.
         body: String,
     },
+    /// A non-success HTTP response with structured retry metadata.
+    #[error("{0}")]
+    Api(ApiError),
 }
 
-/// Which transport errors are eligible for retry.
+impl HttpError {
+    /// The HTTP status code, when the failure was a response status.
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Self::Api(err) => Some(err.status),
+            Self::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Whether this failure class is worth another attempt.
+    ///
+    /// Status responses use the shared retriable set (`408/429/500/502/503/504`);
+    /// transport and timeout failures are potentially transient. This is a
+    /// class-level answer only: `HttpClient::execute` additionally gates
+    /// status retries on the request's idempotency (see
+    /// [`TransportRetryMode`]) so a non-idempotent POST is not replayed by
+    /// default.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Api(err) => is_retryable_status_code(err.status),
+            Self::Status { status, .. } => is_retryable_status_code(*status),
+            Self::Timeout(_) | Self::Transport(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The server's `Retry-After` hint, when one was captured.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Api(err) => err.retry_after,
+            _ => None,
+        }
+    }
+}
+
+/// Which failures are eligible for retry.
 ///
 /// A request whose body may already have been dispatched to the server can be
 /// ambiguous: retrying may double-charge or duplicate a side effect. This
-/// mirrors the A14 boundary documented in lc-providers.
+/// mirrors the A14 boundary documented in lc-providers. The mode governs both
+/// transport failures and retryable **response statuses** — a `500`/`429` means
+/// the request reached the server, so it is a post-dispatch failure too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportRetryMode {
-    /// Retry on connect, timeout and generic request errors. Better
-    /// availability; carries a small double-dispatch risk.
+    /// Retry on connect, timeout and generic request errors, and on retryable
+    /// response statuses. Better availability; carries a double-dispatch risk.
     AllTransportErrors,
     /// Retry only on errors known to have happened before the request was
-    /// dispatched (connect failures). Safe for non-idempotent calls.
+    /// dispatched (connect failures). A retryable response status is returned
+    /// to the caller instead of being replayed. Safe for non-idempotent calls.
     PreDispatchOnly,
 }
 
@@ -191,12 +300,13 @@ impl RequestOptions {
         self
     }
 
-    /// Overrides which transport errors make THIS request retry.
+    /// Overrides which failures make THIS request retry.
     ///
     /// By default POST (and other non-idempotent methods) use
     /// [`TransportRetryMode::PreDispatchOnly`] so a request already
-    /// dispatched to the server cannot be duplicated by a retry; safe
-    /// methods (GET/HEAD) follow the client policy. Set
+    /// dispatched to the server — including one that got a retryable `500`/
+    /// `429` response — cannot be duplicated by a retry; safe methods
+    /// (GET/HEAD) follow the client policy. Set
     /// [`TransportRetryMode::AllTransportErrors`] here only when the call is
     /// idempotent or deduplicated server side.
     pub fn retry_mode(mut self, mode: TransportRetryMode) -> Self {
@@ -372,7 +482,7 @@ impl HttpClient {
     }
 
     /// GET returning a buffered, size-bounded response (error statuses are
-    /// returned as [`HttpError::Status`]).
+    /// returned as [`HttpError::Api`]).
     pub async fn get(&self, url: &str) -> Result<BoundedResponse, HttpError> {
         self.get_with(url, RequestOptions::new()).await
     }
@@ -401,6 +511,20 @@ impl HttpClient {
     ) -> Result<BoundedResponse, HttpError> {
         let (resp, deadline) = self.execute(Method::POST, url, Some(body), &opts).await?;
         self.read_bounded_within(resp, deadline).await
+    }
+
+    /// POST a JSON body returning a buffered, size-bounded **binary** response.
+    ///
+    /// Unlike [`HttpClient::post_json_with`], the body is never decoded as
+    /// UTF-8, so audio/image payloads survive byte-for-byte.
+    pub async fn post_json_bytes_with(
+        &self,
+        url: &str,
+        body: &Value,
+        opts: RequestOptions,
+    ) -> Result<BoundedBytesResponse, HttpError> {
+        let (resp, deadline) = self.execute(Method::POST, url, Some(body), &opts).await?;
+        self.read_bytes_bounded_within(resp, deadline).await
     }
 
     /// POSTs a `multipart/form-data` body with per-request options.
@@ -502,6 +626,8 @@ impl HttpClient {
         let (resp, deadline) = self.execute(method, url, body, &opts).await?;
         let status = resp.status();
         if !status.is_success() {
+            // Capture retry/request metadata before the body read consumes `resp`.
+            let headers = resp.headers().clone();
             // Bound the error-body read with the same deadline `execute` used
             // for the request: `read_body_bounded` is only size-capped, so a
             // server that answers e.g. `500` with a small body it never closes
@@ -526,10 +652,9 @@ impl HttpClient {
             } else {
                 text
             };
-            return Err(HttpError::Status {
-                status: status.as_u16(),
-                body,
-            });
+            return Err(HttpError::Api(ApiError::from_response(
+                status, &headers, body,
+            )));
         }
         let inner = resp
             .bytes_stream()
@@ -575,10 +700,47 @@ impl HttpClient {
             });
         }
         // Buffered calls (`get`/`post_json`) document non-2xx responses as
-        // HttpError::Status; convert here so callers never mistake an error
+        // HttpError::Api; convert here so callers never mistake an error
         // body for a success payload to deserialize. Callers that need the raw
         // status can use the request builder directly (SSE checks inline).
         BoundedResponse {
+            status,
+            headers,
+            body,
+        }
+        .error_for_status()
+    }
+
+    async fn read_bytes_bounded_within(
+        &self,
+        resp: reqwest::Response,
+        deadline: tokio::time::Instant,
+    ) -> Result<BoundedBytesResponse, HttpError> {
+        let remaining = match deadline.checked_duration_since(tokio::time::Instant::now()) {
+            Some(remaining) => remaining,
+            None => return Err(HttpError::Timeout(self.total_timeout)),
+        };
+        match tokio::time::timeout(remaining, self.read_bytes_bounded(resp)).await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(HttpError::Timeout(self.total_timeout)),
+        }
+    }
+
+    async fn read_bytes_bounded(
+        &self,
+        resp: reqwest::Response,
+    ) -> Result<BoundedBytesResponse, HttpError> {
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let (body, truncated) = read_body_bounded_bytes(resp, self.max_bytes)
+            .await
+            .map_err(|e| HttpError::Transport(format!("read response body: {e}")))?;
+        if truncated {
+            return Err(HttpError::BodyTooLarge {
+                limit: self.max_bytes,
+            });
+        }
+        BoundedBytesResponse {
             status,
             headers,
             body,
@@ -642,6 +804,11 @@ impl HttpClient {
             // unless the caller explicitly opts in, so a POST already on the
             // wire cannot be duplicated by a transport timeout (0.25.0).
             let retry_mode = effective_retry_mode(&method, opts, self.retry.transport);
+            // A retryable status still means the request reached the server.
+            // Replaying it is only safe when the request is idempotent (safe
+            // method) or the caller explicitly opted in; the same mode that
+            // governs post-dispatch transport retries governs this decision.
+            let retry_status = retry_mode == TransportRetryMode::AllTransportErrors;
             let mut attempt: usize = 0;
             loop {
                 if self
@@ -673,7 +840,10 @@ impl HttpClient {
                     }
                     Ok(Ok(resp)) => {
                         let status = resp.status();
-                        if attempt + 1 < self.retry.max_attempts && is_retryable_status(status) {
+                        if attempt + 1 < self.retry.max_attempts
+                            && retry_status
+                            && is_retryable_status(status)
+                        {
                             let retry_after = parse_retry_after(resp.headers());
                             drop(resp);
                             self.wait(attempt, retry_after, deadline).await?;
@@ -785,15 +955,50 @@ impl BoundedResponse {
         self.status.is_success()
     }
 
-    /// Converts a non-2xx response into [`HttpError::Status`].
+    /// Converts a non-2xx response into [`HttpError::Api`].
     pub fn error_for_status(self) -> Result<Self, HttpError> {
         if self.is_success() {
             Ok(self)
         } else {
-            Err(HttpError::Status {
-                status: self.status.as_u16(),
-                body: truncate_for_error(&self.body),
-            })
+            Err(HttpError::Api(ApiError::from_response(
+                self.status,
+                &self.headers,
+                truncate_for_error(&self.body),
+            )))
+        }
+    }
+}
+
+/// A fully buffered response whose body is kept as raw bytes.
+///
+/// Use this for binary payloads (audio, images) where decoding through
+/// `String::from_utf8_lossy` would corrupt the data.
+#[derive(Debug, Clone)]
+pub struct BoundedBytesResponse {
+    /// HTTP status code.
+    pub status: StatusCode,
+    /// Response headers.
+    pub headers: HeaderMap,
+    /// Raw response body.
+    pub body: Vec<u8>,
+}
+
+impl BoundedBytesResponse {
+    /// Returns true for 2xx statuses.
+    pub fn is_success(&self) -> bool {
+        self.status.is_success()
+    }
+
+    /// Converts a non-2xx response into [`HttpError::Api`].
+    pub fn error_for_status(self) -> Result<Self, HttpError> {
+        if self.is_success() {
+            Ok(self)
+        } else {
+            Err(HttpError::Api(ApiError::from_response(
+                self.status,
+                &self.headers,
+                truncate_for_error(&String::from_utf8_lossy(&self.body)),
+            )))
         }
     }
 }
@@ -841,7 +1046,13 @@ where
 /// Returns true for the closed set of retriable statuses:
 /// 408, 429, 500, 502, 503, 504. Notably 501/505 are NOT retriable.
 pub fn is_retryable_status(status: StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+    is_retryable_status_code(status.as_u16())
+}
+
+/// Numeric form of [`is_retryable_status`], for callers that only have the
+/// code (e.g. an error message) rather than a [`StatusCode`].
+pub fn is_retryable_status_code(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
 /// Selects the retry classification for one attempt: an explicit per-request
@@ -880,6 +1091,17 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         date.duration_since(SystemTime::now())
             .unwrap_or(Duration::ZERO),
     )
+}
+
+/// Extracts a server correlation id from the common header spellings.
+fn parse_request_id(headers: &HeaderMap) -> Option<String> {
+    const HEADERS: [&str; 3] = ["x-request-id", "request-id", "x-amzn-requestid"];
+    HEADERS.iter().find_map(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    })
 }
 
 /// Full-jitter backoff: uniform in `[0, min(base * 2^attempt, max_delay)]`.
@@ -971,10 +1193,38 @@ mod tests {
     fn retryable_status_set() {
         for code in [408u16, 429, 500, 502, 503, 504] {
             assert!(is_retryable_status(StatusCode::from_u16(code).unwrap()));
+            assert!(is_retryable_status_code(code));
         }
         for code in [400, 401, 403, 404, 409, 422, 501, 505] {
             assert!(!is_retryable_status(StatusCode::from_u16(code).unwrap()));
+            assert!(!is_retryable_status_code(code));
         }
+    }
+
+    #[test]
+    fn api_error_is_retryable_and_serializes_metadata() {
+        let err = HttpError::Api(ApiError {
+            status: 429,
+            body: "slow down".to_string(),
+            retry_after: Some(Duration::from_secs(7)),
+            request_id: Some("req-1".to_string()),
+        });
+        assert!(err.is_retryable());
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(7)));
+        assert_eq!(err.status_code(), Some(429));
+
+        let json = serde_json::to_value(match &err {
+            HttpError::Api(api) => api,
+            other => panic!("expected Api, got {other:?}"),
+        })
+        .unwrap();
+        assert_eq!(json["status"].as_u64(), Some(429));
+        assert_eq!(json["body"], "slow down");
+        assert_eq!(json["request_id"], "req-1");
+        assert_eq!(json["retry_after"]["secs"].as_u64(), Some(7));
+
+        assert!(!HttpError::Api(ApiError::new(400, "bad")).is_retryable());
+        assert!(!HttpError::Cancelled.is_retryable());
     }
 
     #[test]
@@ -1090,6 +1340,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn post_json_bytes_preserves_non_utf8_payload() {
+        // A TTS/audio response is not UTF-8. The binary path must return the
+        // exact bytes; the text path would replace each invalid byte with U+FFFD.
+        let raw = vec![0xFF, 0xFB, 0x90, 0x00, 0x80, 0x41];
+        let (url, _) = spawn_stub(vec![StubResponse {
+            status: 200,
+            reason: "OK",
+            extra_headers: "Content-Type: audio/mpeg\r\n",
+            body: raw.clone(),
+        }]);
+        let client = HttpClient::api().build().unwrap();
+        let response = client
+            .post_json_bytes_with(
+                &format!("{url}/audio/speech"),
+                &serde_json::json!({"input": "hello"}),
+                RequestOptions::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.body, raw);
+    }
+
     fn status_response(status: u16, reason: &'static str) -> StubResponse {
         StubResponse {
             status,
@@ -1162,12 +1435,12 @@ mod tests {
     async fn status_501_returns_immediately() {
         let (url, count) = spawn_stub(vec![status_response(501, "Not Implemented")]);
         let client = HttpClient::api().retry(fast_retry()).build().unwrap();
-        // Buffered calls document non-2xx as HttpError::Status (error bodies
+        // Buffered calls document non-2xx as HttpError::Api (error bodies
         // must never reach a success-payload deserializer).
         let err = client.get(&url).await.expect_err("501 is an error");
         assert!(
-            matches!(err, HttpError::Status { status: 501, .. }),
-            "expected HttpError::Status 501, got {err:?}"
+            matches!(err, HttpError::Api(ApiError { status: 501, .. })),
+            "expected HttpError::Api status 501, got {err:?}"
         );
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -1178,8 +1451,8 @@ mod tests {
         let client = HttpClient::api().retry(fast_retry()).build().unwrap();
         let err = client.get(&url).await.expect_err("505 is an error");
         assert!(
-            matches!(err, HttpError::Status { status: 505, .. }),
-            "expected HttpError::Status 505, got {err:?}"
+            matches!(err, HttpError::Api(ApiError { status: 505, .. })),
+            "expected HttpError::Api status 505, got {err:?}"
         );
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -1445,10 +1718,10 @@ mod tests {
             .unwrap();
         // Use let-else rather than unwrap_err(): the success value is a boxed
         // stream with no Debug impl.
-        let Err(HttpError::Status { status, body }) =
+        let Err(HttpError::Api(ApiError { status, body, .. })) =
             client.open_sse(&url, None, RequestOptions::new()).await
         else {
-            panic!("expected an HttpError::Status");
+            panic!("expected an HttpError::Api");
         };
         assert_eq!(status, 400);
         assert_eq!(body, "{\"error\":\"bad payload\"}");
@@ -1542,6 +1815,92 @@ mod tests {
                 TransportRetryMode::AllTransportErrors,
             ),
             TransportRetryMode::PreDispatchOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn post_500_is_not_retried_under_default_mode() {
+        // ERROR-01: a status response means the POST was dispatched. Under the
+        // default PreDispatchOnly mode it must be returned, not replayed.
+        let script = vec![
+            status_response(500, "Internal Server Error"),
+            body_ok("{\"ok\":true}"),
+        ];
+        let (url, count) = spawn_stub(script);
+        let client = HttpClient::api().retry(fast_retry()).build().unwrap();
+
+        let err = client
+            .post_json(&url, &serde_json::json!({"id": 1}))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, HttpError::Api(ApiError { status: 500, .. })),
+            "expected Api 500, got {err:?}"
+        );
+        assert!(err.is_retryable(), "500 is retryable as a class");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the default POST mode must not replay a status failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_429_exposes_retry_after_under_default_mode() {
+        let script = vec![StubResponse {
+            status: 429,
+            reason: "Too Many Requests",
+            extra_headers: "Retry-After: 7\r\nX-Request-Id: req-abc\r\n",
+            body: b"{}".to_vec(),
+        }];
+        let (url, count) = spawn_stub(script);
+        let client = HttpClient::api().retry(fast_retry()).build().unwrap();
+
+        let err = client
+            .post_json(&url, &serde_json::json!({"id": 1}))
+            .await
+            .unwrap_err();
+
+        let HttpError::Api(api) = &err else {
+            panic!("expected Api, got {err:?}");
+        };
+        assert_eq!(api.status, 429);
+        assert_eq!(api.retry_after, Some(Duration::from_secs(7)));
+        assert_eq!(api.request_id.as_deref(), Some("req-abc"));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(7)));
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "429 must be surfaced under PreDispatchOnly, not retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_500_retries_with_explicit_opt_in() {
+        // The escape hatch: a known-idempotent POST may opt back into
+        // post-dispatch status retries.
+        let script = vec![
+            status_response(500, "Internal Server Error"),
+            body_ok("{\"ok\":true}"),
+        ];
+        let (url, count) = spawn_stub(script);
+        let client = HttpClient::api().retry(fast_retry()).build().unwrap();
+
+        let resp = client
+            .post_json_with(
+                &url,
+                &serde_json::json!({"id": 1}),
+                RequestOptions::new().retry_mode(TransportRetryMode::AllTransportErrors),
+            )
+            .await
+            .unwrap();
+
+        assert!(resp.is_success());
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "explicit AllTransportErrors restores status retries"
         );
     }
 

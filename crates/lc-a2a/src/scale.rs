@@ -36,7 +36,7 @@
 //!   -> AgentFleet::record_success/_failure   feed the breaker back
 //! ```
 //!
-//! [`crate::SkillAffinityRouter`] covers the server-side counterpart: choosing
+//! [`crate::router::SkillAffinityRouter`] covers the server-side counterpart: choosing
 //! the chain that serves a task by skill affinity.
 //!
 //! Task TTL already exists (P1-2), so the scale story is: TTL + hop limit + ring
@@ -192,7 +192,7 @@ fn cosine(a: &[String], b: &[String]) -> f64 {
 }
 
 /// Affinity between a task's required skill and a declared [`AgentSkill`]
-/// (T3 skill-affinity routing, used by [`crate::SkillAffinityRouter`]).
+/// (T3 skill-affinity routing, used by [`crate::router::SkillAffinityRouter`]).
 ///
 /// The score is ordered so an exact match always dominates a fuzzy one:
 ///
@@ -731,7 +731,10 @@ impl AgentFleet {
             self.breakers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(url.clone(), Arc::new(CircuitBreaker::new(self.breaker_config)));
+                .insert(
+                    url.clone(),
+                    Arc::new(CircuitBreaker::new(self.breaker_config)),
+                );
         }
         self.cards.insert(url, card);
         self.rebuild_index();
@@ -975,7 +978,9 @@ fn prefer_first(candidates: Vec<AgentCard>, preferred: Option<&str>) -> Vec<Agen
         }
     }
     if first.is_empty() {
-        log::debug!("preferred agent {preferred} is not a candidate for the query; using the ranked order");
+        log::debug!(
+            "preferred agent {preferred} is not a candidate for the query; using the ranked order"
+        );
         return rest;
     }
     first.extend(rest);
@@ -1297,7 +1302,10 @@ mod tests {
     fn fleet_routes_to_the_relevant_agent() {
         let fleet = fleet();
         assert_eq!(fleet.len(), 3);
-        assert_eq!(fleet.route("retrieve documents").unwrap().url, "http://retriever");
+        assert_eq!(
+            fleet.route("retrieve documents").unwrap().url,
+            "http://retriever"
+        );
         assert_eq!(
             fleet.route("condense documents summary").unwrap().url,
             "http://summarizer"
@@ -1417,10 +1425,15 @@ mod tests {
     #[test]
     fn fleet_task_routing_is_stable_and_relevance_bounded() {
         let fleet = fleet();
-        let first = fleet.route_for_task("task-abc", "retrieve documents").unwrap();
+        let first = fleet
+            .route_for_task("task-abc", "retrieve documents")
+            .unwrap();
         assert_eq!(
             first.url,
-            fleet.route_for_task("task-abc", "retrieve documents").unwrap().url,
+            fleet
+                .route_for_task("task-abc", "retrieve documents")
+                .unwrap()
+                .url,
             "the same task id must pin to the same agent (sticky routing)"
         );
         // Sticky routing deliberately prefers a fixed slot; it may over-run a
@@ -1476,10 +1489,14 @@ mod tests {
     fn fleet_records_the_delegation_graph() {
         let fleet = AgentFleet::new();
         fleet.link_delegation("task-root", "task-child").unwrap();
-        fleet.link_delegation("task-child", "task-grandchild").unwrap();
+        fleet
+            .link_delegation("task-child", "task-grandchild")
+            .unwrap();
         assert!(fleet.is_delegation_acyclic());
 
-        let err = fleet.link_delegation("task-grandchild", "task-root").unwrap_err();
+        let err = fleet
+            .link_delegation("task-grandchild", "task-root")
+            .unwrap_err();
         assert!(matches!(err, ScaleError::CycleDetected { .. }));
         assert!(fleet.is_delegation_acyclic());
     }
@@ -1491,7 +1508,11 @@ mod tests {
         fleet.record_failure("http://agent");
         // Re-register with a skill whose vocabulary shares no token with the
         // old skill, so the bag-of-words index can prove the old skill is gone.
-        fleet.register(fleet_card("agent", "summarize", "summarize concise documents"));
+        fleet.register(fleet_card(
+            "agent",
+            "summarize",
+            "summarize concise documents",
+        ));
 
         assert_eq!(fleet.len(), 1);
         // The old skill is gone from the index, so the old query no longer routes.
@@ -1504,6 +1525,9 @@ mod tests {
             "http://agent"
         );
         // The breaker survived the re-registration.
-        assert_eq!(fleet.breaker_state("http://agent"), Some(BreakerState::Closed));
+        assert_eq!(
+            fleet.breaker_state("http://agent"),
+            Some(BreakerState::Closed)
+        );
     }
 }

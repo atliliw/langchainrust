@@ -160,8 +160,7 @@ impl RefineDocumentsChain {
         documents: Vec<Document>,
         input: &str,
     ) -> Result<String, ChainError> {
-        self.invoke_with_documents_cfg(documents, input, None)
-            .await
+        self.invoke_with_documents_cfg(documents, input, None).await
     }
 
     /// M-20: config-aware variant of [`Self::invoke_with_documents`]; the public
@@ -180,9 +179,9 @@ impl RefineDocumentsChain {
         }
 
         if self.verbose {
-            println!("\n=== RefineDocumentsChain ===");
-            println!("Document count: {}", documents.len());
-            println!("Input: {}", input);
+            log::debug!("\n=== RefineDocumentsChain ===");
+            log::debug!("Document count: {}", documents.len());
+            log::debug!("Input: {}", input);
         }
 
         // Step 1: Generate initial answer from the first document
@@ -190,41 +189,46 @@ impl RefineDocumentsChain {
         let initial_prompt = self.build_initial_prompt(first_context, input);
 
         if self.verbose {
-            println!("\n--- Initial processing (document 1) ---");
+            log::debug!("\n--- Initial processing (document 1) ---");
         }
 
         let messages = vec![Message::human(&initial_prompt)];
-        let response =
-            self.llm.invoke(messages, config.cloned()).await.map_err(|e| {
-                ChainError::ExecutionError(format!("LLM initial call failed: {}", e))
-            })?;
+        let response = self
+            .llm
+            .invoke(messages, config.cloned())
+            .await
+            .map_err(|e| ChainError::ExecutionError(format!("LLM initial call failed: {}", e)))?;
         let mut answer = response.content;
 
         if self.verbose {
-            println!("Initial answer: {}", answer);
+            log::debug!("Initial answer: {}", answer);
         }
 
         // Subsequent steps: iteratively refine with remaining documents
         for (i, doc) in documents[1..].iter().enumerate() {
             if self.verbose {
-                println!("\n--- Refinement step {} (document {}) ---", i + 1, i + 2);
+                log::debug!("\n--- Refinement step {} (document {}) ---", i + 1, i + 2);
             }
 
             let refine_prompt = self.build_refine_prompt(&doc.content, input, &answer);
 
             let messages = vec![Message::human(&refine_prompt)];
-            let response = self.llm.invoke(messages, config.cloned()).await.map_err(|e| {
-                ChainError::ExecutionError(format!("LLM refinement call failed: {}", e))
-            })?;
+            let response = self
+                .llm
+                .invoke(messages, config.cloned())
+                .await
+                .map_err(|e| {
+                    ChainError::ExecutionError(format!("LLM refinement call failed: {}", e))
+                })?;
             answer = response.content;
 
             if self.verbose {
-                println!("Refined answer: {}", answer);
+                log::debug!("Refined answer: {}", answer);
             }
         }
 
         if self.verbose {
-            println!("=== RefineDocumentsChain complete ===\n");
+            log::debug!("=== RefineDocumentsChain complete ===\n");
         }
 
         Ok(answer)
@@ -284,10 +288,11 @@ impl RefineDocumentsChain {
         let first_context = &documents[0].content;
         let initial_prompt = self.build_initial_prompt(first_context, input);
         let messages = vec![Message::human(&initial_prompt)];
-        let response =
-            self.llm.invoke(messages, config.cloned()).await.map_err(|e| {
-                ChainError::ExecutionError(format!("LLM initial call failed: {}", e))
-            })?;
+        let response = self
+            .llm
+            .invoke(messages, config.cloned())
+            .await
+            .map_err(|e| ChainError::ExecutionError(format!("LLM initial call failed: {}", e)))?;
         let mut answer = response.content;
 
         // Step 2: Run intermediate refine steps (all but the last) via invoke
@@ -305,13 +310,17 @@ impl RefineDocumentsChain {
         {
             let refine_prompt = self.build_refine_prompt(&doc.content, input, &answer);
             let messages = vec![Message::human(&refine_prompt)];
-            let response = self.llm.invoke(messages, config.cloned()).await.map_err(|e| {
-                ChainError::ExecutionError(format!("LLM refinement call failed: {}", e))
-            })?;
+            let response = self
+                .llm
+                .invoke(messages, config.cloned())
+                .await
+                .map_err(|e| {
+                    ChainError::ExecutionError(format!("LLM refinement call failed: {}", e))
+                })?;
             answer = response.content;
 
             if self.verbose {
-                println!("Refine step {} completed", i + 1);
+                log::debug!("Refine step {} completed", i + 1);
             }
         }
 
@@ -408,9 +417,13 @@ impl BaseChain for RefineDocumentsChain {
     ) -> Result<ChainStream, ChainError> {
         let inner = config.clone();
         let output_key = Some(self.output_key.clone());
-        stream_chain_with_callbacks(self.name(), inputs, config, output_key, |inputs| async move {
-            self.stream_inner(inputs, inner.as_ref()).await
-        })
+        stream_chain_with_callbacks(
+            self.name(),
+            inputs,
+            config,
+            output_key,
+            |inputs| async move { self.stream_inner(inputs, inner.as_ref()).await },
+        )
         .await
     }
 
@@ -453,6 +466,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -487,6 +501,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
         async fn stream_chat(

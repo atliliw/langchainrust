@@ -117,10 +117,7 @@ impl ResourceSubscriptions {
         // registrations so the registry cannot grow without bound across many
         // sessions. A re-subscribe of an already-registered pair adds no new
         // entry and so is always allowed at the cap.
-        if !map
-            .get(uri)
-            .is_some_and(|set| set.contains(&subscriber))
-        {
+        if !map.get(uri).is_some_and(|set| set.contains(&subscriber)) {
             let in_registry: usize = map.values().map(|s| s.len()).sum();
             if in_registry >= max_subscriptions {
                 return Err(MCPError::new(
@@ -263,11 +260,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, MCP_ERROR_RESOURCE_LIMIT);
         // Re-subscribing an existing pair at the cap adds nothing and still works.
-        subs.subscribe_limited("file:///0.txt", "sess-0", n).unwrap();
+        subs.subscribe_limited("file:///0.txt", "sess-0", n)
+            .unwrap();
         assert!(subs.is_subscribed("file:///0.txt", "sess-0"));
         // Unsubscribing frees a slot so a new subscription can succeed again.
         subs.unsubscribe("file:///0.txt", "sess-0").unwrap();
-        subs.subscribe_limited("file:///0.txt", "sess-0", n).unwrap();
+        subs.subscribe_limited("file:///0.txt", "sess-0", n)
+            .unwrap();
         assert!(subs.is_subscribed("file:///0.txt", "sess-0"));
     }
 

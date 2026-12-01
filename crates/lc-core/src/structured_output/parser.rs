@@ -323,9 +323,11 @@ mod tests {
     #[test]
     fn garbage_then_valid_json_recovers() {
         let mut parser = PartialJsonParser::new();
-        assert!(parser.push_and_parse("答案是：" ).is_err());
+        assert!(parser.push_and_parse("The answer is: ").is_err());
         assert!(parser.push_and_parse("那么我们来聊：").is_err());
-        let v = parser.push_and_parse(r#"{"name":"Alice","age":30}"#).unwrap();
+        let v = parser
+            .push_and_parse(r#"{"name":"Alice","age":30}"#)
+            .unwrap();
         assert_eq!(v, serde_json::json!({"name": "Alice", "age": 30}));
     }
 
@@ -345,6 +347,10 @@ mod tests {
 
         parser.reanchor();
         assert!(parser.buffer().is_empty() || parser.buffer().starts_with('{'));
-        assert!(parser.buffer().len() < 64, "re-anchored buffer stayed {} chars", parser.buffer().len());
+        assert!(
+            parser.buffer().len() < 64,
+            "re-anchored buffer stayed {} chars",
+            parser.buffer().len()
+        );
     }
 }

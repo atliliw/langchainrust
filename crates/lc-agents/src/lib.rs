@@ -53,7 +53,10 @@ pub use orchestrator as orchestration;
 /// approvals; a new process inspects via [`AgentExecutor::pending_approval`] and
 /// resumes via [`AgentExecutor::resume`]. Off by default (no [`ResumeStore`] ⇒ no
 /// serialization; existing behavior unchanged).
+#[cfg(feature = "graph")]
 pub mod graph_approval;
+#[cfg(feature = "graph")]
+pub mod graph_tool;
 pub mod plan_execute;
 pub mod policy;
 pub mod react;
@@ -76,11 +79,15 @@ pub use cache::{MemoryCache, ResponseCache};
 pub use crag::{CRAGError, CRAGResult, CorrectiveRAGAgent};
 pub use deep_research::{Citation, DeepResearchAgent, ResearchError, ResearchReport};
 pub use executor::{
-    estimate_step_tokens, AgentError, AgentExecutor, BaseAgent, BudgetConfig, BudgetExceeded,
-    CompactionConfig, CompactionStrategy, CompactionTrigger,
+    estimate_step_tokens, AgentError, AgentExecutor, AgentRunState, BaseAgent, BudgetConfig,
+    BudgetExceeded, CompactionConfig, CompactionStrategy, CompactionTrigger, FileRunCheckpointer,
+    MemoryRunCheckpointer, RunCheckpointer,
 };
 pub use function_calling::FunctionCallingAgent;
+#[cfg(feature = "graph")]
 pub use graph_approval::ApprovalGate;
+#[cfg(feature = "graph")]
+pub use graph_tool::GraphTool;
 pub use handoffs::HandoffManager;
 pub use hooks::{
     AgentHook, ApprovalHook, CompletionAction, CompletionContext, CompletionResult,
@@ -90,9 +97,25 @@ pub use hooks::{
 pub use memory_extractor::LlmMemoryExtractor;
 pub use metrics::AgentMetrics;
 pub use orchestrator::{
-    parse_review_verdict, parse_supervisor_decision, review_envelope, supervisor_envelope,
-    task_adapter, FanOutFanIn, Orchestrator, ReviewOrchestrator, ReviewVerdict, RunContext,
-    SequentialPipeline, Supervisor, SupervisorNext, TaskAdapter, SUPERVISOR_FINISH,
+    consensus_score, default_reasoning_modules, group_chat_envelope, lats_evaluate_envelope,
+    lats_expand_envelope, parse_group_chat_decision, parse_lats_actions, parse_review_verdict,
+    parse_rewoo_plan, parse_structures, parse_supervisor_decision, parse_swarm_decision,
+    parse_thoughts, parse_tot_score, reflexion_actor_envelope, reflexion_eval_envelope,
+    reflexion_reflect_envelope, review_envelope, rewoo_plan_envelope, rewoo_solve_envelope,
+    self_discover_envelope, self_discover_solve_envelope, supervisor_envelope, swarm_envelope,
+    task_adapter, tot_evaluate_envelope, tot_generate_envelope, worker_failure_content,
+    DiscoveredStructure, ExecutorOrchestrator, FanOutFanIn, FileGroupChatTranscriptStore,
+    GroupChat, GroupChatConfig, GroupChatDecision, GroupChatError, GroupChatResult,
+    GroupChatTranscriptStore, GroupMessage, GroupParticipant, LatsAgent, LatsConfig,
+    LatsEnvironment, LatsNode, LatsResult, LatsStep, LatsStepResult,
+    MemoryGroupChatTranscriptStore, Orchestrator, ReWooAgent, ReWooConfig, ReWooError,
+    ReWooObservation, ReWooPlan, ReWooResult, ReWooStep, ReWooToolExecutor, ReasoningModule,
+    ReflexionAgent, ReflexionAttempt, ReflexionConfig, ReflexionResult, ReviewOrchestrator,
+    ReviewVerdict, RunContext, RunGovernor, RunUsage, SelfDiscoverAgent, SelfDiscoverConfig,
+    SelfDiscoverResult, SequentialPipeline, SpeakerSelector, Supervisor, SupervisorNext, Swarm,
+    SwarmAgent, SwarmConfig, SwarmDecision, SwarmError, SwarmHandoff, SwarmResult, TaskAdapter,
+    Termination, ThoughtState, TotConfig, TotResult, TreeOfThoughts, CONSENSUS_PASS_MARKER,
+    GROUP_CHAT_FINISH, SUPERVISOR_FINISH, SWARM_HANDOFF,
 };
 pub use plan_execute::{PlanExecuteAgent, PlanExecuteError};
 pub use policy::{ToolPolicy, ToolRisk};
@@ -101,9 +124,9 @@ pub use resume::{FileResumeStore, MemoryResumeStore, PendingApproval, ResumeErro
 /// OpenAI-compatible HTTP surface (`/v1/models`, `/v1/chat/completions`).
 #[cfg(feature = "openai-server")]
 pub mod server;
+pub use retry::RetryConfig;
 #[cfg(feature = "openai-server")]
 pub use server::{openai_compat_router, ChatBackend, ModelBackend};
-pub use retry::RetryConfig;
 pub use subagent::{SubagentConfig, SubagentFactory, SubagentTool};
 // B8 (v0.22.4): framework-neutral SSE framing is always exported; the axum
 // serving pieces come in under the `sse-server` feature.

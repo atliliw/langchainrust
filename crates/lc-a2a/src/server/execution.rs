@@ -14,10 +14,10 @@ use crate::protocol::{
 use crate::store::{StoredTask, TaskStore};
 
 use super::handlers::{publish_artifact, publish_status};
-use super::CancelSignal;
 use super::message::{
     build_chain_input, build_chain_input_from_history, extract_output, is_input_required,
 };
+use super::CancelSignal;
 
 /// Maximum number of steps a `workflow/run` request may carry (0.20.0 S4 G2).
 ///

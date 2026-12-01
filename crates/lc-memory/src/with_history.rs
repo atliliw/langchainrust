@@ -424,8 +424,12 @@ mod tests {
             .with_input_key("question")
             .with_output_key("answer");
 
-        pipe.invoke("自定义键第一轮".to_string(), None).await.unwrap();
-        pipe.invoke("自定义键第二轮".to_string(), None).await.unwrap();
+        pipe.invoke("custom key round one".to_string(), None)
+            .await
+            .unwrap();
+        pipe.invoke("custom key round two".to_string(), None)
+            .await
+            .unwrap();
 
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 2);

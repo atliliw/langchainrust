@@ -122,7 +122,11 @@ async fn test_add_document_deduplicates_parent_mapping() {
     assert_eq!(store.chunk_count().await, 1);
 
     let chunks = store.get_chunks_for_parent("dup_001").await.unwrap();
-    assert_eq!(chunks.len(), 1, "duplicate add must not duplicate the chunk mapping");
+    assert_eq!(
+        chunks.len(),
+        1,
+        "duplicate add must not duplicate the chunk mapping"
+    );
 }
 
 #[tokio::test]
@@ -142,13 +146,11 @@ async fn test_delete_document_cleans_all_structures() {
 
     assert_eq!(store.parent_count().await, 0);
     assert_eq!(store.chunk_count().await, 0);
-    assert!(
-        store
-            .get_chunks_for_parent("del_001")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store
+        .get_chunks_for_parent("del_001")
+        .await
+        .unwrap()
+        .is_empty());
 
     // Re-add after delete must not resurrect a duplicated mapping.
     store

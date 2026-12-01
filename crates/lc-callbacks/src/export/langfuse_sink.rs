@@ -31,6 +31,42 @@ const LANGFUSE_TIMEOUT: Duration = Duration::from_secs(15);
 /// HMAC-SHA256 (key, message) primitives over a `Hmac<Sha256>`.
 type HmacSha256 = Hmac<Sha256>;
 
+/// Maps an [`ExportEvent`] kind to a Langfuse Ingestion event `type`.
+///
+/// Langfuse's ingestion schema expects the object plus an operation suffix
+/// (`trace-create`, `generation-create`, `span-update`, …); a bare `"trace"`
+/// (the generic batch kind produced by [`trace_event`](super::trace_event)) is
+/// rejected. Sink-specific kinds that are already in Langfuse form pass
+/// through unchanged.
+fn langfuse_event_type(kind: &str) -> &str {
+    match kind {
+        "trace" => "trace-create",
+        "generation" | "llm" => "generation-create",
+        "span" => "span-create",
+        "event" => "event-create",
+        "score" => "score-create",
+        other => other,
+    }
+}
+
+/// Extracts the `errors` array from a Langfuse ingestion response body.
+fn ingestion_errors(body: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("errors").and_then(Value::as_array).cloned())
+        .unwrap_or_default()
+}
+
+/// Whether a 207's per-event errors look transient (429/5xx) rather than
+/// contract failures (4xx validation).
+fn ingestion_errors_are_retryable(errors: &[Value]) -> bool {
+    errors.iter().any(|e| {
+        e.get("status")
+            .and_then(Value::as_u64)
+            .is_some_and(|status| status == 429 || (500..=599).contains(&status))
+    })
+}
+
 /// Lowercase hex encoding (std has no built-in hex).
 fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -188,7 +224,7 @@ impl LangfuseSink {
             .map(|e| {
                 serde_json::json!({
                     "id": e.id,
-                    "type": e.kind,
+                    "type": langfuse_event_type(&e.kind),
                     "timestamp": e.timestamp,
                     "body": e.body,
                 })
@@ -235,6 +271,35 @@ impl BatchSink for LangfuseSink {
             .map_err(|e| ExportError::Retryable(format!("Langfuse ingest request failed: {e}")))?;
 
         let status = resp.status();
+        if status == reqwest::StatusCode::MULTI_STATUS {
+            // Langfuse signals partial ingestion with 207: the batch was
+            // accepted but individual events may have been rejected. Treating
+            // the bare 2xx as success silently loses those events.
+            let body = resp.text().await.map_err(|e| {
+                ExportError::Retryable(format!("Langfuse ingest response body read failed: {e}"))
+            })?;
+            let errors = ingestion_errors(&body);
+            if errors.is_empty() {
+                return Ok(());
+            }
+            let detail = errors
+                .first()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no error detail".to_string());
+            log::warn!(
+                "Langfuse ingestion returned 207 with {} error(s): {detail}",
+                errors.len()
+            );
+            let message = format!(
+                "Langfuse ingestion returned 207 with {} error(s): {detail}",
+                errors.len()
+            );
+            return if ingestion_errors_are_retryable(&errors) {
+                Err(ExportError::Retryable(message))
+            } else {
+                Err(ExportError::Fatal(message))
+            };
+        }
         if status.is_success() {
             Ok(())
         } else if status.is_client_error() {
@@ -311,6 +376,98 @@ mod tests {
         // Mutating the payload must change the signature for a fixed secret.
         let mutated = sign_payload("{\"batch\":[]}", "sk-live-secret", sig.timestamp_ms);
         assert_ne!(sig.signature, mutated.signature);
+    }
+
+    /// OBS-01: the generic batch kind `"trace"` must become Langfuse's
+    /// `"trace-create"`; already-suffixed kinds pass through untouched.
+    #[test]
+    fn maps_event_kinds_to_langfuse_ingestion_types() {
+        assert_eq!(langfuse_event_type("trace"), "trace-create");
+        assert_eq!(langfuse_event_type("generation"), "generation-create");
+        assert_eq!(langfuse_event_type("llm"), "generation-create");
+        assert_eq!(langfuse_event_type("span"), "span-create");
+        assert_eq!(langfuse_event_type("span-update"), "span-update");
+        assert_eq!(langfuse_event_type("trace-create"), "trace-create");
+    }
+
+    #[test]
+    fn build_request_rewrites_the_generic_trace_kind() {
+        let sink = LangfuseSink::new(LangfuseConfig::new("pk", "sk", "http://localhost"));
+        let event = ExportEvent::now("trace", "trace-1", serde_json::json!({}));
+        let (content, _sig) = sink.build_request(std::slice::from_ref(&event), 1);
+        let parsed: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(parsed["batch"][0]["type"], "trace-create");
+    }
+
+    /// OBS-01: a 207 body's `errors` array is parsed, not treated as success.
+    #[test]
+    fn parses_ingestion_errors_and_classifies_them() {
+        let body = r#"{"successes":[{"id":"ok"}],"errors":[
+            {"id":"bad","status":400,"message":"invalid event"},
+            {"id":"slow","status":503,"message":"try later"}
+        ]}"#;
+        let errors = ingestion_errors(body);
+        assert_eq!(errors.len(), 2);
+        assert!(
+            ingestion_errors_are_retryable(&errors),
+            "a 5xx per-event error is transient"
+        );
+
+        let contract = ingestion_errors(r#"{"errors":[{"status":400}]}"#);
+        assert!(!ingestion_errors_are_retryable(&contract));
+        assert!(ingestion_errors("not json").is_empty());
+        assert!(ingestion_errors(r#"{"successes":[]}"#).is_empty());
+    }
+
+    /// A 207 with errors is surfaced as an error (never a silent success).
+    #[tokio::test]
+    async fn status_207_with_errors_is_not_success() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                sock.read_exact(&mut byte).await.unwrap();
+                buf.push(byte[0]);
+            }
+            let len = String::from_utf8_lossy(&buf)
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                .map(|l| {
+                    l.split(':')
+                        .nth(1)
+                        .unwrap()
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap()
+                });
+            let mut req_body = vec![0u8; len.unwrap()];
+            sock.read_exact(&mut req_body).await.unwrap();
+            let body =
+                r#"{"successes":[],"errors":[{"id":"t1","status":400,"message":"bad event"}]}"#;
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let sink = LangfuseSink::new(LangfuseConfig::new("pk", "sk", format!("http://{addr}")));
+        let result = sink
+            .send_batch(&[ExportEvent::now("trace", "t1", serde_json::json!({}))])
+            .await;
+        let _ = server.await;
+
+        assert!(
+            matches!(result, Err(ExportError::Fatal(ref msg)) if msg.contains("207")),
+            "207-with-errors must not be reported as success: {result:?}"
+        );
     }
 
     /// End-to-end: `send_batch` POSTs a well-formed, correctly-signed request to

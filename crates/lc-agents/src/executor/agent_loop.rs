@@ -9,8 +9,8 @@ use super::budget::{
     budget_cost_gate, budget_iteration_gate, budget_token_gate, budget_tool_gate, BudgetConfig,
 };
 use super::engine::{AgentExecutor, MaxIterationsPolicy};
-use super::tool_gate::{ResumeCtx, ToolGate, ToolOutcome};
-use super::tools::{denied_observation, is_non_execution_observation, tool_error_observation};
+use super::tool_gate::{ResumeCtx, ToolGate};
+use super::tools::tool_error_observation;
 use super::AgentError;
 use crate::approval::ApprovalDecision;
 use crate::metrics::AgentMetrics;
@@ -37,8 +37,49 @@ impl AgentExecutor {
         metrics: &mut AgentMetrics,
         config: Option<&RunnableConfig>,
     ) -> Result<String, AgentError> {
-        self.run_agent_loop_from(inputs, intermediate_steps, 0, root_run, metrics, config)
-            .await
+        // AGENT-02: resume a previously checkpointed run for this thread.
+        let (inputs, intermediate_steps, start_iteration) =
+            match (&self.run_checkpointer, &self.thread_id) {
+                (Some(checkpointer), Some(thread)) => match checkpointer.load(thread).await {
+                    Ok(Some(state)) => {
+                        metrics.tool_calls = state.tool_calls;
+                        metrics.total_tokens = state.tokens;
+                        (state.inputs, state.steps, state.iteration)
+                    }
+                    Ok(None) => (inputs, intermediate_steps, 0),
+                    Err(error) => {
+                        log::warn!(
+                            target: "lc_agents::run_checkpoint",
+                            "failed to load run checkpoint for thread '{thread}': {error}"
+                        );
+                        (inputs, intermediate_steps, 0)
+                    }
+                },
+                _ => (inputs, intermediate_steps, 0),
+            };
+
+        let result = self
+            .run_agent_loop_from(
+                inputs,
+                intermediate_steps,
+                start_iteration,
+                root_run,
+                metrics,
+                config,
+            )
+            .await;
+
+        if result.is_ok() {
+            if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
+                if let Err(error) = checkpointer.clear(thread).await {
+                    log::warn!(
+                        target: "lc_agents::run_checkpoint",
+                        "failed to clear run checkpoint for thread '{thread}': {error}"
+                    );
+                }
+            }
+        }
+        result
     }
 
     /// Runs the agent loop starting at a given iteration.
@@ -69,6 +110,24 @@ impl AgentExecutor {
         // run's bucket isolated.
 
         for iteration in start_iteration..self.max_iterations {
+            // AGENT-02: persist the completed steps before the next planning
+            // round. A crash during this round replays only the in-flight step.
+            if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
+                let state = super::run_checkpoint::AgentRunState {
+                    inputs: inputs.clone(),
+                    steps: intermediate_steps.clone(),
+                    iteration,
+                    tool_calls: metrics.tool_calls,
+                    tokens: metrics.total_tokens,
+                };
+                if let Err(error) = checkpointer.save(thread, &state).await {
+                    log::warn!(
+                        target: "lc_agents::run_checkpoint",
+                        "failed to save run checkpoint for thread '{thread}': {error}"
+                    );
+                }
+            }
+
             // Budget gate: iteration-level (iteration count + wall-clock). Off by default
             // (returns None immediately when the config is None).
             if let Some(err) = budget_iteration_gate(
@@ -203,22 +262,23 @@ impl AgentExecutor {
                     // stage-G G1:造化出的 / 未注册工具名 (`ToolNotFound`) 是**软**
                     // observation(工具从未执行,model 可重规划),与 0.20.0 A-H3 并行
                     // 路径钉死的语义一致——同一输入在顺序/并行两条路径不再一硬一软。
-                    let observation = match self
+                    let (observation, executed) = match self
                         .execute_tool_inner(&action, root_run, resume_ctx.as_ref(), None)
                         .await
                     {
-                        Ok(obs) => obs,
-                        Err(e @ AgentError::ToolExecutionError(_)) => tool_error_observation(&e),
+                        Ok(pair) => pair,
+                        Err(e @ AgentError::ToolExecutionError(_)) => {
+                            (tool_error_observation(&e), false)
+                        }
                         Err(AgentError::ToolNotFound(name)) => {
-                            format!("[Tool not found: {name}]")
+                            (format!("[Tool not found: {name}]"), false)
                         }
                         Err(e) => return Err(e),
                     };
 
                     // stage-G G6 / H2: count the call only when it actually executed.
-                    // A denied / unregistered call otherwise consumes `max_tool_calls`
-                    // (only executed tools count).
-                    if !is_non_execution_observation(&observation) {
+                    // The gate's typed outcome decides this; tool output cannot spoof it.
+                    if executed {
                         metrics.tool_calls += 1;
                     }
 
@@ -243,7 +303,7 @@ impl AgentExecutor {
                         return Err(err);
                     }
 
-                    let observations = self
+                    let (observations, executed) = self
                         .execute_tools_parallel(
                             &actions,
                             root_run,
@@ -253,12 +313,7 @@ impl AgentExecutor {
                         )
                         .await?;
 
-                    // stage-G G6 / H2: count only the batch members that actually executed;
-                    // denied / not-found members never consume `max_tool_calls`.
-                    let executed = observations
-                        .iter()
-                        .filter(|o| !is_non_execution_observation(o))
-                        .count();
+                    // The gate returns the executed count; no string sniffing.
                     metrics.tool_calls += executed;
 
                     if self.verbose {
@@ -313,7 +368,7 @@ impl AgentExecutor {
         budget: Option<&BudgetConfig>,
         loop_start: Instant,
         base_tool_calls: usize,
-    ) -> Result<Vec<String>, AgentError> {
+    ) -> Result<(Vec<String>, usize), AgentError> {
         let gate = ToolGate::from_executor(self);
         gate.execute_many(actions, root_run, budget, loop_start, base_tool_calls)
             .await
@@ -338,14 +393,12 @@ impl AgentExecutor {
         root_run: &RunTree,
         resume_ctx: Option<&ResumeCtx<'_>>,
         pre_decided: Option<ApprovalDecision>,
-    ) -> Result<String, AgentError> {
+    ) -> Result<(String, bool), AgentError> {
         let gate = ToolGate::from_executor(self);
-        match gate
+        let outcome = gate
             .execute_one(action, root_run, resume_ctx, pre_decided)
-            .await?
-        {
-            ToolOutcome::Done(result) => Ok(result),
-            ToolOutcome::Denied { reason } => Ok(denied_observation(&reason)),
-        }
+            .await?;
+        let executed = outcome.executed();
+        Ok((outcome.into_observation(), executed))
     }
 }

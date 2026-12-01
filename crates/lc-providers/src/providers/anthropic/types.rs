@@ -20,6 +20,10 @@ pub enum AnthropicStreamToken {
     /// Carried separately so the streaming path can observe usage without a
     /// separate non-streaming `chat` call.
     Usage(AnthropicUsage),
+    /// Why generation stopped, from the terminal `message_delta` event's
+    /// `stop_reason`. Emitted before [`AnthropicStreamToken::Usage`] when both
+    /// are present.
+    FinishReason(String),
 }
 
 /// Content for an Anthropic message, supporting both simple text and structured content arrays.
@@ -75,6 +79,17 @@ pub enum AnthropicContentBlock {
         /// The result content.
         content: String,
     },
+    /// Thinking content block (SCHEMA-01: assistant replay).
+    ///
+    /// Anthropic requires the original opaque `signature` when a thinking
+    /// block is replayed in a later turn; an unsigned block is rejected.
+    #[serde(rename = "thinking")]
+    Thinking {
+        /// Thinking text.
+        thinking: String,
+        /// Opaque signature returned alongside the thinking block.
+        signature: String,
+    },
 }
 
 /// Base64 media source for Anthropic image/document content blocks.
@@ -108,6 +123,10 @@ pub(crate) struct AnthropicResponse {
     pub(crate) model: String,
     pub(crate) content: Vec<AnthropicContent>,
     pub(crate) usage: Option<AnthropicUsage>,
+    /// Why generation stopped (`end_turn`, `max_tokens`, `tool_use`,
+    /// `stop_sequence`), or `null` while streaming.
+    #[serde(default)]
+    pub(crate) stop_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -223,4 +242,8 @@ pub(crate) struct AnthropicDelta {
     /// Incremental tool-call JSON from `input_json_delta` fragments (C2).
     #[serde(default)]
     pub(crate) partial_json: String,
+    /// Stop reason carried by the terminal `message_delta` event
+    /// (`end_turn`, `max_tokens`, `tool_use`, `stop_sequence`).
+    #[serde(default)]
+    pub(crate) stop_reason: Option<String>,
 }

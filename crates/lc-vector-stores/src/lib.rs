@@ -22,6 +22,81 @@ pub(crate) fn chunk_id(parent_id: &str, segment: usize) -> String {
     format!("{parent_id}{CHUNK_ID_SEPARATOR}{segment}")
 }
 
+/// Separator used to build a storage key from a namespace and a document id.
+///
+/// It is the ASCII unit separator (U+001F), which cannot appear in a namespace
+/// (rejected by [`validate_namespace`]) and is extremely unlikely in a document
+/// id. The empty namespace maps to the plain id, so un-namespaced data written
+/// by older versions remains addressable.
+pub const NAMESPACE_SEPARATOR: char = '\u{1f}';
+
+/// Validates a namespace string for use as a storage-key prefix.
+///
+/// Empty namespaces are allowed and mean "the default namespace". A namespace
+/// must not contain [`NAMESPACE_SEPARATOR`] (it would make key parsing
+/// ambiguous), a NUL byte, or other ASCII control characters.
+pub fn validate_namespace(namespace: &str) -> Result<(), VectorStoreError> {
+    if namespace
+        .chars()
+        .any(|c| c == NAMESPACE_SEPARATOR || c == '\0' || (c.is_control() && c != '\t'))
+    {
+        return Err(VectorStoreError::ConfigError(
+            "namespace must not contain control characters (including U+001F)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Builds the backend storage key for `(namespace, id)`.
+///
+/// The empty namespace returns `id` unchanged, which keeps data written before
+/// namespace support fully compatible. Non-empty namespaces prefix the id with
+/// `{namespace}{NAMESPACE_SEPARATOR}`.
+pub fn namespaced_storage_key(namespace: &str, id: &str) -> String {
+    if namespace.is_empty() {
+        id.to_string()
+    } else {
+        format!("{namespace}{NAMESPACE_SEPARATOR}{id}")
+    }
+}
+
+/// Strips a namespace prefix from a storage key, returning the logical id.
+///
+/// `namespace` must be the namespace that produced `key`.
+pub fn strip_namespace_prefix<'a>(namespace: &str, key: &'a str) -> &'a str {
+    if namespace.is_empty() {
+        return key;
+    }
+    key.strip_prefix(namespace)
+        .and_then(|rest| rest.strip_prefix(NAMESPACE_SEPARATOR))
+        .unwrap_or(key)
+}
+
+/// Percent-encodes a single URL path segment (RFC 3986 unreserved characters
+/// pass through; everything else becomes `%XX`).
+///
+/// Shared by the HTTP backends so document ids such as `a/b c` become
+/// `a%2Fb%20c` instead of silently changing the request path.
+#[cfg(any(feature = "elasticsearch", feature = "weaviate"))]
+pub(crate) fn encode_path_segment(segment: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                // Writing to a String cannot fail.
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+pub mod batch;
 pub mod chromadb;
 pub mod chunked_vector_store;
 pub mod document_store;
@@ -29,6 +104,8 @@ mod file_store;
 pub mod filter;
 pub mod lancedb;
 mod memory;
+pub mod milvus;
+pub mod namespaced_document_store;
 pub mod neo4j;
 mod provider;
 
@@ -52,6 +129,15 @@ pub mod pgvector;
 
 pub mod pinecone;
 
+#[cfg(feature = "elasticsearch")]
+pub mod elasticsearch;
+
+#[cfg(feature = "weaviate")]
+pub mod weaviate;
+
+pub use batch::{
+    DocumentStoreBatch, StagedDocumentStoreBatch, StagedVectorStoreBatch, VectorStoreBatch,
+};
 pub use chunked_vector_store::ChunkedVectorStore;
 pub use document_store::{
     ChunkedDocumentStore, ChunkedDocumentStoreTrait, DocumentStore, InMemoryChunkedDocumentStore,
@@ -61,6 +147,12 @@ pub use file_store::FileVectorStore;
 pub use filter::{FilterOp, MetadataFilter};
 pub use lancedb::{LanceDBConfig, LanceDBVectorStore};
 pub use memory::InMemoryVectorStore;
+pub use milvus::{
+    build_insert_body as milvus_build_insert_body, build_search_body as milvus_build_search_body,
+    escape_filter_id as milvus_escape_filter_id, parse_search_response as milvus_parse_search,
+    MilvusConfig, MilvusVectorStore,
+};
+pub use namespaced_document_store::NamespacedDocumentStore;
 pub use neo4j::{Neo4jConfig, Neo4jVectorStore};
 pub use pinecone::PineconeStore;
 pub use provider::{VectorStoreBuilder, VectorStoreProvider, VectorStoreType};
@@ -75,6 +167,12 @@ pub use qdrant::{QdrantConfig, QdrantDistance, QdrantVectorStore};
 pub use hybrid_native::{FusionMethod, NativeHybridQuery, NativeHybridSearch};
 
 pub use chromadb::{ChromaDBConfig, ChromaDBVectorStore};
+
+#[cfg(feature = "elasticsearch")]
+pub use elasticsearch::{ElasticsearchConfig, ElasticsearchVectorStore};
+
+#[cfg(feature = "weaviate")]
+pub use weaviate::{WeaviateConfig, WeaviateVectorStore};
 
 #[cfg(feature = "redis-storage")]
 pub use redis_store::{RedisDocumentStore, RedisStoreConfig};
@@ -138,6 +236,208 @@ pub trait VectorStore: Send + Sync {
         documents: Vec<Document>,
         embeddings: Vec<Vec<f32>>,
     ) -> Result<Vec<String>, VectorStoreError>;
+
+    /// Idempotently writes a batch of documents (RAG-02).
+    ///
+    /// Each document that carries an `id` is deleted before the batch is added,
+    /// so re-running an ingestion with the same ids updates in place instead of
+    /// accumulating duplicates. Documents without an `id` cannot be matched and
+    /// are simply added (the backend assigns an id, as in
+    /// [`add_documents`](Self::add_documents)).
+    ///
+    /// The default implementation is backend-agnostic: delete-by-id (ignoring
+    /// "not found", which is the normal first-write case) then one
+    /// [`add_documents`](Self::add_documents) batch. Backends with a native
+    /// upsert may override this for a single round trip.
+    ///
+    /// Returns the stored document ids, in input order.
+    async fn upsert_documents(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        if documents.len() != embeddings.len() {
+            return Err(VectorStoreError::StorageError(
+                "document count and embedding count mismatch".to_string(),
+            ));
+        }
+
+        for document in &documents {
+            let Some(id) = &document.id else {
+                continue;
+            };
+            match self.delete_document(id).await {
+                // `DocumentNotFound` is the expected first-write case.
+                Ok(()) | Err(VectorStoreError::DocumentNotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        self.add_documents(documents, embeddings).await
+    }
+
+    /// Idempotently writes one document (RAG-02).
+    ///
+    /// See [`upsert_documents`](Self::upsert_documents). Returns the stored id.
+    /// A document without an `id` is added with a backend-assigned id — that
+    /// write is not idempotent, so supply an `id` when re-ingesting.
+    async fn upsert_document(
+        &self,
+        document: Document,
+        embedding: Vec<f32>,
+    ) -> Result<String, VectorStoreError> {
+        self.upsert_documents(vec![document], vec![embedding])
+            .await?
+            .pop()
+            .ok_or_else(|| {
+                VectorStoreError::StorageError(
+                    "upsert_document returned no stored id (empty batch?)".to_string(),
+                )
+            })
+    }
+
+    /// Adds documents inside a namespace (RAG-02).
+    ///
+    /// Namespaces partition a store into independent tenants: a document added
+    /// to `"tenant-a"` is invisible to [`search_in_namespace`](Self::search_in_namespace)
+    /// for `"tenant-b"` and to the un-namespaced
+    /// [`similarity_search`](Self::similarity_search) on backends that implement
+    /// strict isolation (in-memory, file, PGVector, Qdrant, Chroma).
+    ///
+    /// `namespace: ""` is the default namespace, equivalent to
+    /// [`add_documents`](Self::add_documents).
+    ///
+    /// The default implementation returns
+    /// [`VectorStoreError::UnsupportedFilter`] so a backend that cannot isolate
+    /// tenants never silently writes into a shared bucket.
+    async fn add_documents_in_namespace(
+        &self,
+        _documents: Vec<Document>,
+        _embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        Err(VectorStoreError::UnsupportedFilter(format!(
+            "this vector store does not support namespaces; cannot add to namespace '{namespace}'"
+        )))
+    }
+
+    /// Idempotently writes a batch inside a namespace (RAG-02).
+    ///
+    /// See [`upsert_documents`](Self::upsert_documents) for the idempotency
+    /// contract. Default: `UnsupportedFilter` (same rationale as
+    /// [`add_documents_in_namespace`](Self::add_documents_in_namespace)).
+    async fn upsert_documents_in_namespace(
+        &self,
+        _documents: Vec<Document>,
+        _embeddings: Vec<Vec<f32>>,
+        namespace: &str,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        Err(VectorStoreError::UnsupportedFilter(format!(
+            "this vector store does not support namespaced upserts (namespace '{namespace}')"
+        )))
+    }
+
+    /// Similarity search restricted to one namespace (RAG-02).
+    ///
+    /// `namespace: ""` searches the default namespace. Backends that do not
+    /// implement namespaces return [`VectorStoreError::UnsupportedFilter`]
+    /// rather than falling back to a cross-tenant search.
+    async fn search_in_namespace(
+        &self,
+        _query_embedding: &[f32],
+        _k: usize,
+        namespace: &str,
+    ) -> Result<Vec<SearchResult>, VectorStoreError> {
+        Err(VectorStoreError::UnsupportedFilter(format!(
+            "this vector store does not support namespaced search (namespace '{namespace}')"
+        )))
+    }
+
+    /// Deletes one document from a namespace (RAG-02).
+    ///
+    /// Returns [`VectorStoreError::DocumentNotFound`] when the id does not
+    /// exist in that namespace. Default: `UnsupportedFilter`.
+    async fn delete_in_namespace(
+        &self,
+        _id: &str,
+        namespace: &str,
+    ) -> Result<(), VectorStoreError> {
+        Err(VectorStoreError::UnsupportedFilter(format!(
+            "this vector store does not support namespaced deletes (namespace '{namespace}')"
+        )))
+    }
+
+    /// Returns every document in the store (RAG-02 pagination support).
+    ///
+    /// Implementations must return a deterministic order (sort by id) so
+    /// [`scan_after`](Self::scan_after) can resume from an opaque cursor.
+    /// Default: `UnsupportedFilter` — a backend that cannot enumerate must not
+    /// pretend it can page.
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        Err(VectorStoreError::UnsupportedFilter(
+            "this vector store does not support full-document enumeration".to_string(),
+        ))
+    }
+
+    /// Cursor-based pagination (RAG-02).
+    ///
+    /// Returns at most `limit` documents strictly after `cursor` and an opaque
+    /// cursor for the next call. `cursor: None` starts from the beginning.
+    /// When the returned cursor is `None` the scan is complete.
+    ///
+    /// The default implementation pages over [`get_all_documents`](Self::get_all_documents)
+    /// with an id-sorted order, so backends that only implement enumeration get
+    /// pagination for free. In-memory, file, and PGVector override this with a
+    /// native (and cheaper) implementation.
+    async fn scan_after(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Document>, Option<String>), VectorStoreError> {
+        if limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let mut documents = self.get_all_documents().await?;
+        // Stable order; backends returning an unsorted list still page correctly.
+        documents.sort_by(|a, b| {
+            a.id.as_deref()
+                .unwrap_or("")
+                .cmp(b.id.as_deref().unwrap_or(""))
+        });
+        let start = match cursor {
+            None => 0,
+            Some(cursor) => documents
+                .iter()
+                .position(|d| d.id.as_deref() == Some(cursor))
+                .map(|i| i + 1)
+                .unwrap_or(documents.len()),
+        };
+        let total = documents.len();
+        let end = start.saturating_add(limit).min(total);
+        let page: Vec<Document> = documents.drain(start..end).collect();
+        let next = if end < total {
+            page.last().and_then(|d| d.id.clone())
+        } else {
+            None
+        };
+        Ok((page, next))
+    }
+
+    /// Starts an explicit batch/transaction handle (RAG-02).
+    ///
+    /// Backends with native transactions (PGVector) override this to return a
+    /// handle that commits atomically; the default collects operations and
+    /// replays them, in order, on
+    /// [`commit`](VectorStoreBatch::commit) — non-atomic but explicit.
+    ///
+    /// The returned handle borrows the store, so it must be committed or
+    /// rolled back before the store reference is dropped.
+    async fn begin_batch(&self) -> Result<Box<dyn VectorStoreBatch + '_>, VectorStoreError>
+    where
+        Self: Sized,
+    {
+        Ok(Box::new(StagedVectorStoreBatch::new(self)))
+    }
 
     /// Searches similar documents.
     ///
@@ -284,5 +584,79 @@ mod tests {
     fn test_document_page_content() {
         let doc = Document::new("Test content");
         assert_eq!(doc.page_content(), "Test content");
+    }
+
+    /// RAG-02: re-upserting the same id replaces the stored document instead of
+    /// adding a duplicate, and the content/metadata follow the new write.
+    #[tokio::test]
+    async fn upsert_document_is_idempotent_by_id() {
+        let store = InMemoryVectorStore::new();
+
+        let first = Document::new("version one")
+            .with_id("doc-1")
+            .with_metadata("source", "a.md");
+        store.upsert_document(first, vec![1.0, 0.0]).await.unwrap();
+        assert_eq!(store.count().await, 1);
+
+        let second = Document::new("version two")
+            .with_id("doc-1")
+            .with_metadata("source", "b.md");
+        store.upsert_document(second, vec![0.0, 1.0]).await.unwrap();
+
+        assert_eq!(store.count().await, 1, "re-upsert must not duplicate");
+        let stored = store.get_document("doc-1").await.unwrap().unwrap();
+        assert_eq!(stored.content, "version two");
+        assert_eq!(
+            stored.metadata.get("source"),
+            Some(&serde_json::Value::String("b.md".to_string()))
+        );
+    }
+
+    /// RAG-02: the batch variant deletes every supplied id before adding, and
+    /// returns ids in input order.
+    #[tokio::test]
+    async fn upsert_documents_batch_returns_ids_in_order() {
+        let store = InMemoryVectorStore::new();
+        store
+            .add_documents(
+                vec![
+                    Document::new("old a").with_id("a"),
+                    Document::new("old b").with_id("b"),
+                ],
+                vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            )
+            .await
+            .unwrap();
+
+        let ids = store
+            .upsert_documents(
+                vec![
+                    Document::new("new a").with_id("a"),
+                    Document::new("new b").with_id("b"),
+                    Document::new("fresh c").with_id("c"),
+                ],
+                vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        assert_eq!(store.count().await, 3);
+        assert_eq!(
+            store.get_document("a").await.unwrap().unwrap().content,
+            "new a"
+        );
+    }
+
+    /// RAG-02: a length mismatch is rejected before any delete runs.
+    #[tokio::test]
+    async fn upsert_documents_rejects_mismatched_batch() {
+        let store = InMemoryVectorStore::new();
+        let err = store
+            .upsert_documents(vec![Document::new("a").with_id("a")], vec![])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+        assert_eq!(store.count().await, 0);
     }
 }

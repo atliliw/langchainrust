@@ -9,6 +9,7 @@ use lc_core::tools::ToolDefinition;
 use lc_schema::Message;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
 
 use crate::structured::{chat_structured, StructuredChatResult};
 
@@ -41,7 +42,7 @@ pub struct ExtractedRelation {
 }
 
 /// The full LLM extraction response.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ExtractionResult {
     /// Extracted entities.
     #[serde(default)]
@@ -141,21 +142,104 @@ pub async fn extract<M: BaseChatModel>(
     max_entities: usize,
     max_relations: usize,
 ) -> Result<ExtractionResult, super::GraphRAGError> {
-    let prompt = {
-        use lc_prompts::PromptTemplate;
-        let template = PromptTemplate::new(EXTRACTION_PROMPT);
-        let max_entities_str = max_entities.to_string();
-        let max_relations_str = max_relations.to_string();
-        let mut vars: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-        vars.insert("max_entities", &max_entities_str);
-        vars.insert("max_relations", &max_relations_str);
-        vars.insert("text", text);
-        template
-            .format(&vars)
-            .unwrap_or_else(|_| EXTRACTION_PROMPT.to_string())
-    };
-
+    let prompt = extraction_prompt(text, max_entities, max_relations);
     extract_with_retry(llm, text, prompt).await
+}
+
+fn extraction_prompt(text: &str, max_entities: usize, max_relations: usize) -> String {
+    use lc_prompts::PromptTemplate;
+    let template = PromptTemplate::new(EXTRACTION_PROMPT);
+    let max_entities_str = max_entities.to_string();
+    let max_relations_str = max_relations.to_string();
+    let mut vars: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    vars.insert("max_entities", &max_entities_str);
+    vars.insert("max_relations", &max_relations_str);
+    vars.insert("text", text);
+    template
+        .format(&vars)
+        .unwrap_or_else(|_| EXTRACTION_PROMPT.to_string())
+}
+
+/// Extracts, then asks the model `gleaning_rounds` times for anything it missed.
+///
+/// Each round receives the already-extracted entities/relations and must return
+/// only additions; rounds stop early when nothing new is found. A failed
+/// gleaning round keeps the extraction from previous rounds.
+pub async fn extract_with_gleaning<M: BaseChatModel>(
+    llm: &M,
+    text: &str,
+    max_entities: usize,
+    max_relations: usize,
+    gleaning_rounds: usize,
+) -> Result<ExtractionResult, super::GraphRAGError> {
+    let mut result = extract(llm, text, max_entities, max_relations).await?;
+    for _ in 0..gleaning_rounds {
+        let existing = serde_json::json!({
+            "entities": result.entities.iter().map(|entity| serde_json::json!({
+                "name": entity.name, "type": entity.entity_type,
+                "description": entity.description,
+            })).collect::<Vec<_>>(),
+            "relations": result.relations.iter().map(|relation| serde_json::json!({
+                "source": relation.source, "target": relation.target,
+                "type": relation.relation_type, "description": relation.description,
+            })).collect::<Vec<_>>(),
+        });
+        let prompt = format!(
+            "{EXTRACTION_PROMPT}
+
+Already extracted (do not repeat):
+{existing}
+
+             Read the text again and return ONLY additional entities/relations that were missed.              Use the same JSON schema; return empty arrays if nothing is missing.",
+        );
+        let Ok(extra) = extract_with_retry(llm, text, prompt).await else {
+            break;
+        };
+        if merge_extractions(&mut result, extra) == 0 {
+            break;
+        }
+    }
+    Ok(result)
+}
+
+/// Merges `extra` into `target`, deduping entities by lowercase name and
+/// relations by `(source, target, type)`. Returns the number of new items.
+pub fn merge_extractions(target: &mut ExtractionResult, extra: ExtractionResult) -> usize {
+    let mut names: HashSet<String> = target
+        .entities
+        .iter()
+        .map(|entity| entity.name.to_lowercase())
+        .collect();
+    let mut relations: HashSet<(String, String, String)> = target
+        .relations
+        .iter()
+        .map(|relation| {
+            (
+                relation.source.to_lowercase(),
+                relation.target.to_lowercase(),
+                relation.relation_type.to_lowercase(),
+            )
+        })
+        .collect();
+    let mut added = 0;
+    for entity in extra.entities {
+        if names.insert(entity.name.to_lowercase()) {
+            target.entities.push(entity);
+            added += 1;
+        }
+    }
+    for relation in extra.relations {
+        let key = (
+            relation.source.to_lowercase(),
+            relation.target.to_lowercase(),
+            relation.relation_type.to_lowercase(),
+        );
+        if relations.insert(key) {
+            target.relations.push(relation);
+            added += 1;
+        }
+    }
+    added
 }
 
 /// P2-1/P2-2: prefers native tool_calls structured output; when text JSON parsing fails,
@@ -353,5 +437,42 @@ mod tests {
             tool_args: Some(json!("not an object")),
         };
         assert!(parse_structured(&result).is_none());
+    }
+}
+
+#[cfg(test)]
+mod gleaning_tests {
+    use super::*;
+
+    fn entity(name: &str) -> ExtractedEntity {
+        ExtractedEntity {
+            name: name.to_string(),
+            entity_type: "Concept".to_string(),
+            description: String::new(),
+        }
+    }
+
+    fn relation(source: &str, target: &str) -> ExtractedRelation {
+        ExtractedRelation {
+            source: source.to_string(),
+            target: target.to_string(),
+            relation_type: "related_to".to_string(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn merge_dedupes_entities_and_relations() {
+        let mut base = ExtractionResult {
+            entities: vec![entity("Rust")],
+            relations: vec![relation("Rust", "Tokio")],
+        };
+        let extra = ExtractionResult {
+            entities: vec![entity("rust"), entity("Tokio")],
+            relations: vec![relation("rust", "tokio")],
+        };
+        assert_eq!(merge_extractions(&mut base, extra), 1);
+        assert_eq!(base.entities.len(), 2);
+        assert_eq!(base.relations.len(), 1);
     }
 }

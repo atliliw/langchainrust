@@ -56,7 +56,7 @@ impl TemplateDiff {
 /// Diffs the variable structure of two prompt-template strings.
 ///
 /// `old` is the version currently in use; `new` is the proposed edit. Parsing
-/// follows the same rules as [`parse_template`]: `{{`/`}}` escapes, malformed
+/// follows the same rules as `parse_template`: `{{`/`}}` escapes, malformed
 /// placeholders stay literal. It does **not** require either template to be
 /// strictly well-formed.
 ///
@@ -168,6 +168,9 @@ mod tests {
         let diff = diff_templates("{c} {a} {b}", "{c} {x} {a}");
         assert_eq!(diff.added, vec!["x".to_string()]);
         assert_eq!(diff.removed, vec!["b".to_string()]);
-        assert!(!diff.reordered, "shared {{c}},{{a}} keep their relative order");
+        assert!(
+            !diff.reordered,
+            "shared {{c}},{{a}} keep their relative order"
+        );
     }
 }

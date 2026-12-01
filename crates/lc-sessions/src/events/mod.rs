@@ -12,12 +12,14 @@
 //! - [`manager`]: `EventSessionManager` — events-API chat/fork/compaction/gc/recovery
 
 pub mod checkpoint;
+pub mod file_store;
 pub mod manager;
 pub mod model;
 pub mod replay;
 pub mod store;
 
 pub use checkpoint::{FileCheckpoint, NoopCheckpoint, SessionCheckpoint};
+pub use file_store::FileEventStore;
 pub use manager::{AutoCompaction, EventSessionManager};
 pub use model::{EventPayload, SessionEvent, Turn};
 pub use replay::{age_bounded_turns, merge_projections, project, to_session, ProjectedSession};

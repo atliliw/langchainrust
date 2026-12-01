@@ -53,7 +53,8 @@ pub use circuit_breaker::{BreakerStatus, CircuitBreaker};
 pub use export::{
     hmac_sha256_hex, sha256_hex, sign_payload, trace_event, BatchExporter, BatchSink, EdgeBuffer,
     ExportError, ExportEvent, FlushOutcome, LangfuseConfig, LangfuseError, LangfuseSignature,
-    LangfuseSink, RetryPolicy, DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_ENTRIES, TRACE_EVENT_KIND,
+    LangfuseSink, RetryPolicy, DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_ENTRIES, DEFAULT_FLUSH_INTERVAL,
+    TRACE_EVENT_KIND,
 };
 #[cfg(feature = "opentelemetry")]
 pub use handlers::OtelHandler;

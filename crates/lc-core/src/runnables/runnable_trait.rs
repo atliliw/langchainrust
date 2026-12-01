@@ -6,8 +6,274 @@
 
 use super::RunnableConfig;
 use async_trait::async_trait;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
+use lc_callbacks::{CallbackHandler, RunTree};
+use serde_json::Value;
+use std::marker::PhantomData;
 use std::pin::Pin;
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Safety cap for the default `batch` concurrency. Without an explicit
+/// `max_concurrency`, batching 1,000 inputs used to launch 1,000 concurrent
+/// LLM/tool calls (provider rate-limit storm / file-descriptor exhaustion).
+const DEFAULT_BATCH_CONCURRENCY: usize = 64;
+
+/// One event produced by [`Runnable::astream_events`].
+///
+/// `Output` carries the runnable's own output chunks; every other variant is
+/// bridged from the callback system (LLM tokens/ends, chain/tool/retriever
+/// lifecycle). This is the Rust counterpart of LangChain's `astream_events`.
+#[derive(Debug, Clone)]
+pub enum RunnableEvent<O> {
+    /// The top-level runnable started.
+    ChainStart {
+        /// Run id (shared with the callback run tree).
+        run_id: Uuid,
+        /// Runnable type name.
+        name: String,
+    },
+    /// The top-level runnable completed.
+    ChainEnd {
+        /// Run id.
+        run_id: Uuid,
+    },
+    /// The top-level runnable failed.
+    ChainError {
+        /// Run id.
+        run_id: Uuid,
+        /// Error message.
+        error: String,
+    },
+    /// A chain/component started (nested chains when the component dispatches).
+    ChainStepStart {
+        /// Run id.
+        run_id: Uuid,
+        /// Run name.
+        name: String,
+        /// Inputs as JSON.
+        inputs: Value,
+    },
+    /// A chain/component completed.
+    ChainStepEnd {
+        /// Run id.
+        run_id: Uuid,
+        /// Outputs as JSON.
+        outputs: Value,
+    },
+    /// A chain/component failed.
+    ChainStepError {
+        /// Run id.
+        run_id: Uuid,
+        /// Error message.
+        error: String,
+    },
+    /// An LLM call started.
+    LlmStart {
+        /// Run id.
+        run_id: Uuid,
+    },
+    /// An LLM produced a token.
+    LlmToken {
+        /// Run id.
+        run_id: Uuid,
+        /// Token text.
+        token: String,
+    },
+    /// An LLM call completed.
+    LlmEnd {
+        /// Run id.
+        run_id: Uuid,
+        /// Aggregated response text.
+        output: String,
+    },
+    /// An LLM call failed.
+    LlmError {
+        /// Run id.
+        run_id: Uuid,
+        /// Error message.
+        error: String,
+    },
+    /// A tool started.
+    ToolStart {
+        /// Run id.
+        run_id: Uuid,
+        /// Tool name.
+        name: String,
+        /// Tool input.
+        input: String,
+    },
+    /// A tool completed.
+    ToolEnd {
+        /// Run id.
+        run_id: Uuid,
+        /// Tool output.
+        output: String,
+    },
+    /// A tool failed.
+    ToolError {
+        /// Run id.
+        run_id: Uuid,
+        /// Error message.
+        error: String,
+    },
+    /// A retriever started.
+    RetrieverStart {
+        /// Run id.
+        run_id: Uuid,
+        /// Query.
+        query: String,
+    },
+    /// A retriever completed.
+    RetrieverEnd {
+        /// Run id.
+        run_id: Uuid,
+        /// Retrieved documents as JSON.
+        documents: Vec<Value>,
+    },
+    /// A retriever failed.
+    RetrieverError {
+        /// Run id.
+        run_id: Uuid,
+        /// Error message.
+        error: String,
+    },
+    /// The runnable's own output chunk.
+    Output(O),
+}
+
+/// Boxed stream returned by [`Runnable::astream_events`].
+pub type RunnableEventStream<'a, O, E> =
+    Pin<Box<dyn Stream<Item = Result<RunnableEvent<O>, E>> + Send + 'a>>;
+
+/// Bridges callback events into a `RunnableEvent` channel.
+struct EventCollector<O, E> {
+    tx: tokio::sync::mpsc::Sender<Result<RunnableEvent<O>, E>>,
+    _marker: PhantomData<fn() -> (O, E)>,
+}
+
+impl<O, E> EventCollector<O, E>
+where
+    O: Send + 'static,
+    E: Send + 'static,
+{
+    async fn send(&self, event: RunnableEvent<O>) {
+        let _ = self.tx.send(Ok(event)).await;
+    }
+}
+
+#[async_trait]
+impl<O, E> CallbackHandler for EventCollector<O, E>
+where
+    O: Send + 'static,
+    E: Send + 'static,
+{
+    async fn on_run_start(&self, _run: &RunTree) {}
+    async fn on_run_end(&self, _run: &RunTree) {}
+    async fn on_run_error(&self, _run: &RunTree, _error: &str) {}
+
+    async fn on_llm_start(&self, run: &RunTree, _messages: &[lc_schema::Message]) {
+        self.send(RunnableEvent::LlmStart { run_id: run.id }).await;
+    }
+
+    async fn on_llm_new_token(&self, run: &RunTree, token: &str) {
+        self.send(RunnableEvent::LlmToken {
+            run_id: run.id,
+            token: token.to_string(),
+        })
+        .await;
+    }
+
+    async fn on_llm_end(&self, run: &RunTree, response: &str) {
+        self.send(RunnableEvent::LlmEnd {
+            run_id: run.id,
+            output: response.to_string(),
+        })
+        .await;
+    }
+
+    async fn on_llm_error(&self, run: &RunTree, error: &str) {
+        self.send(RunnableEvent::LlmError {
+            run_id: run.id,
+            error: error.to_string(),
+        })
+        .await;
+    }
+
+    async fn on_chain_start(&self, run: &RunTree, inputs: &Value) {
+        self.send(RunnableEvent::ChainStepStart {
+            run_id: run.id,
+            name: run.name.clone(),
+            inputs: inputs.clone(),
+        })
+        .await;
+    }
+
+    async fn on_chain_end(&self, run: &RunTree, outputs: &Value) {
+        self.send(RunnableEvent::ChainStepEnd {
+            run_id: run.id,
+            outputs: outputs.clone(),
+        })
+        .await;
+    }
+
+    async fn on_chain_error(&self, run: &RunTree, error: &str) {
+        self.send(RunnableEvent::ChainStepError {
+            run_id: run.id,
+            error: error.to_string(),
+        })
+        .await;
+    }
+
+    async fn on_tool_start(&self, run: &RunTree, tool_name: &str, input: &str) {
+        self.send(RunnableEvent::ToolStart {
+            run_id: run.id,
+            name: tool_name.to_string(),
+            input: input.to_string(),
+        })
+        .await;
+    }
+
+    async fn on_tool_end(&self, run: &RunTree, output: &str) {
+        self.send(RunnableEvent::ToolEnd {
+            run_id: run.id,
+            output: output.to_string(),
+        })
+        .await;
+    }
+
+    async fn on_tool_error(&self, run: &RunTree, error: &str) {
+        self.send(RunnableEvent::ToolError {
+            run_id: run.id,
+            error: error.to_string(),
+        })
+        .await;
+    }
+
+    async fn on_retriever_start(&self, run: &RunTree, query: &str) {
+        self.send(RunnableEvent::RetrieverStart {
+            run_id: run.id,
+            query: query.to_string(),
+        })
+        .await;
+    }
+
+    async fn on_retriever_end(&self, run: &RunTree, documents: &[Value]) {
+        self.send(RunnableEvent::RetrieverEnd {
+            run_id: run.id,
+            documents: documents.to_vec(),
+        })
+        .await;
+    }
+
+    async fn on_retriever_error(&self, run: &RunTree, error: &str) {
+        self.send(RunnableEvent::RetrieverError {
+            run_id: run.id,
+            error: error.to_string(),
+        })
+        .await;
+    }
+}
 
 /// Base trait for all LangChain components.
 ///
@@ -84,7 +350,7 @@ pub trait Runnable<Input: Send + Sync + 'static, Output: Send + Sync + 'static>:
         let limit = config
             .as_ref()
             .and_then(|c| c.max_concurrency)
-            .unwrap_or(inputs.len())
+            .unwrap_or_else(|| inputs.len().min(DEFAULT_BATCH_CONCURRENCY))
             .max(1);
 
         let expected = inputs.len();
@@ -140,7 +406,7 @@ pub trait Runnable<Input: Send + Sync + 'static, Output: Send + Sync + 'static>:
         let limit = config
             .as_ref()
             .and_then(|c| c.max_concurrency)
-            .unwrap_or(inputs.len())
+            .unwrap_or_else(|| inputs.len().min(DEFAULT_BATCH_CONCURRENCY))
             .max(1);
 
         let expected = inputs.len();
@@ -257,12 +523,112 @@ pub trait Runnable<Input: Send + Sync + 'static, Output: Send + Sync + 'static>:
         };
         Ok(Box::pin(stream))
     }
+
+    /// Streams typed events for this runnable and everything it composes.
+    ///
+    /// This is the Rust counterpart of LangChain's `astream_events`: the
+    /// returned stream interleaves the runnable's own [`RunnableEvent::Output`]
+    /// chunks with callback-derived events (LLM token/end, chain/tool/retriever
+    /// lifecycle). Callback events are delivered live through an internal
+    /// bridge handler that is added to a copy of the caller's
+    /// [`RunnableConfig`]; existing handlers keep receiving their events.
+    ///
+    /// The top-level run is framed by [`RunnableEvent::ChainStart`] /
+    /// [`RunnableEvent::ChainEnd`] (or `ChainError`), so a consumer always sees
+    /// a complete envelope even when it ignores the inner events.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use futures_util::StreamExt;
+    /// let mut events = chain.astream_events("hi".to_string(), None);
+    /// while let Some(event) = events.next().await {
+    ///     println!("{event:?}");
+    /// }
+    /// ```
+    fn astream_events(
+        &self,
+        input: Input,
+        config: Option<RunnableConfig>,
+    ) -> RunnableEventStream<'_, Output, Self::Error>
+    where
+        Self: Sized,
+    {
+        let mut config = config.unwrap_or_default();
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<Result<RunnableEvent<Output>, Self::Error>>(128);
+        let collector = Arc::new(EventCollector::<Output, Self::Error> {
+            tx: tx.clone(),
+            _marker: PhantomData,
+        });
+        let base = config.callbacks.clone().unwrap_or_default();
+        config.callbacks = Some(Arc::new(base.with_handler(collector)));
+        // Only the bridge handler (inside `config`) holds a sender from here on;
+        // the channel closes once the inner stream drops it, which lets the
+        // final drain terminate.
+        drop(tx);
+        let root_id = Uuid::new_v4();
+        let name = std::any::type_name::<Self>().to_string();
+
+        let stream = async_stream::stream! {
+            yield Ok(RunnableEvent::ChainStart {
+                run_id: root_id,
+                name,
+            });
+
+            let mut inner = match self.stream(input, Some(config)).await {
+                Ok(inner) => inner,
+                Err(error) => {
+                    yield Ok(RunnableEvent::ChainError {
+                        run_id: root_id,
+                        error: error.to_string(),
+                    });
+                    yield Err(error);
+                    return;
+                }
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    item = inner.next() => match item {
+                        Some(Ok(output)) => yield Ok(RunnableEvent::Output(output)),
+                        Some(Err(error)) => {
+                            yield Ok(RunnableEvent::ChainError {
+                                run_id: root_id,
+                                error: error.to_string(),
+                            });
+                            yield Err(error);
+                            return;
+                        }
+                        None => break,
+                    },
+                    event = rx.recv() => {
+                        if let Some(event) = event {
+                            yield event;
+                        }
+                    }
+                }
+            }
+
+            // Drop the inner stream first so its callback-manager clone (and any
+            // run-finalizer task) releases the sender; then drain every pending
+            // callback event before closing the chain envelope.
+            drop(inner);
+            while let Some(event) = rx.recv().await {
+                yield event;
+            }
+            yield Ok(RunnableEvent::ChainEnd { run_id: root_id });
+        };
+        Box::pin(stream)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures_util::StreamExt;
+    use lc_callbacks::RunType;
 
     struct TestRunnable;
 
@@ -483,5 +849,74 @@ mod tests {
         // 消费剩余全部,此时上游 flag 应已置位(输出序列完整、无丢失)。
         while output_stream.next().await.is_some() {}
         assert!(produced_last.load(Ordering::SeqCst));
+    }
+
+    /// A runnable that dispatches LLM callbacks from its `stream` implementation,
+    /// mimicking what a real provider does.
+    struct CallbackRunnable;
+
+    #[async_trait]
+    impl Runnable<String, String> for CallbackRunnable {
+        type Error = std::convert::Infallible;
+
+        async fn invoke(
+            &self,
+            input: String,
+            _config: Option<RunnableConfig>,
+        ) -> Result<String, Self::Error> {
+            Ok(input)
+        }
+
+        async fn stream(
+            &self,
+            input: String,
+            config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<String, Self::Error>> + Send>>, Self::Error>
+        {
+            if let Some(callbacks) = config.as_ref().and_then(|c| c.callbacks.clone()) {
+                let run = RunTree::new("llm", RunType::Llm, serde_json::json!({}));
+                for handler in callbacks.handlers() {
+                    handler.on_llm_start(&run, &[]).await;
+                    handler.on_llm_new_token(&run, &input).await;
+                    handler.on_llm_end(&run, &input).await;
+                }
+            }
+            Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(input) },
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn astream_events_emits_chain_llm_and_output_events() {
+        let mut events = CallbackRunnable.astream_events("hi".to_string(), None);
+        let mut kinds = Vec::new();
+        let mut saw_token = false;
+
+        while let Some(event) = events.next().await {
+            match event.unwrap() {
+                RunnableEvent::ChainStart { .. } => kinds.push("chain_start"),
+                RunnableEvent::LlmStart { .. } => kinds.push("llm_start"),
+                RunnableEvent::LlmToken { token, .. } => {
+                    assert_eq!(token, "hi");
+                    saw_token = true;
+                    kinds.push("token");
+                }
+                RunnableEvent::LlmEnd { .. } => kinds.push("llm_end"),
+                RunnableEvent::Output(output) => {
+                    assert_eq!(output, "hi");
+                    kinds.push("output");
+                }
+                RunnableEvent::ChainEnd { .. } => kinds.push("chain_end"),
+                _ => {}
+            }
+        }
+
+        assert!(saw_token, "expected an LLM token event: {kinds:?}");
+        assert_eq!(kinds.first(), Some(&"chain_start"));
+        assert_eq!(kinds.last(), Some(&"chain_end"));
+        assert!(kinds.contains(&"llm_start"), "{kinds:?}");
+        assert!(kinds.contains(&"llm_end"), "{kinds:?}");
+        assert!(kinds.contains(&"output"), "{kinds:?}");
     }
 }

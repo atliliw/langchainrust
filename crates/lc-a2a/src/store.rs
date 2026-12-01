@@ -9,10 +9,15 @@
 //! mutable references across `.await` points.
 
 use std::collections::HashMap;
+use std::fs::OpenOptions as StdOpenOptions;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use fs4::{FileExt, TryLockError};
+use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::protocol::{A2ATask, A2ATaskResult, TaskFilter};
@@ -315,6 +320,407 @@ pub fn in_memory_store() -> Arc<dyn TaskStore> {
     Arc::new(InMemoryTaskStore::new())
 }
 
+/// On-disk [`TaskStore`] holding one JSON file per task (PROTO-02).
+///
+/// Each task id is hex-encoded into the file name, so an id containing `..`,
+/// path separators, or any other filesystem metacharacter can never escape the
+/// configured root directory. Writes are atomic (`tmp` file + `rename`), so a
+/// reader never observes a half-written snapshot.
+///
+/// ## Multi-process safety (C2)
+///
+/// Mutating operations (`upsert`, `upsert_claimed`, `compare_and_update`,
+/// `delete`) run the whole read-modify-write window under an **exclusive
+/// advisory lock** on a per-task lock file at
+/// `<root>/.locks/<hex(task_id)>.lock` (via [`fs4`]: `flock` on Unix,
+/// `LockFileEx` on Windows). Compare-and-set is therefore genuinely atomic
+/// across processes: two writers racing a status transition cannot both
+/// observe the old snapshot. `get`/`list` stay lock-free; a reader sees either
+/// the previous snapshot or the new one because the final write is a rename.
+///
+/// Locking granularity is one lock per task id, so unrelated tasks never
+/// contend across processes. Inside one process a store-wide async mutex is
+/// kept as a cheap fast path; cross-process correctness comes from the lock
+/// file. Lock acquisition is bounded ([`LOCK_TIMEOUT`]); a timeout is returned
+/// as [`StoreError::Unavailable`] instead of hanging. The blocking lock and
+/// file IO run in [`tokio::task::spawn_blocking`].
+///
+/// `StoredTask` carries monotonic [`Instant`]s, which are not serializable;
+/// the persisted form records wall-clock milliseconds and reconstructs the
+/// elapsed age on load. This preserves TTL/LRU behavior across process
+/// restarts to within the clock resolution.
+///
+/// Lock files are intentionally never deleted (deleting one while another
+/// process waits on it would break mutual exclusion); they are empty and
+/// ignored by [`TaskStore::list`]. Advisory locks require all writers to
+/// cooperate and a filesystem with working record locks (NFS behavior depends
+/// on mount options).
+#[derive(Debug, Clone)]
+pub struct FileTaskStore {
+    root: PathBuf,
+    /// In-process fast path over every mutation. Correctness across processes
+    /// comes from the per-task lock file, not this mutex.
+    write_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Maximum time to wait for another process to release a task lock.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to sleep between non-blocking lock attempts.
+const LOCK_RETRY: Duration = Duration::from_millis(5);
+
+impl FileTaskStore {
+    /// Creates a store rooted at `root`. The directory is created lazily on
+    /// the first write, so construction cannot fail.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// The configured root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path of the advisory lock file for `task_id`.
+    fn lock_path(&self, task_id: &str) -> PathBuf {
+        self.root
+            .join(".locks")
+            .join(format!("{}.lock", hex_encode(task_id)))
+    }
+
+    /// Creates the root directory if needed (idempotent).
+    async fn ensure_root(&self) -> Result<(), StoreError> {
+        tokio::fs::create_dir_all(&self.root)
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("create {}: {e}", self.root.display())))
+    }
+
+    /// Runs `op` while holding both the in-process fast-path mutex and the
+    /// cross-process per-task advisory lock. The blocking part runs on the
+    /// blocking pool so the async runtime is never stalled.
+    async fn run_locked<T, F>(&self, task_id: String, op: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Path) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.ensure_root().await?;
+        let _guard = self.write_lock.lock().await;
+        let root = self.root.clone();
+        let lock_path = self.lock_path(&task_id);
+        tokio::task::spawn_blocking(move || {
+            let lock_file = open_lock_file(&lock_path)?;
+            lock_exclusive(&lock_file, &lock_path)?;
+            let result = op(&root);
+            // Release as soon as the read-modify-write window ends (drop
+            // would also release it). Ignore unlock errors.
+            let _ = FileExt::unlock(&lock_file);
+            result
+        })
+        .await
+        .map_err(|e| StoreError::Unavailable(format!("task store join: {e}")))?
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<std::fs::File, StoreError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| StoreError::Unavailable(format!("create {}: {e}", parent.display())))?;
+    }
+    StdOpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| StoreError::Unavailable(format!("open lock {}: {e}", path.display())))
+}
+
+/// Acquires an exclusive advisory lock, polling until [`LOCK_TIMEOUT`].
+fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<(), StoreError> {
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        match FileExt::try_lock(file) {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(StoreError::Unavailable(format!(
+                        "timed out after {LOCK_TIMEOUT:?} waiting for task lock {}",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(StoreError::Unavailable(format!(
+                    "lock {}: {e}",
+                    path.display()
+                )))
+            }
+        }
+    }
+}
+
+/// Reads one task snapshot synchronously (callers hold the task lock for
+/// mutating paths; `get`/`list` call it without the lock).
+fn read_snapshot(root: &Path, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
+    let path = root.join(format!("{}.json", hex_encode(task_id)));
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let persisted: PersistedTask = serde_json::from_slice(&bytes)
+                .map_err(|e| StoreError::Unavailable(format!("decode {}: {e}", path.display())))?;
+            Ok(Some(persisted.into_stored()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(StoreError::Unavailable(format!(
+            "read {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Writes one task snapshot atomically (tmp file + rename).
+fn write_snapshot(root: &Path, task_id: &str, stored: &StoredTask) -> Result<(), StoreError> {
+    let path = root.join(format!("{}.json", hex_encode(task_id)));
+    let bytes = serde_json::to_vec(&PersistedTask::from_stored(stored))
+        .map_err(|e| StoreError::Unavailable(format!("encode task: {e}")))?;
+    let tmp = root.join(format!(
+        ".{}.{}.{}.tmp",
+        hex_encode(task_id),
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| StoreError::Unavailable(format!("write {}: {e}", tmp.display())))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(StoreError::Unavailable(format!(
+            "rename {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Serializable projection of [`StoredTask`] (the trailing timestamps are
+/// wall-clock milliseconds because `Instant` has no serializable epoch).
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedTask {
+    task: A2ATask,
+    #[serde(default)]
+    result: Option<A2ATaskResult>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    trace_id: Option<String>,
+    #[serde(default)]
+    skill_id: Option<String>,
+    created_at_unix_ms: u64,
+    updated_at_unix_ms: u64,
+}
+
+impl PersistedTask {
+    fn from_stored(stored: &StoredTask) -> Self {
+        Self {
+            task: stored.task.clone(),
+            result: stored.result.clone(),
+            error: stored.error.clone(),
+            trace_id: stored.trace_id.clone(),
+            skill_id: stored.skill_id.clone(),
+            created_at_unix_ms: instant_to_unix_ms(stored.created_at),
+            updated_at_unix_ms: instant_to_unix_ms(stored.updated_at),
+        }
+    }
+
+    fn into_stored(self) -> StoredTask {
+        StoredTask {
+            task: self.task,
+            result: self.result,
+            error: self.error,
+            trace_id: self.trace_id,
+            skill_id: self.skill_id,
+            created_at: instant_from_unix_ms(self.created_at_unix_ms),
+            updated_at: instant_from_unix_ms(self.updated_at_unix_ms),
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch (0 if the clock is before it).
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Converts an `Instant` to wall-clock milliseconds by subtracting its age
+/// from "now".
+fn instant_to_unix_ms(instant: Instant) -> u64 {
+    unix_now_ms().saturating_sub(instant.elapsed().as_millis() as u64)
+}
+
+/// Reconstructs an `Instant` whose age matches the persisted timestamp.
+fn instant_from_unix_ms(ms: u64) -> Instant {
+    let age = Duration::from_millis(unix_now_ms().saturating_sub(ms));
+    Instant::now().checked_sub(age).unwrap_or_else(Instant::now)
+}
+
+/// Lowercase hex encoding used for file names (the alphabet `[0-9a-f]` is
+/// filesystem-safe by construction, which is what blocks path traversal).
+fn hex_encode(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        // Writing into a String cannot fail.
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Monotonic suffix so concurrent writes to the same task use distinct temp
+/// files (the rename itself is what makes the final write atomic).
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[async_trait]
+impl TaskStore for FileTaskStore {
+    async fn upsert(&self, stored: StoredTask) -> Result<(), StoreError> {
+        let task_id = stored.task.id.clone();
+        self.run_locked(task_id.clone(), move |root| {
+            write_snapshot(root, &task_id, &stored)
+        })
+        .await
+    }
+
+    async fn upsert_claimed(&self, task_id: &str, update: StoredTask) -> Result<bool, StoreError> {
+        // Cross-process atomic: the ownership check and the write share the
+        // per-task lock, so two claimers cannot both observe a claimable
+        // snapshot (F4 TOCTOU close).
+        let id = task_id.to_string();
+        self.run_locked(task_id.to_string(), move |root| {
+            let claimable = match read_snapshot(root, &id)? {
+                Some(current) => match &current.task.owner {
+                    Some(actual) => update.task.owner.as_deref() == Some(actual.as_str()),
+                    None => true,
+                },
+                None => true,
+            };
+            if !claimable {
+                return Ok(false);
+            }
+            write_snapshot(root, &id, &update)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
+        // Lock-free: the writer swaps the file in with an atomic rename, so a
+        // reader sees either the previous snapshot or the new one.
+        let root = self.root.clone();
+        let id = task_id.to_string();
+        tokio::task::spawn_blocking(move || read_snapshot(&root, &id))
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("task store join: {e}")))?
+    }
+
+    async fn list(&self, filter: &TaskFilter) -> Result<Vec<StoredTask>, StoreError> {
+        let mut entries = match tokio::fs::read_dir(&self.root).await {
+            Ok(entries) => entries,
+            // No directory yet means no tasks, not a backend failure.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(StoreError::Unavailable(format!(
+                    "read_dir {}: {e}",
+                    self.root.display()
+                )))
+            }
+        };
+
+        let mut out = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| StoreError::Unavailable(format!("read_dir: {e}")))?
+        {
+            let path = entry.path();
+            // Skip temp files and anything that is not a persisted snapshot.
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => match serde_json::from_slice::<PersistedTask>(&bytes) {
+                    Ok(persisted) => {
+                        let stored = persisted.into_stored();
+                        if filter.matches(&stored.task) {
+                            out.push(stored);
+                        }
+                    }
+                    Err(e) => {
+                        // One corrupt file must not hide every other task; skip
+                        // it but leave a diagnostic trail.
+                        log::warn!("skipping malformed task file {}: {e}", path.display());
+                    }
+                },
+                // Concurrent delete between read_dir and read.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(StoreError::Unavailable(format!(
+                        "read {}: {e}",
+                        path.display()
+                    )))
+                }
+            }
+        }
+
+        // Deterministic order: oldest created first, id as tie-break.
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.task.id.cmp(&b.task.id))
+        });
+        Ok(out)
+    }
+
+    async fn delete(&self, task_id: &str) -> Result<bool, StoreError> {
+        // The lock file itself is intentionally kept (see the type docs), so a
+        // later create/delete of the same id stays mutually exclusive.
+        let id = task_id.to_string();
+        self.run_locked(task_id.to_string(), move |root| {
+            let path = root.join(format!("{}.json", hex_encode(&id)));
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(StoreError::Unavailable(format!(
+                    "delete {}: {e}",
+                    path.display()
+                ))),
+            }
+        })
+        .await
+    }
+
+    async fn compare_and_update(
+        &self,
+        task_id: &str,
+        update: StoredTask,
+    ) -> Result<bool, StoreError> {
+        // Cross-process atomic: read-validate-write all happen under the
+        // per-task lock (0.22.0 audit fix, now also across processes).
+        let id = task_id.to_string();
+        self.run_locked(task_id.to_string(), move |root| {
+            match read_snapshot(root, &id)? {
+                Some(current) if current.task.status.can_transition_to(&update.task.status) => {
+                    write_snapshot(root, &id, &update)?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +998,44 @@ mod tests {
                 .as_deref(),
             Some("c")
         );
+    }
+
+    /// C2: two independent `FileTaskStore` instances (simulating two
+    /// processes over the same directory) race a compare-and-update on the
+    /// same task. The per-task lock must make exactly one win: the loser
+    /// observes the terminal state written by the winner and rejects its own
+    /// transition. No lost update.
+    #[tokio::test]
+    async fn file_store_cas_is_atomic_across_instances() {
+        let root = std::env::temp_dir().join(format!("lc-a2a-store-{}", uuid::Uuid::new_v4()));
+        let first = FileTaskStore::new(&root);
+        let second = FileTaskStore::new(&root);
+        first
+            .upsert(StoredTask::new(sample_task("t1", TaskStatus::Working)))
+            .await
+            .unwrap();
+
+        let mut a = StoredTask::new(sample_task("t1", TaskStatus::Completed));
+        a.touch();
+        let mut b = StoredTask::new(sample_task("t1", TaskStatus::Completed));
+        b.touch();
+
+        let (a, b) = tokio::join!(
+            tokio::spawn(async move { first.compare_and_update("t1", a).await.unwrap() }),
+            tokio::spawn(async move { second.compare_and_update("t1", b).await.unwrap() }),
+        );
+        let won = [a.unwrap(), b.unwrap()];
+        assert_eq!(
+            won.iter().filter(|applied| **applied).count(),
+            1,
+            "exactly one CAS must win; the other must observe the terminal state"
+        );
+
+        // Reopen: the directory is the only shared state between instances.
+        let reopened = FileTaskStore::new(&root);
+        let got = reopened.get("t1").await.unwrap().expect("task present");
+        assert_eq!(got.task.status, TaskStatus::Completed);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

@@ -133,6 +133,7 @@ impl BaseChatModel for ScriptedChat {
             token_usage: None,
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         })
     }
 
@@ -183,6 +184,7 @@ impl BaseChatModel for ScriptedChat {
                     text: st.1[st.0].clone(),
                     token_usage: None,
                     tool_calls: None,
+                    finish_reason: None,
                 });
                 st.0 += 1;
                 Some((chunk, st))

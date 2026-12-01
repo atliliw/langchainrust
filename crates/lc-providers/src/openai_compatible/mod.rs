@@ -45,8 +45,12 @@
 mod config;
 
 pub use config::{
-    OpenAICompatibleConfig, DEFAULT_GROQ_MODEL, DEFAULT_XAI_MODEL, GROQ_BASE_URL, GROQ_MODELS,
-    OPENROUTER_BASE_URL, XAI_BASE_URL, XAI_MODELS,
+    vertex_base_url, OpenAICompatibleConfig, DEFAULT_FIREWORKS_MODEL, DEFAULT_GROQ_MODEL,
+    DEFAULT_HUGGINGFACE_MODEL, DEFAULT_LLAMA_CPP_MODEL, DEFAULT_TOGETHER_MODEL,
+    DEFAULT_VERTEX_MODEL, DEFAULT_XAI_MODEL, FIREWORKS_BASE_URL, FIREWORKS_MODELS, GROQ_BASE_URL,
+    GROQ_MODELS, HUGGINGFACE_BASE_URL, HUGGINGFACE_MODELS, LLAMA_CPP_BASE_URL, OPENROUTER_BASE_URL,
+    TOGETHER_BASE_URL, TOGETHER_MODELS, VERTEX_DEFAULT_BASE_URL, VERTEX_MODELS, XAI_BASE_URL,
+    XAI_MODELS,
 };
 
 use async_trait::async_trait;
@@ -80,6 +84,16 @@ pub type GroqChat = OpenAICompatibleChat;
 pub type OpenRouterChat = OpenAICompatibleChat;
 /// xAI (Grok) chat client — a named preset sharing the generic transport.
 pub type XaiChat = OpenAICompatibleChat;
+/// Together AI chat client — a named preset sharing the generic transport.
+pub type TogetherChat = OpenAICompatibleChat;
+/// Fireworks AI chat client — a named preset sharing the generic transport.
+pub type FireworksChat = OpenAICompatibleChat;
+/// HuggingFace router chat client — a named preset sharing the generic transport.
+pub type HuggingFaceChat = OpenAICompatibleChat;
+/// llama.cpp server chat client — a named preset sharing the generic transport.
+pub type LlamaCppChat = OpenAICompatibleChat;
+/// Vertex AI chat client — a named preset sharing the generic transport.
+pub type VertexChat = OpenAICompatibleChat;
 
 impl std::fmt::Debug for OpenAICompatibleChat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -117,6 +131,31 @@ impl OpenAICompatibleChat {
     /// xAI preset from `XAI_API_KEY` (+ optional `XAI_MODEL`, `XAI_BASE_URL`).
     pub fn xai_from_env() -> Result<Self, ProviderError> {
         Ok(Self::new(OpenAICompatibleConfig::xai_from_env()?))
+    }
+
+    /// Together preset from `TOGETHER_API_KEY`.
+    pub fn together_from_env() -> Result<Self, ProviderError> {
+        Ok(Self::new(OpenAICompatibleConfig::together_from_env()?))
+    }
+
+    /// Fireworks preset from `FIREWORKS_API_KEY`.
+    pub fn fireworks_from_env() -> Result<Self, ProviderError> {
+        Ok(Self::new(OpenAICompatibleConfig::fireworks_from_env()?))
+    }
+
+    /// HuggingFace router preset from `HF_TOKEN`.
+    pub fn huggingface_from_env() -> Result<Self, ProviderError> {
+        Ok(Self::new(OpenAICompatibleConfig::huggingface_from_env()?))
+    }
+
+    /// llama.cpp preset from `LLAMA_CPP_BASE_URL` / `LLAMA_CPP_MODEL`.
+    pub fn llama_cpp_from_env() -> Result<Self, ProviderError> {
+        Ok(Self::new(OpenAICompatibleConfig::llama_cpp_from_env()?))
+    }
+
+    /// Vertex preset from `VERTEX_ACCESS_TOKEN` / `VERTEX_PROJECT` / `VERTEX_LOCATION`.
+    pub fn vertex_from_env() -> Result<Self, ProviderError> {
+        Ok(Self::new(OpenAICompatibleConfig::vertex_from_env()?))
     }
 
     /// Endpoint label used in error messages (`"groq"`, `"openrouter"`, …).

@@ -188,8 +188,7 @@ impl MapRerankDocumentsChain {
             (self.document_variable_name.clone(), context.to_string()),
             ("input".to_string(), input.to_string()),
         ]);
-        let (prompt, missing) =
-            crate::base::substitute_template(&self.map_prompt_template, &vars);
+        let (prompt, missing) = crate::base::substitute_template(&self.map_prompt_template, &vars);
         if !missing.is_empty() {
             log::warn!(
                 "MapRerankDocumentsChain: map prompt template has unsubstituted variable(s): {}",
@@ -208,12 +207,20 @@ impl MapRerankDocumentsChain {
     ) -> Result<Option<(u32, String)>, ChainError> {
         let prompt = self.build_map_prompt(&doc.content, input);
         if self.verbose {
-            println!("\n--- Map document {} ---", index + 1);
+            log::debug!("\n--- Map document {} ---", index + 1);
         }
         let messages = vec![Message::human(&prompt)];
-        let response = self.llm.invoke(messages, config.cloned()).await.map_err(|e| {
-            ChainError::ExecutionError(format!("Map call failed (document {}): {}", index + 1, e))
-        })?;
+        let response = self
+            .llm
+            .invoke(messages, config.cloned())
+            .await
+            .map_err(|e| {
+                ChainError::ExecutionError(format!(
+                    "Map call failed (document {}): {}",
+                    index + 1,
+                    e
+                ))
+            })?;
 
         self.rank_output(&response.content, index)
     }
@@ -240,14 +247,14 @@ impl MapRerankDocumentsChain {
 
         if self.verbose {
             if let Some((score, answer)) = &scored {
-                println!(
+                log::debug!(
                     "Document {} score: {}, answer: {}",
                     index + 1,
                     score,
                     truncate_str(answer, 80)
                 );
             } else {
-                println!("Document {} excluded (no score)", index + 1);
+                log::debug!("Document {} excluded (no score)", index + 1);
             }
         }
         Ok(scored)
@@ -265,11 +272,14 @@ impl MapRerankDocumentsChain {
     ) -> Result<Option<(u32, String)>, ChainError> {
         let prompt = self.build_map_prompt(&doc.content, input);
         if self.verbose {
-            println!("\n--- Map document {} (stream) ---", index + 1);
+            log::debug!("\n--- Map document {} (stream) ---", index + 1);
         }
         let messages = vec![Message::human(&prompt)];
-        let mut llm_stream =
-            self.llm.stream_chat(messages, config.cloned()).await.map_err(|e| {
+        let mut llm_stream = self
+            .llm
+            .stream_chat(messages, config.cloned())
+            .await
+            .map_err(|e| {
                 ChainError::StreamError(format!(
                     "Map stream failed (document {}): {}",
                     index + 1,
@@ -318,9 +328,9 @@ impl MapRerankDocumentsChain {
         }
 
         if self.verbose {
-            println!("\n=== MapRerankDocumentsChain ===");
-            println!("Document count: {}, Input: {}", documents.len(), input);
-            println!("\n--- Map phase ---");
+            log::debug!("\n=== MapRerankDocumentsChain ===");
+            log::debug!("Document count: {}, Input: {}", documents.len(), input);
+            log::debug!("\n--- Map phase ---");
         }
 
         let mut map_futures = Vec::new();
@@ -345,9 +355,9 @@ impl MapRerankDocumentsChain {
         results.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
 
         if self.verbose {
-            println!("\n--- Rerank phase ---");
+            log::debug!("\n--- Rerank phase ---");
             for (i, (score, answer)) in results.iter().enumerate() {
-                println!(
+                log::debug!(
                     "Rank {}: score={}, answer={}",
                     i + 1,
                     score,
@@ -358,8 +368,8 @@ impl MapRerankDocumentsChain {
 
         let top_results: Vec<(u32, String)> = results.into_iter().take(self.top_k).collect();
         if self.verbose {
-            println!("Selected {} best results", top_results.len());
-            println!("=== MapRerankDocumentsChain complete ===\n");
+            log::debug!("Selected {} best results", top_results.len());
+            log::debug!("=== MapRerankDocumentsChain complete ===\n");
         }
         Ok(top_results)
     }
@@ -500,9 +510,13 @@ impl BaseChain for MapRerankDocumentsChain {
     ) -> Result<ChainStream, ChainError> {
         let inner = config.clone();
         let output_key = Some(self.output_key.clone());
-        stream_chain_with_callbacks(self.name(), inputs, config, output_key, |inputs| async move {
-            self.stream_inner(inputs, inner.as_ref()).await
-        })
+        stream_chain_with_callbacks(
+            self.name(),
+            inputs,
+            config,
+            output_key,
+            |inputs| async move { self.stream_inner(inputs, inner.as_ref()).await },
+        )
         .await
     }
 
@@ -538,6 +552,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -571,6 +586,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
         async fn stream_chat(

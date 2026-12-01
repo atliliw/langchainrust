@@ -271,8 +271,8 @@ impl ConversationRetrievalChain {
             .ok_or_else(|| ChainError::MissingInput(self.input_key.clone()))?;
 
         if self.verbose {
-            println!("\n=== ConversationRetrievalChain Execution ===");
-            println!("Question: {}", question);
+            log::debug!("\n=== ConversationRetrievalChain Execution ===");
+            log::debug!("Question: {}", question);
         }
 
         // Step 1: Load conversation history
@@ -280,12 +280,12 @@ impl ConversationRetrievalChain {
         let history = self.format_history(&history_messages);
 
         if self.verbose {
-            println!("History messages: {}", history_messages.len());
+            log::debug!("History messages: {}", history_messages.len());
         }
 
         // Step 2: Retrieve relevant documents
         if self.verbose {
-            println!("\n--- Step 2: Retrieve relevant documents ---");
+            log::debug!("\n--- Step 2: Retrieve relevant documents ---");
         }
 
         let mut documents = self
@@ -300,18 +300,18 @@ impl ConversationRetrievalChain {
         documents.truncate(self.k);
 
         if self.verbose {
-            println!("Retrieved {} documents", documents.len());
+            log::debug!("Retrieved {} documents", documents.len());
             for (i, doc) in documents.iter().enumerate() {
                 // 0.22.0 C6 fix: char-boundary preview (byte slicing panicked on
                 // CJK documents; matches retrieval_qa.rs's chars().take(100)).
                 let preview: String = doc.content.chars().take(100).collect();
-                println!("Document {}: {}", i + 1, preview);
+                log::debug!("Document {}: {}", i + 1, preview);
             }
         }
 
         // Step 3: Assemble Prompt
         if self.verbose {
-            println!("\n--- Step 3: Assemble Prompt ---");
+            log::debug!("\n--- Step 3: Assemble Prompt ---");
         }
 
         // LOW: `context` was computed here only to log its length, then `format_context` ran a
@@ -319,13 +319,13 @@ impl ConversationRetrievalChain {
         let context_str = self.format_context(&documents);
 
         if self.verbose {
-            println!("History length: {} characters", history.len());
-            println!("Context length: {} characters", context_str.len());
+            log::debug!("History length: {} characters", history.len());
+            log::debug!("Context length: {} characters", context_str.len());
         }
 
         // Step 4: LLM generates answer
         if self.verbose {
-            println!("\n--- Step 4: LLM generates answer ---");
+            log::debug!("\n--- Step 4: LLM generates answer ---");
         }
 
         let messages = self.build_messages(&history_messages, &context_str, question);
@@ -339,14 +339,14 @@ impl ConversationRetrievalChain {
         let answer = response.content;
 
         if self.verbose {
-            println!("Answer: {}", answer);
+            log::debug!("Answer: {}", answer);
         }
 
         // Step 5: Save to memory
         self.save_context(question, &answer).await?;
 
         if self.verbose {
-            println!("=== ConversationRetrievalChain Complete ===\n");
+            log::debug!("=== ConversationRetrievalChain Complete ===\n");
         }
 
         let mut result = HashMap::new();
@@ -375,8 +375,8 @@ impl ConversationRetrievalChain {
             .ok_or_else(|| ChainError::MissingInput(self.input_key.clone()))?;
 
         if self.verbose {
-            println!("\n=== ConversationRetrievalChain Stream ===");
-            println!("Question: {}", question);
+            log::debug!("\n=== ConversationRetrievalChain Stream ===");
+            log::debug!("Question: {}", question);
         }
 
         // Step 1: Load conversation history
@@ -395,7 +395,7 @@ impl ConversationRetrievalChain {
         documents.truncate(self.k);
 
         if self.verbose {
-            println!("Retrieved {} documents", documents.len());
+            log::debug!("Retrieved {} documents", documents.len());
         }
 
         // Step 3: Assemble messages (history + context + question)
@@ -511,9 +511,13 @@ impl BaseChain for ConversationRetrievalChain {
     ) -> Result<ChainStream, ChainError> {
         let inner = config.clone();
         let output_key = Some(self.output_key.clone());
-        stream_chain_with_callbacks(self.name(), inputs, config, output_key, |inputs| async move {
-            self.stream_inner(inputs, inner.as_ref()).await
-        })
+        stream_chain_with_callbacks(
+            self.name(),
+            inputs,
+            config,
+            output_key,
+            |inputs| async move { self.stream_inner(inputs, inner.as_ref()).await },
+        )
         .await
     }
 
@@ -571,6 +575,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
     }
@@ -604,6 +609,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
         async fn stream_chat(

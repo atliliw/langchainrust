@@ -5,7 +5,7 @@ use super::budget::BudgetConfig;
 use super::compaction::CompactionConfig;
 use super::hooks::{run_after_completion_hooks, run_before_completion_hooks};
 use super::semantic_memory::{SemanticMemoryHook, SEMANTIC_MEMORY_INPUT_KEY};
-use super::tools::{index_tools, is_non_execution_observation};
+use super::tools::index_tools;
 use super::{
     AgentError, BaseAgent, CACHE_NS, DEFAULT_MAX_CONCURRENCY, MAX_MAX_ITERATIONS,
     MIN_MAX_ITERATIONS,
@@ -116,12 +116,26 @@ pub struct AgentExecutor {
     /// Approval gate (§4.2): async approval before each tool execution. `None` = no
     /// interception (default off).
     pub(crate) approval: Option<Arc<dyn ApprovalHandler>>,
+    /// Maximum time to wait for an approval decision. `None` = wait forever
+    /// (pre-existing behavior). A timeout surfaces as a hard
+    /// [`AgentError::Other`] instead of parking the run indefinitely.
+    pub(crate) approval_timeout: Option<Duration>,
+    /// Optional cancellation token observed while waiting for approval.
+    pub(crate) cancellation_token: Option<lc_core::runnables::CancellationToken>,
     /// Budget gate (§4.2): hard limits. `None` = unlimited (default off).
     pub(crate) budget: Option<BudgetConfig>,
 
     /// Context compaction (0.21.0 S6.1): drops the oldest intermediate steps at
     /// whole-step boundaries when the trigger fires. `None` = off (default).
     pub(crate) compaction: Option<CompactionConfig>,
+
+    /// AGENT-02: per-step run checkpoint. When `Some` together with
+    /// [`thread_id`](Self::thread_id), the loop saves `{inputs, steps,
+    /// iteration, budget}` after every planning round and a re-invocation with
+    /// the same thread resumes from the saved state instead of replaying.
+    pub(crate) run_checkpointer: Option<Arc<dyn super::run_checkpoint::RunCheckpointer>>,
+    /// Logical conversation thread key for [`run_checkpointer`](Self::run_checkpointer).
+    pub(crate) thread_id: Option<String>,
 
     /// Cross-process resume (§4.2): checkpoint store. When `Some`, `execute_tool`
     /// persists the pending approval before awaiting approval and clears it once the
@@ -205,8 +219,12 @@ impl AgentExecutor {
             cache_namespace: format!("exec-{}", CACHE_NS.fetch_add(1, Ordering::SeqCst)),
             tool_policy: None,
             approval: None,
+            approval_timeout: None,
+            cancellation_token: None,
             budget: None,
             compaction: None,
+            run_checkpointer: None,
+            thread_id: None,
             resume_store: None,
             metrics_sink: None,
             cost_tracker: None,
@@ -374,6 +392,39 @@ impl AgentExecutor {
     /// ```
     pub fn with_approval(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
         self.approval = Some(handler);
+        self
+    }
+
+    /// Bounds how long the approval gate may wait for a decision.
+    ///
+    /// Without this, an [`ApprovalHandler`] whose future never resolves parks
+    /// the run forever (budget clocks are only checked at loop boundaries).
+    /// A timeout is a hard [`AgentError::Other`]; the pending checkpoint is
+    /// left in place so a later process can still `resume()`.
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = Some(timeout);
+        self
+    }
+
+    /// Cancels the run (including an in-flight approval wait) when `token`
+    /// fires.
+    pub fn with_cancellation(mut self, token: lc_core::runnables::CancellationToken) -> Self {
+        self.cancellation_token = Some(token);
+        self
+    }
+
+    /// Enables per-step run checkpointing for `thread_id`.
+    ///
+    /// The loop saves the completed steps, iteration and budget counters before
+    /// each planning round; invoking an executor with the same `thread_id`
+    /// resumes from the saved state. A successful run clears the checkpoint.
+    pub fn with_run_checkpointer(
+        mut self,
+        checkpointer: Arc<dyn super::run_checkpoint::RunCheckpointer>,
+        thread_id: impl Into<String>,
+    ) -> Self {
+        self.run_checkpointer = Some(checkpointer);
+        self.thread_id = Some(thread_id.into());
         self
     }
 
@@ -671,19 +722,20 @@ impl AgentExecutor {
         let Some(store) = &self.resume_store else {
             return Ok(None);
         };
+        // Atomically claim the checkpoint. `FileResumeStore` renames it to a
+        // unique `claimed.<uuid>.json` (only one resumer wins; a fresh claim
+        // owned by another process yields `None`) and keeps it until the
+        // decision is finalized, so a crash after the claim does not lose the
+        // approval. A stale claim (older than the store's `claim_ttl`) may be
+        // reclaimed by a later process. Stores without an atomic implementation
+        // fall back to load-then-clear.
         let Some(pending) = store
-            .load_pending()
+            .claim_pending()
             .await
             .map_err(|e| AgentError::Resume(e.to_string()))?
         else {
             return Ok(None);
         };
-        // Claim the checkpoint: clear it first. If resume crashes midway, approval is
-        // not repeated (at most once).
-        store
-            .clear_pending()
-            .await
-            .map_err(|e| AgentError::Resume(e.to_string()))?;
 
         // B5: a resumed tool keeps the id it was approved with (uuid or provider id),
         // so the observability / pairing stays consistent across the crash. When the
@@ -727,17 +779,43 @@ impl AgentExecutor {
         };
 
         // Execute the pending tool (inject the given decision; do not re-run the
-        // approval handler).
-        let observation = self
-            .execute_tool_inner(&action, &root_run, None, Some(decision))
-            .await?;
+        // approval handler). If the journal already recorded this tool id as
+        // completed, reuse its observation instead of executing twice.
+        let (observation, executed) = if let Some(observation) = store
+            .completed_observation(&pending.tool_id)
+            .await
+            .map_err(|e| AgentError::Resume(e.to_string()))?
+        {
+            // Already executed before the crash: do not count it again.
+            (observation, false)
+        } else {
+            store
+                .mark_started(&pending.tool_id)
+                .await
+                .map_err(|e| AgentError::Resume(e.to_string()))?;
+            let execution = self
+                .execute_tool_inner(&action, &root_run, None, Some(decision))
+                .await;
+            if let Ok((ref observation, _)) = execution {
+                store
+                    .mark_completed(&pending.tool_id, observation)
+                    .await
+                    .map_err(|e| AgentError::Resume(e.to_string()))?;
+            }
+            // The claimed checkpoint is finalized on success *and* error; the
+            // journal (started/done) is what makes a retry idempotent.
+            let _ = store.clear_pending().await;
+            execution?
+        };
+        // A completed-journal resume skips execution entirely; clear its claim too.
+        let _ = store.clear_pending().await;
 
         // Align the resumed tool against actual execution, mirroring the loop's
         // `is_non_execution_observation` check (agent_loop.rs): a request that was
         // never run (Deny / ToolNotFound / hook skip / rule-of-two) must not consume
         // `max_tool_calls`, so the count stays at the checkpoint's executed-only
         // value; a tool that *did* run counts as one more.
-        if !is_non_execution_observation(&observation) {
+        if executed {
             metrics.tool_calls += 1;
         }
 
@@ -764,6 +842,11 @@ impl AgentExecutor {
             *guard = Some(metrics.clone());
         }
         self.export_metrics(&metrics).await;
+        if result.is_ok() {
+            if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
+                let _ = checkpointer.clear(thread).await;
+            }
+        }
         result.map(Some)
     }
 
@@ -1098,8 +1181,12 @@ impl AgentExecutor {
             cache_namespace: self.cache_namespace.clone(),
             tool_policy: self.tool_policy.clone(),
             approval: self.approval.clone(),
+            approval_timeout: self.approval_timeout,
+            cancellation_token: self.cancellation_token.clone(),
             budget: self.budget.clone(),
             compaction: self.compaction.clone(),
+            run_checkpointer: self.run_checkpointer.clone(),
+            thread_id: self.thread_id.clone(),
             resume_store: self.resume_store.clone(),
             metrics_sink: self.metrics_sink.clone(),
             cost_tracker: self.cost_tracker.clone(),

@@ -23,7 +23,7 @@ use redis::aio::MultiplexedConnection;
 use redis::{AsyncCommands, Client};
 use uuid::Uuid;
 
-use crate::checkpointer::{CheckpointInfo, Checkpointer};
+use crate::checkpointer::{CheckpointInfo, Checkpointer, PendingTask};
 use crate::errors::{GraphError, GraphResult};
 use crate::state::StateSchema;
 
@@ -94,16 +94,22 @@ impl<S: StateSchema> RedisCheckpointer<S> {
         &self.thread_id
     }
 
-    fn seq_key(&self) -> String {
-        format!("lc:cp:{{{}}}:seq", self.thread_id)
+    fn seq_key(thread: &str) -> String {
+        format!("lc:cp:{{{thread}}}:seq")
     }
 
-    fn index_key(&self) -> String {
-        format!("lc:cp:{{{}}}:index", self.thread_id)
+    fn index_key(thread: &str) -> String {
+        format!("lc:cp:{{{thread}}}:index")
     }
 
-    fn checkpoint_key(&self, id: &str) -> String {
-        format!("lc:cp:{{{}}}:cp:{}", self.thread_id, id)
+    fn checkpoint_key(thread: &str, id: &str) -> String {
+        format!("lc:cp:{{{thread}}}:cp:{id}")
+    }
+
+    /// AGENT-08 pending-task record: one hash per thread, in the same Redis
+    /// Cluster hash slot as the thread's checkpoints (`{thread}` hashtag).
+    fn pending_key(thread: &str) -> String {
+        format!("lc:cp:{{{thread}}}:pending")
     }
 
     /// A thread-bound backend only serves its own thread; the threaded trait
@@ -118,13 +124,14 @@ impl<S: StateSchema> RedisCheckpointer<S> {
         Ok(())
     }
 
-    /// Shared insert path bound to the checkpointer's own thread; `parent_id`
-    /// records the checkpoint this one was forked from (fork lineage).
+    /// Shared insert path writing under `thread`; `parent_id` records the
+    /// checkpoint this one was forked from (fork lineage).
     ///
     /// An inherent (not trait) helper so the trait impl can call it: it is a
     /// private detail of this backend, not a [`Checkpointer`] member.
     async fn insert_internal(
         &self,
+        thread: &str,
         parent_id: Option<&str>,
         state: &S,
         recursion_count: usize,
@@ -134,13 +141,16 @@ impl<S: StateSchema> RedisCheckpointer<S> {
         let state_json = serde_json::to_string(state)
             .map_err(|e| GraphError::CheckpointError(format!("serialize error: {e}")))?;
 
-        let thread_id = self.thread_id.clone();
+        let thread_id = thread.to_string();
         let parent = parent_id.unwrap_or("");
 
         let mut conn = self.conn.clone();
-        let seq: i64 = conn.incr(self.seq_key(), 1_i64).await.map_err(redis_err)?;
+        let seq: i64 = conn
+            .incr(Self::seq_key(thread), 1_i64)
+            .await
+            .map_err(redis_err)?;
 
-        let key = self.checkpoint_key(&id);
+        let key = Self::checkpoint_key(thread, &id);
         redis::pipe()
             .atomic()
             .hset(&key, "state", state_json)
@@ -151,71 +161,49 @@ impl<S: StateSchema> RedisCheckpointer<S> {
             .hset(&key, "parent_id", parent)
             // B4: ZADD key member score — redis 0.25.x is `zadd(key, member, score)`.
             // (Previously member=seq and score=id were swapped, which hard-failed.)
-            .zadd(self.index_key(), id.clone(), seq)
+            .zadd(Self::index_key(thread), id.clone(), seq)
             .query_async::<_, ()>(&mut conn)
             .await
             .map_err(redis_err)?;
         Ok(id)
     }
-}
 
-#[async_trait]
-impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
-    async fn save(&self, state: &S, recursion_count: usize) -> GraphResult<String> {
-        self.insert_internal(None, state, recursion_count).await
-    }
-
-    async fn save_threaded(
+    /// Save a checkpoint under an arbitrary thread (AGENT-07).
+    ///
+    /// Unlike the trait's thread-bound methods (`save_threaded`, …), this does
+    /// **not** check the instance's constructor-supplied thread: one
+    /// `RedisCheckpointer` (one connection) can serve any number of threads.
+    /// Each thread's keys keep the `{thread}` Cluster hash tag, so per-thread
+    /// operations stay single-slot even in Redis Cluster.
+    pub async fn save_for_thread(
         &self,
         thread: &str,
         state: &S,
         recursion_count: usize,
     ) -> GraphResult<String> {
-        self.assert_thread(thread)?;
-        self.insert_internal(None, state, recursion_count).await
+        validate_thread(thread)?;
+        self.insert_internal(thread, None, state, recursion_count)
+            .await
     }
 
-    async fn save_fork_threaded(
+    /// Save a checkpoint under `thread`, stamped as forked from `parent_id`.
+    pub async fn save_fork_for_thread(
         &self,
         parent_id: Option<&str>,
         thread: &str,
         state: &S,
         recursion_count: usize,
     ) -> GraphResult<String> {
-        self.assert_thread(thread)?;
-        self.insert_internal(parent_id, state, recursion_count)
+        validate_thread(thread)?;
+        self.insert_internal(thread, parent_id, state, recursion_count)
             .await
     }
 
-    async fn load_threaded(&self, thread: &str, checkpoint_id: &str) -> GraphResult<S> {
-        self.assert_thread(thread)?;
-        self.load(checkpoint_id).await
-    }
-
-    async fn list_threaded(&self, thread: &str) -> GraphResult<Vec<String>> {
-        self.assert_thread(thread)?;
-        self.list().await
-    }
-
-    async fn delete_threaded(&self, thread: &str, checkpoint_id: &str) -> GraphResult<()> {
-        self.assert_thread(thread)?;
-        self.delete(checkpoint_id).await
-    }
-
-    async fn last_threaded(&self, thread: &str) -> GraphResult<Option<(S, usize)>> {
-        self.assert_thread(thread)?;
-        self.last().await
-    }
-
-    async fn snapshots_threaded(&self, thread: &str) -> GraphResult<Vec<CheckpointInfo<S>>> {
-        self.assert_thread(thread)?;
-        self.snapshots().await
-    }
-
-    async fn load(&self, checkpoint_id: &str) -> GraphResult<S> {
+    /// Load `checkpoint_id` from `thread`.
+    pub async fn load_for_thread(&self, thread: &str, checkpoint_id: &str) -> GraphResult<S> {
         let mut conn = self.conn.clone();
         let state_json: Option<String> = conn
-            .hget(self.checkpoint_key(checkpoint_id), "state")
+            .hget(Self::checkpoint_key(thread, checkpoint_id), "state")
             .await
             .map_err(redis_err)?;
         let state_json = state_json.ok_or_else(|| {
@@ -225,24 +213,26 @@ impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
             .map_err(|e| GraphError::CheckpointError(format!("deserialize error: {e}")))
     }
 
-    async fn list(&self) -> GraphResult<Vec<String>> {
+    /// List `thread`'s checkpoint ids, oldest first.
+    pub async fn list_for_thread(&self, thread: &str) -> GraphResult<Vec<String>> {
         let mut conn = self.conn.clone();
-        conn.zrange(self.index_key(), 0, -1)
+        conn.zrange(Self::index_key(thread), 0, -1)
             .await
             .map_err(redis_err)
     }
 
-    async fn snapshots(&self) -> GraphResult<Vec<CheckpointInfo<S>>> {
+    /// Full snapshots of `thread`, oldest first.
+    pub async fn snapshots_for_thread(&self, thread: &str) -> GraphResult<Vec<CheckpointInfo<S>>> {
         let mut conn = self.conn.clone();
         // The zset score is the assigned seq; zrange_withscores yields (id, seq)
-        // ordered ascending, matching list().
+        // ordered ascending, matching list_for_thread.
         let scored: Vec<(String, f64)> = conn
-            .zrange_withscores(self.index_key(), 0, -1)
+            .zrange_withscores(Self::index_key(thread), 0, -1)
             .await
             .map_err(redis_err)?;
         let mut snaps = Vec::with_capacity(scored.len());
         for (id, seq) in scored {
-            let key = self.checkpoint_key(&id);
+            let key = Self::checkpoint_key(thread, &id);
             let (state_json, ts, recursion_count, parent_id): (String, i64, i64, String) =
                 redis::pipe()
                     .hget(&key, "state")
@@ -270,28 +260,30 @@ impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
         Ok(snaps)
     }
 
-    async fn delete(&self, checkpoint_id: &str) -> GraphResult<()> {
+    /// Delete `checkpoint_id` from `thread`.
+    pub async fn delete_for_thread(&self, thread: &str, checkpoint_id: &str) -> GraphResult<()> {
         let mut conn = self.conn.clone();
         redis::pipe()
             .atomic()
-            .del(self.checkpoint_key(checkpoint_id))
-            .zrem(self.index_key(), checkpoint_id)
+            .del(Self::checkpoint_key(thread, checkpoint_id))
+            .zrem(Self::index_key(thread), checkpoint_id)
             .query_async::<_, ()>(&mut conn)
             .await
             .map_err(redis_err)?;
         Ok(())
     }
 
-    async fn last(&self) -> GraphResult<Option<(S, usize)>> {
+    /// Most recent checkpoint of `thread` by save sequence.
+    pub async fn last_for_thread(&self, thread: &str) -> GraphResult<Option<(S, usize)>> {
         let mut conn = self.conn.clone();
         let ids: Vec<String> = conn
-            .zrange::<_, Vec<String>>(self.index_key(), -1, -1)
+            .zrange::<_, Vec<String>>(Self::index_key(thread), -1, -1)
             .await
             .map_err(redis_err)?;
         let Some(id) = ids.into_iter().next() else {
             return Ok(None);
         };
-        let key = self.checkpoint_key(&id);
+        let key = Self::checkpoint_key(thread, &id);
         let (state_json, recursion_count): (String, i64) = redis::pipe()
             .hget(&key, "state")
             .hget(&key, "recursion_count")
@@ -301,6 +293,177 @@ impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
         let state: S = serde_json::from_str(&state_json)
             .map_err(|e| GraphError::CheckpointError(format!("deserialize error: {e}")))?;
         Ok(Some((state, recursion_count as usize)))
+    }
+
+    /// Delete every checkpoint of `thread` and return how many were removed.
+    ///
+    /// The thread's pending-task record is left untouched; use
+    /// [`Checkpointer::clear_pending_task`] for that.
+    pub async fn clear_for_thread(&self, thread: &str) -> GraphResult<usize> {
+        let mut conn = self.conn.clone();
+        let ids: Vec<String> = conn
+            .zrange(Self::index_key(thread), 0, -1)
+            .await
+            .map_err(redis_err)?;
+        // One atomic pipeline; every key carries the same `{thread}` hash tag.
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for id in &ids {
+            pipe.del(Self::checkpoint_key(thread, id));
+        }
+        pipe.del(Self::index_key(thread)).del(Self::seq_key(thread));
+        pipe.query_async::<_, ()>(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(ids.len())
+    }
+}
+
+#[async_trait]
+impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
+    async fn save(&self, state: &S, recursion_count: usize) -> GraphResult<String> {
+        self.save_for_thread(&self.thread_id, state, recursion_count)
+            .await
+    }
+
+    async fn save_threaded(
+        &self,
+        thread: &str,
+        state: &S,
+        recursion_count: usize,
+    ) -> GraphResult<String> {
+        // Preserve the historical thread-bound contract of the *threaded trait*
+        // API; the new `*_for_thread` inherent methods are the unrestricted
+        // per-call entry points (AGENT-07).
+        self.assert_thread(thread)?;
+        self.save_for_thread(thread, state, recursion_count).await
+    }
+
+    async fn save_fork_threaded(
+        &self,
+        parent_id: Option<&str>,
+        thread: &str,
+        state: &S,
+        recursion_count: usize,
+    ) -> GraphResult<String> {
+        self.assert_thread(thread)?;
+        self.save_fork_for_thread(parent_id, thread, state, recursion_count)
+            .await
+    }
+
+    async fn load_threaded(&self, thread: &str, checkpoint_id: &str) -> GraphResult<S> {
+        self.assert_thread(thread)?;
+        self.load_for_thread(thread, checkpoint_id).await
+    }
+
+    async fn list_threaded(&self, thread: &str) -> GraphResult<Vec<String>> {
+        self.assert_thread(thread)?;
+        self.list_for_thread(thread).await
+    }
+
+    async fn delete_threaded(&self, thread: &str, checkpoint_id: &str) -> GraphResult<()> {
+        self.assert_thread(thread)?;
+        self.delete_for_thread(thread, checkpoint_id).await
+    }
+
+    async fn last_threaded(&self, thread: &str) -> GraphResult<Option<(S, usize)>> {
+        self.assert_thread(thread)?;
+        self.last_for_thread(thread).await
+    }
+
+    async fn snapshots_threaded(&self, thread: &str) -> GraphResult<Vec<CheckpointInfo<S>>> {
+        self.assert_thread(thread)?;
+        self.snapshots_for_thread(thread).await
+    }
+
+    async fn legacy_thread(&self) -> String {
+        self.thread_id.clone()
+    }
+
+    async fn save_pending_task(
+        &self,
+        thread: &str,
+        node: &str,
+        run_id: &str,
+        seq: usize,
+    ) -> GraphResult<()> {
+        validate_thread(thread)?;
+        let mut conn = self.conn.clone();
+        redis::pipe()
+            .atomic()
+            .hset(Self::pending_key(thread), "thread_id", thread)
+            .hset(Self::pending_key(thread), "node", node)
+            .hset(Self::pending_key(thread), "run_id", run_id)
+            .hset(Self::pending_key(thread), "seq", seq as i64)
+            .hset(
+                Self::pending_key(thread),
+                "created_at",
+                chrono::Utc::now().timestamp(),
+            )
+            .query_async::<_, ()>(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        Ok(())
+    }
+
+    async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
+        // One pending slot per thread; the run id is diagnostic only.
+        let _ = run_id;
+        let mut conn = self.conn.clone();
+        conn.del::<_, ()>(Self::pending_key(thread))
+            .await
+            .map_err(redis_err)
+    }
+
+    async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
+        let mut conn = self.conn.clone();
+        let (thread_id, node, run_id, seq, created_at): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        ) = redis::pipe()
+            .hget(Self::pending_key(thread), "thread_id")
+            .hget(Self::pending_key(thread), "node")
+            .hget(Self::pending_key(thread), "run_id")
+            .hget(Self::pending_key(thread), "seq")
+            .hget(Self::pending_key(thread), "created_at")
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_err)?;
+        match (thread_id, node, run_id, seq, created_at) {
+            (Some(thread), Some(node), Some(run_id), Some(seq), Some(created_at)) => {
+                Ok(Some(PendingTask {
+                    thread,
+                    node,
+                    run_id,
+                    seq: seq as usize,
+                    created_at,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn load(&self, checkpoint_id: &str) -> GraphResult<S> {
+        self.load_for_thread(&self.thread_id, checkpoint_id).await
+    }
+
+    async fn list(&self) -> GraphResult<Vec<String>> {
+        self.list_for_thread(&self.thread_id).await
+    }
+
+    async fn snapshots(&self) -> GraphResult<Vec<CheckpointInfo<S>>> {
+        self.snapshots_for_thread(&self.thread_id).await
+    }
+
+    async fn delete(&self, checkpoint_id: &str) -> GraphResult<()> {
+        self.delete_for_thread(&self.thread_id, checkpoint_id).await
+    }
+
+    async fn last(&self) -> GraphResult<Option<(S, usize)>> {
+        self.last_for_thread(&self.thread_id).await
     }
 
     async fn update_state(
@@ -314,7 +477,7 @@ impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
         let mut conn = self.conn.clone();
         let (status, value): (i64, i64) = self
             .update_script
-            .key(self.checkpoint_key(checkpoint_id))
+            .key(Self::checkpoint_key(&self.thread_id, checkpoint_id))
             .arg(expected_version as i64)
             .arg(state_json)
             .invoke_async(&mut conn)
@@ -336,6 +499,17 @@ impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
 
 fn redis_err(e: redis::RedisError) -> GraphError {
     GraphError::CheckpointError(format!("redis error: {e}"))
+}
+
+/// Reject an empty per-call thread id (the constructor already rejects it for
+/// the bound thread; the `*_for_thread` methods need the same guard).
+fn validate_thread(thread: &str) -> GraphResult<()> {
+    if thread.is_empty() {
+        return Err(GraphError::CheckpointError(
+            "thread_id must not be empty".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

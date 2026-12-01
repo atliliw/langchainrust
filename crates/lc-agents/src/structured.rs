@@ -77,6 +77,7 @@ mod tests {
             token_usage: None,
             tool_calls: None,
             thinking_content: None,
+            finish_reason: None,
         };
         let structured = extract_structured(&result);
         assert_eq!(structured.content, "text answer");
@@ -95,6 +96,7 @@ mod tests {
                 .arguments(r#"{"steps": ["a", "b"]}"#.to_string())
                 .build()]),
             thinking_content: None,
+            finish_reason: None,
         };
         let structured = extract_structured(&result);
         assert!(structured.tool_args.is_some());
@@ -114,6 +116,7 @@ mod tests {
                 .arguments("not-json".to_string())
                 .build()]),
             thinking_content: None,
+            finish_reason: None,
         };
         let structured = extract_structured(&result);
         // Argument parsing failed → fall back to content

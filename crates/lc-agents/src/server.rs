@@ -116,9 +116,7 @@ where
         .with_state(state)
 }
 
-async fn list_models<B: ChatBackend>(
-    State(state): State<AppState<B>>,
-) -> Json<Value> {
+async fn list_models<B: ChatBackend>(State(state): State<AppState<B>>) -> Json<Value> {
     Json(json!({
         "object": "list",
         "data": [{
@@ -380,6 +378,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: None,
                 thinking_content: None,
+                finish_reason: None,
             })
         }
 
@@ -493,6 +492,7 @@ mod tests {
                 token_usage: None,
                 tool_calls: Some(vec![tool_call()]),
                 thinking_content: None,
+                finish_reason: None,
             })
         }
 
@@ -507,6 +507,7 @@ mod tests {
                     thinking_content: None,
                     token_usage: None,
                     tool_calls: Some(vec![tool_call()]),
+                    finish_reason: None,
                 },
             )])))
         }

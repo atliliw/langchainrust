@@ -73,6 +73,18 @@ pub struct AgentSkill {
     pub name: String,
     /// Description of what the skill does.
     pub description: String,
+    /// Free-form tags describing the skill (`tags`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Example prompts / inputs the skill handles (`examples`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    /// Media types this skill accepts (`inputModes`).
+    #[serde(default, rename = "inputModes", skip_serializing_if = "Vec::is_empty")]
+    pub input_modes: Vec<String>,
+    /// Media types this skill produces (`outputModes`).
+    #[serde(default, rename = "outputModes", skip_serializing_if = "Vec::is_empty")]
+    pub output_modes: Vec<String>,
 }
 
 impl AgentSkill {
@@ -86,12 +98,97 @@ impl AgentSkill {
             id: id.into(),
             name: name.into(),
             description: description.into(),
+            tags: Vec::new(),
+            examples: Vec::new(),
+            input_modes: Vec::new(),
+            output_modes: Vec::new(),
         }
+    }
+
+    /// Set the skill's tags.
+    pub fn with_tags(mut self, tags: Vec<String>) -> Self {
+        self.tags = tags;
+        self
+    }
+
+    /// Set the skill's example inputs.
+    pub fn with_examples(mut self, examples: Vec<String>) -> Self {
+        self.examples = examples;
+        self
+    }
+
+    /// Set the skill's accepted media types (`inputModes`).
+    pub fn with_input_modes(mut self, modes: Vec<String>) -> Self {
+        self.input_modes = modes;
+        self
+    }
+
+    /// Set the skill's produced media types (`outputModes`).
+    pub fn with_output_modes(mut self, modes: Vec<String>) -> Self {
+        self.output_modes = modes;
+        self
     }
 }
 
 /// Agent metadata card, served at `/.well-known/agent-card.json`.
 ///
+/// A2A spec `capabilities` object.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentCapabilities {
+    /// Supports streaming task updates (`streaming`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub streaming: bool,
+    /// Supports push notifications (`pushNotifications`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub push_notifications: bool,
+    /// Exposes state transition history (`stateTransitionHistory`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub state_transition_history: bool,
+    /// Application-defined capability extensions (kept out of the spec keys).
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub extensions: std::collections::HashMap<String, serde_json::Value>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl AgentCapabilities {
+    /// True when no capability flag is set and no extension is present.
+    pub fn is_empty(&self) -> bool {
+        !self.streaming
+            && !self.push_notifications
+            && !self.state_transition_history
+            && self.extensions.is_empty()
+    }
+
+    /// Enables a capability by name (legacy strings are mapped where known).
+    pub fn enable(&mut self, name: impl AsRef<str>) {
+        let name = name.as_ref();
+        match name {
+            "streaming" | "streaming-sse" | "sse" => self.streaming = true,
+            "pushNotifications" | "push-notifications" => self.push_notifications = true,
+            "stateTransitionHistory" | "state-transition-history" => {
+                self.state_transition_history = true
+            }
+            other => {
+                self.extensions
+                    .insert(other.to_string(), serde_json::Value::Bool(true));
+            }
+        }
+    }
+
+    /// True when the named capability is enabled.
+    pub fn supports(&self, name: &str) -> bool {
+        match name {
+            "streaming" | "streaming-sse" | "sse" => self.streaming,
+            "pushNotifications" | "push-notifications" => self.push_notifications,
+            "stateTransitionHistory" | "state-transition-history" => self.state_transition_history,
+            other => self.extensions.contains_key(other),
+        }
+    }
+}
+
 /// Describes an agent's identity, endpoint, and capabilities so that
 /// other agents can discover and interact with it. Aligned with the
 /// A2A v0.3 Agent Card specification.
@@ -158,13 +255,11 @@ pub struct AgentCard {
     /// compliance-aware routing in federations (P2-8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jurisdiction: Option<String>,
-    /// Optional protocol capabilities the agent can negotiate (P2-8).
-    ///
-    /// Backward-compatible extension points, e.g. `"tasks/runWorkflow"`,
-    /// `"streaming-sse"`, `"input-required-resume"`. Unknown entries are
-    /// ignored by clients that do not understand them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub capabilities: Vec<String>,
+    /// A2A spec `capabilities` object (`streaming`, `pushNotifications`,
+    /// `stateTransitionHistory`). Unknown legacy capability strings are kept
+    /// under `extensions` instead of being emitted as a non-spec array.
+    #[serde(default)]
+    pub capabilities: AgentCapabilities,
 }
 
 impl AgentCard {
@@ -191,7 +286,7 @@ impl AgentCard {
             signature: None,
             data_class: None,
             jurisdiction: None,
-            capabilities: Vec::new(),
+            capabilities: AgentCapabilities::default(),
         }
     }
 
@@ -290,7 +385,8 @@ impl AgentCard {
 
     /// Advertise an optional protocol capability (P2-8).
     pub fn with_capability(mut self, capability: impl Into<String>) -> Self {
-        self.capabilities.push(capability.into());
+        let capability: String = capability.into();
+        self.capabilities.enable(capability);
         self
     }
 }

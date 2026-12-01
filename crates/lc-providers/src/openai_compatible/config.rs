@@ -55,6 +55,71 @@ pub const XAI_MODELS: [&str; 4] = [
     "grok-3-mini", // Grok 3 mini
 ];
 
+/// Together AI OpenAI-compatible endpoint.
+pub const TOGETHER_BASE_URL: &str = "https://api.together.xyz/v1";
+/// Fireworks AI OpenAI-compatible endpoint.
+pub const FIREWORKS_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
+/// HuggingFace Inference router (OpenAI-compatible).
+pub const HUGGINGFACE_BASE_URL: &str = "https://router.huggingface.co/v1";
+/// llama.cpp server default endpoint (keyless).
+pub const LLAMA_CPP_BASE_URL: &str = "http://127.0.0.1:8080/v1";
+/// Vertex AI OpenAI-compatible endpoint template (project/location placeholders).
+pub const VERTEX_DEFAULT_BASE_URL: &str = "https://us-central1-aiplatform.googleapis.com/v1/projects/PROJECT/locations/us-central1/endpoints/openapi";
+
+/// Default Together model.
+pub const DEFAULT_TOGETHER_MODEL: &str = "meta-llama/Llama-3.3-70B-Instruct-Turbo";
+/// Default Fireworks model.
+pub const DEFAULT_FIREWORKS_MODEL: &str = "accounts/fireworks/models/llama-v3p3-70b-instruct";
+/// Default HuggingFace router model.
+pub const DEFAULT_HUGGINGFACE_MODEL: &str = "meta-llama/Llama-3.3-70B-Instruct";
+/// Default llama.cpp model id (the server serves whatever was loaded).
+pub const DEFAULT_LLAMA_CPP_MODEL: &str = "local-model";
+/// Default Vertex Gemini model.
+pub const DEFAULT_VERTEX_MODEL: &str = "google/gemini-2.5-flash";
+
+/// Non-exhaustive Together model hints.
+pub const TOGETHER_MODELS: [&str; 3] = [
+    "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+    "Qwen/Qwen2.5-72B-Instruct-Turbo",
+    "mistralai/Mixtral-8x7B-Instruct-v0.1",
+];
+/// Non-exhaustive Fireworks model hints.
+pub const FIREWORKS_MODELS: [&str; 3] = [
+    "accounts/fireworks/models/llama-v3p3-70b-instruct",
+    "accounts/fireworks/models/qwen2p5-72b-instruct",
+    "accounts/fireworks/models/deepseek-v3",
+];
+/// Non-exhaustive HuggingFace router model hints.
+pub const HUGGINGFACE_MODELS: [&str; 3] = [
+    "meta-llama/Llama-3.3-70B-Instruct",
+    "Qwen/Qwen2.5-72B-Instruct",
+    "deepseek-ai/DeepSeek-V3",
+];
+/// Non-exhaustive Vertex Gemini model hints.
+pub const VERTEX_MODELS: [&str; 3] = [
+    "google/gemini-2.5-flash",
+    "google/gemini-2.5-pro",
+    "google/gemini-2.0-flash",
+];
+
+/// Together endpoint label.
+pub(crate) const LABEL_TOGETHER: &str = "together";
+/// Fireworks endpoint label.
+pub(crate) const LABEL_FIREWORKS: &str = "fireworks";
+/// HuggingFace endpoint label.
+pub(crate) const LABEL_HUGGINGFACE: &str = "huggingface";
+/// llama.cpp endpoint label.
+pub(crate) const LABEL_LLAMA_CPP: &str = "llama-cpp";
+/// Vertex endpoint label.
+pub(crate) const LABEL_VERTEX: &str = "vertex";
+
+/// Builds the Vertex AI OpenAI-compatible base URL for a project/location.
+pub fn vertex_base_url(project: &str, location: &str) -> String {
+    format!(
+        "https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/endpoints/openapi"
+    )
+}
+
 /// Configuration for a generic OpenAI-compatible chat endpoint.
 ///
 /// Construct either explicitly for a private/self-hosted endpoint
@@ -193,6 +258,105 @@ impl OpenAICompatibleConfig {
         let base_url = env::var("XAI_BASE_URL").unwrap_or_else(|_| XAI_BASE_URL.to_string());
         let model = env::var("XAI_MODEL").unwrap_or_else(|_| DEFAULT_XAI_MODEL.to_string());
         Ok(Self::xai(key, model).with_base_url(base_url))
+    }
+
+    /// Together AI preset: `https://api.together.xyz/v1`.
+    pub fn together(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        Self::new(TOGETHER_BASE_URL, model)
+            .with_provider(LABEL_TOGETHER)
+            .with_api_key(api_key)
+    }
+
+    /// Together preset from `TOGETHER_API_KEY` (+ optional base/model env).
+    pub fn together_from_env() -> Result<Self, ProviderError> {
+        let key = require_env("TOGETHER_API_KEY")?;
+        let base_url =
+            env::var("TOGETHER_BASE_URL").unwrap_or_else(|_| TOGETHER_BASE_URL.to_string());
+        let model =
+            env::var("TOGETHER_MODEL").unwrap_or_else(|_| DEFAULT_TOGETHER_MODEL.to_string());
+        Ok(Self::together(key, model).with_base_url(base_url))
+    }
+
+    /// Fireworks AI preset: `https://api.fireworks.ai/inference/v1`.
+    pub fn fireworks(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        Self::new(FIREWORKS_BASE_URL, model)
+            .with_provider(LABEL_FIREWORKS)
+            .with_api_key(api_key)
+    }
+
+    /// Fireworks preset from `FIREWORKS_API_KEY` (+ optional base/model env).
+    pub fn fireworks_from_env() -> Result<Self, ProviderError> {
+        let key = require_env("FIREWORKS_API_KEY")?;
+        let base_url =
+            env::var("FIREWORKS_BASE_URL").unwrap_or_else(|_| FIREWORKS_BASE_URL.to_string());
+        let model =
+            env::var("FIREWORKS_MODEL").unwrap_or_else(|_| DEFAULT_FIREWORKS_MODEL.to_string());
+        Ok(Self::fireworks(key, model).with_base_url(base_url))
+    }
+
+    /// HuggingFace Inference router preset.
+    pub fn huggingface(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        Self::new(HUGGINGFACE_BASE_URL, model)
+            .with_provider(LABEL_HUGGINGFACE)
+            .with_api_key(api_key)
+    }
+
+    /// HuggingFace preset from `HF_TOKEN` (+ optional base/model env).
+    pub fn huggingface_from_env() -> Result<Self, ProviderError> {
+        let key = require_env("HF_TOKEN")?;
+        let base_url =
+            env::var("HUGGINGFACE_BASE_URL").unwrap_or_else(|_| HUGGINGFACE_BASE_URL.to_string());
+        let model =
+            env::var("HUGGINGFACE_MODEL").unwrap_or_else(|_| DEFAULT_HUGGINGFACE_MODEL.to_string());
+        Ok(Self::huggingface(key, model).with_base_url(base_url))
+    }
+
+    /// llama.cpp preset: keyless local server at `http://127.0.0.1:8080/v1`.
+    pub fn llama_cpp(model: impl Into<String>) -> Self {
+        Self::new(LLAMA_CPP_BASE_URL, model).with_provider(LABEL_LLAMA_CPP)
+    }
+
+    /// llama.cpp preset from `LLAMA_CPP_BASE_URL` / `LLAMA_CPP_MODEL`
+    /// (`LLAMA_CPP_API_KEY` is optional and sent only when set).
+    pub fn llama_cpp_from_env() -> Result<Self, ProviderError> {
+        let base_url =
+            env::var("LLAMA_CPP_BASE_URL").unwrap_or_else(|_| LLAMA_CPP_BASE_URL.to_string());
+        let model =
+            env::var("LLAMA_CPP_MODEL").unwrap_or_else(|_| DEFAULT_LLAMA_CPP_MODEL.to_string());
+        let mut config = Self::llama_cpp(model).with_base_url(base_url);
+        if let Ok(key) = env::var("LLAMA_CPP_API_KEY") {
+            config = config.with_api_key(key);
+        }
+        Ok(config)
+    }
+
+    /// Vertex AI preset using the OpenAI-compatible endpoint.
+    ///
+    /// `access_token` is a short-lived OAuth2 token (not an API key); refresh it
+    /// outside this client.
+    pub fn vertex(
+        access_token: impl Into<String>,
+        project: impl AsRef<str>,
+        location: impl AsRef<str>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self::new(vertex_base_url(project.as_ref(), location.as_ref()), model)
+            .with_provider(LABEL_VERTEX)
+            .with_api_key(access_token)
+    }
+
+    /// Vertex preset from `VERTEX_ACCESS_TOKEN`, `VERTEX_PROJECT`,
+    /// `VERTEX_LOCATION` (+ optional `VERTEX_MODEL`, `VERTEX_BASE_URL`).
+    pub fn vertex_from_env() -> Result<Self, ProviderError> {
+        let token = require_env("VERTEX_ACCESS_TOKEN")?;
+        let project = require_env("VERTEX_PROJECT")?;
+        let location = require_env("VERTEX_LOCATION")?;
+        let model = env::var("VERTEX_MODEL").unwrap_or_else(|_| DEFAULT_VERTEX_MODEL.to_string());
+        let config = Self::vertex(token, &project, &location, model);
+        Ok(match env::var("VERTEX_BASE_URL") {
+            Ok(base_url) => config.with_base_url(base_url),
+            Err(_) => config,
+        })
     }
 
     /// Sets the bearer token (enables the `Authorization` header).
