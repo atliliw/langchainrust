@@ -75,17 +75,19 @@ impl HallucinationSpanEvaluator {
     /// Scores a [`LogprobResult`]: `1.0` when it passes, `0.0` when too many
     /// spans are flagged.
     ///
-    /// Errors when the result carries no token logprobs (the provider ignored
-    /// the request), rather than passing an answer that was never inspected.
+    /// Errors when the result carries no usable token logprobs (the provider
+    /// ignored the request or returned unknown probabilities), rather than
+    /// passing an answer that was never inspected.
     pub fn evaluate(&self, result: &LogprobResult) -> Result<Score, EvalError> {
         self.evaluate_tokens(&result.token_logprobs)
     }
 
     /// Like [`evaluate`](Self::evaluate), for a bare token list.
     pub fn evaluate_tokens(&self, token_logprobs: &[TokenLogprob]) -> Result<Score, EvalError> {
-        if token_logprobs.is_empty() {
+        if token_logprobs.is_empty() || token_logprobs.iter().all(|token| token.logprob.is_nan()) {
             return Err(EvalError::ParseError(
-                "no token logprobs to inspect; request them with chat_with_logprobs".to_string(),
+                "no usable token logprobs to inspect; request them with chat_with_logprobs"
+                    .to_string(),
             ));
         }
         let report = self.detect(token_logprobs);
@@ -204,6 +206,19 @@ mod tests {
     fn missing_logprobs_is_an_error() {
         let err = HallucinationSpanEvaluator::new()
             .evaluate_tokens(&[])
+            .unwrap_err();
+        assert!(matches!(err, EvalError::ParseError(_)));
+    }
+
+    #[test]
+    fn unknown_logprobs_are_an_error_instead_of_a_false_pass() {
+        let tokens = vec![TokenLogprob {
+            token: "unknown".to_string(),
+            logprob: f64::NAN,
+            top_logprobs: Vec::new(),
+        }];
+        let err = HallucinationSpanEvaluator::new()
+            .evaluate_tokens(&tokens)
             .unwrap_err();
         assert!(matches!(err, EvalError::ParseError(_)));
     }
