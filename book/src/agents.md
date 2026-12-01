@@ -33,6 +33,33 @@ let executor = AgentExecutor::new(Arc::new(agent), tools)
 let result = executor.invoke("What is 2+2?".to_string()).await?;
 ```
 
+## JSON Tool Mode
+
+`FunctionCallingAgent` normally relies on provider-native `tool_calls`. When the
+model has no native tool calling, keep the same agent and switch the protocol:
+
+```rust
+use langchainrust::ToolCallingMode;
+
+let agent = FunctionCallingAgent::new(llm, tools.clone(), None)
+    .with_tool_mode(ToolCallingMode::Json);
+```
+
+JSON mode embeds the tool names, descriptions and JSON Schemas in the system
+prompt and requires exactly one object per reply:
+
+```json
+{"tool": "calculator", "input": {"expression": "2+3"}}
+{"final": "5"}
+```
+
+The executor still runs tools and feeds the observation back as
+`Observation: ...`. A reply that is not valid JSON gets one repair round with
+the original reply and the protocol reminder replayed; a second failure is an
+error. `plan_stream` buffers the protocol and only forwards the final answer,
+so protocol JSON never reaches the caller's token stream. If the provider
+returns native `tool_calls` anyway, they are still preferred.
+
 ## Supervisor: Dynamic Sub-Agent Routing
 
 Where `SequentialPipeline` runs a fixed stage list and `FanOutFanIn` broadcasts to

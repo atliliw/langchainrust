@@ -83,7 +83,7 @@ pub use executor::{
     BudgetExceeded, CompactionConfig, CompactionStrategy, CompactionTrigger, FileRunCheckpointer,
     MemoryRunCheckpointer, RunCheckpointer,
 };
-pub use function_calling::FunctionCallingAgent;
+pub use function_calling::{FunctionCallingAgent, ToolCallingMode};
 #[cfg(feature = "graph")]
 pub use graph_approval::ApprovalGate;
 #[cfg(feature = "graph")]

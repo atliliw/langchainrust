@@ -62,6 +62,12 @@ pub struct CorrectiveRAGAgent<M: BaseChatModel, R: RetrieverTrait> {
     grader_llm: Option<M>,
     /// Maximum number of tokens for the context in prompts.
     max_context_tokens: Option<usize>,
+    /// Optional logprob-capable model used to score the generated answer.
+    #[cfg(feature = "hallucination-spans")]
+    logprob_llm: Option<Box<dyn lc_rag::ConfidenceModel>>,
+    /// Span thresholds used by the logprob confidence check.
+    #[cfg(feature = "hallucination-spans")]
+    confidence_evaluator: lc_rag::HallucinationSpanEvaluator,
 }
 
 impl<M: BaseChatModel, R: RetrieverTrait> CorrectiveRAGAgent<M, R> {
@@ -78,6 +84,10 @@ impl<M: BaseChatModel, R: RetrieverTrait> CorrectiveRAGAgent<M, R> {
             enable_hallucination_check: true,
             grader_llm: None,
             max_context_tokens: None,
+            #[cfg(feature = "hallucination-spans")]
+            logprob_llm: None,
+            #[cfg(feature = "hallucination-spans")]
+            confidence_evaluator: lc_rag::HallucinationSpanEvaluator::new(),
         }
     }
 
@@ -135,6 +145,31 @@ impl<M: BaseChatModel, R: RetrieverTrait> CorrectiveRAGAgent<M, R> {
         self
     }
 
+    /// Sets a logprob-capable model used to score the generated answer.
+    ///
+    /// CRAG generation then goes through `chat_with_logprobs`; the answer's own
+    /// token probabilities produce an [`lc_rag::AnswerConfidence`] verdict with
+    /// no extra model call. Without it, `confidence` is `None`. The separate
+    /// LLM grounding check remains controlled by `with_hallucination_check`.
+    #[cfg(feature = "hallucination-spans")]
+    pub fn with_logprob_llm<L>(mut self, llm: L) -> Self
+    where
+        L: lc_rag::ConfidenceModel + 'static,
+    {
+        self.logprob_llm = Some(Box::new(llm));
+        self
+    }
+
+    /// Overrides the span thresholds used for the logprob confidence verdict.
+    #[cfg(feature = "hallucination-spans")]
+    pub fn with_confidence_evaluator(
+        mut self,
+        evaluator: lc_rag::HallucinationSpanEvaluator,
+    ) -> Self {
+        self.confidence_evaluator = evaluator;
+        self
+    }
+
     /// Invokes the CRAG agent on the given query.
     ///
     /// Executes the full CRAG pipeline:
@@ -167,6 +202,14 @@ impl<M: BaseChatModel, R: RetrieverTrait> CorrectiveRAGAgent<M, R> {
 
         if let Some(tokens) = self.max_context_tokens {
             graph = graph.with_max_context_tokens(tokens);
+        }
+
+        #[cfg(feature = "hallucination-spans")]
+        {
+            graph = graph.with_confidence_evaluator(self.confidence_evaluator.clone());
+            if let Some(ref llm) = self.logprob_llm {
+                graph = graph.with_logprob_llm(llm.as_ref());
+            }
         }
 
         graph.run_with_config(query, config).await
@@ -223,6 +266,14 @@ impl<M: BaseChatModel, R: RetrieverTrait> CorrectiveRAGAgent<M, R> {
         }
         if let Some(tokens) = max_context_tokens {
             graph = graph.with_max_context_tokens(tokens);
+        }
+
+        #[cfg(feature = "hallucination-spans")]
+        {
+            graph = graph.with_confidence_evaluator(self.confidence_evaluator.clone());
+            if let Some(ref llm) = self.logprob_llm {
+                graph = graph.with_logprob_llm(llm.as_ref());
+            }
         }
 
         let mut events: Vec<AgentStreamEvent> = Vec::new();

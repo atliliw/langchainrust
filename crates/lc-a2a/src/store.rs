@@ -341,7 +341,7 @@ pub fn in_memory_store() -> Arc<dyn TaskStore> {
 /// Locking granularity is one lock per task id, so unrelated tasks never
 /// contend across processes. Inside one process a store-wide async mutex is
 /// kept as a cheap fast path; cross-process correctness comes from the lock
-/// file. Lock acquisition is bounded ([`LOCK_TIMEOUT`]); a timeout is returned
+/// file. Lock acquisition is bounded (`LOCK_TIMEOUT`); a timeout is returned
 /// as [`StoreError::Unavailable`] instead of hanging. The blocking lock and
 /// file IO run in [`tokio::task::spawn_blocking`].
 ///
@@ -437,7 +437,7 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File, StoreError> {
         .map_err(|e| StoreError::Unavailable(format!("open lock {}: {e}", path.display())))
 }
 
-/// Acquires an exclusive advisory lock, polling until [`LOCK_TIMEOUT`].
+/// Acquires an exclusive advisory lock, polling until `LOCK_TIMEOUT`.
 fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<(), StoreError> {
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {

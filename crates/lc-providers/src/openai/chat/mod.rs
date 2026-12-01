@@ -22,12 +22,95 @@ use lc_callbacks::RunType;
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
+use lc_core::model_registry::{
+    resolve_capabilities, Capability, CapabilityAction, CapabilityCheck, CapabilityEnforcement,
+    CapabilityEvent,
+};
 use lc_core::runnables::{run_tree_from_config, Runnable};
 use lc_core::tools::ToolDefinition;
 use lc_core::RunnableConfig;
 use lc_schema::Message;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
+
+/// Which request fields capability negotiation allows this call to emit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestPlan {
+    pub(crate) tools: bool,
+    pub(crate) response_format: bool,
+    pub(crate) logprobs: bool,
+    pub(crate) prompt_cache: bool,
+    pub(crate) reasoning: bool,
+    pub(crate) stream: bool,
+}
+
+impl RequestPlan {
+    /// The pre-0.33 shape: every configured field is sent.
+    pub(crate) fn unrestricted(stream: bool) -> Self {
+        Self {
+            tools: true,
+            response_format: true,
+            logprobs: true,
+            prompt_cache: true,
+            reasoning: true,
+            stream,
+        }
+    }
+}
+
+fn message_has_image(message: &Message) -> bool {
+    !message.images.is_empty()
+        || message
+            .content_parts
+            .iter()
+            .any(|part| matches!(part, lc_schema::ContentPart::Image { .. }))
+}
+
+fn message_has_audio(message: &Message) -> bool {
+    !message.audio.is_empty()
+        || message
+            .content_parts
+            .iter()
+            .any(|part| matches!(part, lc_schema::ContentPart::Audio { .. }))
+}
+
+fn strip_images(mut messages: Vec<Message>) -> Vec<Message> {
+    for message in &mut messages {
+        message.images.clear();
+        message
+            .content_parts
+            .retain(|part| !matches!(part, lc_schema::ContentPart::Image { .. }));
+    }
+    messages
+}
+
+fn strip_audio(mut messages: Vec<Message>) -> Vec<Message> {
+    for message in &mut messages {
+        message.audio.clear();
+        message
+            .content_parts
+            .retain(|part| !matches!(part, lc_schema::ContentPart::Audio { .. }));
+    }
+    messages
+}
+
+/// Replaces the provider-side `response_format` with a system-prompt
+/// constraint for models without structured-output support.
+fn inject_structured_prompt(mut messages: Vec<Message>, config: &OpenAIConfig) -> Vec<Message> {
+    let schema = config
+        .response_format
+        .as_ref()
+        .and_then(|format| serde_json::to_value(format).ok())
+        .unwrap_or(serde_json::Value::Null);
+    messages.insert(
+        0,
+        Message::system(format!(
+            "Return ONLY valid JSON matching this response_format JSON Schema, \
+             with no markdown fences or explanation:\n{schema}"
+        )),
+    );
+    messages
+}
 
 /// OpenAI chat client for GPT models.
 #[derive(Clone)]
@@ -228,8 +311,23 @@ impl OpenAIChat {
         blocks
     }
 
-    /// Builds the API request body.
+    /// Builds the API request body with every configured field enabled.
+    ///
+    /// Kept for tests and legacy in-crate callers; production request paths
+    /// negotiate first and call [`Self::build_request_body_with_plan`].
+    #[allow(dead_code)]
     fn build_request_body(&self, messages: Vec<Message>, stream: bool) -> serde_json::Value {
+        self.build_request_body_with_plan(messages, stream, RequestPlan::unrestricted(stream))
+    }
+
+    /// Builds the API request body, emitting only fields the plan allows.
+    fn build_request_body_with_plan(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+        plan: RequestPlan,
+    ) -> serde_json::Value {
+        let stream = stream && plan.stream;
         let openai_messages: Vec<serde_json::Value> = messages
             .iter()
             .map(Self::message_to_openai_format)
@@ -269,31 +367,37 @@ impl OpenAIChat {
         // 0.27.0 T2: surface the `reasoning_effort` sampling knob (o-series /
         // gpt-5) when configured; omitted entirely otherwise so providers keep
         // their default behavior.
-        if let Some(effort) = &self.config.reasoning_effort {
-            body["reasoning_effort"] = json!(effort);
+        if plan.reasoning {
+            if let Some(effort) = &self.config.reasoning_effort {
+                body["reasoning_effort"] = json!(effort);
+            }
         }
 
-        if let Some(n) = self.config.top_logprobs {
-            body["logprobs"] = json!(true);
-            body["top_logprobs"] = json!(n);
+        if plan.logprobs {
+            if let Some(n) = self.config.top_logprobs {
+                body["logprobs"] = json!(true);
+                body["top_logprobs"] = json!(n);
+            }
         }
 
         if let Some(top_p) = self.config.top_p {
             body["top_p"] = json!(top_p);
         }
 
-        if let Some(tools) = &self.config.tools {
-            body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
-        }
+        if plan.tools {
+            if let Some(tools) = &self.config.tools {
+                body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
+            }
 
-        if let Some(tool_choice) = &self.config.tool_choice {
-            // M4 (0.27.x): a tool_choice that carries full JSON is a forced-tool
-            // object (the structured-output path) and must be passed through as
-            // such; the reserved literals ("auto"/"none") stay the plain string
-            // form.
-            match serde_json::from_str::<serde_json::Value>(tool_choice) {
-                Ok(json_value) if json_value.is_object() => body["tool_choice"] = json_value,
-                _ => body["tool_choice"] = json!(tool_choice),
+            if let Some(tool_choice) = &self.config.tool_choice {
+                // M4 (0.27.x): a tool_choice that carries full JSON is a forced-tool
+                // object (the structured-output path) and must be passed through as
+                // such; the reserved literals ("auto"/"none") stay the plain string
+                // form.
+                match serde_json::from_str::<serde_json::Value>(tool_choice) {
+                    Ok(json_value) if json_value.is_object() => body["tool_choice"] = json_value,
+                    _ => body["tool_choice"] = json!(tool_choice),
+                }
             }
         }
 
@@ -301,25 +405,186 @@ impl OpenAIChat {
         // do not support `response_format: json_schema` reject the request with
         // a 4xx — the caller should fall back to the local parser path
         // (`PartialJsonParser`) or json_object mode for those.
-        if let Some(format) = &self.config.response_format {
-            body["response_format"] =
-                serde_json::to_value(format).unwrap_or(serde_json::Value::Null);
+        if plan.response_format {
+            if let Some(format) = &self.config.response_format {
+                body["response_format"] =
+                    serde_json::to_value(format).unwrap_or(serde_json::Value::Null);
+            }
         }
 
         // Prompt cache: OpenAI's prefix cache is automatic, so the only knob is
         // `prompt_cache_key`, which pins related requests to the same cache
         // bucket. A `PromptCache` with no key adds nothing to the body, so the
         // request stays byte-identical to the un-cached form.
-        if let Some(key) = self
-            .config
-            .prompt_cache
-            .as_ref()
-            .and_then(lc_core::PromptCache::key)
-        {
-            body["prompt_cache_key"] = json!(key);
+        if plan.prompt_cache {
+            if let Some(key) = self
+                .config
+                .prompt_cache
+                .as_ref()
+                .and_then(lc_core::PromptCache::key)
+            {
+                body["prompt_cache_key"] = json!(key);
+            }
         }
 
         body
+    }
+
+    /// Negotiates capabilities before any request is sent.
+    ///
+    /// Returns the (possibly degraded) messages and the shape the request body
+    /// may take. With no declared capabilities under the default
+    /// [`CapabilityEnforcement::WhenDeclared`], this is the legacy pass-through.
+    fn prepare_request(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+    ) -> Result<(Vec<Message>, RequestPlan), OpenAIError> {
+        self.prepare_request_with(messages, stream, false)
+    }
+
+    /// [`Self::prepare_request`], additionally marking logprobs as required for
+    /// the dedicated logprob path (which passes `top_logprobs` by argument
+    /// rather than through the config).
+    fn prepare_request_with(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+        wants_logprobs: bool,
+    ) -> Result<(Vec<Message>, RequestPlan), OpenAIError> {
+        let requested = self.requested_capabilities(&messages, stream, wants_logprobs);
+
+        match self.config.capability_enforcement {
+            CapabilityEnforcement::Off => {
+                return Ok((messages, RequestPlan::unrestricted(stream)));
+            }
+            CapabilityEnforcement::WhenDeclared if self.config.capabilities.is_none() => {
+                return Ok((messages, RequestPlan::unrestricted(stream)));
+            }
+            CapabilityEnforcement::Strict if self.config.capabilities.is_none() => {
+                return Err(OpenAIError::Config(
+                    "capability_enforcement=Strict requires declared capabilities".to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        let capabilities = self
+            .config
+            .capabilities
+            .expect("capabilities present after enforcement checks");
+        let check = CapabilityCheck {
+            declared: true,
+            capabilities,
+            missing: requested
+                .iter()
+                .copied()
+                .filter(|capability| !capabilities.supports(*capability))
+                .collect(),
+        };
+
+        let decision = match resolve_capabilities(
+            "openai",
+            &self.config.model,
+            &check,
+            &requested,
+            &self.config.capability_policy,
+        ) {
+            Ok(decision) => decision,
+            Err(error) => {
+                self.notify_capability(&requested, &check, error.actions());
+                return Err(OpenAIError::Config(error.to_string()));
+            }
+        };
+
+        self.notify_capability(&requested, &check, &decision.actions);
+        for note in &decision.notes {
+            log::info!(
+                target: "lc_providers::capability",
+                "{}: {note}", self.config.model
+            );
+        }
+
+        let messages = if decision.include_vision {
+            messages
+        } else {
+            strip_images(messages)
+        };
+        let messages = if decision.audio {
+            messages
+        } else {
+            strip_audio(messages)
+        };
+        let messages = if decision.structured_prompt {
+            inject_structured_prompt(messages, &self.config)
+        } else {
+            messages
+        };
+
+        Ok((
+            messages,
+            RequestPlan {
+                tools: decision.native_tools,
+                response_format: decision.structured_output,
+                logprobs: decision.logprobs,
+                prompt_cache: decision.prompt_cache,
+                reasoning: decision.reasoning,
+                stream: decision.stream,
+            },
+        ))
+    }
+
+    /// Capabilities this call needs, derived from the configured request
+    /// fields and the message content.
+    fn requested_capabilities(
+        &self,
+        messages: &[Message],
+        stream: bool,
+        wants_logprobs: bool,
+    ) -> Vec<Capability> {
+        let mut requested = Vec::new();
+        if self.config.tools.is_some() || self.config.tool_choice.is_some() {
+            requested.push(Capability::Tools);
+        }
+        if self.config.response_format.is_some() {
+            requested.push(Capability::StructuredOutput);
+        }
+        if stream {
+            requested.push(Capability::Streaming);
+        }
+        if messages.iter().any(message_has_image) {
+            requested.push(Capability::Vision);
+        }
+        if messages.iter().any(message_has_audio) {
+            requested.push(Capability::Audio);
+        }
+        if self.config.prompt_cache.is_some() {
+            requested.push(Capability::PromptCache);
+        }
+        if wants_logprobs || self.config.top_logprobs.is_some() {
+            requested.push(Capability::Logprobs);
+        }
+        if self.config.reasoning_effort.is_some() {
+            requested.push(Capability::Reasoning);
+        }
+        requested
+    }
+
+    fn notify_capability(
+        &self,
+        requested: &[Capability],
+        check: &CapabilityCheck,
+        actions: &[CapabilityAction],
+    ) {
+        if let Some(observer) = &self.config.capability_observer {
+            observer.on_capability_decision(&CapabilityEvent {
+                provider: "openai".to_string(),
+                model: self.config.model.clone(),
+                requested: requested.to_vec(),
+                missing: check.missing.clone(),
+                actions: actions.to_vec(),
+            });
+        }
     }
 
     /// Binds tool definitions for function calling.
@@ -703,12 +968,18 @@ impl lc_core::language_models::LogprobChatModel for OpenAIChat {
         _config: Option<RunnableConfig>,
     ) -> Result<lc_core::language_models::LogprobResult, Self::Error> {
         let url = format!("{}/chat/completions", self.config.base_url);
-        let mut messages = messages;
+        let (mut messages, plan) = self.prepare_request_with(messages, false, true)?;
+        if !plan.logprobs {
+            return Err(OpenAIError::Config(format!(
+                "model {} does not support logprobs",
+                self.config.model
+            )));
+        }
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::OpenAi)
             .await
             .map_err(|e| OpenAIError::Api(e.to_string()))?;
 
-        let mut body = self.build_request_body(messages, false);
+        let mut body = self.build_request_body_with_plan(messages, false, plan);
         body["logprobs"] = json!(true);
         body["top_logprobs"] = json!(top_logprobs);
 
@@ -781,12 +1052,22 @@ impl OpenAIChat {
         &self,
         messages: Vec<Message>,
     ) -> Result<LLMResult, OpenAIError> {
+        let (messages, plan) = self.prepare_request(messages, false)?;
+        self.chat_with_prepared(messages, plan).await
+    }
+
+    /// Sends a non-streaming request whose capability negotiation already ran.
+    async fn chat_with_prepared(
+        &self,
+        messages: Vec<Message>,
+        plan: RequestPlan,
+    ) -> Result<LLMResult, OpenAIError> {
         let url = format!("{}/chat/completions", self.config.base_url);
         let mut messages = messages;
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::OpenAi)
             .await
             .map_err(|e| OpenAIError::Api(e.to_string()))?;
-        let body = self.build_request_body(messages, false);
+        let body = self.build_request_body_with_plan(messages, false, plan);
 
         // 0.25.0: unified HTTP layer. Retries follow the closed retriable
         // status set (408/429/500/502/503/504 — not 501/505), honor
@@ -888,11 +1169,29 @@ impl OpenAIChat {
         use std::sync::{Arc, Mutex};
 
         let url = format!("{}/chat/completions", self.config.base_url);
+        let (messages, plan) = self.prepare_request(messages, true)?;
+
+        // Streaming fallback: the caller asked for a stream the model cannot
+        // produce, so return the complete answer as a single chunk.
+        if !plan.stream {
+            let result = self.chat_with_prepared(messages, plan).await?;
+            let chunk = StreamChunk {
+                text: result.content,
+                thinking_content: result.thinking_content,
+                token_usage: result.token_usage,
+                tool_calls: result.tool_calls,
+                finish_reason: result.finish_reason,
+            };
+            return Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(chunk) },
+            )));
+        }
+
         let mut messages = messages;
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::OpenAi)
             .await
             .map_err(|e| OpenAIError::Api(e.to_string()))?;
-        let body = self.build_request_body(messages, true);
+        let body = self.build_request_body_with_plan(messages, true, plan);
 
         // 0.25.0: unified SSE client. Retries cover stream establishment only
         // (and POST retries stay pre-dispatch-safe); once headers arrive the

@@ -16,8 +16,12 @@
 
 pub use crate::agents::{AgentBuilder, AgentExecutor, BaseAgent, FunctionCallingAgent};
 pub use crate::core::BaseChatModel;
+#[cfg(feature = "hallucination-spans")]
+pub use crate::evaluation::HallucinationSpanEvaluator;
 pub use crate::evaluation::{EvalRunner, ExactMatch, StringDistance};
 pub use crate::language_models::{OpenAIChat, OpenAIConfig};
+#[cfg(feature = "hallucination-spans")]
+pub use crate::retrieval::{AnswerConfidence, RAGConfidenceResult};
 pub use crate::retrieval::{RAGPipeline, RAGPipelineBuilder};
 pub use crate::schema::Message;
 pub use crate::sessions::{EventSessionManager, FileCheckpoint, MemoryEventStore};

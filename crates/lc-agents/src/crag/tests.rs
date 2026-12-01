@@ -349,6 +349,8 @@ fn test_crag_result_fields() {
         sources: vec![Document::new("Source 1")],
         grade_scores: vec![0.9],
         grade_reasoning: vec![Some("Directly relevant".to_string())],
+        #[cfg(feature = "hallucination-spans")]
+        confidence: None,
     };
     assert_eq!(result.answer, "Test answer");
     assert!(result.grounded);

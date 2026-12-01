@@ -25,7 +25,7 @@
 //! prefix-complete append, and a torn trailing line is ignored.
 //!
 //! Bounded waits: lock acquisition retries with a deadline
-//! ([`LOCK_TIMEOUT`]) instead of blocking forever; a timeout surfaces as
+//! (`LOCK_TIMEOUT`) instead of blocking forever; a timeout surfaces as
 //! [`SessionError::StoreError`]. The blocking lock + file IO run inside
 //! [`tokio::task::spawn_blocking`], so the async runtime is never blocked.
 //!
@@ -275,7 +275,7 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File, SessionError> {
         .map_err(|error| SessionError::StoreError(format!("open lock {}: {error}", path.display())))
 }
 
-/// Acquires an exclusive advisory lock, polling until [`LOCK_TIMEOUT`].
+/// Acquires an exclusive advisory lock, polling until `LOCK_TIMEOUT`.
 fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<(), SessionError> {
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {

@@ -536,6 +536,7 @@
                 <div class="nav-section">
                 <div class="nav-section-title">第二章 · 语言模型与提示</div>
                 <a href="#llm" class="nav-item">💬 LLMs</a>
+                <a href="#capability-matrix" class="nav-item new">🧭 能力矩阵 / 降级</a>
                 <a href="#structured-output" class="nav-item new">🧩 with_structured_output</a>
                 <a href="#prompts" class="nav-item">📝 Prompt Templates</a>
                 <a href="#prompt-registry" class="nav-item">🗂️ PromptRegistry</a>
@@ -878,6 +879,53 @@ retriever.add_documents_sync(vec![
             </section>
 
             <!-- LLM Cache -->
+
+<section class="module" id="capability-matrix" style="animation-delay: 0.6s;">
+<div class="module-header"><span class="module-icon">🧭</span><h2>2.1b 能力矩阵与运行时降级 <span class="badge new">v0.33.0</span></h2></div>
+<div class="card"><p><strong>先查模型会什么，再发请求。</strong>不同 Provider 对 tools、structured output、streaming、vision、prompt cache、logprobs、reasoning、audio 的支持不一致。0.33.0 起客户端可以在 HTTP 之前检查：支持就原生用，不支持就按显式策略降级，或者本地直接报错。</p></div>
+<div class="card-grid">
+<div class="feature-card"><h3>三种检查模式</h3><p><code>WhenDeclared</code>（默认）只在声明 capabilities 时检查；<code>Off</code> 保持旧行为；<code>Strict</code> 未声明直接配置错误</p></div>
+<div class="feature-card"><h3>四种降级</h3><p>tools → JSON 提示词；structured → prompt+parse；streaming → 非流式；vision → 丢图。cache/logprobs/reasoning 不支持时关闭并记录</p></div>
+<div class="feature-card"><h3>默认 fail-fast</h3><p>不支持的能力在本地报错，不再等 Provider 返回看不懂的 4xx，也不会静默忽略</p></div>
+<div class="feature-card"><h3>可观测</h3><p><code>CapabilityObserver</code> 每个已检查请求收到一次结构化事件：Native / Degraded* / DroppedImages / Disabled / Rejected</p></div>
+</div>
+
+<h3>声明与检查</h3>
+<div class="code-block">
+    <div class="code-header"><span class="code-lang">rust</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div>
+<pre><code><span class="kw">use</span> langchainrust::{
+    CapabilityEnforcement, CapabilityPolicy, ModelCapabilities,
+    OpenAIConfig, ToolsFallback,
+};
+
+<span class="kw">let</span> config = OpenAIConfig::new(api_key)
+    .with_model(<span class="str">"local-model"</span>)
+    .with_capabilities(ModelCapabilities {
+        tools: <span class="kw">false</span>,
+        streaming: <span class="kw">true</span>,
+        ..ModelCapabilities::default()
+    })
+    .with_capability_policy(CapabilityPolicy {
+        tools: ToolsFallback::JsonMode,
+        ..CapabilityPolicy::default()
+    })
+    .with_capability_enforcement(CapabilityEnforcement::WhenDeclared);</code></pre>
+</div>
+
+<h3>降级策略</h3>
+<table class="data-table">
+    <thead><tr><th>能力</th><th>不支持时</th></tr></thead>
+    <tbody>
+        <tr><td>tools</td><td><code>JsonMode</code>：不发 tools，改走 JSON 提示词</td></tr>
+        <tr><td>structured_output</td><td><code>PromptAndParse</code>：schema 注入提示词，解析失败重试一次</td></tr>
+        <tr><td>streaming</td><td><code>NonStreaming</code>：返回一个完整 chunk</td></tr>
+        <tr><td>vision</td><td><code>DropImages</code>：移除图片，保留文本</td></tr>
+        <tr><td>cache / logprobs / reasoning</td><td>关闭对应字段并记录</td></tr>
+    </tbody>
+</table>
+<p>Provider 默认能力与完整矩阵见 <a href="providers-matrix.md"><code>docs/providers-matrix.md</code></a>。</p>
+<hr class="divider">
+</section>
 
 <section class="module" id="structured-output"><div class="module-header"><span class="module-icon">🧩</span><h2>2.2 with_structured_output</h2></div>
 <div class="card"><p><strong>给个 schema，一步拿到强类型对象。</strong>传统做法是"提示模型输出 JSON → 手动解析 → 出错容错 → 再转成类型"，又烦又容易坏。框架把整套流程打包：传入 struct 派生 <code>JsonSchema</code>，即拿到类型安全、编译期可校验的解析结果。</p></div>

@@ -89,6 +89,36 @@ deltas), structured output, multimodal image/document blocks, usage and
 binary event-stream framing natively (no AWS SDK); it also honours the run's
 cancellation token.
 
+## Capability Negotiation
+
+Provider feature sets differ. Since 0.33.0 a client can declare what a model
+supports and have the request path check it before any HTTP call:
+
+```rust
+use langchainrust::{CapabilityPolicy, ModelCapabilities, OpenAIConfig, ToolsFallback};
+
+let config = OpenAIConfig::new(api_key)
+    .with_model("local-model")
+    .with_capabilities(ModelCapabilities {
+        tools: false,
+        streaming: true,
+        ..ModelCapabilities::default()
+    })
+    .with_capability_policy(CapabilityPolicy {
+        tools: ToolsFallback::JsonMode,
+        ..CapabilityPolicy::default()
+    });
+```
+
+The default is fail-fast: an unsupported capability aborts locally with a
+message naming it, instead of producing an opaque provider 4xx. Declared
+fallbacks are explicit — tools → JSON prompt, structured output →
+prompt+parse, streaming → non-streaming, vision → drop images. Optional
+features (prompt cache, logprobs, reasoning, audio) are disabled and recorded
+rather than fatal. `CapabilityObserver` receives one structured event per
+checked request for metrics or tracing. Provider defaults and the full matrix
+live in `docs/providers-matrix.md`.
+
 ## Streaming
 
 All providers support streaming via `stream_chat()`:

@@ -16,4 +16,7 @@ pub struct CRAGResult {
     pub grade_scores: Vec<f64>,
     /// Relevance reasoning from the grader for each source document.
     pub grade_reasoning: Vec<Option<String>>,
+    /// Logprob-based confidence verdict, when a logprob-capable model was set.
+    #[cfg(feature = "hallucination-spans")]
+    pub confidence: Option<lc_rag::AnswerConfidence>,
 }

@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — v0.33.0 kernel capabilities
+
+### Added
+
+- **Capability negotiation (`lc-core`, `lc-providers`)**: `ModelCapabilities`
+  gains `streaming` / `structured_output` / `prompt_cache` / `logprobs`;
+  `ModelRegistry::check` resolves exact entries, then provider defaults, and
+  reports unknown models as undeclared. `resolve_capabilities` applies an
+  explicit `CapabilityPolicy` (fail-fast by default; tools → JSON, structured →
+  prompt+parse, streaming → non-streaming, vision → drop images).
+  `CapabilityDecision` / `CapabilityAction` / `CapabilityEvent` expose what was
+  decided, and `CapabilityObserver` receives one event per checked request.
+- **Provider request enforcement**: `OpenAIConfig` / `OpenAICompatibleConfig`
+  accept `capabilities`, `capability_policy`, `capability_enforcement`
+  (`WhenDeclared` / `Off` / `Strict`) and a `CapabilityObserver`. The OpenAI
+  request path negotiates before any HTTP call, strips unsupported image/audio
+  parts, injects the schema for prompt+parse, and returns one chunk when
+  streaming degrades.
+- **Provider capability matrix**: `lc-providers::capability_matrix_markdown()`
+  generates `docs/providers-matrix.md`, checked against the committed file by a
+  unit test.
+- **JSON tool mode (`lc-agents`)**: `ToolCallingMode::Json` embeds tool schemas
+  in the prompt and parses `{"tool":...}` / `{"final":...}`, with one repair
+  round and buffered streaming, for models without native tool calling.
+- **Structured-output repair (`lc-providers`)**: a non-JSON reply is replayed
+  once with the schema re-injected before failing.
+- **RAG answer confidence (`lc-rag`, `lc-agents`, `lc-evaluation`)**: the
+  `hallucination-spans` feature adds
+  `RAGPipeline::query_with_confidence` and
+  `CRAGResult.confidence`, flagging low-confidence spans from the answer's own
+  token logprobs without a second scoring call. Optional because
+  `llm-token-visualizer` requires Rust 1.88 (workspace MSRV is 1.85).
+
+### Fixed
+
+- `HallucinationSpanEvaluator` now errors when every token logprob is unknown,
+  instead of reporting a false pass.
+
 ## [Unreleased] — Capability roadmap
 
 ### Added

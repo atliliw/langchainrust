@@ -536,6 +536,7 @@
                 <div class="nav-section">
                 <div class="nav-section-title">Chapter 2 · Language Models & Prompts</div>
                 <a href="#llm" class="nav-item">💬 LLMs</a>
+                <a href="#capability-matrix" class="nav-item new">🧭 Capability Matrix</a>
                 <a href="#structured-output" class="nav-item new">🧩 with_structured_output</a>
                 <a href="#prompts" class="nav-item">📝 Prompt Templates</a>
                 <a href="#prompt-registry" class="nav-item">🗂️ PromptRegistry</a>
@@ -869,6 +870,53 @@ println!(<span class="str">"{answer}"</span>);</code></pre>
             </section>
 
             <!-- LLM Cache -->
+
+<section class="module" id="capability-matrix" style="animation-delay: 0.6s;">
+<div class="module-header"><span class="module-icon">🧭</span><h2>2.1b Capability Matrix &amp; Runtime Fallbacks <span class="badge new">v0.33.0</span></h2></div>
+<div class="card"><p><strong>Check what the model supports before sending.</strong> Providers differ on tools, structured output, streaming, vision, prompt cache, logprobs, reasoning and audio. Since 0.33.0 the client checks capabilities before the HTTP call: supported features are used natively, unsupported ones follow an explicit fallback policy or fail locally.</p></div>
+<div class="card-grid">
+<div class="feature-card"><h3>Three check modes</h3><p><code>WhenDeclared</code> (default) checks only when capabilities are declared; <code>Off</code> keeps legacy behavior; <code>Strict</code> rejects an undeclared model</p></div>
+<div class="feature-card"><h3>Four fallbacks</h3><p>tools → JSON prompt; structured → prompt+parse; streaming → non-streaming; vision → drop images. cache/logprobs/reasoning are disabled and recorded</p></div>
+<div class="feature-card"><h3>Fail-fast by default</h3><p>Unsupported capabilities fail locally instead of waiting for an opaque provider 4xx, and are never silently ignored</p></div>
+<div class="feature-card"><h3>Observable</h3><p><code>CapabilityObserver</code> receives one structured event per checked request: Native / Degraded* / DroppedImages / Disabled / Rejected</p></div>
+</div>
+
+<h3>Declare and check</h3>
+<div class="code-block">
+    <div class="code-header"><span class="code-lang">rust</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+<pre><code><span class="kw">use</span> langchainrust::{
+    CapabilityEnforcement, CapabilityPolicy, ModelCapabilities,
+    OpenAIConfig, ToolsFallback,
+};
+
+<span class="kw">let</span> config = OpenAIConfig::new(api_key)
+    .with_model(<span class="str">"local-model"</span>)
+    .with_capabilities(ModelCapabilities {
+        tools: <span class="kw">false</span>,
+        streaming: <span class="kw">true</span>,
+        ..ModelCapabilities::default()
+    })
+    .with_capability_policy(CapabilityPolicy {
+        tools: ToolsFallback::JsonMode,
+        ..CapabilityPolicy::default()
+    })
+    .with_capability_enforcement(CapabilityEnforcement::WhenDeclared);</code></pre>
+</div>
+
+<h3>Fallback policy</h3>
+<table class="data-table">
+    <thead><tr><th>Capability</th><th>When unsupported</th></tr></thead>
+    <tbody>
+        <tr><td>tools</td><td><code>JsonMode</code>: omit tools, use the JSON prompt protocol</td></tr>
+        <tr><td>structured_output</td><td><code>PromptAndParse</code>: inject the schema, retry parsing once</td></tr>
+        <tr><td>streaming</td><td><code>NonStreaming</code>: return one complete chunk</td></tr>
+        <tr><td>vision</td><td><code>DropImages</code>: remove images, keep the text</td></tr>
+        <tr><td>cache / logprobs / reasoning</td><td>Disable the field and record it</td></tr>
+    </tbody>
+</table>
+<p>Provider defaults and the full matrix live in <a href="providers-matrix.md"><code>docs/providers-matrix.md</code></a>.</p>
+<hr class="divider">
+</section>
 
 <section class="module" id="structured-output"><div class="module-header"><span class="module-icon">🧩</span><h2>2.2 with_structured_output</h2></div>
 <div class="card"><p><strong>Give a schema, get a typed object in one step.</strong>Instead of "prompt for JSON → parse → fix errors → convert to a type", the framework packages the whole flow: pass a struct deriving <code>JsonSchema</code> and receive a type-safe, compile-time-verifiable result.</p></div>

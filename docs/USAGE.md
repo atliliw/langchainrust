@@ -393,6 +393,39 @@ let answer: String = rag_chain.invoke("Rust 有哪些核心特性?".to_string(),
 - 想要引用来源,`RAGPipeline::query_with_sources()` 返回每条引文,见 [端到端 RAGPipeline](#631-端到端-ragpipeline--v0150);
 - 向量 / BM25 / 混合检索怎么选,见 [检索模式对比](#655-检索模式对比)。
 
+#### RAG 答案置信度（`hallucination-spans` feature）
+
+启用 `hallucination-spans` 后，`RAGPipeline::query_with_confidence()` 用答案生成调用自身返回的 token logprobs 标出低置信片段，不再额外调用评分模型：
+
+```toml
+langchainrust = { version = "0.33", features = ["hallucination-spans"] }
+```
+
+```rust,ignore
+use langchainrust::{HallucinationSpanEvaluator, OpenAIChat, OpenAIConfig, RAGPipelineBuilder};
+
+let confidence_llm = OpenAIChat::new(OpenAIConfig::new(api_key));
+let rag = RAGPipelineBuilder::new()
+    .llm(confidence_llm.clone())
+    .logprob_llm(confidence_llm)
+    .confidence_evaluator(HallucinationSpanEvaluator::new().with_threshold(0.5))
+    .retriever(retriever)
+    .build()?;
+
+let result = rag.query_with_confidence("问题").await?;
+if let Some(confidence) = result.confidence {
+    println!("pass={}, score={}", confidence.passed, confidence.score);
+    for span in confidence.spans {
+        println!("低置信片段: {}", span.text);
+    }
+}
+```
+
+- 当前 `OpenAIChat` 支持该 logprobs 路径；配置的 `logprob_llm` 执行答案生成本身；
+- CRAG 可用 `CorrectiveRAGAgent::with_logprob_llm(...)` 开启，并从 `CRAGResult.confidence` 读取；CRAG 默认的 `with_hallucination_check(true)` 是独立的 LLM groundedness 检查，仍会额外调用模型；
+- 该分数衡量模型对 token 的把握，不是事实核验，模型仍可能自信地答错；
+- 启用此 feature 需要 Rust 1.88（workspace 默认 MSRV 为 1.85）。
+
 ### 1.7 给它工具:变成智能体
 
 让应用不只是问答,还能**决定调用哪个工具**。`FunctionCallingAgent` 读模型的 `tool_calls`,`AgentExecutor` 负责执行:
@@ -593,6 +626,38 @@ let response = llm.chat(vec![
     Message::human("Analyze this code safely"),
 ], None).await?;
 ```
+
+##### 2.1.1.15 能力矩阵与运行时降级 ✨ v0.33.0
+
+不同 Provider / 模型支持的能力并不一致：tools、structured output、streaming、vision、prompt cache、logprobs、reasoning、audio 都可能缺一项。0.33.0 起可以在请求前声明并检查，默认 fail-fast，不会静默改变行为：
+
+```rust
+use langchainrust::{
+    CapabilityEnforcement, CapabilityPolicy, ModelCapabilities, OpenAIConfig,
+    ToolsFallback,
+};
+
+let config = OpenAIConfig::new(api_key)
+    .with_model("local-model")
+    .with_capabilities(ModelCapabilities {
+        tools: false,
+        streaming: true,
+        ..ModelCapabilities::default()
+    })
+    .with_capability_policy(CapabilityPolicy {
+        tools: ToolsFallback::JsonMode, // 不支持 tools 时改走 JSON 提示词
+        ..CapabilityPolicy::default()
+    })
+    .with_capability_enforcement(CapabilityEnforcement::WhenDeclared);
+```
+
+- `WhenDeclared`（默认）：只有声明了 `capabilities` 才检查；未声明保持旧行为；
+- `Off`：完全不检查；
+- `Strict`：必须声明，否则直接配置错误；
+- 四种降级：tools → JSON、structured → prompt+parse、streaming → 非流式、vision → 丢图；cache/logprobs/reasoning 不支持时关闭并记录；
+- 需要指标/追踪时挂 `CapabilityObserver`，每个已检查请求收到一次结构化事件（`Native` / `Degraded*` / `DroppedImages` / `Disabled` / `Rejected`）。
+
+Provider 默认能力和完整矩阵见 [`docs/providers-matrix.md`](providers-matrix.md)。
 
 #### 2.1.2 Google Gemini
 

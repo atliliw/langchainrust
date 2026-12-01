@@ -17,6 +17,11 @@ use super::grader::DocumentGrader;
 use super::rewriter::QueryRewriter;
 use super::{CRAGError, CRAGResult};
 
+#[cfg(feature = "hallucination-spans")]
+use lc_rag::DEFAULT_CONFIDENCE_TOP_LOGPROBS;
+#[cfg(feature = "hallucination-spans")]
+use lc_rag::{AnswerConfidence, ConfidenceModel, HallucinationSpanEvaluator};
+
 /// Internal state for the CRAG execution graph.
 #[derive(Debug, Clone)]
 pub(crate) struct CRAGState {
@@ -40,6 +45,9 @@ pub(crate) struct CRAGState {
     pub answer: Option<String>,
     /// Whether the answer is grounded in sources.
     pub grounded: bool,
+    /// Logprob-based confidence verdict, when a logprob-capable model was set.
+    #[cfg(feature = "hallucination-spans")]
+    pub confidence: Option<AnswerConfidence>,
 }
 
 impl CRAGState {
@@ -57,6 +65,8 @@ impl CRAGState {
             web_results: None,
             answer: None,
             grounded: true,
+            #[cfg(feature = "hallucination-spans")]
+            confidence: None,
         }
     }
 }
@@ -74,6 +84,12 @@ pub struct CRAGGraph<'a, M: BaseChatModel, R: RetrieverTrait> {
     /// Maximum number of tokens for the context passed to the LLM.
     /// When set, documents are truncated from lowest-scoring to fit.
     max_context_tokens: Option<usize>,
+    /// Optional logprob-capable model used to score the generated answer.
+    #[cfg(feature = "hallucination-spans")]
+    logprob_llm: Option<&'a dyn ConfidenceModel>,
+    /// Span thresholds used by the logprob confidence check.
+    #[cfg(feature = "hallucination-spans")]
+    confidence_evaluator: HallucinationSpanEvaluator,
 }
 
 impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
@@ -93,6 +109,10 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
             enable_hallucination_check: true,
             grader_llm: None,
             max_context_tokens: None,
+            #[cfg(feature = "hallucination-spans")]
+            logprob_llm: None,
+            #[cfg(feature = "hallucination-spans")]
+            confidence_evaluator: HallucinationSpanEvaluator::new(),
         }
     }
 
@@ -123,6 +143,24 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
     /// from the lowest-scoring documents to fit within the token budget.
     pub fn with_max_context_tokens(mut self, tokens: usize) -> Self {
         self.max_context_tokens = Some(tokens);
+        self
+    }
+
+    /// Sets a logprob-capable model used to score the generated answer.
+    ///
+    /// When set, generation goes through `chat_with_logprobs`; the answer's own
+    /// token probabilities produce an [`AnswerConfidence`] verdict with no extra
+    /// model call.
+    #[cfg(feature = "hallucination-spans")]
+    pub fn with_logprob_llm(mut self, llm: &'a dyn ConfidenceModel) -> Self {
+        self.logprob_llm = Some(llm);
+        self
+    }
+
+    /// Overrides the span thresholds used for the logprob confidence verdict.
+    #[cfg(feature = "hallucination-spans")]
+    pub fn with_confidence_evaluator(mut self, evaluator: HallucinationSpanEvaluator) -> Self {
+        self.confidence_evaluator = evaluator;
         self
     }
 
@@ -195,6 +233,8 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
             sources: source_docs,
             grade_scores: state.grade_scores,
             grade_reasoning: state.grade_reasoning,
+            #[cfg(feature = "hallucination-spans")]
+            confidence: state.confidence,
         })
     }
 
@@ -342,6 +382,23 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
         let context = build_context(&truncated_docs, state.web_results.as_deref());
 
         let user_message = build_generate_prompt(&context, &state.query, reasoning);
+
+        #[cfg(feature = "hallucination-spans")]
+        if let Some(logprob_llm) = self.logprob_llm {
+            let messages = vec![
+                Message::system(GENERATE_SYSTEM_PROMPT.to_string()),
+                Message::human(user_message),
+            ];
+            let result = logprob_llm
+                .chat_with_logprobs(messages, DEFAULT_CONFIDENCE_TOP_LOGPROBS)
+                .await
+                .map_err(CRAGError::GenerationError)?;
+            let confidence = lc_rag::assess_answer_confidence(&result, &self.confidence_evaluator)
+                .map_err(|error| CRAGError::GenerationError(error.to_string()))?;
+            state.answer = Some(result.content);
+            state.confidence = Some(confidence);
+            return Ok(());
+        }
 
         let messages = vec![Message::human(&user_message)];
         let result = self

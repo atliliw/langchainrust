@@ -39,7 +39,12 @@ pub use cost::{
 };
 pub use crypto::constant_time_eq;
 pub use json_parse::{parse_llm_json, parse_llm_json_with_retry, LlmJsonParseError};
-pub use model_registry::{ModelCapabilities, ModelInfo, ModelRegistry};
+pub use model_registry::{
+    resolve_capabilities, Capability, CapabilityAction, CapabilityActionKind, CapabilityCheck,
+    CapabilityDecision, CapabilityEnforcement, CapabilityError, CapabilityEvent,
+    CapabilityObserver, CapabilityPolicy, ModelCapabilities, ModelInfo, ModelRegistry,
+    StreamingFallback, StructuredFallback, ToolsFallback, VisionFallback,
+};
 
 pub use judge::{structured_call, truncate, StructuredJudgeError};
 

@@ -27,6 +27,9 @@ use crate::retriever::{RetrieverError, RetrieverTrait, SimilarityRetriever};
 
 use std::sync::Arc;
 
+#[cfg(feature = "hallucination-spans")]
+use crate::answer_confidence::{ConfidenceModel, DEFAULT_CONFIDENCE_TOP_LOGPROBS};
+
 /// RAG Pipeline — chunking + embedding + storage + retrieval + generation
 ///
 /// Assembles an LLM with a `RetrieverTrait` implementation (BM25, vector similarity,
@@ -47,16 +50,25 @@ pub struct RAGPipeline {
     /// exceeded (`context_editing::fit_to_budget`), preventing the prompt
     /// from silently overflowing the model window.
     max_context_chars: Option<usize>,
+    /// Optional logprob-capable model used by `query_with_confidence`.
+    #[cfg(feature = "hallucination-spans")]
+    logprob_llm: Option<Arc<dyn ConfidenceModel>>,
+    /// Span thresholds used by `query_with_confidence`.
+    #[cfg(feature = "hallucination-spans")]
+    confidence_evaluator: lc_evaluation::HallucinationSpanEvaluator,
 }
 
 impl std::fmt::Debug for RAGPipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RAGPipeline")
+        let mut debug = f.debug_struct("RAGPipeline");
+        debug
             .field("model_name", &self.llm.model_name())
             .field("retrieve_k", &self.retrieve_k)
             .field("system_prompt", &self.system_prompt)
-            .field("max_context_chars", &self.max_context_chars)
-            .finish()
+            .field("max_context_chars", &self.max_context_chars);
+        #[cfg(feature = "hallucination-spans")]
+        debug.field("has_logprob_llm", &self.logprob_llm.is_some());
+        debug.finish()
     }
 }
 
@@ -86,6 +98,75 @@ impl RAGPipeline {
         &self,
         question: &str,
     ) -> Result<RAGQueryResult, RetrieverError> {
+        let (sources, messages) = self.retrieve_messages(question).await?;
+
+        let llm_result = self
+            .llm
+            .chat(messages, None)
+            .await
+            .map_err(|e| RetrieverError::LlmError(format!("LLM call failed: {}", e)))?;
+
+        Ok(RAGQueryResult {
+            answer: llm_result.content,
+            sources,
+        })
+    }
+
+    /// Query and return the answer together with a confidence verdict derived
+    /// from the answer's own token log-probabilities.
+    ///
+    /// Configure a logprob-capable model with
+    /// [`RAGPipelineBuilder::logprob_llm`]. When none is configured, generation
+    /// falls back to the regular model and `confidence` is `None`; the pipeline
+    /// never fabricates a verdict it did not measure.
+    #[cfg(feature = "hallucination-spans")]
+    pub async fn query_with_confidence(
+        &self,
+        question: &str,
+    ) -> Result<RAGConfidenceResult, RetrieverError> {
+        let (sources, messages) = self.retrieve_messages(question).await?;
+
+        let Some(logprob_llm) = &self.logprob_llm else {
+            let llm_result = self
+                .llm
+                .chat(messages, None)
+                .await
+                .map_err(|e| RetrieverError::LlmError(format!("LLM call failed: {}", e)))?;
+            return Ok(RAGConfidenceResult {
+                answer: llm_result.content,
+                sources,
+                confidence: None,
+            });
+        };
+
+        let result = logprob_llm
+            .chat_with_logprobs(messages, DEFAULT_CONFIDENCE_TOP_LOGPROBS)
+            .await
+            .map_err(|error| {
+                RetrieverError::LlmError(format!("logprob LLM call failed: {error}"))
+            })?;
+
+        let confidence =
+            crate::answer_confidence::assess_answer_confidence(&result, &self.confidence_evaluator)
+                .map_err(|error| {
+                    RetrieverError::LlmError(format!(
+                        "answer confidence evaluation failed: {error}"
+                    ))
+                })?;
+
+        Ok(RAGConfidenceResult {
+            answer: result.content,
+            sources,
+            confidence: Some(confidence),
+        })
+    }
+
+    /// Retrieves sources and builds the generation messages shared by
+    /// `query_with_sources` and `query_with_confidence`.
+    async fn retrieve_messages(
+        &self,
+        question: &str,
+    ) -> Result<(Vec<Document>, Vec<Message>), RetrieverError> {
         // 1. Retrieve relevant documents (P0-2: delegated to RetrieverTrait)
         let search_results = self
             .retriever
@@ -116,7 +197,7 @@ impl RAGPipeline {
                 .join("\n\n")
         };
 
-        // 4. Generate the answer
+        // 4. Build the generation messages
         let messages = vec![
             Message::system(format!(
                 "{}\n\nUse the following context to answer the question. If the context doesn't contain the answer, say so.",
@@ -125,16 +206,7 @@ impl RAGPipeline {
             Message::human(format!("Context:\n{}\n\nQuestion: {}", context, question)),
         ];
 
-        let llm_result = self
-            .llm
-            .chat(messages, None)
-            .await
-            .map_err(|e| RetrieverError::LlmError(format!("LLM call failed: {}", e)))?;
-
-        Ok(RAGQueryResult {
-            answer: llm_result.content,
-            sources,
-        })
+        Ok((sources, messages))
     }
 }
 
@@ -145,6 +217,18 @@ pub struct RAGQueryResult {
     pub answer: String,
     /// The retrieved source documents
     pub sources: Vec<Document>,
+}
+
+/// RAG query result with a logprob-based confidence verdict.
+#[cfg(feature = "hallucination-spans")]
+#[derive(Debug, Clone)]
+pub struct RAGConfidenceResult {
+    /// The generated answer
+    pub answer: String,
+    /// The retrieved source documents
+    pub sources: Vec<Document>,
+    /// `None` when no logprob-capable model was configured.
+    pub confidence: Option<crate::answer_confidence::AnswerConfidence>,
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +256,10 @@ pub struct RAGPipelineBuilder {
     retrieve_k: usize,
     system_prompt: Option<String>,
     max_context_chars: Option<usize>,
+    #[cfg(feature = "hallucination-spans")]
+    logprob_llm: Option<Arc<dyn ConfidenceModel>>,
+    #[cfg(feature = "hallucination-spans")]
+    confidence_evaluator: lc_evaluation::HallucinationSpanEvaluator,
 }
 
 impl RAGPipelineBuilder {
@@ -185,6 +273,10 @@ impl RAGPipelineBuilder {
             retrieve_k: 4,
             system_prompt: None,
             max_context_chars: None,
+            #[cfg(feature = "hallucination-spans")]
+            logprob_llm: None,
+            #[cfg(feature = "hallucination-spans")]
+            confidence_evaluator: lc_evaluation::HallucinationSpanEvaluator::new(),
         }
     }
 
@@ -196,6 +288,31 @@ impl RAGPipelineBuilder {
     /// semantic compressor.
     pub fn max_context_chars(mut self, max_chars: usize) -> Self {
         self.max_context_chars = Some(max_chars);
+        self
+    }
+
+    /// Sets the logprob-capable model used by
+    /// [`RAGPipeline::query_with_confidence`].
+    ///
+    /// Accepts any [`lc_core::language_models::LogprobChatModel`]. Without it,
+    /// `query_with_confidence` falls back to the regular model and returns no
+    /// confidence verdict.
+    #[cfg(feature = "hallucination-spans")]
+    pub fn logprob_llm<L>(mut self, llm: L) -> Self
+    where
+        L: ConfidenceModel + 'static,
+    {
+        self.logprob_llm = Some(Arc::new(llm));
+        self
+    }
+
+    /// Overrides the span thresholds used by `query_with_confidence`.
+    #[cfg(feature = "hallucination-spans")]
+    pub fn confidence_evaluator(
+        mut self,
+        evaluator: lc_evaluation::HallucinationSpanEvaluator,
+    ) -> Self {
+        self.confidence_evaluator = evaluator;
         self
     }
 
@@ -313,6 +430,10 @@ impl RAGPipelineBuilder {
                 "You are a helpful assistant that answers questions based on the provided context.".to_string()
             }),
             max_context_chars: self.max_context_chars,
+            #[cfg(feature = "hallucination-spans")]
+            logprob_llm: self.logprob_llm,
+            #[cfg(feature = "hallucination-spans")]
+            confidence_evaluator: self.confidence_evaluator,
         })
     }
 }
@@ -411,5 +532,189 @@ mod tests {
         rag.index_documents(vec![Document::new("Rust is a systems language")])
             .await
             .expect("index_documents should delegate to BM25 retriever successfully");
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    struct MockLogprobModel {
+        result: lc_core::language_models::LogprobResult,
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    #[async_trait::async_trait]
+    impl lc_core::language_models::LogprobChatModel for MockLogprobModel {
+        type Error = std::io::Error;
+
+        async fn chat_with_logprobs(
+            &self,
+            _messages: Vec<Message>,
+            _top_logprobs: usize,
+            _config: Option<lc_core::runnables::RunnableConfig>,
+        ) -> Result<lc_core::language_models::LogprobResult, Self::Error> {
+            Ok(self.result.clone())
+        }
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    fn token(text: &str, probability: f64) -> lc_core::language_models::TokenLogprob {
+        lc_core::language_models::TokenLogprob {
+            token: text.to_string(),
+            logprob: probability.ln(),
+            top_logprobs: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    fn rag_with_logprobs(result: lc_core::language_models::LogprobResult) -> RAGPipeline {
+        let config = OpenAIConfig::new("test_key").with_base_url("http://localhost:8080/v1");
+        RAGPipelineBuilder::new()
+            .llm(OpenAIChat::new(config))
+            .retriever(crate::bm25::BM25Retriever::new())
+            .logprob_llm(MockLogprobModel { result })
+            .build()
+            .expect("build should succeed")
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    #[tokio::test]
+    async fn query_with_confidence_flags_low_probability_answer() {
+        use lc_core::language_models::LogprobResult;
+
+        let result = LogprobResult {
+            content: "The capital is Sydney.".to_string(),
+            token_logprobs: vec![
+                token("The", 0.99),
+                token(" capital", 0.98),
+                token(" is", 0.97),
+                token(" Sydney", 0.30),
+                token(".", 0.99),
+            ],
+            ..Default::default()
+        };
+        let rag = rag_with_logprobs(result);
+        rag.index_documents(vec![Document::new("Canberra is the capital of Australia.")])
+            .await
+            .unwrap();
+
+        let output = rag
+            .query_with_confidence("capital of Australia")
+            .await
+            .unwrap();
+        let confidence = output.confidence.expect("confidence was measured");
+        assert!(!confidence.passed);
+        assert_eq!(confidence.score, 0.0);
+        assert_eq!(confidence.spans.len(), 1);
+        assert_eq!(confidence.spans[0].text.trim(), "Sydney");
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    struct MockChat;
+
+    #[cfg(feature = "hallucination-spans")]
+    #[async_trait::async_trait]
+    impl lc_core::runnables::Runnable<Vec<Message>, lc_core::language_models::LLMResult> for MockChat {
+        type Error = lc_providers::ProviderError;
+
+        async fn invoke(
+            &self,
+            input: Vec<Message>,
+            config: Option<lc_core::runnables::RunnableConfig>,
+        ) -> Result<lc_core::language_models::LLMResult, Self::Error> {
+            lc_core::language_models::BaseChatModel::chat(self, input, config).await
+        }
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    #[async_trait::async_trait]
+    impl
+        lc_core::language_models::BaseLanguageModel<
+            Vec<Message>,
+            lc_core::language_models::LLMResult,
+        > for MockChat
+    {
+        fn model_name(&self) -> &str {
+            "mock-chat"
+        }
+        fn get_num_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+        fn with_temperature(self, _: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _: usize) -> Self {
+            self
+        }
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    #[async_trait::async_trait]
+    impl lc_core::language_models::BaseChatModel for MockChat {
+        async fn chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<lc_core::runnables::RunnableConfig>,
+        ) -> Result<lc_core::language_models::LLMResult, Self::Error> {
+            Ok(lc_core::language_models::LLMResult {
+                content: "fallback answer".to_string(),
+                model: "mock-chat".to_string(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: None,
+            })
+        }
+
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<lc_core::runnables::RunnableConfig>,
+        ) -> Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures_util::Stream<
+                            Item = Result<lc_core::language_models::StreamChunk, Self::Error>,
+                        > + Send,
+                >,
+            >,
+            Self::Error,
+        > {
+            Err(lc_providers::ProviderError::Config(
+                "streaming not used".to_string(),
+            ))
+        }
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    #[tokio::test]
+    async fn query_with_confidence_without_logprob_model_returns_none() {
+        let rag = RAGPipelineBuilder::new()
+            .llm(MockChat)
+            .retriever(crate::bm25::BM25Retriever::new())
+            .build()
+            .unwrap();
+        rag.index_documents(vec![Document::new("Rust is a systems language")])
+            .await
+            .unwrap();
+
+        let output = rag.query_with_confidence("Rust").await.unwrap();
+        assert_eq!(output.answer, "fallback answer");
+        assert!(output.confidence.is_none());
+    }
+
+    #[cfg(feature = "hallucination-spans")]
+    #[tokio::test]
+    async fn query_with_confidence_empty_logprobs_is_an_error() {
+        use lc_core::language_models::LogprobResult;
+
+        let rag = rag_with_logprobs(LogprobResult {
+            content: "uninspected".to_string(),
+            token_logprobs: Vec::new(),
+            ..Default::default()
+        });
+        rag.index_documents(vec![Document::new("Rust is a systems language")])
+            .await
+            .unwrap();
+
+        let error = rag.query_with_confidence("Rust").await.unwrap_err();
+        assert!(error.to_string().contains("no token logprobs"), "{error}");
     }
 }

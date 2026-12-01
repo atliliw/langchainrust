@@ -8,6 +8,10 @@
 
 pub mod adapter;
 pub mod agentic_retrieval;
+/// Answer confidence from an answer's own token logprobs (feature
+/// `hallucination-spans`).
+#[cfg(feature = "hallucination-spans")]
+pub mod answer_confidence;
 pub mod bm25;
 pub mod chunking;
 pub mod colbert;
@@ -43,6 +47,11 @@ pub mod unified_hybrid;
 
 pub use adapter::RagRunnable;
 pub use agentic_retrieval::{refine_query, IterativeRetrieval, IterativeRetriever};
+#[cfg(feature = "hallucination-spans")]
+pub use answer_confidence::{
+    assess_answer_confidence, AnswerConfidence, ConfidenceError, ConfidenceModel,
+    DEFAULT_CONFIDENCE_TOP_LOGPROBS,
+};
 pub use chunking::{
     parse_propositions, ContextualHeaderConfig, ContextualHeaderTransformer, PropositionChunker,
     CONTEXTUAL_HEADER_KEY,
@@ -60,7 +69,11 @@ pub use context_injection::{
 pub use contextual::{
     ContextualConfig, ContextualEnhancer, ContextualError, CONTEXTUAL_METADATA_KEY,
 };
+#[cfg(feature = "hallucination-spans")]
+pub use lc_evaluation::HallucinationSpanEvaluator;
 pub use parent_document::ParentDocumentRetriever;
+#[cfg(feature = "hallucination-spans")]
+pub use pipeline::RAGConfidenceResult;
 pub use pipeline::{RAGPipeline, RAGPipelineBuilder, RAGQueryResult};
 pub use raptor::{
     RaptorConfig, RaptorIndex, RaptorNode, RaptorRetriever, RaptorSearchMode, RaptorSummarizer,

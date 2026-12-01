@@ -10,8 +10,12 @@
 
 use crate::error::ProviderError;
 use crate::openai::OpenAIConfig;
+use lc_core::model_registry::{
+    CapabilityEnforcement, CapabilityObserver, CapabilityPolicy, ModelCapabilities,
+};
 use lc_core::{PromptCache, SensitiveString};
 use std::env;
+use std::sync::Arc;
 
 /// Generic endpoint label used when no preset is selected.
 pub(crate) const LABEL_GENERIC: &str = "openai-compatible";
@@ -150,6 +154,14 @@ pub struct OpenAICompatibleConfig {
     /// [`OpenAIConfig`] (only the cache key is meaningful on an
     /// OpenAI-compatible wire).
     pub(crate) prompt_cache: Option<PromptCache>,
+    /// Declared model capabilities, forwarded to the underlying [`OpenAIConfig`].
+    pub(crate) capabilities: Option<ModelCapabilities>,
+    /// Fallback policy, forwarded to the underlying [`OpenAIConfig`].
+    pub(crate) capability_policy: CapabilityPolicy,
+    /// Capability check mode, forwarded to the underlying [`OpenAIConfig`].
+    pub(crate) capability_enforcement: CapabilityEnforcement,
+    /// Optional capability observer, forwarded to the underlying [`OpenAIConfig`].
+    pub(crate) capability_observer: Option<Arc<dyn CapabilityObserver>>,
 }
 
 impl std::fmt::Debug for OpenAICompatibleConfig {
@@ -165,6 +177,13 @@ impl std::fmt::Debug for OpenAICompatibleConfig {
             .field("extra_headers", &self.extra_headers)
             .field("provider", &self.provider)
             .field("prompt_cache", &self.prompt_cache)
+            .field("capabilities", &self.capabilities)
+            .field("capability_policy", &self.capability_policy)
+            .field("capability_enforcement", &self.capability_enforcement)
+            .field(
+                "capability_observer",
+                &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
             .finish()
     }
 }
@@ -186,6 +205,10 @@ impl OpenAICompatibleConfig {
             extra_headers: Vec::new(),
             provider: LABEL_GENERIC,
             prompt_cache: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         }
     }
 
@@ -445,6 +468,31 @@ impl OpenAICompatibleConfig {
         self
     }
 
+    /// Declares which capabilities this endpoint/model supports.
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets the fallback policy applied to unsupported declared capabilities.
+    pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.capability_policy = policy;
+        self
+    }
+
+    /// Selects when capabilities are checked.
+    pub fn with_capability_enforcement(mut self, enforcement: CapabilityEnforcement) -> Self {
+        self.capability_enforcement = enforcement;
+        self
+    }
+
+    /// Attaches an observer that receives one structured event per checked
+    /// request.
+    pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
+        self.capability_observer = Some(observer);
+        self
+    }
+
     pub(crate) fn into_openai_config(self) -> OpenAIConfig {
         // Keyless endpoints must not receive a bare `Bearer ` header.
         let send_auth = self.api_key.is_some();
@@ -467,6 +515,10 @@ impl OpenAICompatibleConfig {
             extra_headers: self.extra_headers,
             send_auth,
             prompt_cache: self.prompt_cache,
+            capabilities: self.capabilities,
+            capability_policy: self.capability_policy,
+            capability_enforcement: self.capability_enforcement,
+            capability_observer: self.capability_observer,
         }
     }
 }

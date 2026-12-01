@@ -149,6 +149,7 @@ impl DeepSeekConfig {
             prompt_cache: None,
             extra_headers: Vec::new(),
             send_auth: true,
+            ..Default::default()
         }
     }
 }

@@ -141,9 +141,9 @@ pub use agents::{
     ReviewOrchestrator, ReviewVerdict, RunContext, RunUsage, SelfDiscoverAgent, SelfDiscoverConfig,
     SelfDiscoverResult, SequentialPipeline, SpeakerSelector, StreamingFunctionCallingAgent,
     Supervisor, SupervisorNext, Swarm, SwarmAgent, SwarmConfig, SwarmDecision, SwarmError,
-    SwarmHandoff, SwarmResult, TaskAdapter, Termination, ThoughtState, TokenBudgetHook, ToolInput,
-    ToolPolicy, ToolRisk, TotConfig, TotResult, TreeOfThoughts, CONSENSUS_PASS_MARKER,
-    GROUP_CHAT_FINISH, SUPERVISOR_FINISH, SWARM_HANDOFF,
+    SwarmHandoff, SwarmResult, TaskAdapter, Termination, ThoughtState, TokenBudgetHook,
+    ToolCallingMode, ToolInput, ToolPolicy, ToolRisk, TotConfig, TotResult, TreeOfThoughts,
+    CONSENSUS_PASS_MARKER, GROUP_CHAT_FINISH, SUPERVISOR_FINISH, SWARM_HANDOFF,
 };
 
 pub use core::batch::{
@@ -157,7 +157,12 @@ pub use core::language_models::{
     predict_tools, LLMResult, MultimodalError, MultimodalModel, PredictToolsError, StreamChunk,
     TokenUsage,
 };
-pub use core::model_registry::{ModelCapabilities, ModelInfo, ModelRegistry};
+pub use core::model_registry::{
+    resolve_capabilities, Capability, CapabilityAction, CapabilityActionKind, CapabilityCheck,
+    CapabilityDecision, CapabilityEnforcement, CapabilityError, CapabilityEvent,
+    CapabilityObserver, CapabilityPolicy, ModelCapabilities, ModelInfo, ModelRegistry,
+    StreamingFallback, StructuredFallback, ToolsFallback, VisionFallback,
+};
 pub use core::observability::{AgentMetrics, MetricsSink, ObsError, ObsEvent};
 // J1 (0.25.0): the `observability` feature now surfaces the *concrete* sinks, not just the
 // `MetricsSink` interface — a facade user can construct/export to `JsonLinesSink` (default
@@ -324,6 +329,13 @@ pub use vector_stores::{WeaviateConfig, WeaviateVectorStore};
 pub use vector_stores::{MongoChunkedDocumentStore, MongoStoreConfig};
 
 // Retrieval
+#[cfg(feature = "hallucination-spans")]
+pub use evaluation::HallucinationSpanEvaluator;
+#[cfg(feature = "hallucination-spans")]
+pub use retrieval::{
+    assess_answer_confidence, AnswerConfidence, ConfidenceError, ConfidenceModel,
+    RAGConfidenceResult,
+};
 pub use retrieval::{
     filter_by_score, reciprocal_rank_fusion, RAGPipeline, RAGPipelineBuilder, RAGQueryResult,
     RagRunnable, RetrievalSource, RetrievedDocument,

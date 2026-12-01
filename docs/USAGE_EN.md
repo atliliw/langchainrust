@@ -242,7 +242,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-langchainrust = "0.32"
+langchainrust = "0.33"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -396,6 +396,39 @@ Key points:
 - Only the answer generation calls the LLM; retrieval is fully local — runs with zero vector stores;
 - Need citations? `RAGPipeline::query_with_sources()` returns every source, see [End-to-End RAGPipeline](#631-end-to-end-ragpipeline--v0150);
 - Vector / BM25 / hybrid — which to pick: [Retrieval Mode Comparison](#655-retrieval-mode-comparison).
+
+#### RAG Answer Confidence (`hallucination-spans` feature)
+
+Enable `hallucination-spans` to have `RAGPipeline::query_with_confidence()` flag low-confidence spans from the token logprobs returned by the answer-generation call itself, with no separate scoring-model call:
+
+```toml
+langchainrust = { version = "0.33", features = ["hallucination-spans"] }
+```
+
+```rust,ignore
+use langchainrust::{HallucinationSpanEvaluator, OpenAIChat, OpenAIConfig, RAGPipelineBuilder};
+
+let confidence_llm = OpenAIChat::new(OpenAIConfig::new(api_key));
+let rag = RAGPipelineBuilder::new()
+    .llm(confidence_llm.clone())
+    .logprob_llm(confidence_llm)
+    .confidence_evaluator(HallucinationSpanEvaluator::new().with_threshold(0.5))
+    .retriever(retriever)
+    .build()?;
+
+let result = rag.query_with_confidence("your question").await?;
+if let Some(confidence) = result.confidence {
+    println!("pass={}, score={}", confidence.passed, confidence.score);
+    for span in confidence.spans {
+        println!("low-confidence span: {}", span.text);
+    }
+}
+```
+
+- `OpenAIChat` currently supports this logprob path; the configured `logprob_llm` performs answer generation;
+- CRAG enables the same feature via `CorrectiveRAGAgent::with_logprob_llm(...)` and exposes `CRAGResult.confidence`. CRAG's default `with_hallucination_check(true)` is a separate LLM grounding check and still makes its own call;
+- The score measures token confidence, not factual grounding: a model can still be confidently wrong;
+- This feature requires Rust 1.88 (the workspace default MSRV is 1.85).
 
 ### 1.7 Give it tools: make it an agent
 
@@ -597,6 +630,38 @@ let response = llm.chat(vec![
     Message::human("Analyze this code safely"),
 ], None).await?;
 ```
+
+##### 2.1.1.15 Capability Matrix and Runtime Fallbacks ✨ v0.33.0
+
+Providers do not support the same feature set: tools, structured output, streaming, vision, prompt cache, logprobs, reasoning and audio can each be missing. Since 0.33.0 the client can declare and check them before the request; the default is fail-fast, never a silent behavior change:
+
+```rust
+use langchainrust::{
+    CapabilityEnforcement, CapabilityPolicy, ModelCapabilities, OpenAIConfig,
+    ToolsFallback,
+};
+
+let config = OpenAIConfig::new(api_key)
+    .with_model("local-model")
+    .with_capabilities(ModelCapabilities {
+        tools: false,
+        streaming: true,
+        ..ModelCapabilities::default()
+    })
+    .with_capability_policy(CapabilityPolicy {
+        tools: ToolsFallback::JsonMode, // use the JSON prompt path instead
+        ..CapabilityPolicy::default()
+    })
+    .with_capability_enforcement(CapabilityEnforcement::WhenDeclared);
+```
+
+- `WhenDeclared` (default): check only when `capabilities` is set; an omitted declaration keeps the old behavior;
+- `Off`: never check;
+- `Strict`: require a declaration, otherwise a configuration error;
+- fallbacks: tools → JSON, structured → prompt+parse, streaming → non-streaming, vision → drop images; unsupported cache/logprobs/reasoning are disabled and recorded;
+- attach a `CapabilityObserver` for metrics/tracing; each checked request emits one structured event (`Native` / `Degraded*` / `DroppedImages` / `Disabled` / `Rejected`).
+
+Provider defaults and the full matrix live in [`docs/providers-matrix.md`](providers-matrix.md).
 
 #### 2.1.2 Google Gemini
 
@@ -3578,7 +3643,7 @@ let tool = std::sync::Arc::new(search) as std::sync::Arc<dyn langchainrust::Base
 It is an opt-in feature (pulls in tokio-tungstenite):
 
 ```toml
-langchainrust = { version = "0.32", features = ["browser-cdp"] }
+langchainrust = { version = "0.33", features = ["browser-cdp"] }
 ```
 
 ```rust
@@ -4116,7 +4181,7 @@ A CPU-only local embedding backend built on [Candle](https://github.com/huggingf
 
 ```toml
 # Cargo.toml
-langchainrust = { version = "0.32", features = ["local-candle"] }
+langchainrust = { version = "0.33", features = ["local-candle"] }
 ```
 
 ```rust
@@ -4331,7 +4396,7 @@ Persistent vector store using Chroma. Requires a running Chroma service (default
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.32", features = ["chromadb"] }
+langchainrust = { version = "0.33", features = ["chromadb"] }
 ```
 
 ```rust
@@ -4722,7 +4787,7 @@ If you only need the vector leg, the free function (available since v0.23.0) `la
 `UnifiedHybridIndex` fuses with RRF on the client, which requires pulling both candidate lists back into memory. `QdrantVectorStore` (≥ 1.10) can push **multi-branch recall + fusion** down to the server-side Query API — a single network round trip. The capability is detected via the `NativeHybridSearch` trait — stores without it fail explicitly and point you to client-side RRF, never silently degrade.
 
 ```toml
-langchainrust = { version = "0.32", features = ["qdrant-integration"] }
+langchainrust = { version = "0.33", features = ["qdrant-integration"] }
 ```
 
 ```rust
@@ -5584,8 +5649,8 @@ If you don't want to wire an HTTP framework yourself, enable the `axum` feature 
 
 ```toml
 [dependencies]
-langchainrust = "0.32"
-lc-a2a = { version = "0.32", features = ["axum"] }
+langchainrust = "0.33"
+lc-a2a = { version = "0.33", features = ["axum"] }
 ```
 
 ```rust
@@ -5650,7 +5715,7 @@ while let Some(event) = stream.next().await {
 **WebSocket transport (`ws` feature, 0.27.0 #186)**: a second transport alongside SSE. With the `ws` feature on, the server exposes `GET /ws`, sharing the **exact same auth and per-connection filtering** as `/events` — bearer auth, the B7 cross-tenant `notification_visible` guard, and the `?taskId=` restriction all apply identically, and each filtered `TaskPushNotification` is serialized into **one text frame** for that connection. On the client, `connect_ws` / `send_task_streaming_ws` mirror `connect_sse` / `send_task_streaming`, and `A2AWebSocketStream::next()` answers protocol pings to keep an idle subscription alive while skipping pongs and binary frames. The two transports carry identical semantics; pick per deployment (WS suits a long-lived connection that does not want HTTP/SSE buffering):
 
 ```toml
-lc-a2a = { version = "0.32", features = ["ws"] }   # the server also needs the axum feature to serve
+lc-a2a = { version = "0.33", features = ["ws"] }   # the server also needs the axum feature to serve
 ```
 
 ```rust
@@ -5825,7 +5890,7 @@ let task = resilient.send_task(A2AMessage::user("hello")).await?;
 MCP and A2A solve **agent ↔ agent / agent ↔ tool**; many existing applications only speak OpenAI's `/v1/chat/completions`. The `openai-server` feature fills that gap with an axum `Router` backed by any `ChatBackend` (an agent, a chain, or a bare chat model).
 
 ```toml
-langchainrust = { version = "0.32", features = ["openai-server"] }
+langchainrust = { version = "0.33", features = ["openai-server"] }
 ```
 
 ```rust
@@ -6206,7 +6271,7 @@ Converts LLM / Chain / Tool / Retriever start / end / error events into OpenTele
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.32", features = ["opentelemetry"] }
+langchainrust = { version = "0.33", features = ["opentelemetry"] }
 ```
 
 ```rust
@@ -6224,7 +6289,7 @@ Nested spans; export to Jaeger / Tempo / Grafana.
 **One-shot OTLP export pipeline ✨ v0.22.4**: the `opentelemetry` feature carries API-only dependencies (spans are recorded in-process but never actually exported). To ship spans to an OpenTelemetry Collector, enable the `otlp` feature and use the batteries-included pipeline — OTLP over **HTTP/JSON** (reqwest, no native-TLS toolchain needed), a batch processor on the Tokio runtime, globally installed W3C trace-context propagation, and a `service.name` resource:
 
 ```toml
-langchainrust = { version = "0.32", features = ["otlp"] }
+langchainrust = { version = "0.33", features = ["otlp"] }
 ```
 
 ```rust
@@ -6751,7 +6816,7 @@ Workflow (using the document store as an example): first `create_indexes()` buil
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.32", features = ["mongodb-persistence"] }
+langchainrust = { version = "0.33", features = ["mongodb-persistence"] }
 ```
 
 #### 9.1.3 Usage
@@ -6826,14 +6891,14 @@ A one-line memory aid: Redis is "a shared warehouse used by many people", SQLite
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.32", features = ["redis-storage"] }
+langchainrust = { version = "0.33", features = ["redis-storage"] }
 ```
 
 or
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.32", features = ["sqlite-storage"] }
+langchainrust = { version = "0.33", features = ["sqlite-storage"] }
 ```
 
 #### 9.2.3 RedisDocumentStore
@@ -7166,7 +7231,7 @@ Backend capability boundaries (v0.22.4):
 The execution budget is enforced with **wasm fuel** (`timeout_ms × 1000` instructions, at least 1000) instead of a racy wall-clock thread, and exhaustion maps **deterministically** to `SandboxError::Timeout`. Any language other than `Language::Wasm` yields `SandboxError::UnsupportedLanguage`.
 
 ```toml
-lc-tools = { version = "0.32", features = ["sandbox-wasm"] }
+lc-tools = { version = "0.33", features = ["sandbox-wasm"] }
 # The `langchainrust` facade does not forward this feature yet, so enable it on lc-tools;
 # cargo feature unification still lets you import the type from the facade:
 # langchainrust::tools::sandbox::WasmSandbox

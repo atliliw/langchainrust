@@ -4,7 +4,7 @@
 
 ```toml
 [dependencies]
-langchainrust = "0.32"
+langchainrust = "0.33"
 ```
 
 The default build is the five main paths. For a one-import start:
@@ -19,7 +19,7 @@ LangChainRust uses feature flags to keep the default build lean:
 
 ```toml
 [dependencies.langchainrust]
-version = "0.32"
+version = "0.33"
 features = ["qdrant-integration"]  # Optional features
 ```
 
@@ -62,9 +62,9 @@ You can also use individual crates directly:
 
 ```toml
 [dependencies]
-lc-core = "0.32"
-lc-providers = "0.32"
-lc-agents = "0.32"
+lc-core = "0.33"
+lc-providers = "0.33"
+lc-agents = "0.33"
 ```
 
 ## Environment Variables

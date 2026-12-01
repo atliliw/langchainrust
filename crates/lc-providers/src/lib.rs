@@ -23,6 +23,7 @@ mod stream_finalize;
 mod wrapper;
 
 /// LLMClient — zero-config unified entry point.
+pub mod capabilities;
 pub mod client;
 /// Ollama local LLM integration.
 pub mod ollama;
@@ -34,6 +35,10 @@ pub mod openai_compatible;
 /// Third-party provider integrations.
 pub mod providers;
 
+pub use capabilities::{
+    all_provider_capabilities, apply_provider_defaults, capability_matrix_markdown,
+    provider_defaults, ProviderCapabilities,
+};
 pub use client::LLMClient;
 pub use error::ProviderError;
 pub use ollama::{OllamaChat, OllamaConfig};

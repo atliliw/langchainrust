@@ -17,6 +17,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+/// How the agent asks the model to call tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolCallingMode {
+    /// Use provider-native `tool_calls` (default).
+    #[default]
+    Native,
+    /// Embed the tool schemas in the prompt and parse a JSON tool protocol.
+    /// For models without native tool calling.
+    Json,
+}
+
 /// Function Calling Agent
 ///
 /// An agent that uses the LLM's native Function Calling.
@@ -46,6 +57,9 @@ pub struct FunctionCallingAgent {
     /// `with_max_iterations` override still wins because it is applied after
     /// this value is read during construction.
     max_iterations: usize,
+
+    /// How tool calls are requested from the model.
+    tool_mode: ToolCallingMode,
 }
 
 impl FunctionCallingAgent {
@@ -87,6 +101,7 @@ impl FunctionCallingAgent {
             system_prompt,
             last_token_usage: std::sync::RwLock::new(None),
             max_iterations: 10,
+            tool_mode: ToolCallingMode::Native,
         }
     }
 
@@ -116,6 +131,7 @@ impl FunctionCallingAgent {
             system_prompt,
             last_token_usage: std::sync::RwLock::new(None),
             max_iterations: 10,
+            tool_mode: ToolCallingMode::Native,
         }
     }
 
@@ -132,9 +148,73 @@ impl FunctionCallingAgent {
         self
     }
 
+    /// Selects how tools are requested from the model.
+    ///
+    /// [`ToolCallingMode::Json`] embeds the tool schemas in the prompt and
+    /// requires the model to answer with `{"tool":...}` / `{"final":...}`,
+    /// which makes tool use work on models without native tool calling.
+    pub fn with_tool_mode(mut self, mode: ToolCallingMode) -> Self {
+        self.tool_mode = mode;
+        self
+    }
+
     /// Returns the system prompt
     pub fn system_prompt(&self) -> Option<&str> {
         self.system_prompt.as_deref()
+    }
+
+    fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        self.tools
+            .iter()
+            .map(|tool| to_tool_definition(tool.as_ref()))
+            .collect()
+    }
+
+    /// Parses a JSON-mode reply, retrying once with the original reply and the
+    /// protocol reminder when it is not valid.
+    async fn parse_json_with_repair(
+        &self,
+        messages: &[Message],
+        content: &str,
+        config: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        match parse_json_mode_output(content) {
+            Ok(output) => Ok(output),
+            Err(first_error) => {
+                let mut repair = messages.to_vec();
+                if !content.is_empty() {
+                    repair.push(Message::ai(content));
+                }
+                repair.push(Message::human(format!(
+                    "Your previous reply was not valid for the JSON tool protocol \
+                     ({first_error}). Reply with exactly one JSON object and nothing \
+                     else: {{\"tool\":\"<name>\",\"input\":{{...}}}} or \
+                     {{\"final\":\"<answer>\"}}. No markdown fences."
+                )));
+
+                let retried = crate::retry::retry_chat(
+                    self.llm.as_ref(),
+                    repair,
+                    config.cloned(),
+                    &crate::retry::RetryConfig::default(),
+                )
+                .await
+                .map_err(|e| {
+                    AgentError::Other(format!("LLM call failed during JSON repair: {e}"))
+                })?;
+
+                if let Ok(mut guard) = self.last_token_usage.write() {
+                    *guard = retried.token_usage.clone();
+                }
+
+                parse_json_mode_output(&retried.content).map_err(|second_error| {
+                    AgentError::Other(format!(
+                        "JSON tool mode parse failed after one repair: \
+                         first={first_error}; second={second_error}"
+                    ))
+                })
+            }
+        }
     }
 
     /// Builds the messages
@@ -154,6 +234,23 @@ impl FunctionCallingAgent {
         let default_input = String::new();
         let input = inputs.get("input").unwrap_or(&default_input);
         messages.push(Message::human(input));
+
+        if self.tool_mode == ToolCallingMode::Json {
+            let tools_json =
+                serde_json::to_value(self.tool_definitions()).unwrap_or(serde_json::Value::Null);
+            messages[0] = Message::system(format!(
+                "{system_content}\n\nYou can use these tools (JSON schema):\n{tools_json}\n\n\
+                 Reply with exactly one JSON object and nothing else.\n\
+                 To call a tool: {{\"tool\":\"<name>\",\"input\":<json matching its parameters>}}\n\
+                 To finish: {{\"final\":\"<answer>\"}}\n\
+                 Call at most one tool per reply. Do not use markdown fences."
+            ));
+            for step in intermediate_steps {
+                messages.push(Message::ai(action_to_json(&step.action)));
+                messages.push(Message::human(format!("Observation: {}", step.observation)));
+            }
+            return messages;
+        }
 
         for step in intermediate_steps {
             // B5: pair the ai-side ToolCall id with the tool-result call_id. Uses the
@@ -225,6 +322,109 @@ impl FunctionCallingAgent {
 /// Returns the action's explicit `tool_call_id` when present and non-empty; otherwise
 /// derives a deterministic id from `(tool, input)` so the pair stays linked across
 /// message rebuilds even for agents that carry no native id.
+/// Extracts the first JSON object from a reply, tolerating markdown fences and
+/// surrounding prose.
+fn extract_json_value(content: &str) -> Option<serde_json::Value> {
+    let trimmed = content.trim();
+    if let Ok(value) = serde_json::from_str(trimmed) {
+        return Some(value);
+    }
+    let start = content.find('{')?;
+    let end = content.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str(&content[start..=end]).ok()
+}
+
+/// Parses the JSON tool protocol: `{"tool":...}`, `{"final":...}`, or a
+/// `{"tool_calls":[...]}` array.
+fn parse_json_mode_output(content: &str) -> Result<AgentOutput, String> {
+    let value = extract_json_value(content)
+        .ok_or_else(|| format!("no JSON object found in reply: {}", content.trim()))?;
+    action_from_json(&value)
+}
+
+fn action_from_json(value: &serde_json::Value) -> Result<AgentOutput, String> {
+    if let Some(final_text) = value.get("final") {
+        let text = match final_text {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        return Ok(AgentOutput::Finish(AgentFinish::new(text, String::new())));
+    }
+
+    if let Some(tool) = value.get("tool") {
+        let name = tool
+            .as_str()
+            .ok_or_else(|| format!("'tool' must be a string, got {tool}"))?;
+        return Ok(AgentOutput::Action(json_action(
+            name,
+            value
+                .get("input")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        )));
+    }
+
+    if let Some(calls) = value.get("tool_calls").and_then(|v| v.as_array()) {
+        let actions: Vec<AgentAction> = calls
+            .iter()
+            .map(|call| {
+                let (name, arguments) = match call.get("function") {
+                    Some(function) => (
+                        function.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        function.get("arguments").cloned(),
+                    ),
+                    None => (
+                        call.get("name")
+                            .or_else(|| call.get("tool"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        call.get("input").or_else(|| call.get("arguments")).cloned(),
+                    ),
+                };
+                json_action(name, arguments.unwrap_or(serde_json::Value::Null))
+            })
+            .filter(|action| !action.tool.is_empty())
+            .collect();
+
+        return match actions.len() {
+            0 => Err("'tool_calls' was empty or had no named call".to_string()),
+            1 => Ok(AgentOutput::Action(actions.into_iter().next().unwrap())),
+            _ => Ok(AgentOutput::Actions(actions)),
+        };
+    }
+
+    Err(format!(
+        "JSON object has neither 'tool', 'final', nor 'tool_calls': {value}"
+    ))
+}
+
+fn json_action(name: &str, input: serde_json::Value) -> AgentAction {
+    let tool_input = match input {
+        serde_json::Value::String(value) => ToolInput::String { value },
+        other => ToolInput::Object { value: other },
+    };
+    AgentAction {
+        tool: name.to_string(),
+        tool_input,
+        log: String::new(),
+        tool_call_id: None,
+        server_executed: false,
+    }
+}
+
+/// Serializes an executed action back into the JSON tool protocol so the model
+/// sees its own prior tool call in the same shape it emitted.
+fn action_to_json(action: &AgentAction) -> String {
+    let input = match &action.tool_input {
+        ToolInput::Object { value } => value.clone(),
+        ToolInput::String { value } => serde_json::Value::String(value.clone()),
+    };
+    serde_json::json!({ "tool": action.tool, "input": input }).to_string()
+}
+
 fn resolve_tool_call_id(action: &AgentAction) -> String {
     if let Some(id) = &action.tool_call_id {
         if !id.is_empty() {
@@ -262,7 +462,7 @@ impl BaseAgent for FunctionCallingAgent {
         // planning-round `on_llm_*` callbacks.
         let result: LLMResult = crate::retry::retry_chat(
             self.llm.as_ref(),
-            messages,
+            messages.clone(),
             config.cloned(),
             &crate::retry::RetryConfig::default(),
         )
@@ -278,6 +478,12 @@ impl BaseAgent for FunctionCallingAgent {
             if !tool_calls.is_empty() {
                 return Ok(Self::output_from_tool_calls(tool_calls));
             }
+        }
+
+        if self.tool_mode == ToolCallingMode::Json {
+            return self
+                .parse_json_with_repair(&messages, &result.content, config)
+                .await;
         }
 
         Ok(AgentOutput::Finish(AgentFinish::new(
@@ -310,6 +516,16 @@ impl BaseAgent for FunctionCallingAgent {
         on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
         config: Option<&RunnableConfig>,
     ) -> Result<AgentOutput, AgentError> {
+        // JSON mode buffers the protocol reply: only a final answer is emitted,
+        // so protocol JSON never reaches the caller's token stream.
+        if self.tool_mode == ToolCallingMode::Json {
+            let output = self.plan(intermediate_steps, inputs, config).await?;
+            if let AgentOutput::Finish(finish) = &output {
+                on_token(finish.output().unwrap_or("").to_string()).await;
+            }
+            return Ok(output);
+        }
+
         let messages = self.build_messages(inputs, intermediate_steps);
 
         // A18: stream planning carries the same config as non-streaming plan.
@@ -943,5 +1159,235 @@ mod tests {
         );
         // Native path throughout — no non-streaming fallback.
         assert_eq!(llm.calls(), vec!["stream_chat"]);
+    }
+
+    /// Scripted model for JSON mode: returns queued replies, records each
+    /// prompt, and counts stream calls (JSON mode must not stream protocol JSON).
+    struct ScriptedLLM {
+        responses: Mutex<std::collections::VecDeque<LLMResult>>,
+        seen: Mutex<Vec<Vec<Message>>>,
+        stream_calls: Mutex<usize>,
+    }
+
+    impl ScriptedLLM {
+        fn new(responses: Vec<LLMResult>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses.into()),
+                seen: Mutex::new(Vec::new()),
+                stream_calls: Mutex::new(0),
+            })
+        }
+
+        fn seen(&self) -> Vec<Vec<Message>> {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        fn stream_calls(&self) -> usize {
+            *self.stream_calls.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    #[async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for ScriptedLLM {
+        type Error = ProviderError;
+        async fn invoke(
+            &self,
+            input: Vec<Message>,
+            config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            self.chat(input, config).await
+        }
+    }
+
+    #[async_trait]
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for ScriptedLLM {
+        fn model_name(&self) -> &str {
+            "scripted"
+        }
+        fn get_num_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+        fn with_temperature(self, _: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _: usize) -> Self {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl BaseChatModel for ScriptedLLM {
+        async fn chat(
+            &self,
+            messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(messages);
+            self.responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .ok_or_else(|| ProviderError::Config("no scripted response left".to_string()))
+        }
+
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
+        {
+            *self.stream_calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            Err(ProviderError::Assistant(AssistantError::Api(
+                "JSON mode must not stream".to_string(),
+            )))
+        }
+    }
+
+    fn json_reply(content: &str) -> LLMResult {
+        LLMResult {
+            content: content.to_string(),
+            model: "scripted".to_string(),
+            token_usage: None,
+            tool_calls: None,
+            thinking_content: None,
+            finish_reason: None,
+        }
+    }
+
+    fn json_agent(llm: Arc<ScriptedLLM>, tools: Vec<Arc<dyn BaseTool>>) -> FunctionCallingAgent {
+        FunctionCallingAgent::from_arc(
+            llm as Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>,
+            tools,
+            None,
+        )
+        .with_tool_mode(ToolCallingMode::Json)
+    }
+
+    #[test]
+    fn json_mode_prompt_embeds_tool_schema_and_protocol() {
+        let llm = ScriptedLLM::new(vec![]);
+        let agent = json_agent(llm, vec![Arc::new(Calculator::new())]);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("input".to_string(), "2 + 3".to_string());
+        let messages = agent.build_messages(&inputs, &[]);
+
+        let system = &messages[0].content;
+        assert!(system.contains("calculator"), "{system}");
+        assert!(system.contains("\"tool\""), "{system}");
+        assert!(system.contains("\"final\""), "{system}");
+        assert!(system.contains("JSON"), "{system}");
+    }
+
+    #[test]
+    fn json_mode_parser_handles_tool_final_fences_and_arrays() {
+        let action = parse_json_mode_output(
+            "```json\n{\"tool\":\"calculator\",\"input\":{\"expression\":\"2+3\"}}\n```",
+        )
+        .expect("tool call parses through fences");
+        assert!(matches!(action, AgentOutput::Action(a) if a.tool == "calculator"));
+
+        let prose = parse_json_mode_output("Sure: {\"final\":\"42\"} done")
+            .expect("prose around JSON is tolerated");
+        assert!(matches!(prose, AgentOutput::Finish(f) if f.output() == Some("42")));
+
+        let array = parse_json_mode_output(
+            r#"{"tool_calls":[{"name":"calculator","arguments":{"expression":"1+1"}},{"name":"calculator","arguments":{"expression":"2+2"}}]}"#,
+        )
+        .expect("tool_calls array parses");
+        assert!(matches!(array, AgentOutput::Actions(actions) if actions.len() == 2));
+
+        assert!(parse_json_mode_output("not json").is_err());
+    }
+
+    #[tokio::test]
+    async fn json_mode_plan_parses_tool_call_then_final_answer() {
+        let llm = ScriptedLLM::new(vec![
+            json_reply(r#"{"tool":"calculator","input":{"expression":"2+3"}}"#),
+            json_reply(r#"{"final":"5"}"#),
+        ]);
+        let agent = json_agent(llm.clone(), vec![Arc::new(Calculator::new())]);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("input".to_string(), "2 + 3".to_string());
+
+        let output = agent.plan(&[], &inputs, None).await.unwrap();
+        let action = match output {
+            AgentOutput::Action(action) => action,
+            other => panic!("expected Action, got {other:?}"),
+        };
+        assert_eq!(action.tool, "calculator");
+        match &action.tool_input {
+            ToolInput::Object { value } => assert_eq!(value["expression"], "2+3"),
+            other => panic!("expected object input, got {other:?}"),
+        }
+
+        let step = AgentStep::new(action, "5".to_string());
+        let output = agent.plan(&[step], &inputs, None).await.unwrap();
+        assert!(matches!(output, AgentOutput::Finish(f) if f.output() == Some("5")));
+
+        // The second prompt replays the tool call and the observation.
+        let seen = llm.seen();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1]
+            .iter()
+            .any(|message| message.content.contains("\"tool\":\"calculator\"")));
+        assert!(seen[1]
+            .iter()
+            .any(|message| message.content.contains("Observation: 5")));
+    }
+
+    #[tokio::test]
+    async fn json_mode_invalid_json_gets_one_repair_round() {
+        let llm = ScriptedLLM::new(vec![
+            json_reply("not json"),
+            json_reply(r#"{"final":"ok"}"#),
+        ]);
+        let agent = json_agent(llm.clone(), vec![Arc::new(Calculator::new())]);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("input".to_string(), "hi".to_string());
+
+        let output = agent.plan(&[], &inputs, None).await.unwrap();
+        assert!(matches!(output, AgentOutput::Finish(f) if f.output() == Some("ok")));
+
+        let seen = llm.seen();
+        assert_eq!(seen.len(), 2, "one repair round");
+        assert!(seen[1]
+            .iter()
+            .any(|message| message.content.contains("not json")));
+        assert!(seen[1]
+            .iter()
+            .any(|message| message.content.contains("not valid")));
+    }
+
+    #[tokio::test]
+    async fn json_mode_plan_stream_buffers_protocol_json() {
+        let llm = ScriptedLLM::new(vec![json_reply(r#"{"final":"buffered answer"}"#)]);
+        let agent = json_agent(llm.clone(), vec![Arc::new(Calculator::new())]);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("input".to_string(), "hi".to_string());
+        let mut emitted = Vec::new();
+        let mut on_token = |text: String| {
+            emitted.push(text);
+            Box::pin(async move {}) as Pin<Box<dyn Future<Output = ()> + Send>>
+        };
+
+        let output = agent
+            .plan_stream(&[], &inputs, &mut on_token, None)
+            .await
+            .unwrap();
+
+        assert!(matches!(output, AgentOutput::Finish(f) if f.output() == Some("buffered answer")));
+        assert_eq!(
+            emitted,
+            vec!["buffered answer"],
+            "only the final answer is emitted"
+        );
+        assert_eq!(llm.stream_calls(), 0, "protocol JSON is never streamed");
     }
 }

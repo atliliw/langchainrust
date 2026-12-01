@@ -352,6 +352,7 @@ mod tests {
             extra_headers: Vec::new(),
             send_auth: true,
             reasoning_effort: None,
+            ..Default::default()
         }
     }
 

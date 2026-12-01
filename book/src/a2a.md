@@ -1,7 +1,7 @@
 # A2A Protocol
 
 > **Cargo feature (v0.31+):** opt-in. Enable it with
-> `langchainrust = { version = "0.32", features = ["a2a"] }`
+> `langchainrust = { version = "0.33", features = ["a2a"] }`
 > (the `a2a` feature implies `chains`).
 
 The [A2A](https://github.com/google/A2A) (Agent-to-Agent) protocol is Google's open standard for agent interoperability — letting agents built by different teams and vendors discover and call each other. LangChainRust provides both a server and client implementation over JSON-RPC 2.0.

@@ -1,9 +1,13 @@
 // lc-providers/src/openai/config.rs
 //! OpenAI configuration types
 
+use lc_core::model_registry::{
+    CapabilityEnforcement, CapabilityObserver, CapabilityPolicy, ModelCapabilities,
+};
 use lc_core::tools::ToolDefinition;
 use lc_core::{PromptCache, SensitiveString};
 use std::env;
+use std::sync::Arc;
 
 use crate::openai::response_format::ResponseFormat;
 use crate::ProviderError;
@@ -99,6 +103,15 @@ pub struct OpenAIConfig {
     /// equivalent and are silently ignored. `None` (default) omits the field
     /// and keeps OpenAI's prefix-keyed default.
     pub prompt_cache: Option<PromptCache>,
+    /// Declared model capabilities. `None` keeps the legacy behavior under
+    /// [`CapabilityEnforcement::WhenDeclared`].
+    pub capabilities: Option<ModelCapabilities>,
+    /// Fallback policy applied when a declared capability is missing.
+    pub capability_policy: CapabilityPolicy,
+    /// When the request path checks capabilities.
+    pub capability_enforcement: CapabilityEnforcement,
+    /// Optional observer receiving one event per checked request.
+    pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
 }
 
 impl std::fmt::Debug for OpenAIConfig {
@@ -123,6 +136,13 @@ impl std::fmt::Debug for OpenAIConfig {
             .field("extra_headers", &self.extra_headers)
             .field("send_auth", &self.send_auth)
             .field("prompt_cache", &self.prompt_cache)
+            .field("capabilities", &self.capabilities)
+            .field("capability_policy", &self.capability_policy)
+            .field("capability_enforcement", &self.capability_enforcement)
+            .field(
+                "capability_observer",
+                &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
             .finish()
     }
 }
@@ -148,6 +168,10 @@ impl Default for OpenAIConfig {
             extra_headers: Vec::new(),
             send_auth: true,
             prompt_cache: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         }
     }
 }
@@ -304,6 +328,35 @@ impl OpenAIConfig {
     /// (LM Studio, vLLM, Ollama's `/v1` shim).
     pub fn with_send_auth(mut self, send_auth: bool) -> Self {
         self.send_auth = send_auth;
+        self
+    }
+
+    /// Declares which capabilities this model supports.
+    ///
+    /// Under the default [`CapabilityEnforcement::WhenDeclared`], a declaration
+    /// makes the request path check it before any HTTP call; without one the
+    /// pre-0.33 behavior is kept.
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets the fallback policy applied to unsupported declared capabilities.
+    pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.capability_policy = policy;
+        self
+    }
+
+    /// Selects when capabilities are checked.
+    pub fn with_capability_enforcement(mut self, enforcement: CapabilityEnforcement) -> Self {
+        self.capability_enforcement = enforcement;
+        self
+    }
+
+    /// Attaches an observer that receives one structured event per checked
+    /// request.
+    pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
+        self.capability_observer = Some(observer);
         self
     }
 }
