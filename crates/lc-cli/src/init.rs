@@ -103,14 +103,22 @@ fn doc(content: &str) -> Document {
 }
 "#;
 
-pub fn run(dir: &Path, template: &str, _provider: &str) -> Result<(), Box<dyn std::error::Error>> {
-    ensure_directory(dir)?;
+pub fn run(dir: &Path, template: &str, provider: &str) -> Result<(), Box<dyn std::error::Error>> {
     let main = match template {
+        "chat" => MAIN_CHAT,
+        "agent" => MAIN_AGENT,
         "rag" => MAIN_RAG,
-        _ => MAIN_AGENT,
+        _ => {
+            return Err(format!(
+                "unsupported template '{template}'; valid options: chat, agent, rag"
+            )
+            .into())
+        }
     };
-    // `chat` uses a different body than the default `agent`.
-    let main = if template == "chat" { MAIN_CHAT } else { main };
+    if provider != "openai" {
+        return Err(format!("unsupported provider '{provider}'; valid options: openai").into());
+    }
+    ensure_directory(dir)?;
 
     let name = dir
         .file_name()
@@ -126,7 +134,10 @@ pub fn run(dir: &Path, template: &str, _provider: &str) -> Result<(), Box<dyn st
         README_TEMPLATE.replace("{name}", &name),
     )?;
 
-    println!("Created project at {}", dir.display());
+    println!(
+        "Created project at {} (template: {template}, provider: {provider})",
+        dir.display()
+    );
     println!("Next:");
     println!("  cd {}", dir.display());
     println!("  export OPENAI_API_KEY=sk-...   # or copy .env.example to .env");

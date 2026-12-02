@@ -29,6 +29,7 @@ lc init my-chat --template chat --provider openai
 - The target directory must be empty or non-existent.
 - Templates: `chat` (direct model call), `agent` (function-calling agent with
   `Calculator`), `rag` (BM25 retrieval + `RAGPipeline`).
+- The only supported provider is `openai`; invalid template and provider values are rejected before creating the target directory.
 - The generated `.env.example` is pre-filled with the provider's API-key
   variable.
 

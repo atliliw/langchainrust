@@ -8,7 +8,7 @@
 - [x] **P1 Multi-turn Agent conversations.** Establish how messages are passed so streaming can reuse the same approach.
 - [x] **P1 Budget controls for unpriced models.** Can be developed in parallel with multi-turn conversations.
 - [x] **P2 Offline evaluation.** Reuse the evaluation command after scorer validation is in place.
-- [ ] **P2 Scaffold parameter validation.** Can be delivered independently.
+- [x] **P2 Scaffold parameter validation.** Can be delivered independently.
 - [ ] **P2 Agent streaming responses.** Integrate with the same execution path after multi-turn messages pass acceptance testing.
 
 ## 1. Evaluation Scorer Validation
@@ -58,6 +58,8 @@ The evaluation command initializes OpenAI configuration before checking each lin
 **Target behavior:** Initially expose only the implemented OpenAI scaffold and accept the `chat`, `agent`, and `rag` templates. Validate options before creating the directory, and print the actual template and provider after successful generation. When adding providers later, also supply construction code, example environment variables, and run instructions.
 
 **Acceptance:** Generate each of the three valid templates and check the generated entry point and environment variables. For a new path, pass `--template agnet` or the unsupported `--provider ollama`; the command must list valid options, exit with a nonzero status, and leave the target path nonexistent. Omitting both parameters must still generate an OpenAI Agent project.
+
+**Delivery record:** CLI and scaffold validation reject unsupported options before directory creation and identify the selected template and provider. CLI tests cover all three templates, invalid values, and defaults.
 
 ## 6. Agent Streaming Responses
 

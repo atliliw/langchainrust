@@ -241,3 +241,53 @@ async fn eval_mixed_dataset_calls_model_only_for_missing_predictions() {
         serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
     assert_eq!(report["passed"], 3);
 }
+
+#[test]
+fn init_validates_options_and_scaffolds_all_templates() {
+    for template in ["chat", "agent", "rag"] {
+        let dir = scratch(template);
+        let out = bin()
+            .args(["init", dir.to_str().unwrap(), "--template", template])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(template) && stdout.contains("openai"));
+        let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+        assert!(main.contains("OpenAIChat"));
+        assert!(std::fs::read_to_string(dir.join(".env.example"))
+            .unwrap()
+            .contains("OPENAI_API_KEY"));
+        assert!(main.contains(match template {
+            "chat" => "Minimal chat",
+            "agent" => "AgentBuilder",
+            _ => "RAGPipelineBuilder",
+        }));
+    }
+    for (option, value, valid) in [
+        ("--template", "agnet", "agent"),
+        ("--provider", "ollama", "openai"),
+    ] {
+        let dir = scratch(value);
+        let out = bin()
+            .args(["init", dir.to_str().unwrap(), option, value])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(valid));
+        assert!(!dir.exists());
+    }
+    let dir = scratch("default");
+    let out = bin()
+        .args(["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(std::fs::read_to_string(dir.join("src/main.rs"))
+        .unwrap()
+        .contains("AgentBuilder"));
+}

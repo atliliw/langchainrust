@@ -32,10 +32,10 @@ enum Command {
         /// Target directory (must be empty or non-existent).
         path: PathBuf,
         /// Template to scaffold: chat | agent | rag.
-        #[arg(long, default_value = "agent")]
+        #[arg(long, default_value = "agent", value_parser = ["chat", "agent", "rag"])]
         template: String,
-        /// Provider to pre-fill in the generated .env.example.
-        #[arg(long, default_value = "openai")]
+        /// Model provider (currently only openai).
+        #[arg(long, default_value = "openai", value_parser = ["openai"])]
         provider: String,
     },
     /// Run the current project (locates the nearest Cargo.toml, then `cargo run`).
