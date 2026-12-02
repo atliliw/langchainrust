@@ -39,6 +39,7 @@ api_keys = ["secret-a", "secret-b"]
 
 [sessions]
 max_messages = 200
+max_sessions = 1024
 
 [model]
 name = "agent-default"
@@ -50,10 +51,12 @@ name = "agent-default"
 | `LC_RUNTIME_API_KEYS` | Comma-separated Bearer tokens |
 | `LC_RUNTIME_MODEL` | Model id advertised by `/v1/models` |
 | `LC_RUNTIME_MAX_MESSAGES` | Session history cap |
+| `LC_RUNTIME_MAX_SESSIONS` | Session count cap (oldest evicted first) |
 | `LC_RUNTIME_REQUEST_TIMEOUT_SECS` | Per-request timeout |
 
-Defaults are loopback-only and unauthenticated; set `api_keys` before exposing
-the service.
+Defaults are loopback-only and unauthenticated. Binding a non-loopback address
+with an empty `api_keys` list is rejected at startup, so the service cannot be
+exposed publicly without authentication by accident.
 
 ## Endpoints
 
@@ -62,7 +65,7 @@ the service.
 | `POST /v1/chat/completions` | JSON and SSE; final stream chunk carries `usage` |
 | `GET /v1/models` | Single configured model |
 | `GET /healthz` | Process liveness |
-| `GET /readyz` | Readiness |
+| `GET /readyz` | Backend readiness (503 when the backend reports not ready) |
 | `GET /metrics` | Prometheus text format |
 
 `/v1/*` requires `Authorization: Bearer <key>` when keys are configured.
@@ -120,7 +123,8 @@ The runtime accepts `messages`, `stream`, `session_id` / `conversation_id`, and
 - In-memory sessions only (batch 1); session state is lost on restart.
 - `messages[].content` must be a string; multimodal parts are rejected.
 - The streaming request timeout covers stream creation, not the full stream.
-- `/readyz` reports process readiness, not downstream provider reachability.
+- `/readyz` calls `ChatBackend::ready()` and returns 503 when it fails; it does
+  not probe downstream provider reachability.
 - No tenancy, quotas, rate limiting, TLS, Docker/Helm, embeddings, or responses
   yet; those are later batches.
 - The binary serves a bare `BaseChatModel`. Chains/agents can be served by

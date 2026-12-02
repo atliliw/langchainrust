@@ -77,9 +77,11 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
-async fn readyz<B: ChatBackend>(State(state): State<RuntimeState<B>>) -> &'static str {
-    let _ = state.sessions.count().await;
-    "ready"
+async fn readyz<B: ChatBackend>(State(state): State<RuntimeState<B>>) -> Response {
+    if let Err(error) = state.backend.ready() {
+        return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
+    }
+    (StatusCode::OK, "ready").into_response()
 }
 
 async fn metrics<B: ChatBackend>(State(state): State<RuntimeState<B>>) -> Response {
@@ -707,6 +709,7 @@ mod tests {
             api_keys,
             model: "mock-model".to_string(),
             max_messages: 20,
+            max_sessions: 1024,
             request_timeout_secs: 5,
         };
         router(RuntimeState {

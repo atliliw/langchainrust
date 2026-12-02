@@ -118,11 +118,22 @@ pub struct MatchDiff {
 #[non_exhaustive]
 pub enum MessageDiff {
     /// Message at index `at` and the listed fields differ.
-    FieldsDiffer { at: usize, fields: Vec<String> },
+    FieldsDiffer {
+        /// Index of the diverging message.
+        at: usize,
+        /// Names of the fields that differ.
+        fields: Vec<String>,
+    },
     /// The request is shorter: the recording has extra messages from `at` onward.
-    RequestShorter { at: usize },
+    RequestShorter {
+        /// Index where the request stops short of the recording.
+        at: usize,
+    },
     /// The request is longer: the recording stops at `at`.
-    RequestLonger { at: usize },
+    RequestLonger {
+        /// Index where the request outruns the recording.
+        at: usize,
+    },
 }
 
 /// Zero-network `BaseChatModel` that replays from a recording file.

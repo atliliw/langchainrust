@@ -5956,8 +5956,9 @@ impl ChatBackend for MyAgentBackend {
 
 Current limits: this router is stateless (no sessions); `tool` role, `tool_calls`
 responses, and streaming tool deltas **are** mapped, but `temperature` /
-`max_tokens` / top-level `tools` are ignored. Use `lc-runtime` (section 7.4) for
-sessions, metrics, and explicit `400`s on unsupported fields.
+`max_tokens` / top-level `tools` and similar fields return `400` instead of
+being silently ignored. Use `lc-runtime` (section 7.4) for sessions, metrics,
+and explicit `400`s on unsupported fields.
 
 The Agent backend uses the complete message history supplied in each request,
 including tool calls and results. Clients must send that history again on later
@@ -6014,18 +6015,22 @@ LC_RUNTIME_BIND=0.0.0.0:8080 LC_RUNTIME_API_KEYS=secret cargo run -p lc-runtime
 |---|---|
 | `POST /v1/chat/completions` | JSON + SSE; final chunk carries `usage` |
 | `GET /v1/models` | Configured model |
-| `GET /healthz` / `/readyz` | Probes (unauthenticated) |
+| `GET /healthz` / `/readyz` | Probes (unauthenticated; `/readyz` calls the backend) |
 | `GET /metrics` | Prometheus text |
 
 Configuration is TOML (`LC_RUNTIME_CONFIG`) with env overrides:
 `LC_RUNTIME_BIND`, `LC_RUNTIME_API_KEYS`, `LC_RUNTIME_MODEL`,
-`LC_RUNTIME_MAX_MESSAGES`, `LC_RUNTIME_REQUEST_TIMEOUT_SECS`.
+`LC_RUNTIME_MAX_MESSAGES`, `LC_RUNTIME_MAX_SESSIONS`,
+`LC_RUNTIME_REQUEST_TIMEOUT_SECS`.
+
+Safety check: a non-loopback bind with empty `api_keys` fails at startup instead
+of exposing an unauthenticated service.
 
 Session semantics: send `session_id` (or `conversation_id`) and the server uses
 stored history plus the last user message; the turn is persisted after a
 successful completion. History is trimmed to an **even** `max_messages` (whole
 turns), and the in-memory store keeps at most 1024 sessions by default (oldest
-evicted).
+evicted); configure it with `max_sessions` / `LC_RUNTIME_MAX_SESSIONS`.
 
 Request fields accepted: `messages`, `stream`, `session_id` / `conversation_id`,
 `model`. Other OpenAI fields (`tools`, `tool_choice`, `response_format`,

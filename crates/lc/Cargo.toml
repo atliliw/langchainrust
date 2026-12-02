@@ -137,7 +137,7 @@ openai-server = ["lc-agents/openai-server"]
 # pgvector-storage 转发 lc-vector-stores/pgvector-storage → 拉入 sqlx 0.8.0,在 docs.rs 较新 rustc 上
 # 编译失败;sqlx 无法升级(原因见本文件顶部 59-64 行注释)。因此 docs 构建排除该 feature。
 [package.metadata.docs.rs]
-features = ["graph", "mcp", "a2a", "elasticsearch", "weaviate", "bedrock", "guardrails", "chains", "qdrant-integration", "mongodb-persistence", "redis-storage", "sqlite-storage", "checkpoint-sqlite", "checkpoint-postgres", "checkpoint-redis", "opentelemetry", "local-embeddings", "fastembed", "vectorstore-memory", "observability", "observability-mongodb", "browser-cdp", "openai-server"]
+features = ["graph", "mcp", "a2a", "elasticsearch", "weaviate", "bedrock", "guardrails", "chains", "qdrant-integration", "mongodb-persistence", "redis-storage", "sqlite-storage", "checkpoint-sqlite", "checkpoint-postgres", "checkpoint-redis", "opentelemetry", "local-embeddings", "fastembed", "vectorstore-memory", "observability", "observability-mongodb", "browser-cdp", "openai-server", "hallucination-spans"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 # ============================================================================

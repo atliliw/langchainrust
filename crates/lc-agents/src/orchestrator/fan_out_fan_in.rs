@@ -75,6 +75,7 @@ impl Orchestrator for FanOutFanIn {
                 "FanOutFanIn requires at least one worker".to_string(),
             ));
         }
+        ctx.check_governor()?;
         log::debug!(
             target: "lc_agents::orchestrator",
             "FanOutFanIn start workers={} concurrency={} trace_id={}",
@@ -107,6 +108,7 @@ impl Orchestrator for FanOutFanIn {
                     .acquire_owned()
                     .await
                     .map_err(|e| AgentError::Other(format!("FanOutFanIn semaphore: {e}")))?;
+                ctx.check_governor()?;
                 let output = worker
                     .run_with_context(input, &ctx)
                     .await

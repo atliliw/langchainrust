@@ -111,7 +111,7 @@ pub struct DecisionUsage {
 ///
 /// Construct with [`DecisionEvent::new`] and the chainable setters; the run
 /// context fills `run_id`, `trace_id`, `seq`, `step_id`, `parent_step_id`, and
-/// `timestamp_ms` when [`RunContext::record`] writes it.
+/// `timestamp_ms` when `RunContext::record` writes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionEvent {
     /// Serialized schema version (defaults to [`DECISION_SCHEMA_VERSION`]).

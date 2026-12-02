@@ -5900,7 +5900,7 @@ impl ChatBackend for MyAgentBackend {
 }
 ```
 
-本版限制：该 router **无状态**（不保留会话）；`tool` role、`tool_calls` 响应与流式 tool delta **已映射**，但 `temperature` / `max_tokens` / 顶层 `tools` 会被忽略。Agent backend 会使用本次请求中的完整消息历史，包括工具调用及其结果；客户端需要在后续请求中重新发送历史。Agent 流式响应会逐步发送公开模型文本，包括请求工具之前产生的公开文本；工具事件和单独的 thinking 字段不会发送。JSON tool mode 会缓冲协议响应。流中途失败时发送错误事件，不发送 `[DONE]`。需要会话、指标与"不支持字段显式 400"时，用 7.4 的 `lc-runtime`。
+本版限制：该 router **无状态**（不保留会话）；`tool` role、`tool_calls` 响应与流式 tool delta **已映射**，但 `temperature` / `max_tokens` / 顶层 `tools` 等字段会返回 `400`，不会静默忽略。Agent backend 会使用本次请求中的完整消息历史，包括工具调用及其结果；客户端需要在后续请求中重新发送历史。Agent 流式响应会逐步发送公开模型文本，包括请求工具之前产生的公开文本；工具事件和单独的 thinking 字段不会发送。JSON tool mode 会缓冲协议响应。流中途失败时发送错误事件，不发送 `[DONE]`。需要会话、指标与"不支持字段显式 400"时，用 7.4 的 `lc-runtime`。
 
 在 Rust 中也可以向支持结构化消息的 `AgentExecutor` 传入本次请求的历史：
 
@@ -5940,16 +5940,20 @@ LC_RUNTIME_BIND=0.0.0.0:8080 LC_RUNTIME_API_KEYS=secret cargo run -p lc-runtime
 |---|---|
 | `POST /v1/chat/completions` | JSON + SSE；最后一个 chunk 带 `usage` |
 | `GET /v1/models` | 返回配置的模型 |
-| `GET /healthz` / `/readyz` | 探针（不鉴权） |
+| `GET /healthz` / `/readyz` | 探针（不鉴权；`/readyz` 会调用 backend 检查） |
 | `GET /metrics` | Prometheus 文本 |
 
 配置走 TOML（`LC_RUNTIME_CONFIG`）+ 环境变量覆盖：`LC_RUNTIME_BIND`、
 `LC_RUNTIME_API_KEYS`、`LC_RUNTIME_MODEL`、`LC_RUNTIME_MAX_MESSAGES`、
-`LC_RUNTIME_REQUEST_TIMEOUT_SECS`。
+`LC_RUNTIME_MAX_SESSIONS`、`LC_RUNTIME_REQUEST_TIMEOUT_SECS`。
+
+安全校验：非回环地址 + 空 `api_keys` 会在启动时直接失败，不会以无鉴权状态
+暴露到公网。
 
 会话语义：请求带 `session_id`（或 `conversation_id`）时，服务端用已存历史 +
 最后一条 user 消息；成功完成后写回本轮。历史按**偶数** `max_messages` 裁剪
-（整轮保留），内存存储默认最多 1024 个会话（最旧淘汰）。
+（整轮保留），内存存储默认最多 1024 个会话（最旧淘汰），可用
+`max_sessions` / `LC_RUNTIME_MAX_SESSIONS` 调整。
 
 接受的请求字段：`messages`、`stream`、`session_id` / `conversation_id`、
 `model`。其余 OpenAI 字段（`tools`、`tool_choice`、`response_format`、

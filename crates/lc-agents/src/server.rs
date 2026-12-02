@@ -42,6 +42,11 @@ pub trait ChatBackend: Send + Sync {
         Ok(())
     }
 
+    /// Readiness probe used by `/readyz`; the default is ready.
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Non-streaming completion.
     async fn complete(&self, messages: Vec<Message>) -> Result<LLMResult, String>;
 
@@ -143,11 +148,46 @@ struct ChatRequest {
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
-    #[allow(dead_code)]
     temperature: Option<f32>,
     #[serde(default)]
-    #[allow(dead_code)]
     max_tokens: Option<usize>,
+    /// Fields this server cannot honor; parsed only to reject them explicitly.
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
+}
+
+/// Rejects request fields the agent backend cannot pass through, instead of
+/// silently dropping them.
+fn reject_unsupported(request: &ChatRequest) -> Result<(), String> {
+    let mut unsupported = Vec::new();
+    if request.tools.is_some() {
+        unsupported.push("tools");
+    }
+    if request.tool_choice.is_some() {
+        unsupported.push("tool_choice");
+    }
+    if request.response_format.is_some() {
+        unsupported.push("response_format");
+    }
+    if request.temperature.is_some() {
+        unsupported.push("temperature");
+    }
+    if request.max_tokens.is_some() {
+        unsupported.push("max_tokens");
+    }
+
+    if unsupported.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported request field(s): {}; this endpoint accepts messages, stream and model",
+            unsupported.join(", ")
+        ))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,6 +290,10 @@ async fn chat_completions<B: ChatBackend + 'static>(
     State(state): State<AppState<B>>,
     Json(req): Json<ChatRequest>,
 ) -> Response {
+    if let Err(message) = reject_unsupported(&req) {
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
+
     let messages = match to_messages(req.messages) {
         Ok(m) if !m.is_empty() => m,
         Ok(_) => return error_response(StatusCode::BAD_REQUEST, "messages must not be empty"),
@@ -664,5 +708,26 @@ mod tests {
             body.contains("\"finish_reason\":\"tool_calls\""),
             "body: {body}"
         );
+    }
+
+    #[test]
+    fn rejects_tools_instead_of_dropping_them() {
+        let request: ChatRequest =
+            serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}],"tools":[]}"#)
+                .unwrap();
+
+        let error = reject_unsupported(&request).unwrap_err();
+        assert!(error.contains("tools"), "{error}");
+    }
+
+    #[test]
+    fn rejects_ignored_sampling_fields() {
+        let request: ChatRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0.2}"#,
+        )
+        .unwrap();
+
+        let error = reject_unsupported(&request).unwrap_err();
+        assert!(error.contains("temperature"), "{error}");
     }
 }

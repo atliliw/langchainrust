@@ -337,6 +337,7 @@ impl ReWooAgent {
         objective: &str,
         ctx: &RunContext,
     ) -> Result<ReWooResult, AgentError> {
+        ctx.check_governor()?;
         let envelope = rewoo_plan_envelope(objective, &self.config.tools);
         let response = match self
             .planner
@@ -392,6 +393,7 @@ impl ReWooAgent {
         let mut pending: Vec<usize> = (0..plan.steps.len()).collect();
 
         while !pending.is_empty() {
+            ctx.check_governor()?;
             let ready: Vec<usize> = pending
                 .iter()
                 .copied()
@@ -456,6 +458,7 @@ impl ReWooAgent {
             }
         }
 
+        ctx.check_governor()?;
         let solve_envelope = rewoo_solve_envelope(objective, &plan, &observations);
         let answer = match self
             .solver

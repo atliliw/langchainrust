@@ -998,8 +998,10 @@ mod tests {
                 assert!(streamed.iter().all(Result::is_ok));
                 assert_eq!(calls.lock().unwrap().len(), 2);
                 assert_eq!(tracker.report().await.unpriced_calls, 0);
-                if price.unwrap().input_per_1k > 0.0 {
-                    assert!(tracker.total_cost_usd().await > 0.0);
+                if let Some(price) = price {
+                    if price.input_per_1k > 0.0 {
+                        assert!(tracker.total_cost_usd().await > 0.0);
+                    }
                 }
             }
         }

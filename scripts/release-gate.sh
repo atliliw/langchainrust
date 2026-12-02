@@ -167,7 +167,7 @@ fi
 if [ "${SKIP_SEMVER:-0}" = "1" ]; then
   warn "SKIP_SEMVER=1: skipping semver-checks"
 elif command -v cargo-semver-checks >/dev/null 2>&1; then
-  run "semver-checks --baseline ${BASELINE}" cargo semver-checks --workspace --exclude lc-cli --baseline-version "$BASELINE" "${SEMVER_FEATURES[@]}" "${SEMVER_EXCLUDE[@]}"
+  run "semver-checks --baseline ${BASELINE}" cargo semver-checks --workspace --exclude langchainrust-cli --exclude lc-runtime --baseline-version "$BASELINE" "${SEMVER_FEATURES[@]}" "${SEMVER_EXCLUDE[@]}"
 else
   warn "cargo-semver-checks is not installed; skipping locally (CI pre-publish runs it). Install it or confirm with SKIP_SEMVER=1"
 fi

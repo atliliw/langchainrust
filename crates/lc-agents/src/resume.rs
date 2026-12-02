@@ -83,6 +83,20 @@ const CLAIMED_PREFIX: &str = "claimed.";
 /// Suffix of claim file names.
 const CLAIMED_SUFFIX: &str = ".json";
 
+/// Refreshes a claim file's mtime to "now".
+///
+/// `rename` preserves the source file's mtime. Without this touch:
+/// - a claim created from an old `pending.json` can look stale immediately;
+/// - a reclaimed stale claim keeps its old mtime and can be stolen again by
+///   the next process.
+///
+/// Both outcomes defeat the single-owner TTL, so refresh after every successful
+/// claim rename.
+fn refresh_claim_mtime(path: &Path) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_modified(SystemTime::now())
+}
+
 /// Cross-process resume error.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -480,7 +494,23 @@ impl ResumeStore for FileResumeStore {
         // rename-over-existing failures on Windows when two processes race.
         let claimed_path = self.new_claimed_path();
         match tokio::fs::rename(self.pending_path(), &claimed_path).await {
-            Ok(()) => return self.read_pending_file(&claimed_path).await,
+            Ok(()) => {
+                match refresh_claim_mtime(&claimed_path) {
+                    Ok(()) => {}
+                    // The claim was stale before we refreshed its mtime and
+                    // another process reclaimed it first: we lost the race.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        return Err(ResumeError::Io(format!(
+                            "touch claim {}: {error}",
+                            claimed_path.display()
+                        )));
+                    }
+                }
+                return self.read_pending_file(&claimed_path).await;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(ResumeError::Io(format!(
@@ -517,7 +547,18 @@ impl ResumeStore for FileResumeStore {
         let source = stale[0].0.clone();
         let reclaimed_path = self.new_claimed_path();
         match tokio::fs::rename(&source, &reclaimed_path).await {
-            Ok(()) => self.read_pending_file(&reclaimed_path).await,
+            Ok(()) => {
+                match refresh_claim_mtime(&reclaimed_path) {
+                    Ok(()) => self.read_pending_file(&reclaimed_path).await,
+                    // Another reclaimer moved the file between our rename and
+                    // touch; at most one process must win.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(ResumeError::Io(format!(
+                        "touch claim {}: {error}",
+                        reclaimed_path.display()
+                    ))),
+                }
+            }
             // Another process reclaimed the same source first.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(ResumeError::Io(format!(
@@ -788,7 +829,10 @@ mod tests {
     #[tokio::test]
     async fn test_file_store_stale_claim_is_reclaimed() {
         let dir = tempfile::tempdir().unwrap();
-        let ttl = Duration::from_millis(10);
+        // Keep the TTL comfortably above the time between claim and check;
+        // 10 ms was flaky on loaded CI machines (the second claim could look
+        // stale before the first process checked it).
+        let ttl = Duration::from_secs(1);
         let first = FileResumeStore::new(dir.path())
             .unwrap()
             .with_claim_ttl(ttl);
@@ -801,7 +845,25 @@ mod tests {
         // Fresh claim: the second process must not steal it.
         assert!(second.claim_pending().await.unwrap().is_none());
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Make the first claim deterministically stale instead of sleeping:
+        // filesystem mtime resolution made the old short-TTL test flaky.
+        let claimed_path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("claimed.") && name.ends_with(".json"))
+            })
+            .expect("first claim file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&claimed_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+
         // Stale claim: the second process may reclaim it.
         assert!(second.claim_pending().await.unwrap().is_some());
         // The reclaimed claim is fresh again, so it is not stolen twice.

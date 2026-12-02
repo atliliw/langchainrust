@@ -184,6 +184,9 @@ pub enum SwarmError {
         /// Raw reply.
         response: String,
     },
+    /// Run governor stopped the swarm (deadline, cancellation, or budget).
+    #[error("swarm run stopped: {0}")]
+    Governor(#[source] AgentError),
 }
 
 impl From<SwarmError> for AgentError {
@@ -377,6 +380,7 @@ impl Swarm {
         let mut rounds = 0usize;
 
         loop {
+            ctx.check_governor().map_err(SwarmError::Governor)?;
             let agent = match self.agent(&current) {
                 Some(agent) => agent,
                 None => {

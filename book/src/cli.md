@@ -66,6 +66,10 @@ Endpoints:
 - `GET /v1/models`
 - `POST /v1/chat/completions` (JSON and SSE)
 
+Unsupported OpenAI fields (`tools`, `tool_choice`, `response_format`,
+`temperature`, `max_tokens`) are rejected with `400` instead of being silently
+dropped.
+
 The Agent backend uses the message history supplied with each request, including tool calls and their results. Clients must send the conversation history again on subsequent requests; the backend does not retain it between requests.
 
 With Agent streaming, public model text is emitted incrementally; tool events and separate thinking fields are not sent. A model can emit public text before requesting a tool, and such text is also streamed. If a stream fails, the endpoint emits an error event without a `[DONE]` marker. JSON tool mode buffers its protocol response.

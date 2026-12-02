@@ -83,12 +83,24 @@ impl OpenAIChat {
     /// Returns an error when `send_auth` is required but the configured API key
     /// is empty (fail-fast before the wire instead of a silent 401).
     pub(crate) fn request_options(&self) -> Result<lc_core::http::RequestOptions, OpenAIError> {
-        crate::provider_http::provider_request_options(
+        let mut options = crate::provider_http::provider_request_options(
             self.config.send_auth,
             self.config.api_key.expose_secret(),
             &self.config.extra_headers,
         )
-        .map_err(OpenAIError::from)
+        .map_err(OpenAIError::from)?;
+
+        // `with_organization` was previously stored but never sent.
+        if let Some(organization) = &self.config.organization {
+            match (
+                reqwest::header::HeaderName::try_from("openai-organization"),
+                reqwest::header::HeaderValue::try_from(organization.as_str()),
+            ) {
+                (Ok(name), Ok(value)) => options = options.header(name, value),
+                _ => log::warn!("ignoring invalid OpenAI organization value: {organization:?}"),
+            }
+        }
+        Ok(options)
     }
 
     /// Maps a unified-layer error to the provider error type, preserving the
@@ -325,6 +337,14 @@ impl OpenAIChat {
 
         if let Some(top_p) = self.config.top_p {
             body["top_p"] = json!(top_p);
+        }
+
+        if let Some(penalty) = self.config.frequency_penalty {
+            body["frequency_penalty"] = json!(penalty);
+        }
+
+        if let Some(penalty) = self.config.presence_penalty {
+            body["presence_penalty"] = json!(penalty);
         }
 
         if plan.tools {

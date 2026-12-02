@@ -121,9 +121,9 @@ jobs:
   #     lc-embeddings (fastembed/local-candle/local-embeddings),
   #     lc-vector-stores (qdrant/mongodb/redis/sqlite/pgvector),
   #     lc-langgraph (4 checkpoint backends), lc-memory, lc-observability,
-  #     lc-callbacks, lc-tools, lc-a2a (axum), lc-agents (sse-server). Measured:
-  #     lc-providers has no features (providers are not feature-gated) and is
-  #     excluded. Any single feature failing `cargo check` turns this job red.
+  #     lc-callbacks, lc-tools, lc-a2a (axum), lc-agents (sse-server/openai-server),
+  #     lc-providers (bedrock), lc-rag (graph-postgres/hallucination-spans).
+  #     Any single feature failing `cargo check` turns this job red.
   #   - the facade (langchainrust) runs `--feature-powerset --depth 2`: compile
   #     regressions of feature pairs. Heavy ML features (fastembed/local-candle/
   #     local-embeddings) are excluded — their single features are already covered
@@ -175,6 +175,8 @@ jobs:
           cargo hack check --package lc-tools --each-feature --no-dev-deps
           cargo hack check --package lc-a2a --each-feature --no-dev-deps
           cargo hack check --package lc-agents --each-feature --no-dev-deps
+          cargo hack check --package lc-providers --each-feature --no-dev-deps
+          cargo hack check --package lc-rag --each-feature --no-dev-deps
 
       - name: Check facade feature powerset (depth 2, excluding heavy ML features)
         run: |

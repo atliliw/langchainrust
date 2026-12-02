@@ -171,6 +171,7 @@ impl ReflexionAgent {
         let mut attempts: Vec<ReflexionAttempt> = Vec::new();
 
         for attempt in 1..=self.config.max_attempts {
+            ctx.check_governor()?;
             log::debug!(
                 target: "lc_agents::reflexion",
                 "attempt {}/{} trace_id={}",

@@ -5,7 +5,7 @@
 //! with an OpenAI-compatible API interface.
 
 use async_trait::async_trait;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -912,6 +912,50 @@ impl BaseLanguageModel<Vec<Message>, LLMResult> for OllamaChat {
     }
 }
 
+/// Aggregates a streamed reply into the single result `chat()` returns.
+async fn aggregate_stream(
+    mut stream: Pin<Box<dyn Stream<Item = Result<StreamChunk, OllamaError>> + Send>>,
+    model: String,
+) -> Result<LLMResult, OllamaError> {
+    let mut content = String::new();
+    let mut thinking = String::new();
+    let mut usage: Option<TokenUsage> = None;
+    let mut tool_calls: Option<Vec<ToolCall>> = None;
+    let mut finish_reason: Option<String> = None;
+
+    while let Some(item) = stream.next().await {
+        let chunk = item?;
+        content.push_str(&chunk.text);
+        if let Some(reasoning) = chunk.thinking_content {
+            thinking.push_str(&reasoning);
+        }
+        if chunk.token_usage.is_some() {
+            usage = chunk.token_usage;
+        }
+        if let Some(calls) = chunk.tool_calls {
+            if !calls.is_empty() {
+                tool_calls = Some(calls);
+            }
+        }
+        if chunk.finish_reason.is_some() {
+            finish_reason = chunk.finish_reason;
+        }
+    }
+
+    Ok(LLMResult {
+        content,
+        model,
+        token_usage: usage,
+        tool_calls,
+        thinking_content: if thinking.is_empty() {
+            None
+        } else {
+            Some(thinking)
+        },
+        finish_reason,
+    })
+}
+
 #[async_trait]
 impl BaseChatModel for OllamaChat {
     fn uses_json_tool_protocol(&self) -> bool {
@@ -951,7 +995,20 @@ impl BaseChatModel for OllamaChat {
         }
 
         let effective = crate::sampling::with_sampling_overrides(self, &config);
-        let result = effective.chat_internal(messages.clone()).await;
+        // `with_streaming(true)` was previously stored but never read: stream
+        // the call and aggregate when it is enabled.
+        let result = if effective.config.streaming {
+            let cancel = config.as_ref().and_then(|c| c.cancellation_token.clone());
+            match effective
+                .stream_chat_internal_with_cancel(messages.clone(), cancel)
+                .await
+            {
+                Ok(stream) => aggregate_stream(stream, effective.config.model.clone()).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            effective.chat_internal(messages.clone()).await
+        };
 
         match result {
             Ok(response) => {

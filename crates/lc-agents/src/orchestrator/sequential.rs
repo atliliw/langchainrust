@@ -47,6 +47,7 @@ impl Orchestrator for SequentialPipeline {
     ) -> Result<Self::Output, AgentError> {
         let mut current = input;
         for (i, stage) in self.stages.iter().enumerate() {
+            ctx.check_governor()?;
             log::debug!(
                 target: "lc_agents::orchestrator",
                 "SequentialPipeline stage {i} trace_id = {}",

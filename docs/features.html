@@ -3130,7 +3130,7 @@ index.add_document(Document::new(<span class="str">"Document content"</span>)).a
                     <div class="feature-card"><h3>端点</h3><p>GET /v1/models + POST /v1/chat/completions（JSON 与 SSE）</p></div>
                     <div class="feature-card"><h3>后端抽象</h3><p>ChatBackend trait；ModelBackend 适配任意 BaseChatModel</p></div>
                     <div class="feature-card"><h3>流式</h3><p>stream: true → SSE chunk + [DONE]</p></div>
-                    <div class="feature-card"><h3>边界</h3><p>无状态（不保留会话）；<code>tool</code> role 与 <code>tool_calls</code> 已映射；顶层 <code>tools</code> / 采样字段会被这个 demo router 忽略</p></div>
+                    <div class="feature-card"><h3>边界</h3><p>无状态（不保留会话）；<code>tool</code> role 与 <code>tool_calls</code> 已映射；顶层 <code>tools</code> / 采样字段会被这个 demo router 以 400 拒绝</p></div>
                 </div>
                 <hr class="divider">
             </section>

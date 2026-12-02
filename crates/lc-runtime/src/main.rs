@@ -15,6 +15,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let client = lc_providers::LLMClient::from_env()?;
     let backend = Arc::new(ModelBackend::new(client.into_inner()));
-    let sessions = Arc::new(MemorySessionStore::new(config.max_messages));
+    let sessions = Arc::new(
+        MemorySessionStore::new(config.max_messages).with_max_sessions(config.max_sessions),
+    );
     run(backend, config, sessions).await
 }

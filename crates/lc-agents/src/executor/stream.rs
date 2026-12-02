@@ -31,6 +31,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Boxed stream of fallible agent events returned by the message-history stream path.
+pub type AgentEventResultStream =
+    Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>>;
+
 /// B5: applies each stream hook's `on_stream_chunk` to a token in order.
 ///
 /// Hooks run left-to-right; each sees the token as it stands after the previous
@@ -138,8 +142,7 @@ impl AgentExecutor {
     pub fn stream_messages(
         &self,
         messages: Vec<lc_schema::Message>,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>>, AgentError>
-    {
+    ) -> Result<AgentEventResultStream, AgentError> {
         self.validate_messages(&messages)?;
         let input = messages
             .iter()

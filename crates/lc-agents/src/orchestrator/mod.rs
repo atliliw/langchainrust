@@ -228,6 +228,18 @@ impl RunContext {
         self
     }
 
+    /// Returns an error when the run's governor is exhausted.
+    ///
+    /// Orchestrators call this at round/stage boundaries so a deadline,
+    /// cancellation, or aggregate token/cost cap stops the run. Without a
+    /// governor this is a no-op.
+    pub fn check_governor(&self) -> Result<(), AgentError> {
+        if let Some(governor) = &self.governor {
+            governor.check()?;
+        }
+        Ok(())
+    }
+
     /// Overrides the run id (defaults to `trace_id`).
     pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
         let run_id = run_id.into();

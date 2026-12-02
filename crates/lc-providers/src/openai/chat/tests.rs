@@ -1058,3 +1058,14 @@ async fn capability_error_uses_the_configured_provider_slug() {
         "{error}"
     );
 }
+
+#[test]
+fn penalties_are_written_to_the_request_body() {
+    let mut config = OpenAIConfig::new("key").with_model("m");
+    config.frequency_penalty = Some(0.5);
+    config.presence_penalty = Some(0.25);
+
+    let body = OpenAIChat::new(config).build_request_body(vec![Message::human("hello")], false);
+    assert_eq!(body["frequency_penalty"], json!(0.5));
+    assert_eq!(body["presence_penalty"], json!(0.25));
+}

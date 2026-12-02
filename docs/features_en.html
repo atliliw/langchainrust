@@ -3149,7 +3149,7 @@ assert!(store.supports_native_hybrid());
                     <div class="feature-card"><h3>Endpoints</h3><p>GET /v1/models + POST /v1/chat/completions (JSON and SSE)</p></div>
                     <div class="feature-card"><h3>Backend abstraction</h3><p>ChatBackend trait; ModelBackend adapts any BaseChatModel</p></div>
                     <div class="feature-card"><h3>Streaming</h3><p>stream: true → SSE chunks followed by [DONE]</p></div>
-                    <div class="feature-card"><h3>Scope</h3><p>Stateless: no sessions. <code>tool</code> role and <code>tool_calls</code> are mapped; top-level <code>tools</code> / sampling fields are ignored by this demo router</p></div>
+                    <div class="feature-card"><h3>Scope</h3><p>Stateless: no sessions. <code>tool</code> role and <code>tool_calls</code> are mapped; top-level <code>tools</code> / sampling fields are rejected with 400 by this demo router</p></div>
                 </div>
                 <hr class="divider">
             </section>

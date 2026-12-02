@@ -27,6 +27,14 @@ impl ModelBackend {
 
 #[async_trait]
 impl ChatBackend for ModelBackend {
+    fn ready(&self) -> Result<(), String> {
+        if self.model.model_name().is_empty() {
+            Err("model name is empty".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     async fn complete(&self, messages: Vec<Message>) -> Result<LLMResult, String> {
         self.model
             .chat(messages, None)

@@ -80,10 +80,9 @@ impl ChatBackend for MyAgentBackend {
 ## Scope
 
 - `tool` role, `tool_calls` responses and streaming tool deltas are mapped.
-- This router is **stateless**: no session history, no persistence, and no
-  per-request sampling. `temperature` / `max_tokens` / `tools` are ignored by
-  this surface (they are not part of `ChatBackend`); the `lc-runtime` server
-  rejects them with `400` instead.
+- This router is **stateless**: no session history and no persistence.
+  `temperature` / `max_tokens` / `tools` are rejected with `400` (they are not
+  part of `ChatBackend`), never silently dropped.
 - For sessions, metrics, auth, and deployment, use
   [Production Runtime](./runtime.md).
 - Client SDKs: [Language Clients (Python / TypeScript)](sdks.md).

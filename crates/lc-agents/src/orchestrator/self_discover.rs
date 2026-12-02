@@ -256,6 +256,7 @@ impl SelfDiscoverAgent {
         objective: &str,
         ctx: &RunContext,
     ) -> Result<SelfDiscoverResult, AgentError> {
+        ctx.check_governor()?;
         let envelope =
             self_discover_envelope(objective, &self.config.modules, self.config.max_structures);
         let response = match self
@@ -312,6 +313,7 @@ impl SelfDiscoverAgent {
         })
         .await;
 
+        ctx.check_governor()?;
         let solve_envelope = self_discover_solve_envelope(objective, &used_structure);
         let answer = match self
             .solver

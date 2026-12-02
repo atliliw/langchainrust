@@ -193,6 +193,7 @@ impl TreeOfThoughts {
         let mut frontier: Vec<usize> = vec![0];
 
         for depth in 0..self.config.depth {
+            ctx.check_governor()?;
             if frontier.is_empty() || next_id.saturating_sub(1) >= self.config.max_nodes {
                 break;
             }

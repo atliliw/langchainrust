@@ -18,7 +18,10 @@ pub enum TestkitError {
     Io(#[from] std::io::Error),
     /// Replay queue exhausted: more requests than recorded exchanges.
     #[error("replay queue exhausted (requested {requested} messages, no recording left)")]
-    ReplayExhausted { requested: usize },
+    ReplayExhausted {
+        /// Number of messages the request asked for.
+        requested: usize,
+    },
     /// No recording matches the request message signature under `ReplayStrategy::Exact`
     /// (explicit error, no silent FIFO fallback). `left` is the remaining queue length and
     /// `closest` (when the queue is non-empty) names the nearest recorded exchange plus the
@@ -26,14 +29,21 @@ pub enum TestkitError {
     /// bare "no match" (the usual fix is [`crate::ReplayProvider::ignore_ids`]).
     #[error("replay has no recording matching request messages (strategy=Exact, {left} exchange(s) left)")]
     ReplayNoMatch {
+        /// Exchanges still queued.
         left: usize,
+        /// Closest recorded exchange, when the queue is non-empty.
         closest: Option<MatchDiff>,
     },
     /// A recording line deserialized but failed the minimal replay-qualification check
     /// (replay relies on every tool call carrying a non-empty `id` and `name`), so it
     /// cannot be replayed faithfully.
     #[error("recording exchange[{index}] fails replay qualification: {detail}")]
-    InvalidRecording { index: usize, detail: String },
+    InvalidRecording {
+        /// Zero-based recording line index.
+        index: usize,
+        /// Why the recording cannot be replayed.
+        detail: String,
+    },
     /// Inner model error, passed through losslessly from the real provider error.
     #[error("inner model error: {0}")]
     Inner(#[from] ProviderError),
@@ -43,7 +53,10 @@ pub enum TestkitError {
     /// which silently degrades to FIFO) — the golden-replay predictor is only meaningful under
     /// [`ReplayStrategy::Fifo`]. Non-Fifo strategies are therefore a footgun and rejected here.
     #[error("golden replay predictor only supports ReplayStrategy::Fifo (got {strategy:?}); use Fifo to keep example-N ↔ recording-N alignment")]
-    GoldenReplayStrategyMismatch { strategy: ReplayStrategy },
+    GoldenReplayStrategyMismatch {
+        /// The unsupported strategy supplied by the caller.
+        strategy: ReplayStrategy,
+    },
     /// A recording could not be turned into a golden evaluation example (N2).
     #[error("golden dataset build failed: {0}")]
     Golden(#[from] GoldenError),

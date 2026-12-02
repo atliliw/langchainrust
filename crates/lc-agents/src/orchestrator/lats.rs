@@ -298,6 +298,7 @@ impl LatsAgent {
         }];
 
         for _ in 0..self.config.iterations {
+            ctx.check_governor()?;
             // 1. Select.
             let mut current = 0usize;
             loop {

@@ -192,7 +192,7 @@ impl<S: StateSchema> CompiledGraph<S> {
     /// Records one `Stage` decision per node execution in `ledger`, under
     /// `run_id`. A failing node records an `Error` instead.
     ///
-    /// The ledger is the same [`RunLedger`](lc_shared::decision::RunLedger) used
+    /// The ledger is the same [`RunLedger`] used
     /// by `lc-agents` orchestrators. Use one shared run context/sequence source
     /// when combining their events; independent contexts should use distinct
     /// run ids because each owns a separate sequence counter.

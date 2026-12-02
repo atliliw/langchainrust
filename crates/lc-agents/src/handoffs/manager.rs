@@ -162,6 +162,10 @@ impl HandoffManager {
 
         // P2-4: fold the conversation summary from the handoff context into the target Agent's input, rather than transferring control raw.
         let input = build_handoff_input(&handoff);
+        if let Some(ctx) = &self.run_context {
+            ctx.check_governor()
+                .map_err(|error| HandoffError::ExecutionError(error.to_string()))?;
+        }
         let result = executor
             .invoke(input)
             .await

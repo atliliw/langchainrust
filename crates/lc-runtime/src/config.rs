@@ -15,6 +15,8 @@ pub struct RuntimeConfig {
     pub model: String,
     /// Maximum messages retained per session.
     pub max_messages: usize,
+    /// Maximum number of sessions retained in memory.
+    pub max_sessions: usize,
     /// Per-request timeout in seconds.
     pub request_timeout_secs: u64,
 }
@@ -27,6 +29,7 @@ impl Default for RuntimeConfig {
             api_keys: Vec::new(),
             model: "default".to_string(),
             max_messages: 200,
+            max_sessions: 1024,
             request_timeout_secs: 120,
         }
     }
@@ -58,6 +61,7 @@ struct AuthSection {
 #[serde(default)]
 struct SessionSection {
     max_messages: Option<usize>,
+    max_sessions: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -76,6 +80,7 @@ impl RuntimeConfig {
     /// - `LC_RUNTIME_API_KEYS` (comma-separated)
     /// - `LC_RUNTIME_MODEL`
     /// - `LC_RUNTIME_MAX_MESSAGES`
+    /// - `LC_RUNTIME_MAX_SESSIONS`
     /// - `LC_RUNTIME_REQUEST_TIMEOUT_SECS`
     pub fn load() -> Result<Self, String> {
         let mut config = match env::var("LC_RUNTIME_CONFIG") {
@@ -105,6 +110,11 @@ impl RuntimeConfig {
             config.max_messages = value
                 .parse()
                 .map_err(|_| "LC_RUNTIME_MAX_MESSAGES must be an integer".to_string())?;
+        }
+        if let Ok(value) = env::var("LC_RUNTIME_MAX_SESSIONS") {
+            config.max_sessions = value
+                .parse()
+                .map_err(|_| "LC_RUNTIME_MAX_SESSIONS must be an integer".to_string())?;
         }
         if let Ok(value) = env::var("LC_RUNTIME_REQUEST_TIMEOUT_SECS") {
             config.request_timeout_secs = value
@@ -140,6 +150,9 @@ impl RuntimeConfig {
         if let Some(max) = file.sessions.max_messages {
             config.max_messages = max;
         }
+        if let Some(max) = file.sessions.max_sessions {
+            config.max_sessions = max;
+        }
         if let Some(name) = file.model.name {
             config.model = name;
         }
@@ -154,6 +167,17 @@ impl RuntimeConfig {
         if self.max_messages < 2 {
             return Err("max_messages must be at least 2".to_string());
         }
+        if self.max_sessions == 0 {
+            return Err("max_sessions must be greater than zero".to_string());
+        }
+
+        // Refuse to expose an unauthenticated service on a routable interface.
+        if self.api_keys.is_empty() && !bind_is_loopback(&self.bind) {
+            return Err(format!(
+                "refusing to bind {} without api_keys; set [auth].api_keys or                  LC_RUNTIME_API_KEYS, or bind a loopback address",
+                self.bind
+            ));
+        }
         if self.request_timeout_secs == 0 {
             return Err("request_timeout_secs must be greater than zero".to_string());
         }
@@ -162,6 +186,20 @@ impl RuntimeConfig {
         }
         Ok(())
     }
+}
+
+/// Whether `bind` points at a loopback interface.
+fn bind_is_loopback(bind: &str) -> bool {
+    let host = if let Some(rest) = bind.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        bind.rsplit_once(':').map(|(host, _)| host).unwrap_or(bind)
+    };
+    matches!(host, "localhost" | "::1")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -205,5 +243,41 @@ mod tests {
         let config = RuntimeConfig::default();
         assert_eq!(config.bind, "127.0.0.1:8080");
         assert!(config.api_keys.is_empty());
+    }
+
+    #[test]
+    fn refuses_a_public_bind_without_api_keys() {
+        assert!(RuntimeConfig::from_toml(
+            "[server]
+bind = \"0.0.0.0:8080\""
+        )
+        .is_err());
+        assert!(RuntimeConfig::from_toml(
+            "[server]
+bind = \"0.0.0.0:8080\"
+[auth]
+api_keys = [\"key\"]"
+        )
+        .is_ok());
+        assert!(RuntimeConfig::from_toml(
+            "[server]
+bind = \"127.0.0.1:8080\""
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn parses_the_session_cap() {
+        let config = RuntimeConfig::from_toml(
+            "[sessions]
+max_sessions = 8",
+        )
+        .unwrap();
+        assert_eq!(config.max_sessions, 8);
+        assert!(RuntimeConfig::from_toml(
+            "[sessions]
+max_sessions = 0"
+        )
+        .is_err());
     }
 }

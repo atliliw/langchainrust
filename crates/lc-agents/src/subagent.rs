@@ -224,6 +224,10 @@ impl BaseTool for SubagentTool {
             }
         };
 
+        if let Some(ctx) = &child_ctx {
+            ctx.check_governor()
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        }
         let output = match child.invoke(args.task).await {
             Ok(output) => output,
             Err(error) => {
