@@ -37,6 +37,11 @@ use lc_shared::tools::ToolCall;
 /// [`BaseChatModel`].
 #[async_trait]
 pub trait ChatBackend: Send + Sync {
+    /// Validate backend-specific request constraints before execution.
+    fn validate_messages(&self, _messages: &[Message]) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Non-streaming completion.
     async fn complete(&self, messages: Vec<Message>) -> Result<LLMResult, String>;
 
@@ -160,33 +165,43 @@ struct WireMessage {
 
 fn to_messages(wire: Vec<WireMessage>) -> Result<Vec<Message>, String> {
     wire.into_iter()
-        .map(|m| {
-            let WireMessage {
-                role,
-                content,
-                tool_call_id,
-                tool_calls,
-            } = m;
-            let content = content.unwrap_or_default();
-            match role.as_str() {
-                "system" => Ok(Message::system(content)),
-                "user" => Ok(Message::human(content)),
-                "assistant" => {
-                    if let Some(calls) = tool_calls {
-                        Ok(Message::ai_with_tool_calls(content, calls))
-                    } else {
-                        Ok(Message::ai(content))
+        .enumerate()
+        .map(|(index, m)| {
+            let convert = || {
+                let WireMessage {
+                    role,
+                    content,
+                    tool_call_id,
+                    tool_calls,
+                } = m;
+                if role != "tool" && tool_call_id.is_some() {
+                    return Err("tool_call_id is only supported on tool messages".to_string());
+                }
+                if role != "assistant" && tool_calls.is_some() {
+                    return Err("tool_calls are only supported on assistant messages".to_string());
+                }
+                let content = content.unwrap_or_default();
+                match role.as_str() {
+                    "system" => Ok(Message::system(content)),
+                    "user" => Ok(Message::human(content)),
+                    "assistant" => {
+                        if let Some(calls) = tool_calls {
+                            Ok(Message::ai_with_tool_calls(content, calls))
+                        } else {
+                            Ok(Message::ai(content))
+                        }
                     }
-                }
-                "tool" => {
-                    let id = tool_call_id
-                        .ok_or_else(|| "tool message requires tool_call_id".to_string())?;
-                    Ok(Message::tool(id, content))
-                }
-                other => Err(format!(
+                    "tool" => {
+                        let id = tool_call_id
+                            .ok_or_else(|| "tool message requires tool_call_id".to_string())?;
+                        Ok(Message::tool(id, content))
+                    }
+                    other => Err(format!(
                     "unsupported message role '{other}' (supported: system, user, assistant, tool)"
                 )),
-            }
+                }
+            };
+            convert().map_err(|e| format!("messages[{index}]: {e}"))
         })
         .collect()
 }
@@ -240,6 +255,10 @@ async fn chat_completions<B: ChatBackend + 'static>(
         Ok(_) => return error_response(StatusCode::BAD_REQUEST, "messages must not be empty"),
         Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
     };
+
+    if let Err(error) = state.backend.validate_messages(&messages) {
+        return error_response(StatusCode::BAD_REQUEST, error);
+    }
 
     if req.stream.unwrap_or(false) {
         stream_completion(state, messages).await
@@ -405,6 +424,16 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn invalid_message_reports_its_index() {
+        let response = app().oneshot(post(r#"{"messages":[{"role":"user","content":"hello"},{"role":"tool","content":"result"}]}"#)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("messages[1]"));
     }
 
     #[tokio::test]

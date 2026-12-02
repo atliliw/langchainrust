@@ -65,6 +65,9 @@ pub enum AgentError {
     Other(String),
 }
 
+/// Internal input key for a request-scoped, serialized chat history.
+pub(crate) const CHAT_MESSAGES_KEY: &str = "__lc_chat_messages";
+
 /// Base Agent trait.
 ///
 /// Defines the core interface for agents. Agent is responsible for planning,
@@ -130,6 +133,16 @@ pub trait BaseAgent: Send + Sync {
             on_token(finish.output().unwrap_or("").to_string()).await;
         }
         Ok(output)
+    }
+
+    /// Whether this agent can consume structured request-scoped chat messages.
+    fn supports_chat_messages(&self) -> bool {
+        false
+    }
+
+    /// Validate message features that the agent can represent.
+    fn validate_chat_messages(&self, _messages: &[lc_schema::Message]) -> Result<(), AgentError> {
+        Ok(())
     }
 
     /// Returns input keys.

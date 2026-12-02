@@ -32,11 +32,16 @@ struct AgentBackend {
 
 #[async_trait]
 impl ChatBackend for AgentBackend {
+    fn validate_messages(&self, messages: &[Message]) -> Result<(), String> {
+        self.executor
+            .validate_messages(messages)
+            .map_err(|e| e.to_string())
+    }
+
     async fn complete(&self, messages: Vec<Message>) -> Result<LLMResult, String> {
-        let input = last_human_text(&messages);
         let text = self
             .executor
-            .invoke(input)
+            .invoke_messages(messages)
             .await
             .map_err(|e| e.to_string())?;
         Ok(LLMResult {

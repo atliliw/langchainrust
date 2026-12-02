@@ -235,7 +235,7 @@ impl FunctionCallingAgent {
         &self,
         inputs: &HashMap<String, String>,
         intermediate_steps: &[AgentStep],
-    ) -> Vec<Message> {
+    ) -> Result<Vec<Message>, AgentError> {
         let mut messages = Vec::new();
 
         let system_content = self
@@ -246,7 +246,14 @@ impl FunctionCallingAgent {
 
         let default_input = String::new();
         let input = inputs.get("input").unwrap_or(&default_input);
-        messages.push(Message::human(input));
+        if let Some(history) = inputs.get(crate::executor::CHAT_MESSAGES_KEY) {
+            // This value is produced by AgentExecutor from a Vec<Message>.
+            let history: Vec<Message> = serde_json::from_str(history)
+                .map_err(|e| AgentError::Other(format!("invalid chat messages: {e}")))?;
+            messages.extend(history);
+        } else {
+            messages.push(Message::human(input));
+        }
 
         if self.tool_mode == ToolCallingMode::Json {
             let tools_json =
@@ -262,7 +269,7 @@ impl FunctionCallingAgent {
                 messages.push(Message::ai(action_to_json(&step.action)));
                 messages.push(Message::human(format!("Observation: {}", step.observation)));
             }
-            return messages;
+            return Ok(messages);
         }
 
         for step in intermediate_steps {
@@ -283,7 +290,7 @@ impl FunctionCallingAgent {
             messages.push(Message::tool(&id, &step.observation));
         }
 
-        messages
+        Ok(messages)
     }
 
     /// Converts complete [`ToolCall`]s from an LLM response into an [`AgentOutput`].
@@ -457,6 +464,25 @@ fn resolve_tool_call_id(action: &AgentAction) -> String {
 
 #[async_trait]
 impl BaseAgent for FunctionCallingAgent {
+    fn supports_chat_messages(&self) -> bool {
+        true
+    }
+
+    fn validate_chat_messages(&self, messages: &[Message]) -> Result<(), AgentError> {
+        if self.tool_mode == ToolCallingMode::Json {
+            for (index, message) in messages.iter().enumerate() {
+                if matches!(message.message_type, lc_schema::MessageType::Tool { .. })
+                    || message.tool_calls.is_some()
+                {
+                    return Err(AgentError::Other(format!(
+                        "messages[{index}]: native tool calls are unsupported in JSON tool mode"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// §8.2.2: surface the agent's configured cap so `AgentExecutor::new` can
     /// pick it up when the caller never overrides the executor default.
     fn max_iterations(&self) -> Option<usize> {
@@ -469,7 +495,7 @@ impl BaseAgent for FunctionCallingAgent {
         inputs: &HashMap<String, String>,
         config: Option<&RunnableConfig>,
     ) -> Result<AgentOutput, AgentError> {
-        let messages = self.build_messages(inputs, intermediate_steps);
+        let messages = self.build_messages(inputs, intermediate_steps)?;
 
         // A18: forward the executor's config so the provider dispatches the
         // planning-round `on_llm_*` callbacks.
@@ -539,7 +565,7 @@ impl BaseAgent for FunctionCallingAgent {
             return Ok(output);
         }
 
-        let messages = self.build_messages(inputs, intermediate_steps);
+        let messages = self.build_messages(inputs, intermediate_steps)?;
 
         // A18: stream planning carries the same config as non-streaming plan.
         let mut stream = match self.llm.stream_chat(messages, config.cloned()).await {
@@ -691,7 +717,7 @@ mod tests {
         let mut inputs = HashMap::new();
         inputs.insert("input".to_string(), "计算 2 + 3".to_string());
 
-        let messages = agent.build_messages(&inputs, &[]);
+        let messages = agent.build_messages(&inputs, &[]).unwrap();
 
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].content, "你是一个助手，可以使用工具回答问题。");
@@ -722,7 +748,7 @@ mod tests {
             "5".to_string(),
         )];
 
-        let messages = agent.build_messages(&inputs, &steps);
+        let messages = agent.build_messages(&inputs, &steps).unwrap();
 
         assert_eq!(messages.len(), 4);
         assert!(messages[2].has_tool_calls());
@@ -754,7 +780,7 @@ mod tests {
             },
             "2".to_string(),
         )];
-        let messages = agent.build_messages(&inputs, &steps);
+        let messages = agent.build_messages(&inputs, &steps).unwrap();
         // [system, human, ai-with-tool-call, tool-result]
         let ai_id = messages[2].get_tool_calls().unwrap()[0].id.clone();
         assert_eq!(
@@ -785,7 +811,7 @@ mod tests {
             },
             "2".to_string(),
         )];
-        let m2 = agent.build_messages(&inputs, &steps2);
+        let m2 = agent.build_messages(&inputs, &steps2).unwrap();
         let tc2_id = m2[2].get_tool_calls().unwrap()[0].id.clone();
         assert!(
             !tc2_id.is_empty() && tc2_id.starts_with("call_"),
@@ -797,7 +823,7 @@ mod tests {
             }
             other => panic!("expected a Tool message, got {other:?}"),
         }
-        let m3 = agent.build_messages(&inputs, &steps2);
+        let m3 = agent.build_messages(&inputs, &steps2).unwrap();
         let tc3_id = m3[2].get_tool_calls().unwrap()[0].id.clone();
         assert_eq!(
             tc2_id, tc3_id,
@@ -1270,6 +1296,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn executor_keeps_request_history_and_isolates_requests() {
+        let llm = ScriptedLLM::new(vec![json_reply("300 yuan"), json_reply("hello")]);
+        let agent = FunctionCallingAgent::from_arc(llm.clone(), vec![], None);
+        let executor = crate::AgentExecutor::new(Arc::new(agent), vec![]);
+        let history = vec![
+            Message::human("The budget is 300 yuan"),
+            Message::ai("Understood"),
+            Message::human("What was the budget?"),
+        ];
+        assert_eq!(
+            executor.invoke_messages(history.clone()).await.unwrap(),
+            "300 yuan"
+        );
+        executor
+            .invoke_messages(vec![Message::human("hello")])
+            .await
+            .unwrap();
+        let seen = llm.seen();
+        assert_eq!(&seen[0][1..], history.as_slice());
+        assert_eq!(&seen[1][1..], &[Message::human("hello")]);
+    }
+
+    #[tokio::test]
+    async fn executor_preserves_tool_call_associations() {
+        let llm = ScriptedLLM::new(vec![json_reply("done")]);
+        let agent = FunctionCallingAgent::from_arc(llm.clone(), vec![], None);
+        let executor = crate::AgentExecutor::new(Arc::new(agent), vec![]);
+        let history = vec![
+            Message::human("calculate"),
+            Message::ai_with_tool_calls(
+                "",
+                vec![ToolCall::builder("call_1")
+                    .name("calculator")
+                    .arguments("{}")
+                    .build()],
+            ),
+            Message::tool("call_1", "2"),
+            Message::human("explain"),
+        ];
+        executor.invoke_messages(history.clone()).await.unwrap();
+        assert_eq!(&llm.seen()[0][1..], history.as_slice());
+    }
+
     fn json_agent(llm: Arc<ScriptedLLM>, tools: Vec<Arc<dyn BaseTool>>) -> FunctionCallingAgent {
         FunctionCallingAgent::from_arc(
             llm as Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>,
@@ -1286,7 +1356,7 @@ mod tests {
 
         let mut inputs = HashMap::new();
         inputs.insert("input".to_string(), "2 + 3".to_string());
-        let messages = agent.build_messages(&inputs, &[]);
+        let messages = agent.build_messages(&inputs, &[]).unwrap();
 
         let system = &messages[0].content;
         assert!(system.contains("calculator"), "{system}");

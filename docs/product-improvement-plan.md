@@ -5,7 +5,7 @@
 ## Implementation Order
 
 - [x] **P1 Evaluation scorer validation.** Deliver first to prevent reports from being labeled with the wrong algorithm.
-- [ ] **P1 Multi-turn Agent conversations.** Establish how messages are passed so streaming can reuse the same approach.
+- [x] **P1 Multi-turn Agent conversations.** Establish how messages are passed so streaming can reuse the same approach.
 - [ ] **P1 Budget controls for unpriced models.** Can be developed in parallel with multi-turn conversations.
 - [ ] **P2 Offline evaluation.** Reuse the evaluation command after scorer validation is in place.
 - [ ] **P2 Scaffold parameter validation.** Can be delivered independently.
@@ -28,6 +28,8 @@ Currently, `lc eval --scorer distnace` performs exact matching but writes the mi
 **Target behavior:** Pass the conversation history in the current request in order, preserving supported roles, content, and tool-call associations. When the executor cannot represent a message, return a parameter error identifying that message. The client supplies history with each request.
 
 **Acceptance:** Send three messages: “The budget is 300 yuan,” an assistant acknowledgment, and “What was the budget?” Use a test model that records its input to assert that the roles, order, and amount are preserved. Send a separate request and confirm it does not inherit the previous request's budget. Retain the existing single-turn test case.
+
+**Delivery record:** Request-scoped structured messages reach the function-calling executor, including tool-call associations; invalid wire messages identify their index. Recorded-model tests cover ordered history, isolation, and tool messages, and CLI tests pass. The unrelated `resume::tests::test_file_store_stale_claim_is_reclaimed` test failed in the full Agent suite and on rerun.
 
 ## 3. Budget Controls for Unpriced Models
 

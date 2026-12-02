@@ -64,6 +64,8 @@ Endpoints:
 - `GET /v1/models`
 - `POST /v1/chat/completions` (JSON and SSE)
 
+The Agent backend uses the message history supplied with each request, including tool calls and their results. Clients must send the conversation history again on subsequent requests; the backend does not retain it between requests.
+
 > `lc serve` is a development surface. For sessions, multi-tenancy, quotas,
 > metrics, and deployment, use [`lc-runtime`](./runtime.md).
 
