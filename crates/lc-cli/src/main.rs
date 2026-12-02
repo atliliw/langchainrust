@@ -34,10 +34,10 @@ enum Command {
         /// Target directory (must be empty or non-existent).
         path: PathBuf,
         /// Template to scaffold: chat | agent | rag.
-        #[arg(long, default_value = "agent")]
+        #[arg(long, default_value = "agent", value_parser = ["chat", "agent", "rag"])]
         template: String,
-        /// Provider to pre-fill in the generated .env.example.
-        #[arg(long, default_value = "openai")]
+        /// Model provider (currently only openai).
+        #[arg(long, default_value = "openai", value_parser = ["openai"])]
         provider: String,
     },
     /// Run the current project (locates the nearest Cargo.toml, then `cargo run`).
@@ -76,8 +76,8 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
         /// Scoring metric: exact | distance.
-        #[arg(long, default_value = "exact")]
-        scorer: String,
+        #[arg(long, value_enum, default_value = "exact")]
+        scorer: eval::Scorer,
     },
     /// Inspect a run's decision ledger.
     Ledger {
@@ -138,10 +138,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dataset,
             output,
             scorer,
-        } => eval::run(&dataset, &output, &scorer).await,
+        } => eval::run(&dataset, &output, scorer).await,
         Command::Ledger { command } => match command {
             LedgerCommand::Show { run_id, dir } => ledger::show(&dir, &run_id).await,
             LedgerCommand::Explain { run_id, dir } => ledger::explain(&dir, &run_id).await,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scorer_rejects_unknown_values_before_execution() {
+        let result = Cli::try_parse_from([
+            "lc",
+            "eval",
+            "--dataset",
+            "input.jsonl",
+            "--output",
+            "report.json",
+            "--scorer",
+            "distnace",
+        ]);
+        let error = match result {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("invalid scorer accepted"),
+        };
+        assert!(error.contains("exact"));
+        assert!(error.contains("distance"));
     }
 }

@@ -137,6 +137,19 @@ struct CostLoopAgent {
 
 #[async_trait]
 impl BaseAgent for CostLoopAgent {
+    fn validate_cost_budget(&self, tracker: &Arc<CostTracker>) -> Result<(), AgentError> {
+        if Arc::ptr_eq(&self.tracker, tracker)
+            && tracker
+                .pricing()
+                .get(Some("mock"), "priced-model")
+                .is_some()
+        {
+            Ok(())
+        } else {
+            Err(AgentError::Other("missing test model pricing".into()))
+        }
+    }
+
     async fn plan(
         &self,
         _intermediate_steps: &[AgentStep],

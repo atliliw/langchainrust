@@ -131,6 +131,32 @@ impl AgentExecutor {
         &self,
         input: String,
     ) -> Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>> {
+        self.stream_inner(input, None)
+    }
+
+    /// Stream an isolated, structured request history through the same agent loop.
+    pub fn stream_messages(
+        &self,
+        messages: Vec<lc_schema::Message>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>>, AgentError>
+    {
+        self.validate_messages(&messages)?;
+        let input = messages
+            .iter()
+            .rev()
+            .find(|m| m.message_type == lc_schema::MessageType::Human)
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        let history =
+            serde_json::to_string(&messages).map_err(|e| AgentError::Other(e.to_string()))?;
+        Ok(self.stream_inner(input, Some(history)))
+    }
+
+    fn stream_inner(
+        &self,
+        input: String,
+        chat_messages: Option<String>,
+    ) -> Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>> {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         // F-24: bound every send with a stale-consumer timeout so a listener that
         // stops polling (without dropping) cannot hang the loop's `send().await`
@@ -150,7 +176,10 @@ impl AgentExecutor {
 
         // P2-2: the streaming path also fails fast — unregistered tools emit one error
         // event before ending.
-        if let Err(e) = self.validate_tool_registration() {
+        if let Err(e) = self
+            .validate_tool_registration()
+            .and_then(|_| self.validate_budget_pricing())
+        {
             tokio::spawn(async move {
                 let _ = tx.send(Err(e)).await;
             });
@@ -216,6 +245,9 @@ impl AgentExecutor {
             let mut intermediate_steps: Vec<AgentStep> = Vec::new();
             let mut inputs = HashMap::new();
             inputs.insert("input".to_string(), input.clone());
+            if let Some(messages) = chat_messages {
+                inputs.insert(super::CHAT_MESSAGES_KEY.to_string(), messages);
+            }
 
             // H-A1: chain callbacks / trace parity with invoke — build the root
             // RunTree, dispatch on_chain_start and on_agent_start hooks, and load

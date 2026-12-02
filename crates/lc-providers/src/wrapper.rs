@@ -112,6 +112,10 @@ where
     L: BaseChatModel + Send + Sync,
     L::Error: Into<ProviderError>,
 {
+    fn cost_tracking(&self) -> Option<(Arc<lc_core::cost::CostTracker>, Option<String>)> {
+        self.inner.cost_tracking()
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,
@@ -242,6 +246,10 @@ impl<E> BaseChatModel for BoundModel<E>
 where
     E: Into<ProviderError> + std::error::Error + Send + Sync + 'static,
 {
+    fn cost_tracking(&self) -> Option<(Arc<lc_core::cost::CostTracker>, Option<String>)> {
+        self.inner.cost_tracking()
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,

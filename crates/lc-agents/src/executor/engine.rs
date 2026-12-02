@@ -722,6 +722,7 @@ impl AgentExecutor {
         let Some(store) = &self.resume_store else {
             return Ok(None);
         };
+        self.validate_budget_pricing()?;
         // Atomically claim the checkpoint. `FileResumeStore` renames it to a
         // unique `claimed.<uuid>.json` (only one resumer wins; a fresh claim
         // owned by another process yields `None`) and keeps it until the
@@ -931,9 +932,54 @@ impl AgentExecutor {
         Ok(output)
     }
 
+    pub(crate) fn validate_budget_pricing(&self) -> Result<(), AgentError> {
+        if self.budget.as_ref().and_then(|b| b.max_cost_usd).is_some() {
+            let tracker = self.cost_tracker.as_ref().ok_or_else(|| {
+                AgentError::Other("USD budget requires a shared CostTracker".into())
+            })?;
+            self.agent.validate_cost_budget(tracker)?;
+        }
+        Ok(())
+    }
+
     /// Executes the agent.
     pub async fn invoke(&self, input: String) -> Result<String, AgentError> {
-        self.invoke_inner(input, None).await
+        self.invoke_inner(input, None, None).await
+    }
+
+    /// Executes a request with structured conversation history, without storing it across requests.
+    pub async fn invoke_messages(
+        &self,
+        messages: Vec<lc_schema::Message>,
+    ) -> Result<String, AgentError> {
+        self.validate_messages(&messages)?;
+        let input = messages
+            .iter()
+            .rev()
+            .find(|m| m.message_type == lc_schema::MessageType::Human)
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        let history =
+            serde_json::to_string(&messages).map_err(|e| AgentError::Other(e.to_string()))?;
+        self.invoke_inner(input, None, Some(history)).await
+    }
+
+    /// Validates whether this executor can consume the supplied request history.
+    pub fn validate_messages(&self, messages: &[lc_schema::Message]) -> Result<(), AgentError> {
+        if !self.agent.supports_chat_messages() {
+            return Err(AgentError::Other(
+                "agent does not support structured chat messages".into(),
+            ));
+        }
+        if !messages
+            .iter()
+            .any(|m| m.message_type == lc_schema::MessageType::Human)
+        {
+            return Err(AgentError::Other(
+                "messages must include a user message".into(),
+            ));
+        }
+        self.agent.validate_chat_messages(messages)
     }
 
     /// Internal execution with optional trace propagation (P1-4).
@@ -945,9 +991,11 @@ impl AgentExecutor {
         &self,
         input: String,
         trace_id: Option<String>,
+        chat_messages: Option<String>,
     ) -> Result<String, AgentError> {
         // P2-2: startup fail-fast — error out on unregistered tools before any LLM call.
         self.validate_tool_registration()?;
+        self.validate_budget_pricing()?;
 
         let started = std::time::Instant::now();
 
@@ -987,6 +1035,9 @@ impl AgentExecutor {
 
         let mut inputs = HashMap::new();
         inputs.insert("input".to_string(), input.clone());
+        if let Some(messages) = chat_messages {
+            inputs.insert(super::CHAT_MESSAGES_KEY.to_string(), messages);
+        }
 
         if let Some(memory) = &self.memory {
             let memory_guard = memory.lock().await;
@@ -1196,7 +1247,7 @@ impl AgentExecutor {
             spotlight_tool_output: self.spotlight_tool_output,
         };
 
-        merged_executor.invoke_inner(input, trace_id).await
+        merged_executor.invoke_inner(input, trace_id, None).await
     }
 }
 

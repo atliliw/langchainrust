@@ -91,6 +91,10 @@ impl<E> BaseChatModel for Box<dyn BaseChatModel<Error = E> + Send + Sync>
 where
     E: std::error::Error + Send + Sync + 'static,
 {
+    fn cost_tracking(&self) -> Option<(std::sync::Arc<crate::cost::CostTracker>, Option<String>)> {
+        (**self).cost_tracking()
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,

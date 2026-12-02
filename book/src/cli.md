@@ -30,6 +30,7 @@ lc init my-chat --template chat --provider openai
 - The target directory must be empty or non-existent.
 - Templates: `chat` (direct model call), `agent` (function-calling agent with
   `Calculator`), `rag` (BM25 retrieval + `RAGPipeline`).
+- The only supported provider is `openai`; invalid template and provider values are rejected before creating the target directory.
 - The generated `.env.example` is pre-filled with the provider's API-key
   variable.
 
@@ -65,6 +66,10 @@ Endpoints:
 - `GET /v1/models`
 - `POST /v1/chat/completions` (JSON and SSE)
 
+The Agent backend uses the message history supplied with each request, including tool calls and their results. Clients must send the conversation history again on subsequent requests; the backend does not retain it between requests.
+
+With Agent streaming, public model text is emitted incrementally; tool events and separate thinking fields are not sent. A model can emit public text before requesting a tool, and such text is also streamed. If a stream fails, the endpoint emits an error event without a `[DONE]` marker. JSON tool mode buffers its protocol response.
+
 > `lc serve` is a development surface. For sessions, multi-tenancy, quotas,
 > metrics, and deployment, use [`lc-runtime`](./runtime.md).
 
@@ -87,6 +92,8 @@ Each line of the dataset is one JSON object:
 - `exact` uses `ExactMatch`; `distance` uses `StringDistance`.
 - The report contains `total`, `passed`, `scorer`, and one row per example with
   the computed `score`.
+
+If every record has an `actual` value, evaluation runs offline without model credentials. When a record lacks `actual`, the CLI initializes an OpenAI model and reuses it for subsequent missing predictions.
 
 For programmatic evaluation (RAGAS, faithfulness, pairwise judges, verifier),
 see [Evaluation](./evaluation.md).

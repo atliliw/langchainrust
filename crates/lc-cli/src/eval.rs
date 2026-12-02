@@ -5,12 +5,28 @@
 
 use std::path::Path;
 
+use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::json;
 
 use langchainrust::core::Runnable;
 use langchainrust::evaluation::{Evaluator, ExactMatch, StringDistance};
 use langchainrust::prelude::*;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Scorer {
+    Exact,
+    Distance,
+}
+
+impl Scorer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Distance => "distance",
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct EvalLine {
@@ -23,10 +39,10 @@ struct EvalLine {
 pub async fn run(
     dataset: &Path,
     output: &Path,
-    scorer: &str,
+    scorer: Scorer,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(dataset)?;
-    let llm = OpenAIChat::new(OpenAIConfig::from_env_result()?);
+    let mut llm: Option<OpenAIChat> = None;
 
     let mut rows = Vec::new();
     let mut passed = 0usize;
@@ -40,19 +56,27 @@ pub async fn run(
         let prediction = match rec.actual {
             Some(a) => a,
             None => {
-                llm.invoke(vec![Message::human(rec.input.clone())], None)
+                if llm.is_none() {
+                    let config = OpenAIConfig::from_env_result().map_err(|error| {
+                        format!("line {}: missing prediction; provide `actual` or configure OpenAI credentials: {error}", idx + 1)
+                    })?;
+                    llm = Some(OpenAIChat::new(config));
+                }
+                llm.as_ref()
+                    .expect("model initialized above")
+                    .invoke(vec![Message::human(rec.input.clone())], None)
                     .await?
                     .content
             }
         };
 
         let score = match scorer {
-            "distance" => {
+            Scorer::Distance => {
                 StringDistance
                     .eval(&rec.input, &prediction, &rec.expected)
                     .await?
             }
-            _ => {
+            Scorer::Exact => {
                 ExactMatch
                     .eval(&rec.input, &prediction, &rec.expected)
                     .await?
@@ -72,7 +96,7 @@ pub async fn run(
     let report = json!({
         "total": rows.len(),
         "passed": passed,
-        "scorer": scorer,
+        "scorer": scorer.name(),
         "rows": rows,
     });
     std::fs::write(output, serde_json::to_string_pretty(&report)?)?;
