@@ -42,7 +42,7 @@ pub async fn run(
     scorer: Scorer,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(dataset)?;
-    let llm = OpenAIChat::new(OpenAIConfig::from_env_result()?);
+    let mut llm: Option<OpenAIChat> = None;
 
     let mut rows = Vec::new();
     let mut passed = 0usize;
@@ -56,7 +56,15 @@ pub async fn run(
         let prediction = match rec.actual {
             Some(a) => a,
             None => {
-                llm.invoke(vec![Message::human(rec.input.clone())], None)
+                if llm.is_none() {
+                    let config = OpenAIConfig::from_env_result().map_err(|error| {
+                        format!("line {}: missing prediction; provide `actual` or configure OpenAI credentials: {error}", idx + 1)
+                    })?;
+                    llm = Some(OpenAIChat::new(config));
+                }
+                llm.as_ref()
+                    .expect("model initialized above")
+                    .invoke(vec![Message::human(rec.input.clone())], None)
                     .await?
                     .content
             }

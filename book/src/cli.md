@@ -89,5 +89,7 @@ Each line of the dataset is one JSON object:
 - The report contains `total`, `passed`, `scorer`, and one row per example with
   the computed `score`.
 
+If every record has an `actual` value, evaluation runs offline without model credentials. When a record lacks `actual`, the CLI initializes an OpenAI model and reuses it for subsequent missing predictions.
+
 For programmatic evaluation (RAGAS, faithfulness, pairwise judges, verifier),
 see [Evaluation](./evaluation.md).

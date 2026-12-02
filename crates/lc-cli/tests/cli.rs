@@ -93,10 +93,8 @@ fn eval_writes_report() {
     )
     .unwrap();
 
-    // A model client is constructed even when every line carries `actual`;
-    // a dummy key lets construction succeed without any network call.
     let out = bin()
-        .env("OPENAI_API_KEY", "test")
+        .env_remove("OPENAI_API_KEY")
         .args([
             "eval",
             "--dataset",
@@ -173,4 +171,73 @@ fn eval_validates_and_reports_the_actual_scorer() {
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(error.contains("exact") && error.contains("distance"));
     assert_eq!(std::fs::read_to_string(report).unwrap(), "keep");
+}
+
+#[test]
+fn eval_missing_prediction_reports_dataset_line_and_remedies() {
+    let dir = scratch("missing-prediction");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dataset = dir.join("dataset.jsonl");
+    std::fs::write(&dataset, "{\"input\":\"q\",\"expected\":\"a\",\"actual\":\"a\"}\n\n{\"input\":\"q2\",\"expected\":\"b\"}\n").unwrap();
+    let out = bin()
+        .env_remove("OPENAI_API_KEY")
+        .args([
+            "eval",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--output",
+            dir.join("report.json").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("line 3") && error.contains("actual") && error.contains("credentials"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_mixed_dataset_calls_model_only_for_missing_predictions() {
+    use axum::{routing::post, Json, Router};
+    use std::sync::Arc;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move || {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Json(serde_json::json!({"id":"test", "object":"chat.completion", "created":0, "model":"test", "choices":[{"index":0,"message":{"role":"assistant","content":"b"},"finish_reason":"stop"}]}))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = scratch("mixed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dataset = dir.join("dataset.jsonl");
+    std::fs::write(&dataset, "{\"input\":\"q\",\"expected\":\"a\",\"actual\":\"a\"}\n{\"input\":\"q2\",\"expected\":\"b\"}\n{\"input\":\"q3\",\"expected\":\"b\"}\n").unwrap();
+    let output = bin()
+        .env("OPENAI_API_KEY", "test")
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .args([
+            "eval",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--output",
+            dir.join("report.json").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    server.abort();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["passed"], 3);
 }

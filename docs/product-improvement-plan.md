@@ -7,7 +7,7 @@
 - [x] **P1 Evaluation scorer validation.** Deliver first to prevent reports from being labeled with the wrong algorithm.
 - [x] **P1 Multi-turn Agent conversations.** Establish how messages are passed so streaming can reuse the same approach.
 - [x] **P1 Budget controls for unpriced models.** Can be developed in parallel with multi-turn conversations.
-- [ ] **P2 Offline evaluation.** Reuse the evaluation command after scorer validation is in place.
+- [x] **P2 Offline evaluation.** Reuse the evaluation command after scorer validation is in place.
 - [ ] **P2 Scaffold parameter validation.** Can be delivered independently.
 - [ ] **P2 Agent streaming responses.** Integrate with the same execution path after multi-turn messages pass acceptance testing.
 
@@ -48,6 +48,8 @@ The evaluation command initializes OpenAI configuration before checking each lin
 **Target behavior:** Score existing `actual` values directly. Initialize and reuse a model only when a record lacks a prediction. If initialization fails, report the dataset line number and explain both remedies: add `actual` or configure credentials.
 
 **Acceptance:** With the API key removed, evaluate a dataset whose records all contain `actual`; confirm the report is complete and the model call count is zero. For a mixed dataset, check that missing credentials produce the line number of the first record without a prediction; with a test model configured, calls are made only for records missing predictions.
+
+**Delivery record:** Model initialization is deferred until a prediction is missing. CLI tests cover credential-free offline evaluation, line-specific errors, and a mixed dataset against a local counting HTTP model.
 
 ## 5. Scaffold Parameter Validation
 
