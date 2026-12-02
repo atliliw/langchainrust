@@ -150,7 +150,10 @@ impl AgentExecutor {
 
         // P2-2: the streaming path also fails fast — unregistered tools emit one error
         // event before ending.
-        if let Err(e) = self.validate_tool_registration() {
+        if let Err(e) = self
+            .validate_tool_registration()
+            .and_then(|_| self.validate_budget_pricing())
+        {
             tokio::spawn(async move {
                 let _ = tx.send(Err(e)).await;
             });

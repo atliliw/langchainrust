@@ -135,6 +135,16 @@ pub trait BaseAgent: Send + Sync {
         Ok(output)
     }
 
+    /// Check that USD-budgeted calls have verifiable price tracking.
+    fn validate_cost_budget(
+        &self,
+        _tracker: &std::sync::Arc<lc_core::cost::CostTracker>,
+    ) -> Result<(), AgentError> {
+        Err(AgentError::Other(
+            "agent cannot verify model pricing for a USD budget".into(),
+        ))
+    }
+
     /// Whether this agent can consume structured request-scoped chat messages.
     fn supports_chat_messages(&self) -> bool {
         false

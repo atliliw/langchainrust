@@ -6,7 +6,7 @@
 
 - [x] **P1 Evaluation scorer validation.** Deliver first to prevent reports from being labeled with the wrong algorithm.
 - [x] **P1 Multi-turn Agent conversations.** Establish how messages are passed so streaming can reuse the same approach.
-- [ ] **P1 Budget controls for unpriced models.** Can be developed in parallel with multi-turn conversations.
+- [x] **P1 Budget controls for unpriced models.** Can be developed in parallel with multi-turn conversations.
 - [ ] **P2 Offline evaluation.** Reuse the evaluation command after scorer validation is in place.
 - [ ] **P2 Scaffold parameter validation.** Can be delivered independently.
 - [ ] **P2 Agent streaming responses.** Integrate with the same execution path after multi-turn messages pass acceptance testing.
@@ -38,6 +38,8 @@ Cost tracking currently treats unknown prices as zero. Teams using a paid servic
 **Target behavior:** Distinguish a known zero price from an unknown price. When a USD budget is enabled, the recommended behavior is to return an error before the first call to an unpriced model, identifying the model and explaining how to add pricing. When no USD budget is enabled, allow calls to continue and mark unpriced usage in cost results. Release notes should remind teams using custom model aliases to check their pricing configuration.
 
 **Acceptance:** Use a counting test model to cover both regular and streaming calls. With unknown pricing and a budget enabled, the upstream call count is zero; an explicitly configured zero price allows the call; a positive price is applied to usage and counted against the budget; with the budget disabled, unpriced usage is identifiable in results. Check both run-level and session-level totals.
+
+**Delivery record:** USD-budgeted function-calling agents require a shared tracker and configured model price before normal or streaming calls; zero prices remain valid. Cost records and run/session summaries identify unpriced calls. Counting-model, cost aggregation, and budget tests cover the paths, including streamed usage without provider token counts.
 
 ## 4. Offline Evaluation
 

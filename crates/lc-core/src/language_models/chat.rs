@@ -126,6 +126,11 @@ impl StreamChunk {
 /// Accepts message list as input, returns AI message.
 #[async_trait]
 pub trait BaseChatModel: BaseLanguageModel<Vec<Message>, LLMResult> {
+    /// Cost tracker and provider used by this model, when calls are tracked.
+    fn cost_tracking(&self) -> Option<(std::sync::Arc<crate::cost::CostTracker>, Option<String>)> {
+        None
+    }
+
     /// Chat with the model.
     ///
     /// # Arguments

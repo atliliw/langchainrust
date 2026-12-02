@@ -722,6 +722,7 @@ impl AgentExecutor {
         let Some(store) = &self.resume_store else {
             return Ok(None);
         };
+        self.validate_budget_pricing()?;
         // Atomically claim the checkpoint. `FileResumeStore` renames it to a
         // unique `claimed.<uuid>.json` (only one resumer wins; a fresh claim
         // owned by another process yields `None`) and keeps it until the
@@ -931,6 +932,16 @@ impl AgentExecutor {
         Ok(output)
     }
 
+    pub(crate) fn validate_budget_pricing(&self) -> Result<(), AgentError> {
+        if self.budget.as_ref().and_then(|b| b.max_cost_usd).is_some() {
+            let tracker = self.cost_tracker.as_ref().ok_or_else(|| {
+                AgentError::Other("USD budget requires a shared CostTracker".into())
+            })?;
+            self.agent.validate_cost_budget(tracker)?;
+        }
+        Ok(())
+    }
+
     /// Executes the agent.
     pub async fn invoke(&self, input: String) -> Result<String, AgentError> {
         self.invoke_inner(input, None, None).await
@@ -984,6 +995,7 @@ impl AgentExecutor {
     ) -> Result<String, AgentError> {
         // P2-2: startup fail-fast — error out on unregistered tools before any LLM call.
         self.validate_tool_registration()?;
+        self.validate_budget_pricing()?;
 
         let started = std::time::Instant::now();
 

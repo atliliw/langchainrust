@@ -12,8 +12,8 @@
 //!   [`crate::token_counter::ModelPricing`]); zero is a valid price (local /
 //!   OSS models).
 //! - Calls to models absent from the table are still counted (calls/tokens)
-//!   but priced at 0.0 — missing pricing data degrades to usage-only tracking,
-//!   never a hard error, so attaching a tracker cannot break the agent loop.
+//!   with unpriced calls marked separately. Budgeted executors reject calls
+//!   whose model price is unknown.
 //! - The tracker only *measures*. The hard stop lives next to the existing
 //!   budget gates (`lc-agents::executor::BudgetConfig::max_cost_usd`), keeping
 //!   enforcement policy out of the measurement primitive.
@@ -190,6 +190,9 @@ pub struct CostRecord {
     pub completion_tokens: usize,
     /// Priced USD cost (0.0 when the table has no entry).
     pub cost_usd: f64,
+    /// Whether a price was configured for this model.
+    #[serde(default)]
+    pub priced: bool,
 }
 
 /// Aggregated spend of one `(provider, model)` key.
@@ -197,6 +200,9 @@ pub struct CostRecord {
 pub struct ModelSpend {
     /// Number of calls.
     pub calls: usize,
+    /// Calls for which no price was configured.
+    #[serde(default)]
+    pub unpriced_calls: usize,
     /// Cumulative prompt tokens.
     pub prompt_tokens: usize,
     /// Cumulative completion tokens.
@@ -228,6 +234,9 @@ pub struct ScopeCosts {
     pub total: f64,
     /// LLM-generation spend.
     pub llm: f64,
+    /// LLM calls for which no price was configured.
+    #[serde(default)]
+    pub unpriced_calls: usize,
     /// Tool-invocation spend.
     pub tool: f64,
     /// Embedding spend.
@@ -248,6 +257,9 @@ pub struct CostReport {
     pub completion_tokens: usize,
     /// Total USD spend across all models.
     pub total_cost_usd: f64,
+    /// Total LLM calls without configured pricing.
+    #[serde(default)]
+    pub unpriced_calls: usize,
     /// Per-model breakdown keyed `"<provider>/<model>"` (or `"<model>"` when no
     /// provider was declared).
     pub by_model: HashMap<String, ModelSpend>,
@@ -395,6 +407,7 @@ impl CostTracker {
         prompt_tokens: usize,
         completion_tokens: usize,
     ) -> f64 {
+        let priced = self.table.get(provider, model).is_some();
         let cost = match self.table.get(provider, model) {
             Some(p) => p.cost_of(prompt_tokens, completion_tokens),
             None => {
@@ -419,6 +432,7 @@ impl CostTracker {
             prompt_tokens,
             completion_tokens,
             cost_usd: cost,
+            priced,
         };
         let key = match provider {
             Some(provider) => format!("{provider}/{model}"),
@@ -433,6 +447,7 @@ impl CostTracker {
             inner.total_cost_usd += cost;
             let entry = inner.by_model.entry(key).or_default();
             entry.calls += 1;
+            entry.unpriced_calls += usize::from(!priced);
             entry.prompt_tokens += prompt_tokens;
             entry.completion_tokens += completion_tokens;
             entry.cost_usd += cost;
@@ -443,6 +458,7 @@ impl CostTracker {
             let scoped = inner.by_scope.entry(scope.map(str::to_string)).or_default();
             scoped.total += cost;
             scoped.llm += cost;
+            scoped.unpriced_calls += usize::from(!priced);
             self.push_record(&mut inner, record);
         }
 
@@ -528,6 +544,7 @@ impl CostTracker {
                     prompt_tokens: 0,
                     completion_tokens: 0,
                     cost_usd,
+                    priced: true,
                 },
             );
         }
@@ -608,6 +625,11 @@ impl CostTracker {
             prompt_tokens: inner.prompt_tokens,
             completion_tokens: inner.completion_tokens,
             total_cost_usd: inner.total_cost_usd,
+            unpriced_calls: inner
+                .by_model
+                .values()
+                .map(|entry| entry.unpriced_calls)
+                .sum(),
             by_model: inner.by_model.clone(),
         }
     }
@@ -716,6 +738,25 @@ mod tests {
         assert_eq!(report.by_model["openai/gpt-x"].cost_usd, 10.0);
         assert_eq!(report.by_model["anthropic/c-x"].cost_usd, 18.0);
         assert_eq!(tracker.records().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn unpriced_usage_is_visible_per_run_and_session() {
+        let tracker = CostTracker::new(Arc::new(
+            PricingTable::new().with_model_only("free", ModelPrice::free()),
+        ));
+        tracker
+            .record_scoped(None, Some("run-1"), None, "unknown", 10, 5)
+            .await;
+        tracker
+            .record_scoped(None, Some("run-2"), None, "free", 10, 5)
+            .await;
+        assert_eq!(tracker.run_cost_breakdown("run-1").await.unpriced_calls, 1);
+        assert_eq!(tracker.run_cost_breakdown("run-2").await.unpriced_calls, 0);
+        let report = tracker.report().await;
+        assert_eq!(report.unpriced_calls, 1);
+        assert_eq!(report.by_model["unknown"].unpriced_calls, 1);
+        assert_eq!(report.by_model["free"].unpriced_calls, 0);
     }
 
     #[tokio::test]

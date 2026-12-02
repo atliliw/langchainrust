@@ -27,8 +27,8 @@ pub struct BudgetConfig {
     /// instead of the placeholder return path used at the iteration limit).
     pub max_iterations: Option<usize>,
     /// Cumulative USD spend cap (read from the shared
-    /// `lc_core::cost::CostTracker`; has no effect when the executor carries no
-    /// cost tracker). Measured after each LLM call.
+    /// `lc_core::cost::CostTracker`. Requires a shared tracker and a configured
+    /// model price before the call; spend is measured after each LLM call.
     pub max_cost_usd: Option<f64>,
 }
 

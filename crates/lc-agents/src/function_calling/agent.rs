@@ -464,6 +464,23 @@ fn resolve_tool_call_id(action: &AgentAction) -> String {
 
 #[async_trait]
 impl BaseAgent for FunctionCallingAgent {
+    fn validate_cost_budget(
+        &self,
+        tracker: &Arc<lc_core::cost::CostTracker>,
+    ) -> Result<(), AgentError> {
+        let model = self.llm.model_name();
+        let (model_tracker, provider) = self.llm.cost_tracking().ok_or_else(|| AgentError::Other(format!("model '{model}' requires TokenTrackingLLM with the executor's CostTracker for a USD budget")))?;
+        if !Arc::ptr_eq(tracker, &model_tracker) {
+            return Err(AgentError::Other(format!(
+                "model '{model}' and executor must share the same CostTracker"
+            )));
+        }
+        if tracker.pricing().get(provider.as_deref(), model).is_none() {
+            return Err(AgentError::Other(format!("model '{model}' has no price; configure PricingTable::with_model_only or a provider-qualified price before enabling a USD budget")));
+        }
+        Ok(())
+    }
+
     fn supports_chat_messages(&self) -> bool {
         true
     }
@@ -929,6 +946,61 @@ mod tests {
                 None => Err(ProviderError::Assistant(AssistantError::Api(
                     "stream_chat unavailable".to_string(),
                 ))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn usd_budget_requires_configured_price_before_normal_and_streaming_calls() {
+        use lc_core::cost::{CostTracker, ModelPrice, PricingTable};
+        use lc_core::token_counter::{CharRatioCounter, TokenTrackingLLM};
+        let budget = crate::executor::BudgetConfig {
+            max_cost_usd: Some(100.0),
+            ..Default::default()
+        };
+        for price in [
+            None,
+            Some(ModelPrice::free()),
+            Some(ModelPrice::new(1.0, 1.0)),
+        ] {
+            let model = MockFuncLLM::new(
+                Some(vec![StreamChunk {
+                    token_usage: Some(TokenUsage {
+                        prompt_tokens: 8,
+                        completion_tokens: 6,
+                        total_tokens: 14,
+                        ..TokenUsage::default()
+                    }),
+                    ..StreamChunk::new("ok")
+                }]),
+                text_result("ok"),
+            );
+            let calls = model.calls.clone();
+            let table = match price {
+                Some(p) => PricingTable::new().with_model_only("mock-func", p),
+                None => PricingTable::new(),
+            };
+            let tracker = Arc::new(CostTracker::new(Arc::new(table)));
+            let tracked = TokenTrackingLLM::new(model, Arc::new(CharRatioCounter::new(4)))
+                .with_cost_tracker(tracker.clone());
+            let agent = FunctionCallingAgent::new(tracked, vec![], None);
+            let executor = crate::AgentExecutor::new(Arc::new(agent), vec![])
+                .with_cost_tracker(tracker.clone())
+                .with_budget(budget.clone());
+            let normal = executor.invoke("hi".into()).await;
+            let streamed: Vec<_> = executor.stream("hi".into()).collect().await;
+            if price.is_none() {
+                assert!(normal.unwrap_err().to_string().contains("mock-func"));
+                assert!(streamed.iter().any(Result::is_err));
+                assert!(calls.lock().unwrap().is_empty());
+            } else {
+                normal.unwrap();
+                assert!(streamed.iter().all(Result::is_ok));
+                assert_eq!(calls.lock().unwrap().len(), 2);
+                assert_eq!(tracker.report().await.unpriced_calls, 0);
+                if price.unwrap().input_per_1k > 0.0 {
+                    assert!(tracker.total_cost_usd().await > 0.0);
+                }
             }
         }
     }

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — v0.33.0 kernel capabilities
 
+### Changed
+
+- USD-budgeted agents now require a shared cost tracker and a configured price
+  before model calls. Check pricing for custom model aliases and configure an
+  explicit zero price for free models. Unpriced usage is identified in cost
+  reports when no USD budget is enabled. Spending is measured after each call;
+  a single call can exceed its remaining budget.
+
 ### Added
 
 - **Capability negotiation (`lc-core`, `lc-providers`)**: `ModelCapabilities`

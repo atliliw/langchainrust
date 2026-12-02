@@ -172,7 +172,7 @@ impl<L: BaseChatModel> TokenTrackingLLM<L> {
                     trace_id.as_deref(),
                     cost_scope.as_deref(),
                     self.provider.as_deref(),
-                    &model,
+                    self.llm.model_name(),
                     prompt,
                     completion,
                 )
@@ -321,6 +321,16 @@ impl<L> BaseChatModel for TokenTrackingLLM<L>
 where
     L: BaseChatModel + Send + Sync,
 {
+    fn cost_tracking(&self) -> Option<(Arc<CostTracker>, Option<String>)> {
+        self.cost_tracker
+            .clone()
+            .map(|tracker| (tracker, self.provider.clone()))
+    }
+
+    fn uses_json_tool_protocol(&self) -> bool {
+        self.llm.uses_json_tool_protocol()
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,
@@ -335,11 +345,8 @@ where
         config: Option<RunnableConfig>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
     {
-        // Forward the stream, counting only the real usage the provider reports
-        // (typically on the terminal chunk). Streaming cannot fall back to
-        // tiktoken estimates — there is no complete text to count — so the
-        // counted usage may be 0 for providers that never report it
-        // (v0.20.1 known boundary; estimation fallback moved to 0.21.0).
+        // Retain streamed text so providers without usage can still be estimated.
+        let estimated_prompt = self.counter.count_messages(&messages) as usize;
         let model_name = self.llm.model_name().to_string();
         // P0-5: read the per-run cost scope before `config` is moved into the
         // inner model; the owned value is captured into the counting closure so
@@ -356,6 +363,16 @@ where
         // usage-bearing chunk only, so usage/cost are not multiplied by the number
         // of chunks. Mirrors the once-guard in `router_llm/mod.rs`.
         let recorded_once = Arc::new(AtomicBool::new(false));
+        let finished_recorded = recorded_once.clone();
+        let text = Arc::new(Mutex::new(String::new()));
+        let finished_text = text.clone();
+        let finished_tracker = cost_tracker.clone();
+        let finished_usage = usage.clone();
+        let finished_provider = provider.clone();
+        let finished_model = model_name.clone();
+        let finished_scope = cost_scope.clone();
+        let finished_trace = trace_id.clone();
+        let counter = self.counter.clone();
         let stream = stream.then(move |item| {
             let cost_scope = cost_scope.clone();
             let trace_id = trace_id.clone();
@@ -365,8 +382,10 @@ where
             let provider = provider.clone();
             let model_name = model_name.clone();
             let recorded_once = recorded_once.clone();
+            let text = text.clone();
             async move {
                 if let Ok(chunk) = &item {
+                    text.lock().await.push_str(&chunk.text);
                     if let Some(u) = &chunk.token_usage {
                         // Skip every usage-bearing chunk after the first.
                         if recorded_once.swap(true, Ordering::Relaxed) {
@@ -401,7 +420,30 @@ where
                 item
             }
         });
-        Ok(Box::pin(stream))
+        let finish = futures_util::stream::once(async move {
+            if !finished_recorded.swap(true, Ordering::Relaxed) {
+                let completion = counter.count_tokens(&finished_text.lock().await) as usize;
+                finished_usage
+                    .lock()
+                    .await
+                    .add(estimated_prompt, completion);
+                if let Some(tracker) = finished_tracker {
+                    tracker
+                        .record_scoped(
+                            finished_trace.as_deref(),
+                            finished_scope.as_deref(),
+                            finished_provider.as_deref(),
+                            &finished_model,
+                            estimated_prompt,
+                            completion,
+                        )
+                        .await;
+                }
+            }
+            None::<Result<StreamChunk, L::Error>>
+        })
+        .filter_map(|item| async move { item });
+        Ok(Box::pin(stream.chain(finish)))
     }
 
     fn bind_tools(
@@ -992,6 +1034,23 @@ mod tests {
     // --- B3: CostTracker integration ---------------------------------------
 
     use crate::cost::{CostTracker, ModelPrice, PricingTable};
+
+    #[tokio::test]
+    async fn unpriced_stream_without_usage_is_recorded() {
+        let tracker = Arc::new(CostTracker::new(Arc::new(PricingTable::new())));
+        let tracked = tracked_mock(None, false).with_cost_tracker(tracker.clone());
+        let config =
+            RunnableConfig::new().with_metadata(RUN_META_COST_SCOPE, serde_json::json!("run-1"));
+        let chunks: Vec<_> = tracked
+            .stream_chat(vec![Message::human("hello")], Some(config))
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert!(chunks.iter().all(Result::is_ok));
+        assert_eq!(tracker.report().await.unpriced_calls, 1);
+        assert_eq!(tracker.run_cost_breakdown("run-1").await.unpriced_calls, 1);
+    }
 
     #[tokio::test]
     async fn chat_prices_calls_on_shared_cost_tracker() {
