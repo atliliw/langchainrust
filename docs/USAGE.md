@@ -3247,7 +3247,7 @@ let executor = executor.with_approval(Arc::new(MyApproval));
 
 #### 5.1.11 Agent 预算门（BudgetConfig） ✨ v0.16.0
 
-给 Agent 循环设硬上限，超限返回 `AgentError::BudgetExceeded`（带精确 `limit` / `actual`）。默认关。
+给 Agent 循环设置预算，超限返回 `AgentError::BudgetExceeded`（带 `limit` / `actual`）。默认关闭。美元预算需要为模型和执行器配置同一个 `CostTracker`，并为模型配置价格；见 [8.3.5 成本台账](#835-成本台账pricingtable--costtracker--美元硬闸门--v0224)。美元成本在调用后检查，单次调用可能超过剩余额度。
 
 ```rust
 use langchainrust::BudgetConfig;
@@ -3379,7 +3379,7 @@ let executor = AgentExecutor::new(agent, tools)
 ---
 
 
-#### 5.1.12 决策账本（v0.33）
+#### 决策账本（v0.33）
 
 内置编排模式可以选择把决策事件写入共享的 `RunLedger`。未配置账本时，
 不会构造事件或计算内容哈希。内置编排器对写入失败采用 best-effort；
@@ -5900,7 +5900,32 @@ impl ChatBackend for MyAgentBackend {
 }
 ```
 
-本版限制：该 router **无状态**（不保留会话）；`tool` role、`tool_calls` 响应与流式 tool delta **已映射**，但 `temperature` / `max_tokens` / 顶层 `tools` 会被忽略。需要会话、指标与"不支持字段显式 400"时，用 7.4 的 `lc-runtime`。
+本版限制：该 router **无状态**（不保留会话）；`tool` role、`tool_calls` 响应与流式 tool delta **已映射**，但 `temperature` / `max_tokens` / 顶层 `tools` 会被忽略。Agent backend 会使用本次请求中的完整消息历史，包括工具调用及其结果；客户端需要在后续请求中重新发送历史。Agent 流式响应会逐步发送公开模型文本，包括请求工具之前产生的公开文本；工具事件和单独的 thinking 字段不会发送。JSON tool mode 会缓冲协议响应。流中途失败时发送错误事件，不发送 `[DONE]`。需要会话、指标与"不支持字段显式 400"时，用 7.4 的 `lc-runtime`。
+
+在 Rust 中也可以向支持结构化消息的 `AgentExecutor` 传入本次请求的历史：
+
+```rust,ignore
+use langchainrust::schema::Message;
+
+let history = vec![Message::human("预算是 300 元"), Message::ai("已记下"), Message::human("预算是多少？")];
+let answer = executor.invoke_messages(history.clone()).await?;
+let events = executor.stream_messages(history)?; // 读取 AgentStreamEvent
+```
+
+历史必须包含 user 消息；`FunctionCallingAgent` 支持这种调用。每次请求相互隔离，后续请求需要再次提供历史。
+
+#### 7.3.4 CLI 项目与离线评估
+
+```bash
+cargo install langchainrust-cli
+lc init my-agent --template agent --provider openai
+lc serve --backend agent --port 8080
+lc eval --dataset eval.jsonl --output report.json --scorer exact
+```
+
+`lc init` 支持 `chat`、`agent`、`rag` 模板，目前 provider 仅支持 `openai`；无效选项会在创建目录前被拒绝。`lc eval` 接受 `exact`（默认）和 `distance`；无效 scorer 会报错。
+
+评估数据每行是 JSON，如 `{"input":"2+2","expected":"4","actual":"4"}`。所有行都有 `actual` 时可离线评分，无需模型凭据；缺少 `actual` 时才初始化 OpenAI 模型，凭据缺失的错误会指出数据行号。报告包含 `total`、`passed`、`scorer` 和逐行结果。
 
 ### 7.4 生产运行时 `lc-runtime` ✨ v0.33.0
 
@@ -6410,25 +6435,27 @@ let cost = tracked.estimate_cost(&ModelPricing::gpt4o_mini()).await; // USD
    tracker.reset().await;                        // 同会话开启新 run 时清零
    ```
 
-**两条关键的降级语义(接追踪器永远不会搞坏 agent 主循环):**
+**缺少定价和导出失败的处理：**
 
-- 表里**查不到的模型照样计调用数和 token 数,只是价格按 0**——缺价格数据降级为"只计量",不报错;
+- 未启用美元预算时，未定价模型的调用和 token 仍会记录，费用暂计为 0；`CostRecord.priced` 为 `false`，`CostReport.unpriced_calls` 以及按 run 和模型的汇总会标记这些调用。费用数字不代表免费；
 - sink 导出失败只 `warn`,不传播给调用方。
 
 **自动记账:把 tracker 挂到包装 LLM 上。** `TokenTrackingLLM` 提供 `.with_cost_tracker(arc)` 和 `.with_provider("openai")`:包装器自己也是 `BaseChatModel`(v0.20.1 起),直接塞进 agent,循环里每次 `chat`/流式/`bind_tools` 调用都自动计价累计;`with_temperature` / `with_max_tokens` / `bind_tools` 重建出的新包装器共享同一组 `Arc`,记账不断。模型 id 优先取响应里回传的 model,空了才退回 `model_name()`。
 
-> 流式的已知边界:流式路径没有完整文本可估算,**只计 provider 在末块真实回报的 usage**;从不回报 usage 的 provider,流式下记账可能为 0。非流式 `chat` 在模型不报 usage 时会回退到 tiktoken 估算。
+> 普通和流式调用优先使用 provider 返回的 usage；流完整消费后若未收到 usage，流式路径会根据输入消息和已收集的输出文本估算 token。估算值可能与账单不同；提前丢弃流也可能无法完成这次统计。
 
 **美元硬闸门:测量之外的执法放在执行器。** tracker 本身只测量;真正的硬停止复用 §4.2 预算门:
 
 ```rust
-use langchainrust::{AgentExecutor, CostTracker, BudgetConfig};
+use std::sync::Arc;
+use langchainrust::{AgentExecutor, BudgetConfig, CostTracker, FunctionCallingAgent, TokenTrackingLLM};
 
 let tracker = Arc::new(CostTracker::with_builtin_prices());
 let tracked_llm = TokenTrackingLLM::for_openai(llm)?
     .with_provider("openai")
     .with_cost_tracker(tracker.clone());   // 同一个 Arc:LLM 记账
-let executor = AgentExecutor::new(agent, tools)
+let agent = FunctionCallingAgent::new(tracked_llm, tools.clone(), None);
+let executor = AgentExecutor::new(Arc::new(agent), tools)
     .with_cost_tracker(tracker.clone())    // 同一个 Arc:执行器读表
     .with_budget(BudgetConfig {
         max_cost_usd: Some(1.0),           // 累计花满 $1 硬停
@@ -6437,7 +6464,9 @@ let executor = AgentExecutor::new(agent, tools)
     });
 ```
 
-执行器在**每次规划 LLM 调用之后**读 `total_cost_usd()`,达到/超过限额即返回 `AgentError::BudgetExceeded(BudgetExceeded::Cost { limit, actual })`——调用方能把"预算主动停止"和"模型没收敛"区分开;流式路径同样在每轮 LLM 后检查。两个不对称是有意为之:**只挂 tracker 不设限额 = 只测量不拦截;只设限额不挂 tracker = 永不触发**(读不到花费,读数恒为 0);记账必须靠 tracker 另一端连着 `TokenTrackingLLM`(或你自己在每次调用后 `record`)。
+设置 `max_cost_usd` 时，执行器和模型包装器必须使用同一个 `Arc<CostTracker>`，模型必须有可匹配的价格；缺少追踪器、未共享追踪器或模型未定价会在模型调用前返回错误。自定义模型别名应加入 `PricingTable`；真正免费的模型应显式配置 `ModelPrice::free()`。自定义 `BaseAgent` 也必须实现预算校验并向同一个追踪器记账。
+
+执行器在每次规划调用后检查本次 run 的累计成本；达到限额会返回 `AgentError::BudgetExceeded(BudgetExceeded::Cost { limit, actual })`，流式路径同样检查。单次调用的费用在调用后才知道，因此可能超过剩余预算。只挂 tracker 而不设限额时，仅记录成本。
 
 ---
 

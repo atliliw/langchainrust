@@ -1878,6 +1878,7 @@ graph.validate()?;
                 <h3>Agent Gates <span class="badge new">v0.16.0</span></h3>
 
                 <p><code>ApprovalHandler</code> (human approval) and <code>BudgetConfig</code> (budget) are two optional gates on <code>AgentExecutor</code>, both off by default — zero behavior change for existing code.</p>
+                <p>A USD budget requires the model wrapper and executor to share one <code>CostTracker</code> and the model to have configured pricing. Missing pricing fails before the call; register free models with an explicit zero price. Cost is checked after a call, so one call can exceed the remaining budget. See <a href="USAGE_EN.md#835-cost-ledger-pricingtable--costtracker--the-hard-usd-gate--v0224">the usage guide</a>.</p>
 
                 <div class="code-block">
                     <div class="code-header">

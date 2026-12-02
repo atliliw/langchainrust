@@ -3212,7 +3212,7 @@ Who approves is up to the caller (CLI prompt / webhook / automated policy routin
 
 #### 5.1.11 Agent Budget Gate (BudgetConfig) ✨ v0.16.0
 
-Hard limits on the agent loop; exceeding any returns `AgentError::BudgetExceeded` (with exact `limit` / `actual`). Off by default.
+Budget limits on the agent loop; exceeding one returns `AgentError::BudgetExceeded` (with `limit` / `actual`). Off by default. A USD budget requires the model and executor to share a `CostTracker` with matching model pricing; see section 8.3.5. Cost is checked after a call, so one call can exceed the remaining budget.
 
 ```rust
 use langchainrust::BudgetConfig;
@@ -3223,6 +3223,7 @@ let executor = executor.with_budget(BudgetConfig {
     max_tokens: Some(20_000),                          // cumulative LLM token cap
     max_duration: Some(Duration::from_secs(120)),      // loop wall-clock cap
     max_iterations: Some(10),                          // tighten/override default iteration cap
+    max_cost_usd: Some(2.50),                         // requires a shared tracker and pricing
     ..Default::default()
 });
 ```
@@ -3343,7 +3344,7 @@ Tool observations are zipped back to the actions in the **model's call order** (
 ---
 
 
-#### 5.1.12 Decision Ledger (v0.33)
+#### Decision Ledger (v0.33)
 
 Built-in orchestration patterns can optionally write decision events to a shared
 `RunLedger`. Without a ledger, event construction and content hashing are
@@ -5958,6 +5959,48 @@ responses, and streaming tool deltas **are** mapped, but `temperature` /
 `max_tokens` / top-level `tools` are ignored. Use `lc-runtime` (section 7.4) for
 sessions, metrics, and explicit `400`s on unsupported fields.
 
+The Agent backend uses the complete message history supplied in each request,
+including tool calls and results. Clients must send that history again on later
+requests. Agent streaming forwards public model text incrementally, including
+public text emitted before a tool call; tool events and separate thinking fields
+are omitted. JSON tool mode buffers its protocol response. If a stream fails,
+an error event is sent without `[DONE]`.
+
+In Rust, an `AgentExecutor` that supports structured messages can also receive
+the history for a single request:
+
+```rust,ignore
+use langchainrust::schema::Message;
+
+let history = vec![Message::human("The budget is $300"), Message::ai("Noted"), Message::human("What is the budget?")];
+let answer = executor.invoke_messages(history.clone()).await?;
+let events = executor.stream_messages(history)?; // consume AgentStreamEvent values
+```
+
+The history must include a user message; `FunctionCallingAgent` supports this
+API. Requests are isolated, so supply the history again on later requests.
+
+#### 7.3.4 CLI projects and offline evaluation
+
+```bash
+cargo install langchainrust-cli
+lc init my-agent --template agent --provider openai
+lc serve --backend agent --port 8080
+lc eval --dataset eval.jsonl --output report.json --scorer exact
+```
+
+`lc init` accepts `chat`, `agent`, and `rag` templates; `openai` is the only
+supported scaffold provider. Invalid options are rejected before creating the
+directory. `lc eval` accepts `exact` (default) and `distance`; invalid scorer
+names return an error.
+
+Each dataset line is JSON, for example
+`{"input":"2+2","expected":"4","actual":"4"}`. When all records include
+`actual`, scoring runs offline without model credentials. An OpenAI model is
+initialized only for missing predictions; missing credentials are reported with
+the dataset line number. The report includes `total`, `passed`, `scorer`, and
+one result per record.
+
 ### 7.4 Production Runtime (`lc-runtime`) ✨ v0.33.0
 
 `lc-runtime` is the deployable HTTP surface, separate from the `lc serve` demo:
@@ -6470,25 +6513,27 @@ The `ModelPricing` + `estimate_cost` pair above can only price **one wrapper**, 
    tracker.reset().await;                       // zero out when starting a new run in the same session
    ```
 
-**Two important degradation semantics (attaching a tracker can never break the agent's main loop):**
+**Missing prices and export failures:**
 
-- A model **missing from the table still counts calls and tokens — its price is simply 0**; missing price data degrades to "metering only", never an error.
+- Without a USD budget, an unpriced model still records calls and tokens and temporarily reports zero cost. `CostRecord.priced` is `false`, and `CostReport.unpriced_calls` and per-run and per-model summaries identify those calls. A zero amount does not mean the model is free.
 - A failed sink export only logs a `warn`; it does not propagate to the caller.
 
 **Automatic bookkeeping: hang the tracker on a wrapped LLM.** `TokenTrackingLLM` offers `.with_cost_tracker(arc)` and `.with_provider("openai")`: the wrapper is itself a `BaseChatModel` (since v0.20.1), so you drop it straight into the agent, and every `chat` / streaming / `bind_tools` call in the loop is priced and accumulated automatically; wrappers rebuilt via `with_temperature` / `with_max_tokens` / `bind_tools` share the same set of `Arc`s, so accounting never breaks. The model id is taken from the model field echoed in the response first, falling back to `model_name()` when it is empty.
 
-> Known streaming boundary: the streaming path has no complete text to estimate from, so **only the usage genuinely reported by the provider in the final chunk is counted**; providers that never report usage may bill as 0 on the streaming path. Non-streaming `chat` falls back to a tiktoken estimate when the model omits usage.
+> Normal and streaming calls prefer provider-reported usage. When a stream is fully consumed without usage, the wrapper estimates tokens from the input messages and collected output text. Estimates may differ from the bill; dropping the stream early may prevent this accounting from completing.
 
 **The hard USD gate: enforcement beyond measurement lives in the executor.** The tracker itself only measures; the actual hard stop reuses the §4.2 budget gate:
 
 ```rust
-use langchainrust::{AgentExecutor, CostTracker, BudgetConfig};
+use std::sync::Arc;
+use langchainrust::{AgentExecutor, BudgetConfig, CostTracker, FunctionCallingAgent, TokenTrackingLLM};
 
 let tracker = Arc::new(CostTracker::with_builtin_prices());
 let tracked_llm = TokenTrackingLLM::for_openai(llm)?
     .with_provider("openai")
     .with_cost_tracker(tracker.clone());   // same Arc: the LLM writes entries
-let executor = AgentExecutor::new(agent, tools)
+let agent = FunctionCallingAgent::new(tracked_llm, tools.clone(), None);
+let executor = AgentExecutor::new(Arc::new(agent), tools)
     .with_cost_tracker(tracker.clone())    // same Arc: the executor reads the table
     .with_budget(BudgetConfig {
         max_cost_usd: Some(1.0),            // hard-stop after $1 cumulative
@@ -6497,7 +6542,9 @@ let executor = AgentExecutor::new(agent, tools)
     });
 ```
 
-The executor reads `total_cost_usd()` **after every planning LLM call**; at or over the cap it returns `AgentError::BudgetExceeded(BudgetExceeded::Cost { limit, actual })` — so callers can distinguish a deliberate budget stop from a model that failed to converge; the streaming path checks after each LLM turn as well. Two asymmetries are intentional: **a tracker with no limit only measures, never blocks; a limit with no tracker never trips** (there is no spend to read — the value stays 0); bookkeeping requires the tracker's other end to be attached to a `TokenTrackingLLM` (or your own `record` call after each invocation).
+With `max_cost_usd`, the executor and model wrapper must use the same `Arc<CostTracker>` and the model must have matching pricing. A missing tracker, a different tracker, or missing model pricing fails before the model call. Add custom model aliases to `PricingTable`; explicitly register truly free models with `ModelPrice::free()`. A custom `BaseAgent` must also implement budget validation and record usage into the same tracker.
+
+After each planning call, the executor checks the current run's accumulated cost and returns `AgentError::BudgetExceeded(BudgetExceeded::Cost { limit, actual })` at the limit; the streaming path checks too. A single call can exceed the remaining budget because its cost is known afterwards. A tracker without a limit only measures cost.
 
 ---
 

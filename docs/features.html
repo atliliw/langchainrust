@@ -1909,6 +1909,7 @@ graph.validate()?;
                 <h3>Agent 控制门 <span class="badge new">v0.16.0</span></h3>
 
                 <p><code>ApprovalHandler</code>（人审门）与 <code>BudgetConfig</code>（预算门）是 <code>AgentExecutor</code> 的两道可选闸，默认全关，存量行为零变化。</p>
+                <p>启用美元预算时，模型包装器和执行器必须共享同一个 <code>CostTracker</code>，模型也必须配置价格；未定价会在调用前报错，免费模型需显式配置零价格。每次调用结束后才检查费用，单次调用可能超过剩余预算。<a href="USAGE.md#835-成本台账pricingtable--costtracker--美元硬闸门--v0224">查看配置说明</a>。</p>
 
                 <div class="code-block">
                     <div class="code-header">
