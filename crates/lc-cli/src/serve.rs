@@ -12,10 +12,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::stream::once;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use std::collections::HashMap;
 
-use langchainrust::agents::{openai_compat_router, ChatBackend, ModelBackend};
+use langchainrust::agents::{openai_compat_router, AgentStreamEvent, ChatBackend, ModelBackend};
 use langchainrust::chains::{BaseChain, LLMChain};
 use langchainrust::core::language_models::{LLMResult, StreamChunk};
 use langchainrust::mcp::MCPServer;
@@ -58,15 +58,28 @@ impl ChatBackend for AgentBackend {
         &self,
         messages: Vec<Message>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String> {
-        let text = self.complete(messages).await?.content;
-        let chunk = StreamChunk {
-            text,
-            thinking_content: None,
-            token_usage: None,
-            tool_calls: None,
-            finish_reason: None,
-        };
-        Ok(Box::pin(once(async move { Ok(chunk) })))
+        let stream = self
+            .executor
+            .stream_messages(messages)
+            .map_err(|e| e.to_string())?;
+        let stream = stream
+            .scan(false, |sent_text, event| {
+                let output = match event {
+                    Ok(AgentStreamEvent::Text { content }) => {
+                        *sent_text = true;
+                        Some(Ok(StreamChunk::new(content)))
+                    }
+                    Ok(AgentStreamEvent::FinalAnswer { content }) if !*sent_text => {
+                        Some(Ok(StreamChunk::new(content)))
+                    }
+                    Ok(AgentStreamEvent::Error { message }) => Some(Err(message)),
+                    Err(error) => Some(Err(error.to_string())),
+                    _ => None,
+                };
+                std::future::ready(Some(output))
+            })
+            .filter_map(std::future::ready);
+        Ok(Box::pin(stream))
     }
 }
 
@@ -225,4 +238,106 @@ pub async fn run(
     }
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use langchainrust::agents::{AgentError, AgentFinish, AgentOutput, AgentStep, BaseAgent};
+    use langchainrust::core::runnables::RunnableConfig;
+    use std::future::Future;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct DelayedAgent {
+        release: Arc<Notify>,
+        seen: Arc<Mutex<Vec<Message>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl BaseAgent for DelayedAgent {
+        fn supports_chat_messages(&self) -> bool {
+            true
+        }
+
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            inputs: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            *self.seen.lock().unwrap() =
+                serde_json::from_str(&inputs["__lc_chat_messages"]).unwrap();
+            Ok(AgentOutput::Finish(AgentFinish::new("first second", "")))
+        }
+
+        async fn plan_stream(
+            &self,
+            _: &[AgentStep],
+            inputs: &HashMap<String, String>,
+            on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            *self.seen.lock().unwrap() =
+                serde_json::from_str(&inputs["__lc_chat_messages"]).unwrap();
+            on_token("first".into()).await;
+            self.release.notified().await;
+            if self.fail {
+                return Err(AgentError::Other("stream failed".into()));
+            }
+            on_token(" second".into()).await;
+            Ok(AgentOutput::Finish(AgentFinish::new("first second", "")))
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_backend_streams_incrementally_with_history_and_errors() {
+        for fail in [false, true] {
+            let release = Arc::new(Notify::new());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let agent = Arc::new(DelayedAgent {
+                release: release.clone(),
+                seen: seen.clone(),
+                fail,
+            });
+            let backend = AgentBackend {
+                executor: Arc::new(AgentExecutor::new(agent, vec![])),
+            };
+            let messages = vec![
+                Message::human("budget 300"),
+                Message::ai("understood"),
+                Message::human("what budget?"),
+            ];
+            let mut stream = backend.stream_chat(messages.clone()).await.unwrap();
+            let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.text, "first");
+            assert_eq!(*seen.lock().unwrap(), messages);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), stream.next())
+                    .await
+                    .is_err()
+            );
+            release.notify_one();
+            let next = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap();
+            if fail {
+                assert!(next.unwrap_err().contains("stream failed"));
+            } else {
+                assert_eq!(next.unwrap().text, " second");
+                assert!(stream.next().await.is_none());
+            }
+            assert_eq!(
+                backend.complete(messages).await.unwrap().content,
+                "first second"
+            );
+        }
+    }
 }

@@ -308,41 +308,58 @@ async fn stream_completion<B: ChatBackend + 'static>(
     let created = now();
     let model = state.model;
 
-    let events = stream
-        .map(move |item| -> Result<Event, Infallible> {
-            let payload = match item {
-                Ok(chunk) => {
-                    let has_tools = chunk.tool_calls.is_some();
-                    let mut delta = json!({ "content": chunk.text });
-                    if let Some(calls) = &chunk.tool_calls {
-                        delta["tool_calls"] = wire_tool_call_deltas(calls);
-                    }
-                    let finish_reason = if has_tools {
-                        Value::String("tool_calls".to_string())
-                    } else {
-                        Value::Null
-                    };
-                    json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model,
-                        "choices": [{
-                            "index": 0,
-                            "delta": delta,
-                            "finish_reason": finish_reason
-                        }]
-                    })
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let terminal_failed = failed.clone();
+    let events = futures_util::stream::unfold((stream, false), |(mut stream, ended)| async move {
+        if ended {
+            return None;
+        }
+        let item = stream.next().await?;
+        let ended = item.is_err();
+        Some((item, (stream, ended)))
+    })
+    .map(move |item| -> Result<Event, Infallible> {
+        let payload = match item {
+            Ok(chunk) => {
+                let has_tools = chunk.tool_calls.is_some();
+                let mut delta = json!({ "content": chunk.text });
+                if let Some(calls) = &chunk.tool_calls {
+                    delta["tool_calls"] = wire_tool_call_deltas(calls);
                 }
-                Err(e) => json!({
-                    "error": { "message": e, "type": "server_error" }
-                }),
-            };
-            Ok(Event::default().data(payload.to_string()))
+                let finish_reason = if has_tools {
+                    Value::String("tool_calls".to_string())
+                } else {
+                    Value::Null
+                };
+                json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": finish_reason
+                    }]
+                })
+            }
+            Err(e) => {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                json!({ "error": { "message": e, "type": "server_error" } })
+            }
+        };
+        Ok(Event::default().data(payload.to_string()))
+    })
+    .chain(
+        futures_util::stream::once(async move {
+            if terminal_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                None
+            } else {
+                Some(Ok(Event::default().data("[DONE]")))
+            }
         })
-        .chain(futures_util::stream::once(async {
-            Ok(Event::default().data("[DONE]"))
-        }));
+        .filter_map(std::future::ready),
+    );
 
     Sse::new(events).into_response()
 }
@@ -424,6 +441,43 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    struct FailingBackend;
+
+    #[async_trait]
+    impl ChatBackend for FailingBackend {
+        async fn complete(&self, _: Vec<Message>) -> Result<LLMResult, String> {
+            Err("not used".into())
+        }
+        async fn stream_chat(
+            &self,
+            _: Vec<Message>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String>
+        {
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(StreamChunk::new("first")),
+                Err("upstream failed".into()),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_failure_is_an_error_without_successful_done_marker() {
+        let app = openai_compat_router(Arc::new(FailingBackend), "test");
+        let response = app
+            .oneshot(post(
+                r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("first") && body.contains("upstream failed"));
+        assert!(!body.contains("[DONE]"));
     }
 
     #[tokio::test]

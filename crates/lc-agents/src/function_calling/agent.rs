@@ -1412,6 +1412,105 @@ mod tests {
         assert_eq!(&llm.seen()[0][1..], history.as_slice());
     }
 
+    struct DelayedStreamModel {
+        release: Arc<tokio::sync::Notify>,
+        seen: Arc<Mutex<Vec<Message>>>,
+    }
+
+    #[async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for DelayedStreamModel {
+        type Error = ProviderError;
+        async fn invoke(
+            &self,
+            input: Vec<Message>,
+            config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            self.chat(input, config).await
+        }
+    }
+    #[async_trait]
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for DelayedStreamModel {
+        fn model_name(&self) -> &str {
+            "delayed"
+        }
+        fn get_num_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+        fn with_temperature(self, _: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _: usize) -> Self {
+            self
+        }
+    }
+    #[async_trait]
+    impl BaseChatModel for DelayedStreamModel {
+        async fn chat(
+            &self,
+            messages: Vec<Message>,
+            _: Option<RunnableConfig>,
+        ) -> Result<LLMResult, ProviderError> {
+            *self.seen.lock().unwrap() = messages;
+            Ok(json_reply("first second"))
+        }
+        async fn stream_chat(
+            &self,
+            messages: Vec<Message>,
+            _: Option<RunnableConfig>,
+        ) -> Result<
+            Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderError>> + Send>>,
+            ProviderError,
+        > {
+            *self.seen.lock().unwrap() = messages;
+            let release = self.release.clone();
+            let first = futures_util::stream::once(async { Ok(StreamChunk::new("first")) });
+            let second = futures_util::stream::once(async move {
+                release.notified().await;
+                Ok(StreamChunk::new(" second"))
+            });
+            Ok(Box::pin(first.chain(second)))
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_model_emits_first_chunk_before_release_with_history() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let model = DelayedStreamModel {
+            release: release.clone(),
+            seen: seen.clone(),
+        };
+        let agent = FunctionCallingAgent::new(model, vec![], None);
+        let executor = crate::AgentExecutor::new(Arc::new(agent), vec![]);
+        let history = vec![
+            Message::human("budget 300"),
+            Message::ai("noted"),
+            Message::human("what budget?"),
+        ];
+        let mut stream = executor.stream_messages(history.clone()).unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, crate::AgentStreamEvent::Text { content } if content == "first"));
+        assert_eq!(&seen.lock().unwrap()[1..], history.as_slice());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), stream.next())
+                .await
+                .is_err()
+        );
+        release.notify_one();
+        let second = stream.next().await.unwrap().unwrap();
+        assert!(
+            matches!(second, crate::AgentStreamEvent::Text { content } if content == " second")
+        );
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            crate::AgentStreamEvent::FinalAnswer { .. }
+        ));
+    }
+
     fn json_agent(llm: Arc<ScriptedLLM>, tools: Vec<Arc<dyn BaseTool>>) -> FunctionCallingAgent {
         FunctionCallingAgent::from_arc(
             llm as Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>,

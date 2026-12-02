@@ -67,6 +67,8 @@ Endpoints:
 
 The Agent backend uses the message history supplied with each request, including tool calls and their results. Clients must send the conversation history again on subsequent requests; the backend does not retain it between requests.
 
+With Agent streaming, public model text is emitted incrementally; tool events and separate thinking fields are not sent. A model can emit public text before requesting a tool, and such text is also streamed. If a stream fails, the endpoint emits an error event without a `[DONE]` marker. JSON tool mode buffers its protocol response.
+
 > `lc serve` is a development surface. For sessions, multi-tenancy, quotas,
 > metrics, and deployment, use [`lc-runtime`](./runtime.md).
 

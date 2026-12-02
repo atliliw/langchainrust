@@ -9,7 +9,7 @@
 - [x] **P1 Budget controls for unpriced models.** Can be developed in parallel with multi-turn conversations.
 - [x] **P2 Offline evaluation.** Reuse the evaluation command after scorer validation is in place.
 - [x] **P2 Scaffold parameter validation.** Can be delivered independently.
-- [ ] **P2 Agent streaming responses.** Integrate with the same execution path after multi-turn messages pass acceptance testing.
+- [x] **P2 Agent streaming responses.** Integrate with the same execution path after multi-turn messages pass acceptance testing.
 
 ## 1. Evaluation Scorer Validation
 
@@ -68,6 +68,8 @@ The Agent backend waits for the complete answer and then sends the entire text a
 **Target behavior:** Once the model begins generating a displayable final answer, send text to the client incrementally, using the same context as multi-turn requests. Content produced by tool calls and intermediate reasoning must follow the existing rules for external output.
 
 **Acceptance:** Have a test model emit a first chunk, then wait for a test signal before emitting a second. The client must read the first chunk before the signal is released, then receive the second chunk and completion event in order. Also test a failure midstream and confirm the client can identify an abnormal termination; ordinary non-streaming requests must still return the complete answer.
+
+**Delivery record:** The Agent backend forwards public text incrementally using request-scoped history, suppresses tool events and separate thinking fields, and emits an error without a success marker on stream failure. A delayed test model verifies the first chunk arrives before the second is released; adapter and SSE tests cover ordering, errors, and non-streaming responses. Public model text emitted before a tool call is also streamed, as in the existing Agent stream API; JSON tool mode remains buffered.
 
 ## Delivery Records
 
