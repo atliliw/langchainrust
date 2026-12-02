@@ -88,17 +88,20 @@ let bound = llm.pipe(RunnableConfig::new().with_tag("production"));
 ## Stream Events
 
 ```rust
-use langchainrust::LcelStreamEvent;
+use futures_util::StreamExt;
+use langchainrust::core::runnables::RunnableEvent;
 
-// LCEL streaming via transform()
-let stream = chain.transform(input_stream, config).await?;
-while let Some(event) = stream.next().await {
+// astream_events() is synchronous to call; poll the returned stream.
+let mut events = chain.astream_events(input, None);
+while let Some(event) = events.next().await {
     match event? {
-        LcelStreamEvent::OnLlmStart { .. } => { /* ... */ }
-        LcelStreamEvent::OnLlmStream { token } => print!("{}", token),
-        LcelStreamEvent::OnLlmEnd { .. } => { /* ... */ }
-        LcelStreamEvent::OnToolEnd { output } => { /* ... */ }
-        LcelStreamEvent::OnChainEnd { output } => { /* ... */ }
+        RunnableEvent::ChainStart { name, .. } => println!("start: {name}"),
+        RunnableEvent::LlmToken { token, .. } => print!("{token}"),
+        RunnableEvent::LlmEnd { .. } => println!(),
+        RunnableEvent::ToolEnd { output, .. } => println!("tool: {output}"),
+        RunnableEvent::ChainEnd { .. } => {}
+        RunnableEvent::Output(chunk) => println!("output: {chunk:?}"),
+        _ => {}
     }
 }
 ```

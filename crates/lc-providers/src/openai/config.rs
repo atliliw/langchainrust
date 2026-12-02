@@ -112,6 +112,9 @@ pub struct OpenAIConfig {
     pub capability_enforcement: CapabilityEnforcement,
     /// Optional observer receiving one event per checked request.
     pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
+    /// Provider slug used in capability errors and observer events
+    /// (`"openai"` for the native client, `"deepseek"` etc. for wrappers).
+    pub provider_slug: String,
 }
 
 impl std::fmt::Debug for OpenAIConfig {
@@ -143,6 +146,7 @@ impl std::fmt::Debug for OpenAIConfig {
                 "capability_observer",
                 &self.capability_observer.as_ref().map(|_| "<observer>"),
             )
+            .field("provider_slug", &self.provider_slug)
             .finish()
     }
 }
@@ -172,6 +176,7 @@ impl Default for OpenAIConfig {
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
             capability_observer: None,
+            provider_slug: "openai".to_string(),
         }
     }
 }
@@ -357,6 +362,12 @@ impl OpenAIConfig {
     /// request.
     pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
         self.capability_observer = Some(observer);
+        self
+    }
+
+    /// Sets the provider slug used in capability errors and events.
+    pub fn with_provider_slug(mut self, slug: impl Into<String>) -> Self {
+        self.provider_slug = slug.into();
         self
     }
 }

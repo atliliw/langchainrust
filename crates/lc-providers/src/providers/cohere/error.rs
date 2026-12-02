@@ -5,6 +5,8 @@
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum CohereError {
+    /// Configuration error (capability negotiation).
+    Config(String),
     /// HTTP request error.
     Http(String),
     /// API error (non-2xx response).
@@ -20,6 +22,7 @@ pub enum CohereError {
 impl std::fmt::Display for CohereError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CohereError::Config(msg) => write!(f, "Cohere config error: {}", msg),
             CohereError::Http(msg) => write!(f, "Cohere HTTP error: {}", msg),
             CohereError::Api(msg) => write!(f, "Cohere API error: {}", msg),
             CohereError::Parse(msg) => write!(f, "Cohere parse error: {}", msg),

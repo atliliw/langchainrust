@@ -13,6 +13,7 @@ cargo run -p langchainrust --example openai_server --features openai-server
 ## Python
 
 ```bash
+# Not published to PyPI yet — install from the repository:
 pip install -e sdks/python
 ```
 
@@ -57,8 +58,8 @@ Errors raise `LangChainRustError` with an optional `status`.
 ## TypeScript
 
 ```bash
-npm install langchainrust
-# or, from this repository: npm install ./sdks/typescript
+# Not published to npm yet — install from the repository:
+npm install ./sdks/typescript
 ```
 
 ```ts
@@ -99,6 +100,11 @@ print(client.chat.completions.create(
 
 - These clients are thin: they only speak HTTP and do not re-implement agent
   logic.
-- Sampling parameters belong to the backend configuration; the request-level
-  `temperature` / `max_tokens` are accepted for compatibility but do not
-  override it.
+- They are not yet published to PyPI/npm; both `pyproject.toml` and
+  `package.json` are installable from the repository.
+- Sampling parameters are backend configuration. The two servers differ:
+  - `lc serve` **ignores** `temperature` / `max_tokens` / `tools` silently.
+  - `lc-runtime` **rejects** unsupported request fields with `400` (including
+    `temperature`, `max_tokens`, `tools`, `n`, `logprobs`, `stop`, `user`), so
+    a client cannot mistake a dropped parameter for an honored one.
+- For production, use [`lc-runtime`](./runtime.md); for a local demo, `lc serve`.

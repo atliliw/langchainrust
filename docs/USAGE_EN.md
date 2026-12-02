@@ -186,6 +186,10 @@ This document provides detailed usage instructions. For a quick overview, see [R
     - ChatBackend / ModelBackend
     - /v1/models and /v1/chat/completions
     - SSE streaming
+  - [7.4 Production runtime (lc-runtime)](#74-production-runtime-lc-runtime--v0330)
+    - Sessions and request validation
+    - Auth and metrics
+    - Batch-1 boundaries
 - **Chapter 8 · Safety, Observability & Quality**
   - [8.1 Guardrails](#81-guardrails)
     - Guardable
@@ -5921,7 +5925,44 @@ impl ChatBackend for MyAgentBackend {
 }
 ```
 
-Current limits: the `tool` role and `tool_calls` response fields are not mapped yet; `temperature` / `max_tokens` are accepted but do not override the backend per request — sampling belongs to the backend configuration.
+Current limits: this router is stateless (no sessions); `tool` role, `tool_calls`
+responses, and streaming tool deltas **are** mapped, but `temperature` /
+`max_tokens` / top-level `tools` are ignored. Use `lc-runtime` (section 7.4) for
+sessions, metrics, and explicit `400`s on unsupported fields.
+
+### 7.4 Production Runtime (`lc-runtime`) ✨ v0.33.0
+
+`lc-runtime` is the deployable HTTP surface, separate from the `lc serve` demo:
+
+```bash
+cargo run -p lc-runtime
+LC_RUNTIME_BIND=0.0.0.0:8080 LC_RUNTIME_API_KEYS=secret cargo run -p lc-runtime
+```
+
+| Endpoint | Behavior |
+|---|---|
+| `POST /v1/chat/completions` | JSON + SSE; final chunk carries `usage` |
+| `GET /v1/models` | Configured model |
+| `GET /healthz` / `/readyz` | Probes (unauthenticated) |
+| `GET /metrics` | Prometheus text |
+
+Configuration is TOML (`LC_RUNTIME_CONFIG`) with env overrides:
+`LC_RUNTIME_BIND`, `LC_RUNTIME_API_KEYS`, `LC_RUNTIME_MODEL`,
+`LC_RUNTIME_MAX_MESSAGES`, `LC_RUNTIME_REQUEST_TIMEOUT_SECS`.
+
+Session semantics: send `session_id` (or `conversation_id`) and the server uses
+stored history plus the last user message; the turn is persisted after a
+successful completion. History is trimmed to an **even** `max_messages` (whole
+turns), and the in-memory store keeps at most 1024 sessions by default (oldest
+evicted).
+
+Request fields accepted: `messages`, `stream`, `session_id` / `conversation_id`,
+`model`. Other OpenAI fields (`tools`, `tool_choice`, `response_format`,
+`logprobs`, `n`, `temperature`, `max_tokens`, `top_p`, `stop`, `user`) return
+`400` rather than being silently dropped.
+
+Batch-1 boundaries: in-memory sessions only; single chat model binary; no
+tenancy/quotas/rate limiting/TLS/embeddings/responses/deployment manifests.
 
 ## Chapter 8 · Safety, Observability & Quality
 

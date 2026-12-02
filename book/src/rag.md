@@ -259,6 +259,53 @@ Properties:
 - the original content is preserved under the context prefix, and the context
   stays auditable in metadata.
 
+## Chunking & Splitters
+
+Every splitter implements `TextSplitter::split_text(&self, text) -> Vec<String>`.
+
+| Splitter | Best for |
+|---|---|
+| `RecursiveCharacterSplitter::new(size, overlap)` | General prose; tries paragraph → sentence → character |
+| `TokenSplitter::new(tokens, overlap)` | Word-count budget; deterministic, no tokenizer dependency |
+| `MarkdownHeaderSplitter::new().with_max_level(n)` | Split on heading levels, keeping sections together |
+| `CodeSplitter::new(size, overlap).with_language("rust")` | Split on language syntax boundaries |
+| `SemanticSplitter::new(embeddings, threshold, max_chunk)` | Embedding-based breakpoints (async) |
+
+```rust
+use langchainrust::retrieval::{RecursiveCharacterSplitter, TextSplitter};
+
+let splitter = RecursiveCharacterSplitter::new(1_000, 200);
+let chunks: Vec<String> = splitter.split_text(&document.content);
+```
+
+```rust
+use langchainrust::retrieval::{MarkdownHeaderSplitter, CodeSplitter, TokenSplitter};
+
+let markdown = MarkdownHeaderSplitter::new().with_max_level(3);
+let code = CodeSplitter::new(800, 100).with_language("rust");
+let words = TokenSplitter::new(512, 64);
+```
+
+Semantic splitting:
+
+```rust
+use langchainrust::retrieval::SemanticSplitter;
+
+let splitter = SemanticSplitter::new(embeddings, 0.75, 1_024);
+let chunks = splitter.split_text(text).await?;
+let documents = splitter.split_document(&document).await?;   // keeps metadata + chunk index
+```
+
+Rules of thumb:
+
+- `TokenSplitter` approximates a token by a whitespace-delimited word — it is
+  **not** a BPE tokenizer. CJK text without whitespace counts as one token per
+  contiguous run; use a character splitter for those corpora.
+- `chunk_overlap` is clamped to `[0, chunk_size-1]` so the splitter always
+  advances.
+- `SemanticSplitter` costs one embedding pass per segment; pair it with the
+  embedding cache when re-ingesting.
+
 ## Document Loaders
 
 | Loader | Format |
@@ -352,3 +399,206 @@ source, parent → children) and halves the score per hop. `EnsembleRetriever`
 fuses rankings with weighted reciprocal-rank fusion; it is read-only, like the
 index retrievers. `LlmCompressor` already provides extractive/abstractive
 contextual compression.
+
+## Context Compression (RAG-03)
+
+Compression shrinks the context handed to the generator without changing which
+documents were recalled, so it composes with every retriever.
+
+```rust
+use std::sync::Arc;
+use langchainrust::retrieval::{CompressionRetriever, CompressionMode, LlmCompressor};
+
+let compressor = LlmCompressor::new(llm)
+    .with_mode(CompressionMode::Extractive);   // or Abstractive
+
+let retriever: Arc<dyn RetrieverTrait> = Arc::new(
+    CompressionRetriever::new(Arc::new(inner), Arc::new(compressor)),
+);
+```
+
+- **Extractive** keeps relevant sentences verbatim; best when citations must
+  quote the source.
+- **Abstractive** rewrites/summarizes; cheaper context, less verbatim fidelity.
+- `NoopCompressor` / `CompressionRetriever::with_noop` are deterministic
+  pass-throughs for tests.
+- An empty model response keeps the original document instead of erasing it.
+
+## Self-Query Retrieval
+
+Let the model split a natural-language query into `{ query, filter }`, then run
+a metadata-filtered vector search.
+
+```rust
+use std::sync::Arc;
+use langchainrust::retrieval::SelfQueryRetriever;
+
+let retriever = SelfQueryRetriever::new(
+    llm,
+    vector_store,
+    embeddings,
+    vec!["year".into(), "department".into()],  // allowed filter attributes
+);
+```
+
+- An empty whitelist **disables filtering** (LLM filters are ignored with a
+  warning).
+- With a non-empty whitelist, a filter on an unknown field returns
+  `RetrieverError::InvalidFilter` — it never silently drops the filter and
+  returns data that should have been excluded.
+- The split uses structured tool arguments, falling back to text parsing when
+  the model cannot bind tools.
+
+## Parent-Document Retrieval
+
+Index small chunks, return the enclosing parent document. Good when chunks are
+precise for matching but too narrow for generation.
+
+```rust
+use std::sync::Arc;
+use langchainrust::retrieval::ParentDocumentRetriever;
+
+let retriever = ParentDocumentRetriever::new(store);       // default config
+let retriever = ParentDocumentRetriever::with_config(store, config);
+```
+
+A leaf hit returns its parent; scores come from the leaf match.
+
+## Context Editing
+
+Post-process retrieved documents deterministically: deduplicate near-identical
+hits, remove redundant repeated passages, and fit a character budget.
+
+```rust
+use langchainrust::retrieval::{ContextEditor, ContextEditorConfig};
+
+let editor = ContextEditor::with_config(
+    ContextEditorConfig::new()
+        .with_dedup(true)
+        .with_dedup_threshold(0.9)
+        .with_trim_redundant(true)
+        .with_max_chars(Some(12_000))
+        .with_max_documents(Some(8)),
+);
+
+let kept = editor.edit(&documents);   // Vec<EditedDoc>, with DropReason
+```
+
+`EditedDoc` records why a document was dropped (`DropReason`), so context
+reduction is auditable rather than silent.
+
+Free functions are available when you only need one step:
+`dedup_hits`, `trim_redundant`, `fit_to_budget`.
+
+## Context Injection
+
+Prepend the parent title/section to each chunk so the generator sees local
+context that the chunk itself does not repeat.
+
+```rust
+use langchainrust::retrieval::{ContextInjectionConfig, ContextInjector};
+
+let injector = ContextInjector::with_config(
+    ContextInjectionConfig::new()
+        .with_window(2)
+        .with_max_ctx_chars(400),
+);
+
+let enriched = injector.inject(&chunks);
+let enriched = injector.inject_with_title("Chapter 3 — Billing", &chunks);
+```
+
+Injected documents are marked so `ContextInjector::is_injected` can avoid
+double-prefixing on a re-run.
+
+## Iterative & Agentic Retrieval
+
+`IterativeRetriever` re-queries until a hit clears a confidence threshold or the
+round cap is reached:
+
+```rust
+use std::sync::Arc;
+use langchainrust::retrieval::IterativeRetriever;
+
+let retriever = IterativeRetriever::new(Arc::new(inner))
+    .with_max_rounds(3)
+    .with_top_k(4)
+    .with_min_score(0.5);
+```
+
+`AgenticRetriever` delegates query refinement to an `AgenticPlanner` and stops
+explicitly (`Sufficient` / `NoHits` / `MaxRoundsReached`):
+
+```rust
+use langchainrust::retrieval::agentic_retrieval::AgenticRetriever;
+
+let retriever = AgenticRetriever::new(Arc::new(inner), planner)
+    .with_max_rounds(3)
+    .with_top_k(4);
+```
+
+Both report how many rounds ran and which termination reason fired, so cost and
+behavior are observable.
+
+## Unified Hybrid Index
+
+One index over BM25 + vector retrieval, with a single ingestion path:
+
+```rust
+use std::sync::Arc;
+use langchainrust::retrieval::{FusionMode, HybridIndexConfig, UnifiedHybridIndex};
+
+let index = UnifiedHybridIndex::with_config(
+    embeddings,
+    vector_store,
+    1536,                         // retained for API compatibility
+    HybridIndexConfig::new()
+        .with_chunk_size(512)
+        .with_top_k(20, 20)       // bm25_k, vector_k
+        .with_fusion(FusionMode::Rrf),
+);
+```
+
+`FusionMode::Rrf` ranks by reciprocal rank (default); `FusionMode::Weighted {
+bm25_weight, vector_weight }` min-max normalizes both score sets before a
+weighted sum. Use RRF when score scales are incomparable, weighted when you have
+calibrated both signals.
+
+## Answer Confidence
+
+Generate with token logprobs and flag low-confidence spans — no second scoring
+call.
+
+```toml
+[dependencies]
+langchainrust = { version = "0.33", features = ["hallucination-spans"] }
+```
+
+```rust
+let result = pipeline.query_with_confidence("What changed in 0.33?").await?;
+println!("mean_prob={}", result.confidence.mean_prob);
+println!("perplexity={}", result.confidence.perplexity);
+for span in &result.confidence.spans {
+    println!("low confidence: {:?}", span);
+}
+```
+
+- Confidence comes from the answer's own logprobs; it is a signal, **not a fact
+  check**. A model can be confidently wrong.
+- `NoLogprobs` means the provider ignored `logprobs: true`; fall back to a judge
+  model rather than treating it as low confidence.
+- `HallucinationSpanEvaluator` merges consecutive low-probability tokens into
+  spans.
+
+## Choosing a retrieval stack
+
+| Problem | Layer |
+|---|---|
+| Recall too low on short chunks | Contextual Retrieval, Parent-Document |
+| Context too long / noisy | Context Editing, Compression |
+| Query needs metadata filters | Self-Query |
+| One query is not enough | Multi-Query, Iterative, Agentic |
+| Precision still poor | Hybrid + Rerank (RRF/weighted, Cohere/Jina/ColBERT) |
+| Multi-hop / corpus-level questions | GraphRAG, RAPTOR |
+| Need to know when to trust the answer | Answer Confidence |
+

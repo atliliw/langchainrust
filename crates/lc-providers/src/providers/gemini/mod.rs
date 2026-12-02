@@ -33,6 +33,10 @@ use lc_core::http::{HttpClient, RequestOptions};
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
+use lc_core::model_registry::{
+    Capability, CapabilityDecision, CapabilityEnforcement, CapabilityObserver, CapabilityPolicy,
+    ModelCapabilities,
+};
 use lc_core::runnables::{run_tree_from_config, Runnable};
 use lc_core::text::truncate_at_char_boundary;
 use lc_core::tools::{StructuredOutput, ToolDefinition};
@@ -82,6 +86,14 @@ pub struct GeminiConfig {
     pub tools: Option<Vec<ToolDefinition>>,
     /// Tool choice mode: "auto" (AUTO), "none" (NONE), or "any" (ANY).
     pub tool_choice: Option<String>,
+    /// Declared model capabilities.
+    pub capabilities: Option<ModelCapabilities>,
+    /// Fallback policy for unsupported declared capabilities.
+    pub capability_policy: CapabilityPolicy,
+    /// When capabilities are checked.
+    pub capability_enforcement: CapabilityEnforcement,
+    /// Optional observer for capability decisions.
+    pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
 }
 
 impl std::fmt::Debug for GeminiConfig {
@@ -97,6 +109,13 @@ impl std::fmt::Debug for GeminiConfig {
             .field("top_k", &self.top_k)
             .field("tools", &self.tools)
             .field("tool_choice", &self.tool_choice)
+            .field("capabilities", &self.capabilities)
+            .field("capability_policy", &self.capability_policy)
+            .field("capability_enforcement", &self.capability_enforcement)
+            .field(
+                "capability_observer",
+                &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
             .finish()
     }
 }
@@ -113,6 +132,10 @@ impl Default for GeminiConfig {
             top_k: None,
             tools: None,
             tool_choice: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         }
     }
 }
@@ -151,6 +174,30 @@ impl GeminiConfig {
             model,
             ..Default::default()
         })
+    }
+
+    /// Declares which capabilities this model supports.
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets the fallback policy for unsupported declared capabilities.
+    pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.capability_policy = policy;
+        self
+    }
+
+    /// Selects when capabilities are checked.
+    pub fn with_capability_enforcement(mut self, enforcement: CapabilityEnforcement) -> Self {
+        self.capability_enforcement = enforcement;
+        self
+    }
+
+    /// Attaches an observer for capability decisions.
+    pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
+        self.capability_observer = Some(observer);
+        self
     }
 
     /// Sets the model name.
@@ -652,8 +699,53 @@ impl GeminiChat {
             .unwrap_or_else(|| Self::text_part(crate::media::content_part_text_fallback(part)))
     }
 
+    /// Capabilities this request needs.
+    fn requested_capabilities(&self, messages: &[Message], stream: bool) -> Vec<Capability> {
+        let mut requested = Vec::new();
+        if self.config.tools.is_some() || self.config.tool_choice.is_some() {
+            requested.push(Capability::Tools);
+        }
+        if stream {
+            requested.push(Capability::Streaming);
+        }
+        if messages.iter().any(crate::capability::message_has_image) {
+            requested.push(Capability::Vision);
+        }
+        if messages.iter().any(crate::capability::message_has_audio) {
+            requested.push(Capability::Audio);
+        }
+        requested
+    }
+
+    /// Resolves capabilities and applies message-level fallbacks.
+    fn prepare_request(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+    ) -> Result<crate::capability::Prepared, GeminiError> {
+        let requested = self.requested_capabilities(&messages, stream);
+        let gate = crate::capability::CapabilityGate {
+            provider: "gemini",
+            model: &self.config.model,
+            capabilities: self.config.capabilities,
+            enforcement: self.config.capability_enforcement,
+            policy: &self.config.capability_policy,
+            observer: self.config.capability_observer.as_ref(),
+        };
+        crate::capability::prepare(&gate, messages, requested, None).map_err(GeminiError::Config)
+    }
+
     /// Builds the API request body
+    #[allow(dead_code)]
     fn build_request(&self, messages: Vec<Message>) -> GeminiRequest {
+        self.build_request_with_decision(messages, None)
+    }
+
+    fn build_request_with_decision(
+        &self,
+        messages: Vec<Message>,
+        decision: Option<&CapabilityDecision>,
+    ) -> GeminiRequest {
         let (contents, system_text) = self.build_contents(messages);
 
         let system_instruction = system_text.map(|text| GeminiSystemInstruction {
@@ -690,31 +782,39 @@ impl GeminiChat {
             system_instruction,
             generation_config,
             // H7: Convert ToolDefinition to Gemini functionDeclarations
-            tools: self.config.tools.as_ref().map(|tools| {
-                vec![GeminiToolDeclaration {
-                    function_declarations: tools
-                        .iter()
-                        .map(|td| GeminiFunctionDeclaration {
-                            name: td.function.name.clone(),
-                            description: td.function.description.clone(),
-                            parameters: td.function.parameters.clone(),
-                        })
-                        .collect(),
-                }]
-            }),
+            tools: if decision.is_none_or(|decision| decision.native_tools) {
+                self.config.tools.as_ref().map(|tools| {
+                    vec![GeminiToolDeclaration {
+                        function_declarations: tools
+                            .iter()
+                            .map(|td| GeminiFunctionDeclaration {
+                                name: td.function.name.clone(),
+                                description: td.function.description.clone(),
+                                parameters: td.function.parameters.clone(),
+                            })
+                            .collect(),
+                    }]
+                })
+            } else {
+                None
+            },
             // H7: Convert tool_choice to Gemini function_calling_config
-            tool_config: self.config.tool_choice.as_ref().map(|choice| {
-                let mode = match choice.as_str() {
-                    "none" => "NONE",
-                    "any" => "ANY",
-                    _ => "AUTO",
-                };
-                GeminiToolConfig {
-                    function_calling_config: GeminiFunctionCallingConfig {
-                        mode: mode.to_string(),
-                    },
-                }
-            }),
+            tool_config: if decision.is_none_or(|decision| decision.native_tools) {
+                self.config.tool_choice.as_ref().map(|choice| {
+                    let mode = match choice.as_str() {
+                        "none" => "NONE",
+                        "any" => "ANY",
+                        _ => "AUTO",
+                    };
+                    GeminiToolConfig {
+                        function_calling_config: GeminiFunctionCallingConfig {
+                            mode: mode.to_string(),
+                        },
+                    }
+                })
+            } else {
+                None
+            },
         }
     }
 
@@ -800,6 +900,16 @@ impl GeminiChat {
 
     /// Internal call: sends the request to the Gemini API
     async fn chat_internal(&self, messages: Vec<Message>) -> Result<LLMResult, GeminiError> {
+        let prepared = self.prepare_request(messages, false)?;
+        self.chat_prepared(prepared.messages, prepared.decision)
+            .await
+    }
+
+    async fn chat_prepared(
+        &self,
+        messages: Vec<Message>,
+        decision: Option<CapabilityDecision>,
+    ) -> Result<LLMResult, GeminiError> {
         // §4: fail fast on an empty key (covers manual `Config::new("")` /
         // post-construction mutation) instead of shipping a keyless
         // `x-goog-api-key` header that 401s over the wire — mirrors the
@@ -822,9 +932,11 @@ impl GeminiChat {
             .map_err(|e| GeminiError::ApiError(e.to_string()))?;
         // The unified HTTP layer takes a `serde_json::Value`; serialize the
         // typed request at the boundary.
-        let request_body = serde_json::to_value(self.build_request(messages)).map_err(|e| {
-            GeminiError::ParseError(format!("failed to serialize Gemini request: {e}"))
-        })?;
+        let request_body =
+            serde_json::to_value(self.build_request_with_decision(messages, decision.as_ref()))
+                .map_err(|e| {
+                    GeminiError::ParseError(format!("failed to serialize Gemini request: {e}"))
+                })?;
 
         // 0.22.0 audit fix (H-P2): retry transient failures (429/5xx/network).
         // A14: non-idempotent POST — the unified client's default
@@ -876,15 +988,26 @@ impl GeminiChat {
         );
 
         // B7: same media resolution as the non-streaming path.
-        let mut messages = messages;
+        let prepared = self.prepare_request(messages, true)?;
+
+        // Streaming fallback: return the complete answer as one chunk.
+        if !prepared.streaming(true) {
+            let result = self
+                .chat_prepared(prepared.messages, prepared.decision.clone())
+                .await?;
+            return Ok(crate::capability::single_chunk_stream(result));
+        }
+
+        let mut messages = prepared.messages;
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::Gemini)
             .await
             .map_err(|e| GeminiError::ApiError(e.to_string()))?;
         // The unified HTTP layer takes a `serde_json::Value`; serialize the
         // typed request at the boundary.
-        let request_body = serde_json::to_value(self.build_request(messages)).map_err(|e| {
-            GeminiError::ParseError(format!("failed to serialize Gemini request: {e}"))
-        })?;
+        let request_body = serde_json::to_value(
+            self.build_request_with_decision(messages, prepared.decision.as_ref()),
+        )
+        .map_err(|e| GeminiError::ParseError(format!("failed to serialize Gemini request: {e}")))?;
 
         let byte_stream = self
             .http_sse
@@ -1201,6 +1324,14 @@ impl BaseLanguageModel<Vec<Message>, LLMResult> for GeminiChat {
 
 #[async_trait]
 impl BaseChatModel for GeminiChat {
+    fn uses_json_tool_protocol(&self) -> bool {
+        crate::capability::uses_json_tool_protocol(
+            self.config.capabilities,
+            self.config.capability_enforcement,
+            &self.config.capability_policy,
+        )
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,

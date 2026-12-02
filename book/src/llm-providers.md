@@ -1,6 +1,7 @@
 # LLM Providers
 
-LangChainRust supports 12 LLM providers through a unified `BaseChatModel` trait.
+LangChainRust exposes every provider through the same `BaseChatModel` trait:
+10 native implementations plus OpenAI-compatible presets (see the table).
 
 ## Supported Providers
 
@@ -89,10 +90,73 @@ deltas), structured output, multimodal image/document blocks, usage and
 binary event-stream framing natively (no AWS SDK); it also honours the run's
 cancellation token.
 
+## OpenAI Assistants API
+
+Stateful assistants with server-side threads and `requires_action` tool
+dispatch.
+
+```rust
+use std::sync::Arc;
+use langchainrust::{BaseTool, Calculator, OpenAIAssistant, OpenAIConfig};
+
+let config = OpenAIConfig::from_env_result()?;
+let mut assistant = OpenAIAssistant::create(
+    config,
+    "gpt-4o-mini",
+    "You are a concise assistant.",
+).await?;
+
+assistant.register_tool(Arc::new(Calculator::new()) as Arc<dyn BaseTool>);
+let answer = assistant.run_once("What is 25 * 37?").await?;
+```
+
+- `create_with_tools(config, model, instructions, ToolRegistry)` creates the
+  assistant with tools in one call.
+- `from_id(config, assistant_id)` re-attaches to an existing assistant.
+- `run_once` creates a thread, sends one message, executes the required tool
+  calls, submits the outputs, and returns the final answer.
+- `with_poll_config` tunes polling for long runs.
+
+Assistants are OpenAI-only and stateful on the provider side; use
+`FunctionCallingAgent` for a portable local tool loop.
+
+## OpenAI Responses API
+
+The Responses endpoint is exposed as a normal `BaseChatModel` with built-in
+server tools.
+
+```rust
+use langchainrust::language_models::{BuiltinTool, ResponsesConfig, ResponsesModel};
+use langchainrust::{BaseChatModel, Message};
+
+let model = ResponsesModel::new(ResponsesConfig::new(
+    std::env::var("OPENAI_API_KEY")?,
+))
+.with_builtin_tool(BuiltinTool::WebSearch);
+
+let answer = model
+    .chat(vec![Message::human("Summarize today's Rust release notes")], None)
+    .await?;
+```
+
+Built-in tools:
+
+| Tool | Purpose |
+|---|---|
+| `BuiltinTool::WebSearch` | Server-side web search |
+| `BuiltinTool::FileSearch { vector_store_ids }` | Search OpenAI vector stores |
+| `BuiltinTool::CodeInterpreter` | Server-side Python sandbox |
+| `BuiltinTool::ComputerUse { .. }` | GUI automation |
+
+`bind_tools` is also available for your own function tools. Chat Completions
+remains the portable default; the Responses API is OpenAI-specific.
+
 ## Capability Negotiation
 
 Provider feature sets differ. Since 0.33.0 a client can declare what a model
-supports and have the request path check it before any HTTP call:
+supports and have the request path check it before any HTTP call. The full API,
+enforcement modes, fallbacks, and the generated provider × capability matrix are
+documented in [Capability Negotiation](./capabilities.md).
 
 ```rust
 use langchainrust::{CapabilityPolicy, ModelCapabilities, OpenAIConfig, ToolsFallback};
@@ -118,6 +182,10 @@ features (prompt cache, logprobs, reasoning, audio) are disabled and recorded
 rather than fatal. `CapabilityObserver` receives one structured event per
 checked request for metrics or tracing. Provider defaults and the full matrix
 live in `docs/providers-matrix.md`.
+
+Enforcement is wired into every provider request path: OpenAI,
+OpenAI-compatible presets, DeepSeek / Moonshot / Qwen / Zhipu / Mistral,
+Azure, Anthropic, Gemini, Ollama, Cohere, and Bedrock (`bedrock` feature).
 
 ## Streaming
 
@@ -145,7 +213,7 @@ let image = llm.generate_image("A cat wearing a hat").await?;
 ## Retry & Fallback
 
 ```rust
-use langchainrust::runnables::{RetryConfig, RunnableExt};
+use langchainrust::core::runnables::{RetryConfig, RunnableExt};
 
 let llm_with_retry = llm.with_retry(RetryConfig::new(3));
 ```

@@ -94,6 +94,14 @@ impl FunctionCallingAgent {
                 Arc::from(boxed) as Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>
             })
             .unwrap_or_else(|| Arc::new(wrapped));
+        // A provider that declared tools unsupported and chose the JSON
+        // fallback tells the agent to switch protocols here, so dropping the
+        // `tools` field does not silently leave the model without tools.
+        let tool_mode = if llm_with_tools.uses_json_tool_protocol() {
+            ToolCallingMode::Json
+        } else {
+            ToolCallingMode::Native
+        };
 
         Self {
             llm: llm_with_tools,
@@ -101,7 +109,7 @@ impl FunctionCallingAgent {
             system_prompt,
             last_token_usage: std::sync::RwLock::new(None),
             max_iterations: 10,
-            tool_mode: ToolCallingMode::Native,
+            tool_mode,
         }
     }
 
@@ -124,6 +132,11 @@ impl FunctionCallingAgent {
                 Arc::from(boxed) as Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>
             })
             .unwrap_or(llm);
+        let tool_mode = if llm_with_tools.uses_json_tool_protocol() {
+            ToolCallingMode::Json
+        } else {
+            ToolCallingMode::Native
+        };
 
         Self {
             llm: llm_with_tools,
@@ -131,7 +144,7 @@ impl FunctionCallingAgent {
             system_prompt,
             last_token_usage: std::sync::RwLock::new(None),
             max_iterations: 10,
-            tool_mode: ToolCallingMode::Native,
+            tool_mode,
         }
     }
 
@@ -1389,5 +1402,77 @@ mod tests {
             "only the final answer is emitted"
         );
         assert_eq!(llm.stream_calls(), 0, "protocol JSON is never streamed");
+    }
+
+    /// Model that declares the JSON tool protocol (as a provider does after
+    /// `ToolsFallback::JsonMode`).
+    struct JsonProtocolLLM;
+
+    #[async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for JsonProtocolLLM {
+        type Error = ProviderError;
+
+        async fn invoke(
+            &self,
+            input: Vec<Message>,
+            config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            self.chat(input, config).await
+        }
+    }
+
+    #[async_trait]
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for JsonProtocolLLM {
+        fn model_name(&self) -> &str {
+            "json-protocol"
+        }
+        fn get_num_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+        fn with_temperature(self, _: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _: usize) -> Self {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl BaseChatModel for JsonProtocolLLM {
+        async fn chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            Ok(LLMResult {
+                content: String::new(),
+                model: "json-protocol".to_string(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: None,
+            })
+        }
+
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
+        {
+            Err(ProviderError::Config("streaming not used".to_string()))
+        }
+
+        fn uses_json_tool_protocol(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn agent_auto_switches_to_json_when_provider_declares_it() {
+        let llm: Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync> =
+            Arc::new(JsonProtocolLLM);
+        let agent = FunctionCallingAgent::from_arc(llm, vec![Arc::new(Calculator::new())], None);
+        assert_eq!(agent.tool_mode, ToolCallingMode::Json);
     }
 }

@@ -457,6 +457,116 @@ Older peers that omit the fields are still accepted as `complete`. `tools/list` 
 `server/discover` sort tools by name before pagination, keeping client caches and
 prompt-cache hit rates stable.
 
+## Advanced surfaces: auth, approvals, sandbox, skills, tasks
+
+### OAuth 2.1 client flow
+
+Remote MCP servers can require OAuth. Use `DiscoveryMode::Public` in production
+(HTTPS only); `Dev` allows plain HTTP on loopback only.
+
+```rust
+use langchainrust::mcp::oauth2::{
+    discover_authorization_server_config, DiscoveryConfig, DiscoveryMode,
+    OAuthTokenClient,
+};
+
+let discovery = DiscoveryConfig::new(DiscoveryMode::Public);
+let metadata = discover_authorization_server_config("https://mcp.example", discovery).await?;
+
+let token_client = OAuthTokenClient::new(metadata.token_endpoint, "client-id");
+let tokens = token_client
+    .exchange_authorization_code("code", "https://app.example/cb", Some("pkce-verifier"), None)
+    .await?;
+
+// Refresh later:
+let refreshed = token_client.refresh().await?;
+```
+
+`StaticBearerToken` is the no-flow alternative; the server validator is
+`TokenValidator` (`StaticBearerValidator` or `JwtIssValidator`).
+
+### Tool execution approval
+
+`ToolExecutionPolicy` is **fail-closed** by default:
+
+```rust
+use langchainrust::mcp::execution::{ToolCallApprover, ToolExecutionPolicy};
+
+let policy = ToolExecutionPolicy::RequireApproval; // default
+// or: Sandboxed(Arc<ServerSandbox>) / AllowUnattended
+```
+
+A `ToolCallApprover` receives `(server, tool, arguments)` and returns `Ok(())`
+or `Err(reason)`; a denial happens before dispatch, so the server never sees the
+call.
+
+### Server sandbox
+
+`ServerSandbox` constrains what a remote server may ask for: tool ACL
+(deny-first), per-parameter rules, and egress policy.
+
+```rust
+use langchainrust::mcp::sandbox::{EgressPolicy, ParamRule, ServerSandbox};
+
+let sandbox = ServerSandbox::new("my-server")
+    .with_allowed_tools(["read_file", "search"])
+    .with_param_rule(ParamRule::RejectContains {
+        field: "path".into(),
+        forbidden: vec!["..".into()],
+    })
+    .with_egress(EgressPolicy::new().allow("api.example.com"))
+    .with_max_audit(1_000);
+```
+
+`ToolExecutionPolicy::Sandboxed(Arc::new(sandbox))` makes the sandbox the
+authority for unattended calls.
+
+### Skills (SEP-2640)
+
+A server can ship `SKILL.md`-style capability documents:
+
+```rust
+use langchainrust::mcp::skills::McpSkill;
+
+let skill = McpSkill {
+    name: "release-checklist".into(),
+    description: "Steps to cut a release".into(),
+    version: "1.0.0".into(),
+    content: include_str!("../skills/release-checklist.md").into(),
+};
+
+let server = MCPServer::new().with_skill(skill);
+```
+
+Clients discover them with `skills/list` (manifest) and `skills/get` (full
+body). Content is opaque text; execution stays with the caller.
+
+### Tasks
+
+Long-running work is exposed through `TaskProvider`:
+
+```rust
+use langchainrust::mcp::tasks::{TaskProvider, TaskResponse};
+use langchainrust::mcp::MCPError;
+
+#[async_trait::async_trait]
+impl TaskProvider for MyTasks {
+    async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError> { /* ... */ }
+    async fn cancel_task(&self, id: &str) -> Result<bool, MCPError> { /* ... */ }
+}
+
+let server = MCPServer::new().with_task_provider(Arc::new(MyTasks));
+```
+
+Unregistered tasks return `method_not_found` (an honest boundary), not an empty
+success.
+
+### Pagination
+
+`tools/list`, `resources/list`, and `prompts/list` accept `cursor` and return
+`nextCursor`. Providers expose `list_*_page` and the stateless/stdio/streamable
+clients forward the cursor, so large catalogs page end-to-end.
+
 ## Protocol Details
 
 - **Version**: `2026-07-28` (stateless single-track)
@@ -466,12 +576,33 @@ prompt-cache hit rates stable.
 
 ## Sub-Protocol Support
 
+`Client` = the client-side API you call; `Server` = the server-side wiring needed
+to answer it. An unregistered provider returns `method_not_found` (an explicit
+boundary, not a silent empty result).
+
 | Sub-protocol | Client | Server |
-|-------------|--------|--------|
-| Tools | `list_tools`, `call_tool` | `serve_stdio`, `serve_http` |
-| Resources | `list_resources`, `read_resource` | -- |
-| Prompts | `list_prompts`, `get_prompt` | -- |
-| Sampling | `create_message` | -- |
-| Completion | `complete` | -- |
-| Roots | `list_roots` | -- |
-| Elicitation | `elicit` | -- |
+|---|---|---|
+| Tools | `list_tools`, `call_tool` | `.with_tool(...)`, `serve_stdio`, `serve_http`, `serve_streamable_http` |
+| Resources | `list_resources`, `read_resource` | `.with_resource_provider(...)` → `resources/list`, `resources/read` |
+| Resource subscriptions | — | `.with_subscription_registry(...)` → `resources/subscribe`, `resources/unsubscribe`, `notifications/resources/list_changed` |
+| Prompts | `list_prompts`, `get_prompt` | `.with_prompt_provider(...)` |
+| Completion | `complete` | `.with_completion_provider(...)` |
+| Tasks | `tasks/get`, `tasks/cancel` | `.with_task_provider(...)` |
+| Skills (SEP-2640) | `skills/list`, `skills/get` | `.with_skill(...)` / `.with_skills(...)` |
+| Logging | `logging/setLevel` | `.with_log_sink(...)` → `notifications/message` |
+| Sampling (server→client) | `SamplingHandler` answers | `.with_sampling_handler(...)` → `sampling/createMessage` |
+| Roots (server→client) | `list_roots` | host-provided; no built-in server provider |
+| Elicitation (server→client) | `ElicitationHandler` answers | `.with_elicitation_handler(...)` → `elicitation/create` |
+| Discovery | `server/discover` | advertised capabilities |
+| Pagination | `nextCursor` on `tools/list`, `resources/list`, `prompts/list` | provider `list_*_page` returns the full envelope |
+
+### Directions worth remembering
+
+- `tools/call`, `resources/read`, `prompts/get`, `completion/complete` are
+  **client → server** requests.
+- `sampling/createMessage`, `roots/list`, `elicitation/create` are
+  **server → client** requests; the server needs a handler and the client needs
+  a `ClientRequestHandler`.
+- MRTR (`input_required { requestState, questions }`) is bounded by
+  `max_round_trips`; exceeding it returns `-32003`. Rate-limited methods fail
+  fast with `-32002`.

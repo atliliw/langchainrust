@@ -593,6 +593,7 @@
                 <a href="#mcp-full" class="nav-item">🔌 MCP 原语</a>
                 <a href="#a2a" class="nav-item new">🌐 A2A Agent Protocol v0.4.1</a>
                 <a href="#openai-server" class="nav-item new">🔌 OpenAI 兼容 Server v0.30.0</a>
+                <a href="#runtime" class="nav-item new">🚀 生产运行时 v0.33.0</a>
                 </div>
 
                 <div class="nav-section">
@@ -3128,8 +3129,34 @@ index.add_document(Document::new(<span class="str">"Document content"</span>)).a
                     <div class="feature-card"><h3>端点</h3><p>GET /v1/models + POST /v1/chat/completions（JSON 与 SSE）</p></div>
                     <div class="feature-card"><h3>后端抽象</h3><p>ChatBackend trait；ModelBackend 适配任意 BaseChatModel</p></div>
                     <div class="feature-card"><h3>流式</h3><p>stream: true → SSE chunk + [DONE]</p></div>
-                    <div class="feature-card"><h3>边界</h3><p>本版未映射 tool role / tool_calls；采样参数归 backend 配置</p></div>
+                    <div class="feature-card"><h3>边界</h3><p>无状态（不保留会话）；<code>tool</code> role 与 <code>tool_calls</code> 已映射；顶层 <code>tools</code> / 采样字段会被这个 demo router 忽略</p></div>
                 </div>
+                <hr class="divider">
+            </section>
+
+            <section class="module" id="runtime" style="animation-delay: 0.95s;">
+                <div class="module-header">
+                    <span class="module-icon">🚀</span>
+                    <h2>7.4 生产运行时（<code>lc-runtime</code>） <span class="badge new">v0.33.0</span></h2>
+                </div>
+                <div class="card">
+                    <p><strong>可部署的服务，不是 demo。</strong><code>lc-runtime</code> 是独立 crate：有状态会话、带真实 usage 的 OpenAI 兼容 SSE、常量时间 Bearer 鉴权、Prometheus 指标；绑定地址完全由配置决定。</p>
+                </div>
+                <div class="card-grid">
+                    <div class="feature-card"><h3>有状态会话</h3><p><code>session_id</code> / <code>conversation_id</code> 加载已存历史并写回本轮；历史按整轮裁剪，存储有上限（默认 1024 个会话）</p></div>
+                    <div class="feature-card"><h3>OpenAI 兼容 chat</h3><p><code>POST /v1/chat/completions</code>（JSON 与 SSE）；流式最后一块带 <code>usage</code>，随后 <code>[DONE]</code></p></div>
+                    <div class="feature-card"><h3>显式请求校验</h3><p>不支持的字段（<code>tools</code>、<code>temperature</code>、<code>max_tokens</code>、<code>n</code>、<code>logprobs</code> 等）返回 <code>400</code>，不静默丢弃</p></div>
+                    <div class="feature-card"><h3>运维端点</h3><p><code>/healthz</code>、<code>/readyz</code>、<code>/metrics</code>（请求、流式、错误、token、活跃会话）</p></div>
+                    <div class="feature-card"><h3>鉴权</h3><p>多 Bearer key 使用 <code>constant_time_eq</code> 比较；探针端点不鉴权；默认绑定 loopback</p></div>
+                    <div class="feature-card"><h3>配置</h3><p><code>LC_RUNTIME_CONFIG</code> 指向 TOML，环境变量覆盖；SIGINT/SIGTERM 优雅退出</p></div>
+                </div>
+                <table class="data-table"><thead><tr><th>端点</th><th>行为</th></tr></thead><tbody>
+                    <tr><td><code>POST /v1/chat/completions</code></td><td>JSON 或 SSE；流式 usage；会话持久化</td></tr>
+                    <tr><td><code>GET /v1/models</code></td><td>返回配置的模型</td></tr>
+                    <tr><td><code>GET /healthz</code> / <code>/readyz</code></td><td>存活 / 就绪探针</td></tr>
+                    <tr><td><code>GET /metrics</code></td><td>Prometheus 文本格式</td></tr>
+                </tbody></table>
+                <div class="notice-box"><p><strong>批次 1 边界</strong>：会话仅内存；二进制只服务裸 chat 模型；暂无租户/配额/限流/TLS/embeddings/responses/部署清单，属于后续批次。</p></div>
                 <hr class="divider">
             </section>
 

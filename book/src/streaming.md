@@ -12,13 +12,13 @@ LangChainRust supports streaming at multiple levels: LLM token streaming, agent 
 | LLM | `stream_chat()` | Token-by-token text |
 | Agent | `AgentExecutor::stream()` | `AgentStreamEvent` stream |
 | Chain | `BaseChain::stream()` | `StreamToken` stream |
-| LCEL | `Runnable::stream()` / `transform()` | `LcelStreamEvent` stream |
+| LCEL | `Runnable::stream()` / `astream_events()` | `RunnableEvent` stream |
 | Structured Output | `stream_structured_output()` | Partial `T` values |
 
 ## LLM Streaming
 
 ```rust
-use langchainrust::openai::OpenAIChat;
+use langchainrust::OpenAIChat;
 
 let llm = OpenAIChat::new(OpenAIConfig { streaming: true, ..Default::default() });
 let messages = vec![
@@ -75,14 +75,16 @@ while let Some(token) = stream.next().await {
 ## LCEL Streaming
 
 ```rust
-use langchainrust::LcelStreamEvent;
+use futures_util::StreamExt;
+use langchainrust::core::runnables::RunnableEvent;
 
-let stream = pipeline.stream(input, None).await?;
-while let Some(event) = stream.next().await {
+let mut events = pipeline.astream_events(input, None);
+while let Some(event) = events.next().await {
     match event? {
-        LcelStreamEvent::OnLlmStream { token } => print!("{}", token),
-        LcelStreamEvent::OnToolEnd { output } => println!("Tool: {}", output),
-        LcelStreamEvent::OnChainEnd { output } => println!("Chain: {:?}", output),
+        RunnableEvent::LlmToken { token, .. } => print!("{token}"),
+        RunnableEvent::ToolEnd { output, .. } => println!("Tool: {output}"),
+        RunnableEvent::ChainEnd { .. } => println!("chain finished"),
+        RunnableEvent::Output(chunk) => println!("Output: {chunk:?}"),
         _ => {}
     }
 }

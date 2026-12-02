@@ -80,3 +80,133 @@ use langchainrust::cosine_similarity;
 let sim = cosine_similarity(&vec_a, &vec_b)?;
 // Returns f64 in range [-1.0, 1.0]
 ```
+
+## Local ONNX (`local-embeddings`)
+
+Runs a BERT/ONNX model in-process; no API key, no network.
+
+```rust
+# #[cfg(feature = "local-embeddings")]
+# {
+use langchainrust::LocalEmbeddings;
+
+let embedder = LocalEmbeddings::from_file("models/bge-small.onnx")?;
+// or tune the session pool / batch cap / truncation:
+let embedder = LocalEmbeddings::builder()
+    .model_path("models/bge-small.onnx")
+    .tokenizer_path("models/tokenizer.json")
+    .build()?;
+# }
+```
+
+The tokenizer is auto-discovered next to the model (`tokenizer.json` or
+`<model>.json`). Requires rustc ≥ 1.88 (ort).
+
+## Pure-Rust Candle (`local-candle`)
+
+```rust
+# #[cfg(feature = "local-candle")]
+# {
+use langchainrust::{CandleEmbeddings, CandleEmbeddingsBuilder};
+
+let embedder = CandleEmbeddings::from_hf_hub("BAAI/bge-small-en-v1.5")?;
+let embedder = CandleEmbeddings::from_dir("./models/bge-small")?;
+# }
+```
+
+No ONNX runtime and no system libraries; weights are loaded from a local
+directory or the HuggingFace hub. `CandleEmbeddingsBuilder` exposes quantization
+and device selection.
+
+## Model catalog (offline staging)
+
+`ModelCatalog` describes local model files (path, dimension, tokenizer, optional
+checksum) so deployments can pre-download and verify models without network
+access.
+
+The catalog API is re-exported by `lc-embeddings`: `ModelCatalog`,
+`ModelEntry`, `ModelSource`, `ModelSpec`, `ModelLayout`, `ModelFetcher`,
+`LocalOnlyFetcher`, `PrefetchReport`, `file_checksum`, and `CATALOG_PATH_ENV`.
+
+Use `CATALOG_PATH_ENV` to point the process at a catalog file; `LocalOnlyFetcher`
+fails instead of downloading when a file is missing. `file_checksum` verifies
+staged artifacts.
+
+## Token-level embeddings
+
+Late-interaction models (ColBERT) need one vector per token, not per document:
+
+```rust
+use langchainrust::embeddings::{TokenEmbedding, TokenLevelEmbeddings};
+
+let tokens: Vec<TokenEmbedding> = embedder.embed_tokens("hello world").await?;
+```
+
+Each `TokenEmbedding` carries a byte span into the original text plus its
+L2-normalized vector. This is the input to `lc_rag::ColBERT` reranking and
+late chunking.
+
+## Vision embeddings
+
+```rust
+use langchainrust::embeddings::{ImageInput, VisionEmbeddings};
+
+let vec = embedder.embed_image(&ImageInput::from_url("https://...")).await?;
+let vecs = embedder.embed_images(&images).await?;
+```
+
+Cohere and Qwen provide native multimodal embedding backends; the mock backend
+is available for tests.
+
+## Caching and rate limiting
+
+```rust
+# #[cfg(feature = "local-embeddings")]
+# {
+use langchainrust::CachingEmbeddings;
+
+let cached = CachingEmbeddings::new(inner, 10_000);   // LRU capacity
+# }
+```
+
+```rust
+use langchainrust::embeddings::TokenBucket;
+
+let bucket = TokenBucket::new(100, 50.0);   // capacity 100, refill 50/sec
+bucket.acquire(1).await?;
+```
+
+Providers also ship retry helpers (`retry.rs`) that retry on 429/5xx with
+backoff. Embedding batch alignment is strict: a mismatched vector count returns
+`EmptyVectorInBatch` / `BatchMismatch`, never a silently shifted batch.
+
+## OpenAI-compatible endpoints
+
+DeepSeek and Qwen embeddings share one OpenAI-compatible transport
+(`lc_embeddings::openai_compat::OpenAICompatEmbeddings`). Their configs expose
+`base_url`, so they can point at any `/v1/embeddings` endpoint (vLLM, LM Studio,
+an internal gateway):
+
+```rust
+use langchainrust::{DeepSeekEmbeddings, DeepSeekEmbeddingsConfig};
+
+let embedder = DeepSeekEmbeddings::new(DeepSeekEmbeddingsConfig {
+    api_key: "local-key".into(),
+    base_url: "http://localhost:8000/v1".into(),
+    model: "bge-m3".into(),
+})?;
+```
+
+The same generic type is what the DeepSeek/Qwen aliases instantiate; implement
+`CompatConfigAccess + CompatSpec` if you need a new vendor preset.
+
+## Choosing an embedder
+
+| Constraint | Backend |
+|---|---|
+| Highest quality, network OK | OpenAI `text-embedding-3-large` / Cohere v3 |
+| Offline, CPU-only, no native deps | `CandleEmbeddings` |
+| Offline, maximum throughput | `LocalEmbeddings` (ONNX, session pool) |
+| Deterministic tests | `MockEmbeddings` / `BagOfWordsEmbeddings` |
+| Images + text in one space | Cohere / Qwen vision embeddings |
+| Token-level (ColBERT) | `LocalTokenLevelEmbeddings` |

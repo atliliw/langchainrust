@@ -23,6 +23,7 @@ use lc_core::http::HttpClient;
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
+use lc_core::model_registry::{Capability, CapabilityDecision};
 use lc_core::runnables::{run_tree_from_config, Runnable};
 use lc_core::tools::{StructuredOutput, ToolCall, ToolDefinition};
 use lc_core::RunnableConfig;
@@ -229,7 +230,18 @@ impl OllamaChat {
             .collect()
     }
 
+    #[allow(dead_code)]
     fn build_request_body(&self, messages: Vec<Message>, stream: bool) -> serde_json::Value {
+        self.build_request_body_with_decision(messages, stream, None)
+    }
+
+    fn build_request_body_with_decision(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+        decision: Option<&CapabilityDecision>,
+    ) -> serde_json::Value {
+        let stream = stream && decision.is_none_or(|decision| decision.stream);
         let formatted_messages: Vec<serde_json::Value> = messages
             .iter()
             .map(Self::message_to_openai_format)
@@ -263,18 +275,20 @@ impl OllamaChat {
             body["top_p"] = json!(top_p);
         }
 
-        if let Some(tools) = &self.config.tools {
-            body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
-        }
+        if decision.is_none_or(|decision| decision.native_tools) {
+            if let Some(tools) = &self.config.tools {
+                body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
+            }
 
-        if let Some(tool_choice) = &self.config.tool_choice {
-            // M4 (0.27.x): a tool_choice that carries full JSON is a forced-tool
-            // object (the structured-output path) and must be passed through as
-            // such; the reserved literals ("auto"/"none") stay the plain string
-            // form. Matches the OpenAI builder.
-            match serde_json::from_str::<serde_json::Value>(tool_choice) {
-                Ok(json_value) if json_value.is_object() => body["tool_choice"] = json_value,
-                _ => body["tool_choice"] = json!(tool_choice),
+            if let Some(tool_choice) = &self.config.tool_choice {
+                // M4 (0.27.x): a tool_choice that carries full JSON is a forced-tool
+                // object (the structured-output path) and must be passed through as
+                // such; the reserved literals ("auto"/"none") stay the plain string
+                // form. Matches the OpenAI builder.
+                match serde_json::from_str::<serde_json::Value>(tool_choice) {
+                    Ok(json_value) if json_value.is_object() => body["tool_choice"] = json_value,
+                    _ => body["tool_choice"] = json!(tool_choice),
+                }
             }
         }
 
@@ -345,13 +359,59 @@ impl OllamaChat {
         }
     }
 
+    /// Capabilities this request needs.
+    fn requested_capabilities(&self, messages: &[Message], stream: bool) -> Vec<Capability> {
+        let mut requested = Vec::new();
+        if self.config.tools.is_some() || self.config.tool_choice.is_some() {
+            requested.push(Capability::Tools);
+        }
+        if stream {
+            requested.push(Capability::Streaming);
+        }
+        if messages.iter().any(crate::capability::message_has_image) {
+            requested.push(Capability::Vision);
+        }
+        if messages.iter().any(crate::capability::message_has_audio) {
+            requested.push(Capability::Audio);
+        }
+        requested
+    }
+
+    /// Resolves capabilities and applies message-level fallbacks.
+    fn prepare_request(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+    ) -> Result<crate::capability::Prepared, OllamaError> {
+        let requested = self.requested_capabilities(&messages, stream);
+        let gate = crate::capability::CapabilityGate {
+            provider: "ollama",
+            model: &self.config.model,
+            capabilities: self.config.capabilities,
+            enforcement: self.config.capability_enforcement,
+            policy: &self.config.capability_policy,
+            observer: self.config.capability_observer.as_ref(),
+        };
+        crate::capability::prepare(&gate, messages, requested, None).map_err(OllamaError::Config)
+    }
+
     async fn chat_internal(&self, messages: Vec<Message>) -> Result<LLMResult, OllamaError> {
+        let prepared = self.prepare_request(messages, false)?;
+        self.chat_prepared(prepared.messages, prepared.decision)
+            .await
+    }
+
+    async fn chat_prepared(
+        &self,
+        messages: Vec<Message>,
+        decision: Option<CapabilityDecision>,
+    ) -> Result<LLMResult, OllamaError> {
         let url = format!("{}/chat/completions", self.config.base_url);
         let mut messages = messages;
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::Ollama)
             .await
             .map_err(|e| OllamaError::Api(e.to_string()))?;
-        let body = self.build_request_body(messages, false);
+        let body = self.build_request_body_with_decision(messages, false, decision.as_ref());
 
         // 0.22.0 audit fix (H-P2): retry transient failures (429/5xx/network).
         // A14: non-idempotent POST — the unified client's default
@@ -415,11 +475,21 @@ impl OllamaChat {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, OllamaError>> + Send>>, OllamaError>
     {
         let url = format!("{}/chat/completions", self.config.base_url);
-        let mut messages = messages;
+        let prepared = self.prepare_request(messages, true)?;
+
+        if !prepared.streaming(true) {
+            let result = self
+                .chat_prepared(prepared.messages, prepared.decision.clone())
+                .await?;
+            return Ok(crate::capability::single_chunk_stream(result));
+        }
+
+        let mut messages = prepared.messages;
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::Ollama)
             .await
             .map_err(|e| OllamaError::Api(e.to_string()))?;
-        let body = self.build_request_body(messages, true);
+        let body =
+            self.build_request_body_with_decision(messages, true, prepared.decision.as_ref());
 
         let byte_stream = self
             .http_sse
@@ -844,6 +914,14 @@ impl BaseLanguageModel<Vec<Message>, LLMResult> for OllamaChat {
 
 #[async_trait]
 impl BaseChatModel for OllamaChat {
+    fn uses_json_tool_protocol(&self) -> bool {
+        crate::capability::uses_json_tool_protocol(
+            self.config.capabilities,
+            self.config.capability_enforcement,
+            &self.config.capability_policy,
+        )
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,
@@ -986,6 +1064,8 @@ impl BaseChatModel for OllamaChat {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OllamaError {
+    /// Configuration error (capability negotiation).
+    Config(String),
     /// HTTP request error.
     Http(String),
     /// API returned an error.
@@ -1000,6 +1080,7 @@ pub enum OllamaError {
 impl std::fmt::Display for OllamaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            OllamaError::Config(msg) => write!(f, "Config error: {}", msg),
             OllamaError::Http(msg) => write!(f, "HTTP error: {}", msg),
             OllamaError::Api(msg) => write!(f, "API error: {}", msg),
             OllamaError::Parse(msg) => write!(f, "Parse error: {}", msg),

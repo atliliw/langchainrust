@@ -55,6 +55,7 @@ use lc_core::http::{HttpClient, RequestOptions};
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
+use lc_core::model_registry::{Capability, CapabilityDecision};
 use lc_core::runnables::{run_tree_from_config, Runnable};
 use lc_core::tools::{StructuredOutput, ToolDefinition};
 use lc_core::RunnableConfig;
@@ -284,7 +285,18 @@ impl AzureOpenAIChat {
     /// Builds the API request body.
     /// Note: Azure OpenAI does not include `model` in the request body
     /// (it's determined by the deployment URL).
+    #[allow(dead_code)]
     fn build_request_body(&self, messages: Vec<Message>, stream: bool) -> serde_json::Value {
+        self.build_request_body_with_decision(messages, stream, None)
+    }
+
+    fn build_request_body_with_decision(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+        decision: Option<&CapabilityDecision>,
+    ) -> serde_json::Value {
+        let stream = stream && decision.is_none_or(|decision| decision.stream);
         let openai_messages: Vec<serde_json::Value> = messages
             .iter()
             .map(Self::message_to_openai_format)
@@ -325,15 +337,54 @@ impl AzureOpenAIChat {
         }
 
         // 0.25.0: function calling — previously the body never carried tools.
-        if let Some(tools) = &self.config.tools {
-            body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
-        }
+        if decision.is_none_or(|decision| decision.native_tools) {
+            if let Some(tools) = &self.config.tools {
+                body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
+            }
 
-        if let Some(tool_choice) = &self.config.tool_choice {
-            body["tool_choice"] = json!(tool_choice);
+            if let Some(tool_choice) = &self.config.tool_choice {
+                body["tool_choice"] = json!(tool_choice);
+            }
         }
 
         body
+    }
+
+    /// Capabilities this request needs.
+    fn requested_capabilities(&self, messages: &[Message], stream: bool) -> Vec<Capability> {
+        let mut requested = Vec::new();
+        if self.config.tools.is_some() || self.config.tool_choice.is_some() {
+            requested.push(Capability::Tools);
+        }
+        if stream {
+            requested.push(Capability::Streaming);
+        }
+        if messages.iter().any(crate::capability::message_has_image) {
+            requested.push(Capability::Vision);
+        }
+        if messages.iter().any(crate::capability::message_has_audio) {
+            requested.push(Capability::Audio);
+        }
+        requested
+    }
+
+    /// Resolves capabilities and applies message-level fallbacks.
+    fn prepare_request(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+    ) -> Result<crate::capability::Prepared, AzureOpenAIError> {
+        let requested = self.requested_capabilities(&messages, stream);
+        let gate = crate::capability::CapabilityGate {
+            provider: "azure",
+            model: self.config.effective_model(),
+            capabilities: self.config.capabilities,
+            enforcement: self.config.capability_enforcement,
+            policy: &self.config.capability_policy,
+            observer: self.config.capability_observer.as_ref(),
+        };
+        crate::capability::prepare(&gate, messages, requested, None)
+            .map_err(AzureOpenAIError::Config)
     }
 
     /// Binds tool definitions for function calling (0.25.0: the Azure
@@ -383,12 +434,23 @@ impl AzureOpenAIChat {
 
     /// Internal chat implementation (no callback overhead).
     async fn chat_internal(&self, messages: Vec<Message>) -> Result<LLMResult, AzureOpenAIError> {
+        let prepared = self.prepare_request(messages, false)?;
+        self.chat_prepared(prepared.messages, prepared.decision)
+            .await
+    }
+
+    /// Sends a non-streaming request whose negotiation already ran.
+    async fn chat_prepared(
+        &self,
+        messages: Vec<Message>,
+        decision: Option<CapabilityDecision>,
+    ) -> Result<LLMResult, AzureOpenAIError> {
         let url = self.config.chat_url();
         let mut messages = messages;
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::OpenAi)
             .await
             .map_err(|e| AzureOpenAIError::Api(e.to_string()))?;
-        let body = self.build_request_body(messages, false);
+        let body = self.build_request_body_with_decision(messages, false, decision.as_ref());
 
         // 0.25.0: unified HTTP layer — retriable status set, Retry-After and
         // POST pre-dispatch-only retry semantics live in lc_core::http.
@@ -452,11 +514,23 @@ impl AzureOpenAIChat {
         use std::sync::{Arc, Mutex};
 
         let url = self.config.chat_url();
-        let mut messages = messages;
+        let prepared = self.prepare_request(messages, true)?;
+
+        // Streaming fallback: the deployment cannot stream, so return the whole
+        // answer as a single chunk.
+        if !prepared.streaming(true) {
+            let result = self
+                .chat_prepared(prepared.messages, prepared.decision.clone())
+                .await?;
+            return Ok(crate::capability::single_chunk_stream(result));
+        }
+
+        let mut messages = prepared.messages;
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::OpenAi)
             .await
             .map_err(|e| AzureOpenAIError::Api(e.to_string()))?;
-        let body = self.build_request_body(messages, true);
+        let body =
+            self.build_request_body_with_decision(messages, true, prepared.decision.as_ref());
 
         // 0.25.0: unified HTTP layer. Retries cover establishment only; once
         // the response head arrives the stream runs without reconnecting.
@@ -752,6 +826,14 @@ impl Runnable<Vec<Message>, LLMResult> for AzureOpenAIChat {
 
 #[async_trait]
 impl BaseChatModel for AzureOpenAIChat {
+    fn uses_json_tool_protocol(&self) -> bool {
+        crate::capability::uses_json_tool_protocol(
+            self.config.capabilities,
+            self.config.capability_enforcement,
+            &self.config.capability_policy,
+        )
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,

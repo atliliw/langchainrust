@@ -33,7 +33,7 @@ All methods have default no-op implementations -- implement only what you need.
 ## ApprovalHook
 
 ```rust
-use langchainrust::hooks::ApprovalHook;
+use langchainrust::agents::hooks::ApprovalHook;
 
 // Manual approval (default) -- rejects tool calls
 let hook = ApprovalHook::new();
@@ -48,7 +48,7 @@ let hook = ApprovalHook::new().with_auto_approve(false);
 ## ContentFilterHook
 
 ```rust
-use langchainrust::hooks::ContentFilterHook;
+use langchainrust::agents::hooks::ContentFilterHook;
 
 let hook = ContentFilterHook::new(vec![
     "password".into(), "secret".into(), "internal".into(),
@@ -65,7 +65,7 @@ safe marker before it can reach the next `plan()` prompt, breaking cross-round
 pollution.
 
 ```rust
-use langchainrust::hooks::PromptInjectionHook;
+use langchainrust::agents::hooks::PromptInjectionHook;
 
 let hook = PromptInjectionHook::new();   // Default injection patterns
 
@@ -84,7 +84,7 @@ Enforces a token budget and/or an LLM call quota before each completion.
 exceed the budget; `on_after_completion` accumulates real token usage.
 
 ```rust
-use langchainrust::hooks::TokenBudgetHook;
+use langchainrust::agents::hooks::TokenBudgetHook;
 
 let hook = TokenBudgetHook::new(10_000) // Total token budget for the run
     .with_max_calls(20);                // Optional: max LLM calls
@@ -93,7 +93,7 @@ let hook = TokenBudgetHook::new(10_000) // Total token budget for the run
 ## LoggingHook
 
 ```rust
-use langchainrust::hooks::LoggingHook;
+use langchainrust::agents::hooks::LoggingHook;
 
 let hook = LoggingHook::new();           // Basic logging
 let hook = LoggingHook::with_tokens();   // Include token usage logging
@@ -103,7 +103,7 @@ let hook = LoggingHook::with_tokens();   // Include token usage logging
 
 ```rust
 use langchainrust::{AgentExecutor, BaseAgent};
-use langchainrust::hooks::{ApprovalHook, ContentFilterHook, LoggingHook};
+use langchainrust::agents::hooks::{ApprovalHook, ContentFilterHook, LoggingHook};
 
 let executor = AgentExecutor::new(agent, tools)
     .hook(ApprovalHook::new())                                          // Require approval
@@ -150,7 +150,7 @@ configured, tool execution is unrestricted.
 ## Custom Hook
 
 ```rust
-use langchainrust::hooks::{AgentHook, ToolCallAction, ToolCallContext, StreamAction};
+use langchainrust::agents::hooks::{AgentHook, ToolCallAction, ToolCallContext, StreamAction};
 
 struct RateLimitHook { max_calls: usize, calls: AtomicUsize }
 

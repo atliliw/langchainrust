@@ -182,6 +182,10 @@
     - ChatBackend / ModelBackend
     - /v1/models 与 /v1/chat/completions
     - SSE 流式
+  - [7.4 生产运行时 lc-runtime](#74-生产运行时-lc-runtime--v0330)
+    - 会话与请求字段校验
+    - 鉴权与指标
+    - 批次 1 边界
 - **第八章 · 安全、可观测与质量**
   - [8.1 Guardrails](#81-guardrails)
     - Guardable
@@ -5870,7 +5874,39 @@ impl ChatBackend for MyAgentBackend {
 }
 ```
 
-本版限制：未映射 `tool` role / `tool_calls` 响应字段；`temperature` / `max_tokens` 接受但不逐请求覆盖，采样参数归 backend 配置。
+本版限制：该 router **无状态**（不保留会话）；`tool` role、`tool_calls` 响应与流式 tool delta **已映射**，但 `temperature` / `max_tokens` / 顶层 `tools` 会被忽略。需要会话、指标与"不支持字段显式 400"时，用 7.4 的 `lc-runtime`。
+
+### 7.4 生产运行时 `lc-runtime` ✨ v0.33.0
+
+`lc-runtime` 是可部署的 HTTP 服务，独立于 `lc serve` demo：
+
+```bash
+cargo run -p lc-runtime
+LC_RUNTIME_BIND=0.0.0.0:8080 LC_RUNTIME_API_KEYS=secret cargo run -p lc-runtime
+```
+
+| 端点 | 行为 |
+|---|---|
+| `POST /v1/chat/completions` | JSON + SSE；最后一个 chunk 带 `usage` |
+| `GET /v1/models` | 返回配置的模型 |
+| `GET /healthz` / `/readyz` | 探针（不鉴权） |
+| `GET /metrics` | Prometheus 文本 |
+
+配置走 TOML（`LC_RUNTIME_CONFIG`）+ 环境变量覆盖：`LC_RUNTIME_BIND`、
+`LC_RUNTIME_API_KEYS`、`LC_RUNTIME_MODEL`、`LC_RUNTIME_MAX_MESSAGES`、
+`LC_RUNTIME_REQUEST_TIMEOUT_SECS`。
+
+会话语义：请求带 `session_id`（或 `conversation_id`）时，服务端用已存历史 +
+最后一条 user 消息；成功完成后写回本轮。历史按**偶数** `max_messages` 裁剪
+（整轮保留），内存存储默认最多 1024 个会话（最旧淘汰）。
+
+接受的请求字段：`messages`、`stream`、`session_id` / `conversation_id`、
+`model`。其余 OpenAI 字段（`tools`、`tool_choice`、`response_format`、
+`logprobs`、`n`、`temperature`、`max_tokens`、`top_p`、`stop`、`user`）返回
+`400`，不会静默丢弃。
+
+批次 1 边界：会话仅内存；二进制只服务裸模型；暂无租户/配额/限流/TLS/
+embeddings/responses/部署清单。
 
 ## 第八章 · 安全、可观测与质量
 

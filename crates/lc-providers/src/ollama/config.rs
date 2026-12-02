@@ -4,8 +4,12 @@
 //! Ollama provides local deployment of open-source LLMs like Llama, Mistral, etc.
 //! This module provides configuration options for connecting to an Ollama server.
 
+use lc_core::model_registry::{
+    CapabilityEnforcement, CapabilityObserver, CapabilityPolicy, ModelCapabilities,
+};
 use lc_core::tools::ToolDefinition;
 use std::env;
+use std::sync::Arc;
 
 use crate::ProviderError;
 
@@ -23,7 +27,7 @@ use crate::ProviderError;
 ///     .with_temperature(0.7)
 ///     .with_streaming(true);
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OllamaConfig {
     /// The base URL of the Ollama server (default: "http://localhost:11434/v1").
     pub base_url: String,
@@ -41,6 +45,36 @@ pub struct OllamaConfig {
     pub tools: Option<Vec<ToolDefinition>>,
     /// Tool choice strategy ("auto", "none", or specific tool name).
     pub tool_choice: Option<String>,
+    /// Declared model capabilities.
+    pub capabilities: Option<ModelCapabilities>,
+    /// Fallback policy for unsupported declared capabilities.
+    pub capability_policy: CapabilityPolicy,
+    /// When capabilities are checked.
+    pub capability_enforcement: CapabilityEnforcement,
+    /// Optional observer for capability decisions.
+    pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
+}
+
+impl std::fmt::Debug for OllamaConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OllamaConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("top_p", &self.top_p)
+            .field("streaming", &self.streaming)
+            .field("tools", &self.tools)
+            .field("tool_choice", &self.tool_choice)
+            .field("capabilities", &self.capabilities)
+            .field("capability_policy", &self.capability_policy)
+            .field("capability_enforcement", &self.capability_enforcement)
+            .field(
+                "capability_observer",
+                &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for OllamaConfig {
@@ -54,6 +88,10 @@ impl Default for OllamaConfig {
             streaming: false,
             tools: None,
             tool_choice: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         }
     }
 }
@@ -95,6 +133,30 @@ impl OllamaConfig {
     /// * `url` - The base URL (e.g., "http://localhost:11434/v1").
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
+        self
+    }
+
+    /// Declares which capabilities this model supports.
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets the fallback policy for unsupported declared capabilities.
+    pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.capability_policy = policy;
+        self
+    }
+
+    /// Selects when capabilities are checked.
+    pub fn with_capability_enforcement(mut self, enforcement: CapabilityEnforcement) -> Self {
+        self.capability_enforcement = enforcement;
+        self
+    }
+
+    /// Attaches an observer for capability decisions.
+    pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
+        self.capability_observer = Some(observer);
         self
     }
 

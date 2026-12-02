@@ -3,7 +3,7 @@
 //! Batch 1 ships an in-memory, bounded store. The trait is deliberately small
 //! so a file/Postgres backend can be added without touching the HTTP layer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use async_trait::async_trait;
 use lc_schema::Message;
@@ -57,16 +57,36 @@ fn validate_session_id(session_id: &str) -> Result<(), SessionError> {
 #[derive(Debug)]
 pub struct MemorySessionStore {
     sessions: RwLock<HashMap<String, Vec<Message>>>,
+    /// Insertion order for eviction (oldest first). Kept only for live sessions.
+    order: RwLock<VecDeque<String>>,
     max_messages: usize,
+    max_sessions: usize,
 }
+
+/// Default session cap; keeps an unauthenticated client from growing the map
+/// without bound via distinct session ids.
+pub const DEFAULT_MAX_SESSIONS: usize = 1024;
 
 impl MemorySessionStore {
     /// Creates a store retaining at most `max_messages` messages per session.
+    ///
+    /// The cap is rounded down to an even number so trimming always removes
+    /// whole turns; a history never starts with an assistant message.
     pub fn new(max_messages: usize) -> Self {
+        let max_messages = max_messages.max(2);
+        let max_messages = max_messages - (max_messages % 2);
         Self {
             sessions: RwLock::new(HashMap::new()),
-            max_messages: max_messages.max(2),
+            order: RwLock::new(VecDeque::new()),
+            max_messages,
+            max_sessions: DEFAULT_MAX_SESSIONS,
         }
+    }
+
+    /// Sets the maximum number of stored sessions (oldest is evicted first).
+    pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
+        self.max_sessions = max_sessions.max(1);
+        self
     }
 }
 
@@ -90,10 +110,29 @@ impl SessionStore for MemorySessionStore {
         assistant: Message,
     ) -> Result<(), SessionError> {
         validate_session_id(session_id)?;
+
+        // Evict the oldest session before inserting a new one.
+        let mut order = self.order.write().await;
+        let is_new = !self.sessions.read().await.contains_key(session_id);
+        if is_new {
+            while order.len() >= self.max_sessions {
+                let Some(oldest) = order.pop_front() else {
+                    break;
+                };
+                self.sessions.write().await.remove(&oldest);
+            }
+        }
+        order.retain(|id| id != session_id);
+        order.push_back(session_id.to_string());
+        drop(order);
+
         let mut sessions = self.sessions.write().await;
         let messages = sessions.entry(session_id.to_string()).or_default();
         messages.push(user);
         messages.push(assistant);
+
+        // `max_messages` is even and turns are appended in pairs, so the drop
+        // count is even and the history cannot start with an assistant message.
         if messages.len() > self.max_messages {
             let drop = messages.len() - self.max_messages;
             messages.drain(0..drop);
@@ -103,6 +142,10 @@ impl SessionStore for MemorySessionStore {
 
     async fn clear(&self, session_id: &str) -> Result<(), SessionError> {
         validate_session_id(session_id)?;
+        // Same lock order as `append_turn` (order -> sessions) to avoid a
+        // lock-order inversion.
+        let mut order = self.order.write().await;
+        order.retain(|id| id != session_id);
         self.sessions.write().await.remove(session_id);
         Ok(())
     }
@@ -162,5 +205,38 @@ mod tests {
             store.history("").await,
             Err(SessionError::InvalidId(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn odd_message_cap_is_rounded_down_to_whole_turns() {
+        let store = MemorySessionStore::new(3);
+        store
+            .append_turn("s", Message::human("u1"), Message::ai("a1"))
+            .await
+            .unwrap();
+        store
+            .append_turn("s", Message::human("u2"), Message::ai("a2"))
+            .await
+            .unwrap();
+
+        let history = store.history("s").await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, "u2");
+        assert_eq!(history[1].content, "a2");
+    }
+
+    #[tokio::test]
+    async fn oldest_session_is_evicted_at_the_cap() {
+        let store = MemorySessionStore::new(10).with_max_sessions(2);
+        for id in ["s1", "s2", "s3"] {
+            store
+                .append_turn(id, Message::human("u"), Message::ai("a"))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(store.count().await, 2);
+        assert!(store.history("s1").await.unwrap().is_empty());
+        assert!(!store.history("s3").await.unwrap().is_empty());
     }
 }

@@ -19,8 +19,9 @@ A LangChain-inspired Rust framework for building LLM applications.
 
 | Docs | Content |
 |------|---------|
-| [Docs site](https://atliliw.github.io/langchainrust/) | Searchable mdBook: Quick Start, Agents, MCP, A2A, Evaluation |
-| [Examples](https://atliliw.github.io/langchainrust/examples.html) | 54 runnable examples by capability |
+| [Docs site](https://atliliw.github.io/langchainrust/) | Searchable mdBook: Quick Start, Agents, RAG, MCP, A2A, Runtime, Security, Evaluation |
+| [Feature overview](docs/features_en.html) | Single-page feature map ([中文](docs/features.html)) |
+| [Examples](https://atliliw.github.io/langchainrust/examples.html) | 77 runnable examples by capability |
 | [中文使用指南](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE.md) | 所有组件的详细用法（中文） |
 | [Usage Guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md) | Detailed usage for all components |
 | [API Docs](https://docs.rs/langchainrust) | Rust API documentation |
@@ -50,7 +51,7 @@ The framework is engineered around a few hard rules that come out of its own des
 
 | Component | Description |
 |-----------|-------------|
-| **Unified LLM access** | 12 providers behind one `BaseChatModel` trait: OpenAI, Ollama, Anthropic Claude, Gemini, Azure, Cohere, DeepSeek, Qwen, Moonshot, Zhipu, Mistral, and AWS Bedrock (feature `bedrock`, SigV4 + Converse API). `LLMClient::from_env()` auto-detects the env-configured ones. |
+| **Unified LLM access** | 10 native providers behind one `BaseChatModel` trait — OpenAI, Ollama, Anthropic Claude, Gemini, Azure, Cohere, DeepSeek, Qwen, Moonshot, Zhipu, Mistral, and AWS Bedrock (feature `bedrock`, SigV4 + Converse API) — plus OpenAI-compatible presets (Groq, OpenRouter, xAI, Together, Fireworks, HuggingFace, llama.cpp, Vertex, and any custom `base_url`). `LLMClient::from_env()` auto-detects the env-configured ones. |
 | **OpenAI-compatible endpoint (v0.22.4)** | One generic `OpenAICompatibleChat` covers any `base_url` endpoint — keyless vLLM / LM Studio / SGLang / Ollama / internal gateways (no `Authorization` header is sent without a key), with `GroqChat` / `OpenRouterChat` / `XaiChat` presets, env constructors and `extra_headers`. |
 | **OpenAI-compatible thin wrappers** | DeepSeek / Qwen / Moonshot / Zhipu / Mistral reuse the OpenAI request path; each keeps its own error variant (`ProviderError::DeepSeek`, etc.) so you can tell which vendor failed. New vendors are cheap to add. |
 | **Chat & Streaming** | `chat()` (one full reply) and `stream_chat()` (first token in ~1s). Streaming chunks carry token usage (`StreamChunk`), so budget gates get real usage on the streaming path (v0.18). `config.streaming = true` makes `chat()` stream internally then aggregate. |
@@ -62,8 +63,11 @@ The framework is engineered around a few hard rules that come out of its own des
 | **Anthropic Extended Thinking** | `with_thinking` for Claude reasoning. |
 | **Model Routing** | `RouterLLM` with 6 strategies — Fallback / RoundRobin / LeastLatency / `LatencyWeighted(beta)` (EMA-latency weighted draw, deterministic SplitMix64) / LowestCost (registry-priced, blended 0.75-in/0.25-out) / InputDirected — plus per-slot `ModelRateLimit` admission and a shared `RouterBudget` USD circuit breaker (v0.22.4). Remaining models always act as fallback. |
 | **Cost & budgets (v0.22.4)** | `ModelPrice` / `PricingTable` / shared `CostTracker` (run/session scopes, unknown models bill $0 and never break the loop), JSON-fetchable `ModelRegistry` of capabilities/prices, agent-level `BudgetConfig.max_cost_usd` hard gate on both invoke and stream paths, costs exported as `ObsEvent::Cost`. |
+| **Capability negotiation (0.33)** | `ModelCapabilities` + `CapabilityPolicy` declare what a model supports; the request path checks tools / structured output / streaming / vision / cache / logprobs before any HTTP call. Defaults to fail-fast; explicit fallbacks degrade (`JsonMode`, `PromptAndParse`, `NonStreaming`, `DropImages`). `ModelRegistry::check` resolves exact entry → provider default → undeclared, and never assumes an unknown model supports everything. |
 | **Batch API** | `BatchClient` for OpenAI / Anthropic batch inference (~50% cost reduction). |
 | **LLM Cache** | `LLMCache` with TTL + true LRU eviction (hits refresh recency). |
+| **Cache layers (0.33)** | Five independent layers, all opt-in: `LLMCache` (exact request hash), provider `PromptCache` (Anthropic `cache_control`, OpenAI `prompt_cache_key`), semantic retrieval cache (`CachedRetriever`), agent `ResponseCache`, and embedding cache (`CachingEmbeddings`). |
+| **Security primitives** | SSRF-guarded HTTP (`lc_core::ssrf::guarded_*`, DNS/IP pinning), `SensitiveString` (redacted `Debug`), constant-time token comparison, `LocalSandbox` (no isolation) and `WasmSandbox` (wasmi + WASI, fuel-metered), PII redaction, spotlighting, Rule of Two, retrieval rail. |
 | **Structured Output** | `with_structured_output` + `StructuredOutputExt` trait, `JsonOutputParser` fallback, and streaming structured output via `PartialJsonParser`. |
 | **Native JSON Schema (v0.21)** | `OpenAIChat::with_json_schema_output::<T>()` sends `response_format: {type: "json_schema"}` (strict mode) generated from schemars 1.0 — schema-constrained decoding on the provider side; `make_strict_schema` enforces `additionalProperties: false` + full `required`. `with_structured_output` remains the portable path. |
 | **Token Counter** | `TiktokenCounter` (precise) / `CharRatioCounter` (Chinese-friendly estimate) + `TokenTrackingLLM` usage stats + `ModelPricing` cost estimation. |
@@ -100,6 +104,7 @@ The framework is engineered around a few hard rules that come out of its own des
 |-----------|-------------|
 | **BaseAgent / AgentExecutor** | The "translator / butler" split: `BaseAgent` turns model output into a decision (Action / Actions / Finish), `AgentExecutor` is the one real loop — with tool timeouts, LLM retries, concurrency semaphore, and `max_iterations` clamped to `[1, 100]`. |
 | **FunctionCallingAgent** | Recommended path — reads native `tool_calls` (requires model support). |
+| **JSON tool mode (0.33)** | `ToolCallingMode::Json` embeds tool schemas in the prompt and parses `{"tool":...}` / `{"final":...}`, with one repair round and buffered streaming. `FunctionCallingAgent` switches automatically when the provider declares tools unsupported and `ToolsFallback::JsonMode` is configured. |
 | **ReActAgent** | Text-regex thought/action loop, fallback for models without tool-calling. |
 | **Plan-Execute** | Planner → per-step executor → replan on failure; the executor factory is configurable (no longer hardcoded to function calling). |
 | **DeepResearch** | Multi-round research agent with sub-topic decomposition, parallel search, dedup, citation reporting. |
@@ -167,7 +172,7 @@ The framework is engineered around a few hard rules that come out of its own des
 | **Persistence** | `MongoPersistentMemory` (feature-gated) — generic over `BaseChatModel`, optimistic-lock concurrent writes, session-resume summary re-injection. |
 | **Sessions** | `EventSessionManager` / `EventStore` (v0.22.0, recommended) — **event sourcing**: the session is an append-only log, history is a projection; crash-safe idempotent appends, `fork_session` branching from any point, turn-window context, deterministic auto-compaction (snapshot past N turns, no LLM call). Legacy `SessionManager` / `SessionStore` deprecated (removed 0.23.0). |
 
-### Protocols: MCP & A2A
+### Protocols & Serving: MCP, A2A, Runtime
 
 | Component | Description |
 |-----------|-------------|
@@ -187,6 +192,7 @@ The framework is engineered around a few hard rules that come out of its own des
 | **A2A WebSocket transport (v0.27.0)** | The `ws` feature adds `GET /ws` beside `/events`, sharing its bearer auth, B7 cross-tenant `notification_visible` guard and `?taskId=` restriction; one filtered `TaskPushNotification` per text frame. Client `connect_ws` / `send_task_streaming_ws` mirror the SSE pair, and `A2AWebSocketStream::next()` answers protocol pings to keep an idle subscription alive. |
 | **A2A subscription context (v0.27.0)** | `A2ARequest::send_subscribe_with_context` / `A2AClient::subscribe_with_context` put a client-chosen `id` and `contextId` on `tasks/sendSubscribe`; `TaskPushNotification::StatusUpdate` / `ArtifactUpdate` carry an optional `context_id` (`skip_serializing_if`, wire-compatible when absent) for demultiplexing several subscriptions on one stream. The bundled server does not echo it yet — the client-side `A2ASubscription` already filters on task id, so a shared connection stays leak-free. |
 | **A2A scale (v0.27.0)** | `AgentFleet` / `SkillIndex` (`skill_affinity` semantic routing) + `DelegationGuard` / `TaskSharder` / `CircuitBreaker`; `A2AClientBuilder::fleet(Arc<AgentFleet>)` wires skill-affinity routing into `send_task` (no fleet → direct). |
+| **Production runtime (0.33)** | `lc-runtime` (separate crate): stateful sessions, OpenAI-compatible chat (JSON + SSE with usage), constant-time Bearer auth with multiple keys, `/healthz` `/readyz` `/metrics`, TOML + env config, bounded sessions and whole-turn history trimming, graceful shutdown. It rejects unsupported OpenAI request fields with `400` instead of silently dropping them. Deployment manifests are later batches. |
 | **A2A vs MCP** | A2A orchestrates **agent ↔ agent**; MCP lets an **agent call tools**. They compose: A2A between agents, MCP below them. |
 
 ### Quality: Guardrails, Evaluation, Observability
@@ -205,6 +211,7 @@ The framework is engineered around a few hard rules that come out of its own des
 | **Trace → golden → compare (v0.24.0)** | The `lc-testkit` record/replay harness now feeds evaluation: recordings sink into a golden `Dataset` (last user message → input, response → reference, tool results → RAG `contexts`) with a zero-network `ReplayPredictor`, and `lc-evaluation::compare_reports(&baseline, &candidate, tolerance)` gates any mean dropping by more than the tolerance (boundary inclusive), listing per-metric deltas and added/dropped evaluators. |
 | **LLM judge** | `StructuredJudge` shared with guardrails — prefers structured output, tolerant score parsing. |
 | **Verifier / best-of-N (v0.30.0)** | `Verifier` scores candidates for test-time scaling. `LogprobVerifier` takes the expectation over a model's score-token distribution (OpenAI-compatible `logprobs`); `JudgeVerifier` degrades to a single integer when the provider has no logprobs. `best_of_n` scores a batch and picks the winner, keeping the earliest candidate on ties. |
+| **Answer confidence (0.33)** | `HallucinationSpanEvaluator` (feature `hallucination-spans`) merges low-probability tokens from the answer's own logprobs into flagged spans; `RAGPipeline::query_with_confidence` returns `mean_prob`, `perplexity`, and spans without a second model call. A confidence signal, not a fact check. |
 | **Judge reliability (v0.30.0)** | Position-bias-aware accounting: `order_swap_consistent` (a winner counts only if it survives A/B and B/A), `cohen_kappa` (chance-corrected agreement), `same_family` (self-preference flag), and `reliability_report`. |
 | **Callbacks** | `CallbackHandler` (3 lifecycle methods minimum) + `CallbackManager` dispatcher. Built-in: `StdOutHandler`, `FileCallbackHandler`, `LangSmithHandler`, `OtelHandler`. |
 | **Batched export + Edge buffer (v0.27.0)** | `BatchExporter` / `BatchSink` flush completed traces in batches with bounded retry/backoff and an on-disk park for undeliverables; a `LangfuseSink` (Ingestion API + HMAC-SHA256 signature) sits beside the existing LangSmith handler. |
@@ -298,59 +305,65 @@ langchainrust is a **23-crate workspace** with a single facade crate `langchainr
 [dependencies]
 langchainrust = "0.33"
 tokio = { version = "1.0", features = ["full"] }
-
-# Main path (default): agents, rag, sessions, evaluation, tools.
-# One import: use langchainrust::prelude::*;
-# Extended surfaces are opt-in since v0.31:
-langchainrust = { version = "0.33", features = ["mcp"] }                     # MCP client/server
-langchainrust = { version = "0.33", features = ["a2a"] }                     # A2A protocol (implies chains)
-langchainrust = { version = "0.33", features = ["guardrails"] }              # input/output guardrails
-langchainrust = { version = "0.33", features = ["chains"] }                  # LLMChain / SequentialChain
-langchainrust = { version = "0.33", features = ["full"] }                    # all of the above + observability
-
-# Optional features — vector stores & storage
-langchainrust = { version = "0.33", features = ["qdrant-integration"] }    # Qdrant vector DB
-langchainrust = { version = "0.33", features = ["mongodb-persistence"] }   # MongoDB storage (memory + vector store + checkpoints)
-langchainrust = { version = "0.33", features = ["redis-storage"] }         # Redis vector store
-langchainrust = { version = "0.33", features = ["sqlite-storage"] }        # SQLite vector store (+ SQLTool)
-langchainrust = { version = "0.33", features = ["pgvector-storage"] }      # PGVector (requires user-configured sqlx/pgvector deps)
-
-# Durable LangGraph checkpointers (v0.22.4)
-langchainrust = { version = "0.33", features = ["checkpoint-sqlite"] }     # rusqlite bundled, WAL — zero extra infra
-langchainrust = { version = "0.33", features = ["checkpoint-postgres"] }   # tokio-postgres
-langchainrust = { version = "0.33", features = ["checkpoint-redis"] }      # Redis with Lua CAS
-
-# Local embeddings (vision/Cohere/Qwen multimodal embeddings need no feature)
-langchainrust = { version = "0.33", features = ["local-embeddings"] }      # Local ONNX embeddings (ort)
-langchainrust = { version = "0.33", features = ["fastembed"] }             # FastEmbed ONNX models
-langchainrust = { version = "0.33", features = ["local-candle"] }          # Pure-Rust Candle BERT embeddings
-
-# Observability
-langchainrust = { version = "0.33", features = ["opentelemetry"] }         # OpenTelemetry tracing spans
-langchainrust = { version = "0.33", features = ["otlp"] }                  # OTLP HTTP/JSON exporter (v0.22.4)
-langchainrust = { version = "0.33", features = ["observability"] }         # MetricsSink + JsonLinesSink (v0.22.4)
-langchainrust = { version = "0.33", features = ["observability-mongodb"] } # MongoDB observation sink
-
-# OpenAI-compatible server (v0.30.0) — /v1/models + /v1/chat/completions
-langchainrust = { version = "0.33", features = ["openai-server"] }         # axum router, JSON + SSE streaming
-
-# Tools & memory
-langchainrust = { version = "0.33", features = ["browser-cdp"] }           # CDP browser tool (v0.22.4)
-langchainrust = { version = "0.33", features = ["vectorstore-memory"] }    # VectorStoreRetrieverMemory (semantic memory)
-langchainrust = { version = "0.33", features = ["experimental"] }          # Experimental features
-# PineconeStore / FileVectorStore / hosted search (Tavily, Serper, Exa) require no feature flag.
-# The axum SSE agent endpoint is gated by lc-agents' own `sse-server` feature (see examples/agent_sse_server.rs).
 ```
 
-> **Note on MSRV**: Rust **1.85+** required.
+The default build enables `graph` (LangGraph + `ApprovalGate`). Everything in
+the main path — agents, RAG, sessions, evaluation, tools, providers,
+embeddings, vector stores, memory, chains — is always available. Extended
+surfaces are opt-in:
+
+| Feature | Enables |
+|---|---|
+| `graph` *(default)* | LangGraph engine + `ApprovalGate` |
+| `graph-postgres` | Postgres-backed GraphRAG snapshot persistence |
+| `mcp` | MCP client/server |
+| `a2a` | A2A protocol (implies `chains`) |
+| `a2a-server` | A2A HTTP server (`A2AServer::serve_on`, pulls axum) |
+| `guardrails` | Input/output guardrails |
+| `chains` | `LLMChain` / `SequentialChain` / document chains |
+| `full` | `mcp` + `a2a` + `guardrails` + `chains` + `observability` + `elasticsearch` + `weaviate` + `bedrock` |
+| `openai-server` | OpenAI-compatible axum router (`/v1/models`, `/v1/chat/completions`, SSE) |
+| `opentelemetry` | OTel tracing spans |
+| `otlp` | OTLP HTTP/JSON exporter |
+| `observability` | `MetricsSink` + `JsonLinesSink` |
+| `observability-mongodb` | MongoDB observation sink |
+| `qdrant-integration` | Qdrant vector store |
+| `mongodb-persistence` | MongoDB memory + vector store + checkpoints |
+| `redis-storage` | Redis vector store |
+| `sqlite-storage` | SQLite vector store (+ `SQLTool`) |
+| `pgvector-storage` | PGVector store (requires your own sqlx/pgvector deps) |
+| `elasticsearch` | Elasticsearch vector store |
+| `weaviate` | Weaviate vector store |
+| `bedrock` | AWS Bedrock provider |
+| `checkpoint-sqlite` | Durable LangGraph checkpoints (SQLite, WAL) |
+| `checkpoint-postgres` | Durable LangGraph checkpoints (Postgres) |
+| `checkpoint-redis` | Durable LangGraph checkpoints (Redis, Lua CAS) |
+| `local-embeddings` | Local ONNX embeddings (ort) |
+| `fastembed` | FastEmbed ONNX models |
+| `local-candle` | Pure-Rust Candle BERT embeddings |
+| `browser-cdp` | CDP browser automation tools |
+| `vectorstore-memory` | `VectorStoreRetrieverMemory` |
+| `hallucination-spans` | Logprob-based answer confidence (needs rustc ≥ 1.88) |
+
+```toml
+# Example: a production server with guardrails and OTLP export
+langchainrust = { version = "0.33", features = ["openai-server", "guardrails", "otlp"] }
+```
+
+> PineconeStore / FileVectorStore / hosted search (Tavily, Serper, Exa) require
+> no feature flag. The axum SSE agent endpoint is gated by `lc-agents`' own
+> `sse-server` feature (see `examples/agent_sse_server.rs`).
+
+> **Note on MSRV**: Rust **1.85+** for the default feature set. Features that
+> pull `ort`/`candle` or `llm-token-visualizer` require rustc ≥ 1.88.
 
 ### Build weight and the `--no-default-features` baseline
 
-The default build is not a thin client. `default = []` covers only *optional*
-features: the five main paths (`agents`, `rag`, `sessions`, `evaluation`,
-`tools`) and the crates behind them — `lc-providers`, `lc-embeddings`,
-`lc-vector-stores`, `lc-rag`, `lc-memory`, `lc-agents`, `lc-sessions`,
-`lc-langgraph`, `lc-evaluation`, plus `reqwest` and a full-featured `tokio` —
+The default build is not a thin client. `default = ["graph"]` enables the
+LangGraph engine; the five main paths (`agents`, `rag`, `sessions`,
+`evaluation`, `tools`) and the crates behind them — `lc-providers`,
+`lc-embeddings`, `lc-vector-stores`, `lc-rag`, `lc-memory`, `lc-agents`,
+`lc-sessions`, `lc-evaluation`, plus `reqwest` and a full-featured `tokio` —
 are mandatory dependencies. They are not optional today, so a `minimal` or
 `agents-only` feature could not actually remove them; adding one would only be
 cosmetic.
@@ -358,8 +371,7 @@ cosmetic.
 The supported baseline is therefore the default graph itself:
 
 ```bash
-# Same dependency graph as the default build (the `default` feature list is
-# empty). Useful as a reproducible starting point when trimming dependencies.
+# Removes the graph engine (lc-langgraph + ApprovalGate); the main paths stay.
 cargo build -p langchainrust --no-default-features
 
 # Compare the baseline with the extended surface.
@@ -472,12 +484,14 @@ More examples in [中文使用指南](https://github.com/atliliw/langchainrust/b
 
 ## Examples
 
-The `crates/lc/examples/` directory provides 54 runnable examples covering core functionality:
+The `crates/lc/examples/` directory provides 77 runnable examples covering core functionality (the full catalog is in the [book](book/src/examples.md)):
 
 | Category | Examples | Requires API Key |
 |----------|----------|-----------------|
 | basic | chat / streaming / multi_provider / token_counter / quick_start / responses_api / batch_api / sandbox | Yes |
 | agent | function_calling / multi_tool / assistants / handoffs / plan_execute / deep_research / extended_thinking | Yes |
+| orchestration | reflexion / tree_of_thoughts / swarm / self_discover / rewoo / lats / group_chat / subagent (mostly offline mocks) | Mixed |
+| providers | capability_negotiation / capability_matrix (`-p lc-providers`) | No |
 | agent SSE | agent_sse_server (axum + SSE, v0.22.4) | Yes (`AGENT_SSE_API_KEY`) |
 | rag | bm25_search / document_loaders / file_vectorstore / semantic_splitter / adaptive_rag / corrective_rag / graph_rag | No |
 | langgraph | basic_graph / conditional_edge | No |

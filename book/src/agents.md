@@ -60,6 +60,11 @@ error. `plan_stream` buffers the protocol and only forwards the final answer,
 so protocol JSON never reaches the caller's token stream. If the provider
 returns native `tool_calls` anyway, they are still preferred.
 
+When a provider declares `tools: false` and the capability policy is
+`ToolsFallback::JsonMode`, the agent switches to `ToolCallingMode::Json`
+automatically, so dropping the `tools` request field does not leave the model
+without tools. An explicit `with_tool_mode(...)` call still wins.
+
 ## Supervisor: Dynamic Sub-Agent Routing
 
 Where `SequentialPipeline` runs a fixed stage list and `FanOutFanIn` broadcasts to
@@ -455,7 +460,7 @@ order), so multi-tool turns are deterministic; the same guarantee holds under st
 Add lifecycle hooks for approval, content filtering, and logging:
 
 ```rust
-use langchainrust::hooks::{ApprovalHook, ContentFilterHook, LoggingHook};
+use langchainrust::agents::hooks::{ApprovalHook, ContentFilterHook, LoggingHook};
 
 let executor = AgentExecutor::new(agent, tools)
     .hook(ApprovalHook::new())                              // Require approval
@@ -481,7 +486,7 @@ while let Some(event) = stream.next().await {
 ## Cancellation
 
 ```rust
-use langchainrust::runnables::CancellationToken;
+use langchainrust::core::runnables::CancellationToken;
 
 let token = CancellationToken::new();
 tokio::spawn(async move {
@@ -493,3 +498,136 @@ let result = executor.invoke_with_config(input, Some(
     RunnableConfig::new().with_cancellation_token(token)
 )).await;
 ```
+
+## Plan-and-Execute
+
+Plan first, then execute the steps, optionally replanning on failure. Use it
+when the task decomposes cleanly and you want an inspectable plan before
+side effects happen.
+
+```rust
+use std::sync::Arc;
+use langchainrust::agents::plan_execute::PlanExecuteAgent;
+
+let agent = PlanExecuteAgent::new(llm, tools)
+    .with_max_replans(2);          // replan at most twice
+
+let answer = agent.run("Build and verify a release checklist").await?;
+```
+
+- The planner emits a `Plan` of `PlanStep`s; each step has a `StepStatus`.
+- `with_agent_factory` lets you control how each step is executed.
+- `run_with_config` carries tracing/cancellation.
+
+## Deep Research
+
+A multi-round research loop: plan sub-topics, search each one, collect sources,
+synthesize a report with citations.
+
+```rust
+use langchainrust::agents::{Citation, DeepResearchAgent};
+
+let researcher = DeepResearchAgent::new(llm)
+    .with_searcher(Box::new(search_tool))   // any BaseTool that returns text
+    .with_max_rounds(3)
+    .with_max_subtopics(6)
+    .with_max_source_tokens(20_000);
+
+let report = researcher.research("State of Rust LLM frameworks").await?;
+println!("{}", report.markdown);
+for citation in &report.citations {
+    println!(
+        "- [{}] {} ({})",
+        citation.index,
+        citation.source,
+        citation.url.as_deref().unwrap_or("-"),
+    );
+}
+```
+
+`research_with_config` and `stream_research` expose tracing and incremental
+output. A report without a searcher degrades to model-only synthesis; wire a
+search tool when factual grounding matters.
+
+## Handoffs
+
+Decentralized control transfer between named agents. Each agent can hand a
+request to another, carrying context, with a bounded depth.
+
+```rust
+use std::sync::Arc;
+use langchainrust::agents::handoffs::{HandoffManager, Handoff};
+
+let manager = HandoffManager::new().with_max_handoff_depth(3);
+manager.register_agent("triage", Arc::new(triage_executor))?;
+manager.register_agent("billing", Arc::new(billing_executor))?;
+manager.set_primary("triage")?;
+
+let answer = manager.run("I was charged twice".into()).await?;
+
+// Or expose handoffs as tools so an agent can call them:
+let tools = Arc::new(manager).handoff_tools();
+```
+
+`Handoff` carries the target agent and `HandoffContext`; `history()` returns
+every `HandoffRecord` for auditing. Use Handoffs for peer routing; use
+[Supervisor](#supervisor-dynamic-sub-agent-routing) when one coordinator should
+own the decision.
+
+## Adaptive RAG
+
+Route each query to one of three strategies: answer directly, single retrieval,
+or multi-query retrieval.
+
+```rust
+use langchainrust::agents::{AdaptiveRAG, RagDecision};
+
+let rag = AdaptiveRAG::new(llm, retriever)
+    .with_retrieve_k(4)
+    .with_multi_query_count(3);
+
+let result = rag.invoke("What is the capital of France?").await?;
+match result.decision {
+    RagDecision::NoRetrieval => { /* answered from model knowledge */ }
+    RagDecision::SingleSearch => { /* one retrieval pass */ }
+    RagDecision::MultiQuery => { /* merged multi-angle retrieval */ }
+}
+```
+
+This saves retrieval cost for general-knowledge questions and improves recall
+for complex ones. The decision is model-driven but constrained to the three
+branches.
+
+## Corrective RAG (CRAG)
+
+Retrieve, grade the documents, and correct when the evidence is weak: rewrite
+the query and optionally fall back to web search before generating.
+
+```rust
+use langchainrust::agents::CorrectiveRAGAgent;
+
+let crag = CorrectiveRAGAgent::new(llm, retriever)
+    .with_grade_threshold(0.6)
+    .with_retrieve_k(4)
+    .with_hallucination_check(true)
+    .with_web_fallback(Box::new(search_tool));
+
+let result = crag.invoke("What changed in the latest release?").await?;
+println!("{}", result.answer);
+println!("grounded: {}", result.grounded);
+```
+
+`CRAGResult` exposes the answer, whether it was grounded, the grading outcome,
+and the query rewrites. Use it when stale or thin retrieval is a known failure
+mode.
+
+## Choosing between the retrieval agents
+
+| Need | Agent |
+|---|---|
+| Decide whether to retrieve at all | `AdaptiveRAG` |
+| Repair weak retrieval | `CorrectiveRAGAgent` |
+| Multi-hop research with citations | `DeepResearchAgent` |
+| Many parallel angles | `MultiQueryRetriever` (RAG layer) |
+| Iterative query refinement | `IterativeRetriever` (RAG layer) |
+

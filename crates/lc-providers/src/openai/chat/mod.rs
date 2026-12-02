@@ -22,10 +22,7 @@ use lc_callbacks::RunType;
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
-use lc_core::model_registry::{
-    resolve_capabilities, Capability, CapabilityAction, CapabilityCheck, CapabilityEnforcement,
-    CapabilityEvent,
-};
+use lc_core::model_registry::Capability;
 use lc_core::runnables::{run_tree_from_config, Runnable};
 use lc_core::tools::ToolDefinition;
 use lc_core::RunnableConfig;
@@ -56,60 +53,6 @@ impl RequestPlan {
             stream,
         }
     }
-}
-
-fn message_has_image(message: &Message) -> bool {
-    !message.images.is_empty()
-        || message
-            .content_parts
-            .iter()
-            .any(|part| matches!(part, lc_schema::ContentPart::Image { .. }))
-}
-
-fn message_has_audio(message: &Message) -> bool {
-    !message.audio.is_empty()
-        || message
-            .content_parts
-            .iter()
-            .any(|part| matches!(part, lc_schema::ContentPart::Audio { .. }))
-}
-
-fn strip_images(mut messages: Vec<Message>) -> Vec<Message> {
-    for message in &mut messages {
-        message.images.clear();
-        message
-            .content_parts
-            .retain(|part| !matches!(part, lc_schema::ContentPart::Image { .. }));
-    }
-    messages
-}
-
-fn strip_audio(mut messages: Vec<Message>) -> Vec<Message> {
-    for message in &mut messages {
-        message.audio.clear();
-        message
-            .content_parts
-            .retain(|part| !matches!(part, lc_schema::ContentPart::Audio { .. }));
-    }
-    messages
-}
-
-/// Replaces the provider-side `response_format` with a system-prompt
-/// constraint for models without structured-output support.
-fn inject_structured_prompt(mut messages: Vec<Message>, config: &OpenAIConfig) -> Vec<Message> {
-    let schema = config
-        .response_format
-        .as_ref()
-        .and_then(|format| serde_json::to_value(format).ok())
-        .unwrap_or(serde_json::Value::Null);
-    messages.insert(
-        0,
-        Message::system(format!(
-            "Return ONLY valid JSON matching this response_format JSON Schema, \
-             with no markdown fences or explanation:\n{schema}"
-        )),
-    );
-    messages
 }
 
 /// OpenAI chat client for GPT models.
@@ -453,77 +396,25 @@ impl OpenAIChat {
         wants_logprobs: bool,
     ) -> Result<(Vec<Message>, RequestPlan), OpenAIError> {
         let requested = self.requested_capabilities(&messages, stream, wants_logprobs);
-
-        match self.config.capability_enforcement {
-            CapabilityEnforcement::Off => {
-                return Ok((messages, RequestPlan::unrestricted(stream)));
-            }
-            CapabilityEnforcement::WhenDeclared if self.config.capabilities.is_none() => {
-                return Ok((messages, RequestPlan::unrestricted(stream)));
-            }
-            CapabilityEnforcement::Strict if self.config.capabilities.is_none() => {
-                return Err(OpenAIError::Config(
-                    "capability_enforcement=Strict requires declared capabilities".to_string(),
-                ));
-            }
-            _ => {}
-        }
-
-        let capabilities = self
+        let gate = crate::capability::CapabilityGate {
+            provider: &self.config.provider_slug,
+            model: &self.config.model,
+            capabilities: self.config.capabilities,
+            enforcement: self.config.capability_enforcement,
+            policy: &self.config.capability_policy,
+            observer: self.config.capability_observer.as_ref(),
+        };
+        let schema = self
             .config
-            .capabilities
-            .expect("capabilities present after enforcement checks");
-        let check = CapabilityCheck {
-            declared: true,
-            capabilities,
-            missing: requested
-                .iter()
-                .copied()
-                .filter(|capability| !capabilities.supports(*capability))
-                .collect(),
-        };
+            .response_format
+            .as_ref()
+            .and_then(|format| serde_json::to_value(format).ok());
+        let prepared = crate::capability::prepare(&gate, messages, requested, schema.as_ref())
+            .map_err(OpenAIError::Config)?;
 
-        let decision = match resolve_capabilities(
-            "openai",
-            &self.config.model,
-            &check,
-            &requested,
-            &self.config.capability_policy,
-        ) {
-            Ok(decision) => decision,
-            Err(error) => {
-                self.notify_capability(&requested, &check, error.actions());
-                return Err(OpenAIError::Config(error.to_string()));
-            }
-        };
-
-        self.notify_capability(&requested, &check, &decision.actions);
-        for note in &decision.notes {
-            log::info!(
-                target: "lc_providers::capability",
-                "{}: {note}", self.config.model
-            );
-        }
-
-        let messages = if decision.include_vision {
-            messages
-        } else {
-            strip_images(messages)
-        };
-        let messages = if decision.audio {
-            messages
-        } else {
-            strip_audio(messages)
-        };
-        let messages = if decision.structured_prompt {
-            inject_structured_prompt(messages, &self.config)
-        } else {
-            messages
-        };
-
-        Ok((
-            messages,
-            RequestPlan {
+        let plan = match prepared.decision {
+            None => RequestPlan::unrestricted(stream),
+            Some(decision) => RequestPlan {
                 tools: decision.native_tools,
                 response_format: decision.structured_output,
                 logprobs: decision.logprobs,
@@ -531,10 +422,11 @@ impl OpenAIChat {
                 reasoning: decision.reasoning,
                 stream: decision.stream,
             },
-        ))
+        };
+        Ok((prepared.messages, plan))
     }
 
-    /// Capabilities this call needs, derived from the configured request
+    /// Capabilities this call needs, derived from the configured request    /// Capabilities this call needs, derived from the configured request
     /// fields and the message content.
     fn requested_capabilities(
         &self,
@@ -552,10 +444,10 @@ impl OpenAIChat {
         if stream {
             requested.push(Capability::Streaming);
         }
-        if messages.iter().any(message_has_image) {
+        if messages.iter().any(crate::capability::message_has_image) {
             requested.push(Capability::Vision);
         }
-        if messages.iter().any(message_has_audio) {
+        if messages.iter().any(crate::capability::message_has_audio) {
             requested.push(Capability::Audio);
         }
         if self.config.prompt_cache.is_some() {
@@ -568,23 +460,6 @@ impl OpenAIChat {
             requested.push(Capability::Reasoning);
         }
         requested
-    }
-
-    fn notify_capability(
-        &self,
-        requested: &[Capability],
-        check: &CapabilityCheck,
-        actions: &[CapabilityAction],
-    ) {
-        if let Some(observer) = &self.config.capability_observer {
-            observer.on_capability_decision(&CapabilityEvent {
-                provider: "openai".to_string(),
-                model: self.config.model.clone(),
-                requested: requested.to_vec(),
-                missing: check.missing.clone(),
-                actions: actions.to_vec(),
-            });
-        }
     }
 
     /// Binds tool definitions for function calling.
@@ -795,6 +670,14 @@ impl BaseLanguageModel<Vec<Message>, LLMResult> for OpenAIChat {
 
 #[async_trait]
 impl BaseChatModel for OpenAIChat {
+    fn uses_json_tool_protocol(&self) -> bool {
+        crate::capability::uses_json_tool_protocol(
+            self.config.capabilities,
+            self.config.capability_enforcement,
+            &self.config.capability_policy,
+        )
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,

@@ -17,18 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt+parse, streaming → non-streaming, vision → drop images).
   `CapabilityDecision` / `CapabilityAction` / `CapabilityEvent` expose what was
   decided, and `CapabilityObserver` receives one event per checked request.
-- **Provider request enforcement**: `OpenAIConfig` / `OpenAICompatibleConfig`
-  accept `capabilities`, `capability_policy`, `capability_enforcement`
-  (`WhenDeclared` / `Off` / `Strict`) and a `CapabilityObserver`. The OpenAI
-  request path negotiates before any HTTP call, strips unsupported image/audio
-  parts, injects the schema for prompt+parse, and returns one chunk when
-  streaming degrades.
+- **Provider request enforcement**: `OpenAIConfig`, `OpenAICompatibleConfig`,
+  `AnthropicConfig`, `GeminiConfig`, `OllamaConfig`, `CohereConfig`,
+  `AzureOpenAIConfig`, `BedrockConfig`, and the DeepSeek / Moonshot / Qwen /
+  Zhipu / Mistral configs accept `capabilities`, `capability_policy`,
+  `capability_enforcement` (`WhenDeclared` / `Off` / `Strict`) and a
+  `CapabilityObserver`. Every request path negotiates before any HTTP call,
+  strips unsupported image/audio parts, gates provider-native tool/schema
+  fields, and returns one chunk when streaming degrades.
 - **Provider capability matrix**: `lc-providers::capability_matrix_markdown()`
   generates `docs/providers-matrix.md`, checked against the committed file by a
   unit test.
 - **JSON tool mode (`lc-agents`)**: `ToolCallingMode::Json` embeds tool schemas
   in the prompt and parses `{"tool":...}` / `{"final":...}`, with one repair
   round and buffered streaming, for models without native tool calling.
+  `FunctionCallingAgent` selects it automatically when the provider declares
+  tools unsupported and uses `ToolsFallback::JsonMode`; an explicit
+  `with_tool_mode(...)` still wins.
 - **Structured-output repair (`lc-providers`)**: a non-JSON reply is replayed
   once with the schema re-injected before failing.
 - **RAG answer confidence (`lc-rag`, `lc-agents`, `lc-evaluation`)**: the
@@ -42,6 +47,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `HallucinationSpanEvaluator` now errors when every token logprob is unknown,
   instead of reporting a false pass.
+- `lc-runtime` session history trims whole turns (an odd message cap can no
+  longer leave an assistant-first history), and `MemorySessionStore` gains a
+  `max_sessions` cap with oldest-first eviction.
+- `lc-runtime` rejects unsupported OpenAI fields (`tools`, `tool_choice`,
+  `temperature`, …) with a 400 instead of silently dropping them, and streaming
+  responses preserve the model's `finish_reason`.
+- Anthropic structured output gets the same one-round JSON repair as OpenAI.
 
 ## [Unreleased] — Capability roadmap
 

@@ -7,7 +7,8 @@
 langchainrust = "0.33"
 ```
 
-The default build is the five main paths. For a one-import start:
+The default build enables `graph` (LangGraph + `ApprovalGate`) and the five
+main paths. For a one-import start:
 
 ```rust
 use langchainrust::prelude::*;
@@ -28,12 +29,13 @@ features = ["qdrant-integration"]  # Optional features
 | Feature | Description |
 |---------|-------------|
 | `graph` | LangGraph engine + `ApprovalGate` (default; disable with `--no-default-features`) |
+| `graph-postgres` | Postgres-backed GraphRAG snapshot persistence |
 | `mcp` | MCP client/server (opt-in since v0.31) |
 | `a2a` | A2A protocol (implies `chains`) |
 | `a2a-server` | A2A HTTP server (`A2AServer::serve_on`, pulls axum) |
 | `guardrails` | Input/output guardrails |
 | `chains` | `LLMChain` / `SequentialChain` / `RetrievalQA` |
-| `full` | All extended surfaces above + `observability` |
+| `full` | `mcp` + `a2a` + `guardrails` + `chains` + `observability` + `elasticsearch` + `weaviate` + `bedrock` |
 | `qdrant-integration` | Qdrant vector store |
 | `mongodb-persistence` | MongoDB document store |
 | `redis-storage` | Redis document store |
@@ -55,6 +57,7 @@ features = ["qdrant-integration"]  # Optional features
 | `opentelemetry` | OTel spans for chains/LLMs/tools/MCP |
 | `otlp` | OTLP HTTP/JSON exporter (implies `opentelemetry`) |
 | `browser-cdp` | CDP browser tool (`ws://`, no TLS stack) |
+| `hallucination-spans` | Logprob-based answer confidence (`llm-token-visualizer`; rustc ≥ 1.88) |
 
 ## Individual Crates
 

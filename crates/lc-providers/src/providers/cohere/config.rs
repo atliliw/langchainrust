@@ -2,8 +2,12 @@
 //! Cohere configuration.
 
 use std::env;
+use std::sync::Arc;
 
 use crate::ProviderError;
+use lc_core::model_registry::{
+    CapabilityEnforcement, CapabilityObserver, CapabilityPolicy, ModelCapabilities,
+};
 use lc_core::tools::ToolDefinition;
 use lc_core::SensitiveString;
 
@@ -35,6 +39,14 @@ pub struct CohereConfig {
     /// OpenAI-style `{"type":"function",...}` object also works on the wire,
     /// but this configuration passes the string through verbatim).
     pub tool_choice: Option<String>,
+    /// Declared model capabilities.
+    pub capabilities: Option<ModelCapabilities>,
+    /// Fallback policy for unsupported declared capabilities.
+    pub capability_policy: CapabilityPolicy,
+    /// When capabilities are checked.
+    pub capability_enforcement: CapabilityEnforcement,
+    /// Optional observer for capability decisions.
+    pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
 }
 
 impl std::fmt::Debug for CohereConfig {
@@ -49,6 +61,13 @@ impl std::fmt::Debug for CohereConfig {
             .field("preamble", &self.preamble)
             .field("tools", &self.tools)
             .field("tool_choice", &self.tool_choice)
+            .field("capabilities", &self.capabilities)
+            .field("capability_policy", &self.capability_policy)
+            .field("capability_enforcement", &self.capability_enforcement)
+            .field(
+                "capability_observer",
+                &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
             .finish()
     }
 }
@@ -64,6 +83,10 @@ impl Default for CohereConfig {
             preamble: None,
             tools: None,
             tool_choice: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         }
     }
 }
@@ -98,6 +121,30 @@ impl CohereConfig {
             model,
             ..Default::default()
         })
+    }
+
+    /// Declares which capabilities this model supports.
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets the fallback policy for unsupported declared capabilities.
+    pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.capability_policy = policy;
+        self
+    }
+
+    /// Selects when capabilities are checked.
+    pub fn with_capability_enforcement(mut self, enforcement: CapabilityEnforcement) -> Self {
+        self.capability_enforcement = enforcement;
+        self
+    }
+
+    /// Attaches an observer for capability decisions.
+    pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
+        self.capability_observer = Some(observer);
+        self
     }
 
     /// Sets the model name.

@@ -5,6 +5,8 @@
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum AnthropicError {
+    /// Configuration error (missing credentials, capability negotiation).
+    Config(String),
     /// HTTP request error.
     Http(String),
     /// API returned an error.
@@ -20,6 +22,7 @@ pub enum AnthropicError {
 impl std::fmt::Display for AnthropicError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            AnthropicError::Config(msg) => write!(f, "config error: {}", msg),
             AnthropicError::Http(msg) => write!(f, "HTTP error: {}", msg),
             AnthropicError::Api(msg) => write!(f, "API error: {}", msg),
             AnthropicError::Parse(msg) => write!(f, "Parse error: {}", msg),

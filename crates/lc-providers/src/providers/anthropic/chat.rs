@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use lc_core::http::{HttpClient, RequestOptions};
 use lc_core::language_models::{LLMResult, TokenUsage};
+use lc_core::model_registry::{Capability, CapabilityDecision};
 use lc_core::tools::{StructuredOutput, ToolCall, ToolDefinition};
 use lc_schema::Message;
 
@@ -438,11 +439,22 @@ impl AnthropicChat {
         ))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn build_request_body(
         &self,
         messages: Vec<Message>,
         stream: bool,
     ) -> serde_json::Value {
+        self.build_request_body_with_decision(messages, stream, None)
+    }
+
+    pub(crate) fn build_request_body_with_decision(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+        decision: Option<&CapabilityDecision>,
+    ) -> serde_json::Value {
+        let stream = stream && decision.is_none_or(|decision| decision.stream);
         // H42: Extract system messages into top-level system field
         let mut system_text = String::new();
         let mut non_system_messages: Vec<Message> = Vec::new();
@@ -485,7 +497,7 @@ impl AnthropicChat {
             // content-block arrays, so the plain-string form is used when caching is off
             // to keep the request byte-identical to before.
             // T5: the breakpoint marker honours an explicit TTL when configured.
-            if let Some(marker) = self.cache_marker() {
+            if let Some(marker) = self.cache_marker_for(decision) {
                 body["system"] = json!([{
                     "type": "text",
                     "text": system_text,
@@ -512,45 +524,47 @@ impl AnthropicChat {
         }
 
         // H7: Inject tools if configured (Anthropic function calling)
-        if let Some(ref tools) = self.config.tools {
-            let mut anthropic_tools: Vec<serde_json::Value> = tools
-                .iter()
-                .map(|td| {
-                    let mut tool_json = json!({
-                        "name": td.function.name,
-                    });
-                    if let Some(ref desc) = td.function.description {
-                        tool_json["description"] = json!(desc);
+        if decision.is_none_or(|decision| decision.native_tools) {
+            if let Some(ref tools) = self.config.tools {
+                let mut anthropic_tools: Vec<serde_json::Value> = tools
+                    .iter()
+                    .map(|td| {
+                        let mut tool_json = json!({
+                            "name": td.function.name,
+                        });
+                        if let Some(ref desc) = td.function.description {
+                            tool_json["description"] = json!(desc);
+                        }
+                        if let Some(ref params) = td.function.parameters {
+                            tool_json["input_schema"] = json!(params);
+                        }
+                        tool_json
+                    })
+                    .collect();
+                // B1: cache the last tool definition too (the most stable, largest prefix).
+                // Anthropic allows `cache_control` on tool entries for prompt caching.
+                // T5: the breakpoint marker honours an explicit TTL when configured.
+                if let Some(marker) = self.cache_marker_for(decision) {
+                    if let Some(last) = anthropic_tools.last_mut() {
+                        last["cache_control"] = marker;
                     }
-                    if let Some(ref params) = td.function.parameters {
-                        tool_json["input_schema"] = json!(params);
-                    }
-                    tool_json
-                })
-                .collect();
-            // B1: cache the last tool definition too (the most stable, largest prefix).
-            // Anthropic allows `cache_control` on tool entries for prompt caching.
-            // T5: the breakpoint marker honours an explicit TTL when configured.
-            if let Some(marker) = self.cache_marker() {
-                if let Some(last) = anthropic_tools.last_mut() {
-                    last["cache_control"] = marker;
                 }
+                body["tools"] = json!(anthropic_tools);
             }
-            body["tools"] = json!(anthropic_tools);
-        }
 
-        // H7: Inject tool_choice if configured. Anthropic's `tool_choice` accepts the
-        // reserved literals `auto | none | any | required` (a bare `{"type": <literal>}`
-        // — `any`/`required` force tool use, i.e. "strict") plus a specific tool
-        // (`{"type":"tool","name":<name>}`). T5: recognise the full reserved set so
-        // `with_tool_choice("required")`/`("none")` emit the literal instead of being
-        // misread as a tool *name*.
-        if let Some(ref choice) = self.config.tool_choice {
-            if matches!(choice.as_str(), "auto" | "any" | "required" | "none") {
-                body["tool_choice"] = json!({"type": choice});
-            } else {
-                // Specific tool name
-                body["tool_choice"] = json!({"type": "tool", "name": choice});
+            // H7: Inject tool_choice if configured. Anthropic's `tool_choice` accepts the
+            // reserved literals `auto | none | any | required` (a bare `{"type": <literal>}`
+            // — `any`/`required` force tool use, i.e. "strict") plus a specific tool
+            // (`{"type":"tool","name":<name>}`). T5: recognise the full reserved set so
+            // `with_tool_choice("required")`/`("none")` emit the literal instead of being
+            // misread as a tool *name*.
+            if let Some(ref choice) = self.config.tool_choice {
+                if matches!(choice.as_str(), "auto" | "any" | "required" | "none") {
+                    body["tool_choice"] = json!({"type": choice});
+                } else {
+                    // Specific tool name
+                    body["tool_choice"] = json!({"type": "tool", "name": choice});
+                }
             }
         }
 
@@ -558,18 +572,20 @@ impl AnthropicChat {
         // structured outputs. Anthropic takes `output_config.format` with a
         // `json_schema` + the schema itself; it has no `name`/`strict` fields,
         // so those are dropped by this mapping.
-        if let Some(output) = &self.config.json_schema {
-            body["output_config"] = json!({
-                "format": {
-                    "type": "json_schema",
-                    "schema": output.schema(),
-                }
-            });
+        if decision.is_none_or(|decision| decision.structured_output) {
+            if let Some(output) = &self.config.json_schema {
+                body["output_config"] = json!({
+                    "format": {
+                        "type": "json_schema",
+                        "schema": output.schema(),
+                    }
+                });
+            }
         }
 
         // T3 (task B): optionally place a breakpoint on the last message block
         // so a stable conversation tail is cached across turns (agent loops).
-        if self.caches_last_message() {
+        if decision.is_none_or(|decision| decision.prompt_cache) && self.caches_last_message() {
             if let Some(marker) = self.cache_breakpoint() {
                 if let Some(last) = body["messages"]
                     .as_array_mut()
@@ -581,6 +597,15 @@ impl AnthropicChat {
         }
 
         body
+    }
+
+    /// Capability-aware cache marker: `None` when prompt caching was disabled
+    /// by negotiation.
+    fn cache_marker_for(&self, decision: Option<&CapabilityDecision>) -> Option<serde_json::Value> {
+        if !decision.is_none_or(|decision| decision.prompt_cache) {
+            return None;
+        }
+        self.cache_marker()
     }
 
     /// T5 (v0.23.0) / T3 (task B): the `cache_control` marker for every caching
@@ -642,9 +667,67 @@ impl AnthropicChat {
         }
     }
 
+    /// Capabilities this request needs.
+    fn requested_capabilities(&self, messages: &[Message], stream: bool) -> Vec<Capability> {
+        let mut requested = Vec::new();
+        if self.config.tools.is_some() || self.config.tool_choice.is_some() {
+            requested.push(Capability::Tools);
+        }
+        if self.config.json_schema.is_some() {
+            requested.push(Capability::StructuredOutput);
+        }
+        if stream {
+            requested.push(Capability::Streaming);
+        }
+        if messages.iter().any(crate::capability::message_has_image) {
+            requested.push(Capability::Vision);
+        }
+        if messages.iter().any(crate::capability::message_has_audio) {
+            requested.push(Capability::Audio);
+        }
+        if self.config.prompt_cache.is_some() || self.config.prompt_caching {
+            requested.push(Capability::PromptCache);
+        }
+        requested
+    }
+
+    /// Resolves capabilities and applies message-level fallbacks.
+    fn prepare_request(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+    ) -> Result<crate::capability::Prepared, AnthropicError> {
+        let requested = self.requested_capabilities(&messages, stream);
+        let gate = crate::capability::CapabilityGate {
+            provider: "anthropic",
+            model: &self.config.model,
+            capabilities: self.config.capabilities,
+            enforcement: self.config.capability_enforcement,
+            policy: &self.config.capability_policy,
+            observer: self.config.capability_observer.as_ref(),
+        };
+        let schema = self
+            .config
+            .json_schema
+            .as_ref()
+            .map(|output| output.schema());
+        crate::capability::prepare(&gate, messages, requested, schema)
+            .map_err(AnthropicError::Config)
+    }
+
     pub(crate) async fn chat_internal(
         &self,
         messages: Vec<Message>,
+    ) -> Result<LLMResult, AnthropicError> {
+        let prepared = self.prepare_request(messages, false)?;
+        self.chat_prepared(prepared.messages, prepared.decision)
+            .await
+    }
+
+    pub(crate) async fn chat_prepared(
+        &self,
+        messages: Vec<Message>,
+        decision: Option<CapabilityDecision>,
     ) -> Result<LLMResult, AnthropicError> {
         // §4: fail fast on an empty key (covers manual `Config::new("")` /
         // post-construction mutation) instead of shipping a keyless `x-api-key`
@@ -661,7 +744,7 @@ impl AnthropicChat {
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::Anthropic)
             .await
             .map_err(|e| AnthropicError::Api(e.to_string()))?;
-        let body = self.build_request_body(messages, false);
+        let body = self.build_request_body_with_decision(messages, false, decision.as_ref());
 
         // 0.22.0 audit fix (H-P2): retry transient failures (429/5xx/network).
         // 0.26.0 P0-2 (fix of A14 deferral): this is a non-idempotent, billed
@@ -777,12 +860,38 @@ impl AnthropicChat {
         // §4: fail fast on an empty key, mirroring the non-streaming path.
         let opts = self.request_options()?;
         let url = format!("{}/messages", self.config.base_url);
+        let prepared = self.prepare_request(messages, true)?;
+
+        // Streaming fallback: return the complete answer as one token stream.
+        // `chat_prepared` reuses the decision above, so negotiation runs once.
+        if !prepared.streaming(true) {
+            let result = self
+                .chat_prepared(prepared.messages, prepared.decision.clone())
+                .await?;
+            let mut tokens: Vec<Result<AnthropicStreamToken, AnthropicError>> = Vec::new();
+            if let Some(thinking) = result.thinking_content {
+                if !thinking.is_empty() {
+                    tokens.push(Ok(AnthropicStreamToken::Thinking(thinking)));
+                }
+            }
+            if !result.content.is_empty() {
+                tokens.push(Ok(AnthropicStreamToken::Text(result.content)));
+            }
+            if let Some(calls) = result.tool_calls {
+                for call in calls {
+                    tokens.push(Ok(AnthropicStreamToken::ToolCall(call)));
+                }
+            }
+            return Ok(Box::pin(futures_util::stream::iter(tokens)));
+        }
+
         // B7: same media resolution as the non-streaming path.
-        let mut messages = messages;
+        let mut messages = prepared.messages;
         crate::media::resolve_message_media(&mut messages, crate::media::MediaPolicy::Anthropic)
             .await
             .map_err(|e| AnthropicError::Api(e.to_string()))?;
-        let body = self.build_request_body(messages, true);
+        let body =
+            self.build_request_body_with_decision(messages, true, prepared.decision.as_ref());
 
         // 0.25.0 unified HTTP layer: stream establishment retries, bounded
         // framer, and a per-chunk idle guard live in `lc_core::http`.
@@ -1048,6 +1157,9 @@ pub struct AnthropicStructuredOutputMethod<T: DeserializeOwned + JsonSchema> {
 
 impl<T: DeserializeOwned + JsonSchema> AnthropicStructuredOutputMethod<T> {
     /// Invokes the model and parses the result as the structured type.
+    ///
+    /// A reply that cannot be parsed gets exactly one repair round with the
+    /// original reply and the schema replayed, mirroring the OpenAI path.
     pub async fn invoke(&self, messages: Vec<Message>) -> Result<T, AnthropicError> {
         let chat = AnthropicChat {
             config: self.config.clone(),
@@ -1055,11 +1167,36 @@ impl<T: DeserializeOwned + JsonSchema> AnthropicStructuredOutputMethod<T> {
             http_sse: crate::provider_http::provider_sse_client(),
         };
 
-        let result = chat.chat_internal(messages).await?;
+        let result = chat.chat_internal(messages.clone()).await?;
         let structured = StructuredOutput::<T>::new(result);
-        structured
-            .parse()
-            .map_err(|e| AnthropicError::Parse(e.to_string()))
+        match structured.parse() {
+            Ok(value) => Ok(value),
+            Err(first_error) => {
+                let previous = structured.raw_content().to_string();
+                let schema = serde_json::to_value(schemars::schema_for!(T))
+                    .unwrap_or(serde_json::Value::Null);
+
+                let mut repair_messages = messages;
+                if !previous.is_empty() {
+                    repair_messages.push(Message::ai(previous));
+                }
+                repair_messages.push(Message::human(format!(
+                    "Your previous response could not be parsed as JSON ({first_error}). \
+                     Return ONLY valid JSON matching this schema, with no markdown \
+                     fences or explanation:\n{schema}"
+                )));
+
+                let repaired = chat.chat_internal(repair_messages).await?;
+                StructuredOutput::<T>::new(repaired)
+                    .parse()
+                    .map_err(|second_error| {
+                        AnthropicError::Parse(format!(
+                            "structured output parse failed after one repair: \
+                             first={first_error}; second={second_error}"
+                        ))
+                    })
+            }
+        }
     }
 }
 
@@ -1419,5 +1556,56 @@ mod tests {
     fn b7_hosted_pdf_url_is_skipped_by_sync_mapper() {
         let pdf = lc_schema::FileContent::from_url("https://example.com/brief.pdf");
         assert!(AnthropicChat::file_to_anthropic_document(&pdf).is_none());
+    }
+
+    #[test]
+    fn capability_fail_fast_names_tool_calling() {
+        use lc_core::model_registry::ModelCapabilities;
+
+        let config =
+            AnthropicConfig::new("test-key").with_capabilities(ModelCapabilities::default());
+        let chat = AnthropicChat::new(config).bind_tools(vec![ToolDefinition::new("calc", "math")]);
+
+        let error = chat
+            .prepare_request(vec![Message::human("hi")], false)
+            .unwrap_err();
+        assert!(error.to_string().contains("tool calling"), "{error}");
+    }
+
+    #[test]
+    fn capability_decision_omits_tools_and_tool_choice() {
+        use lc_core::model_registry::CapabilityDecision;
+
+        let chat = AnthropicChat::new(AnthropicConfig::new("test-key"))
+            .bind_tools(vec![ToolDefinition::new("calc", "math")]);
+        let decision = CapabilityDecision {
+            native_tools: false,
+            ..CapabilityDecision::default()
+        };
+
+        let body = chat.build_request_body_with_decision(vec![], false, Some(&decision));
+        assert!(body.get("tools").is_none(), "{body}");
+        assert!(body.get("tool_choice").is_none(), "{body}");
+    }
+
+    #[test]
+    fn capability_drop_images_strips_attachments() {
+        use lc_core::model_registry::{CapabilityPolicy, ModelCapabilities, VisionFallback};
+
+        let config = AnthropicConfig::new("test-key")
+            .with_capabilities(ModelCapabilities::default())
+            .with_capability_policy(CapabilityPolicy {
+                vision: VisionFallback::DropImages,
+                ..CapabilityPolicy::default()
+            });
+        let chat = AnthropicChat::new(config);
+        let message = Message::human("describe").with_image(lc_schema::ImageContent::from_url(
+            "https://example.test/cat.png",
+        ));
+
+        let prepared = chat.prepare_request(vec![message], false).unwrap();
+        assert!(prepared.messages[0].images.is_empty());
+        assert!(prepared.messages[0].content_parts.is_empty());
+        assert!(prepared.decision.is_some());
     }
 }

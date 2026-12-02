@@ -2,8 +2,12 @@
 //! Azure OpenAI configuration.
 
 use std::env;
+use std::sync::Arc;
 
 use crate::ProviderError;
+use lc_core::model_registry::{
+    CapabilityEnforcement, CapabilityObserver, CapabilityPolicy, ModelCapabilities,
+};
 use lc_core::tools::ToolDefinition;
 use lc_core::{PromptCache, SensitiveString};
 
@@ -34,6 +38,14 @@ pub struct AzureOpenAIConfig {
     pub tools: Option<Vec<ToolDefinition>>,
     /// Tool choice strategy (`auto`, `required`, `none`, or a specific tool).
     pub tool_choice: Option<String>,
+    /// Declared model capabilities.
+    pub capabilities: Option<ModelCapabilities>,
+    /// Fallback policy for unsupported declared capabilities.
+    pub capability_policy: CapabilityPolicy,
+    /// When capabilities are checked.
+    pub capability_enforcement: CapabilityEnforcement,
+    /// Optional observer for capability decisions.
+    pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
 }
 
 impl std::fmt::Debug for AzureOpenAIConfig {
@@ -50,6 +62,13 @@ impl std::fmt::Debug for AzureOpenAIConfig {
             .field("top_p", &self.top_p)
             .field("tools", &self.tools)
             .field("tool_choice", &self.tool_choice)
+            .field("capabilities", &self.capabilities)
+            .field("capability_policy", &self.capability_policy)
+            .field("capability_enforcement", &self.capability_enforcement)
+            .field(
+                "capability_observer",
+                &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
             .finish()
     }
 }
@@ -72,6 +91,10 @@ impl AzureOpenAIConfig {
             top_p: None,
             tools: None,
             tool_choice: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         }
     }
 
@@ -114,6 +137,10 @@ impl AzureOpenAIConfig {
             top_p: None,
             tools: None,
             tool_choice: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         })
     }
 
@@ -159,6 +186,30 @@ impl AzureOpenAIConfig {
     /// `cache_control` breakpoints or OpenAI's `prompt_cache_key`, so this
     /// option is silently ignored.
     pub fn with_prompt_cache(self, _cache: PromptCache) -> Self {
+        self
+    }
+
+    /// Declares which capabilities this deployment supports.
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets the fallback policy for unsupported declared capabilities.
+    pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.capability_policy = policy;
+        self
+    }
+
+    /// Selects when capabilities are checked.
+    pub fn with_capability_enforcement(mut self, enforcement: CapabilityEnforcement) -> Self {
+        self.capability_enforcement = enforcement;
+        self
+    }
+
+    /// Attaches an observer for capability decisions.
+    pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
+        self.capability_observer = Some(observer);
         self
     }
 

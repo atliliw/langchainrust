@@ -174,6 +174,46 @@ let parent = GraphBuilder::<AgentState>::new()
     .compile()?;
 ```
 
+### Checkpointer backends
+
+| Backend | Constructor | Feature | Notes |
+|---|---|---|---|
+| `MemoryCheckpointer<S>` | `new()` | — | Single-thread, in-process |
+| `ThreadSafeMemoryCheckpointer<S>` | `new()` | — | Multi-thread, in-process (recommended default) |
+| `FileCheckpointer<S>` | `new(dir)` | — | One file per thread; survives restart |
+| `SqliteCheckpointer` | `SqliteCheckpointer::new(path, thread_id)` | `checkpoint-sqlite` | Bundled SQLite, WAL |
+| `PostgresCheckpointer` | `PostgresCheckpointer::connect(url, thread_id).await?` | `checkpoint-postgres` | Shared production store |
+| `RedisCheckpointer` | `RedisCheckpointer::connect(url, thread_id).await?` | `checkpoint-redis` | Lua compare-and-swap |
+| `TerritoryCheckpointer` | wraps another checkpointer | — | Prefixes a subgraph's thread namespace |
+| `RetainingCheckpointer` | wraps another checkpointer | — | Keeps historical snapshots for time travel |
+
+```rust
+# #[cfg(feature = "checkpoint-sqlite")]
+# fn sqlite() -> Result<(), Box<dyn std::error::Error>> {
+use langchainrust::SqliteCheckpointer;
+
+let checkpointer = SqliteCheckpointer::new("./agent.db", "thread-42")?;
+# Ok(()) }
+```
+
+```rust
+# #[cfg(feature = "checkpoint-postgres")]
+# async fn postgres() -> Result<(), Box<dyn std::error::Error>> {
+use langchainrust::PostgresCheckpointer;
+
+let checkpointer = PostgresCheckpointer::connect(
+    "postgres://postgres:postgres@localhost/app",
+    "thread-42",
+).await?;
+# Ok(()) }
+```
+
+The durable backends also expose per-call thread methods
+(`save_for_thread` / `load_for_thread` / `list_for_thread` / `last_for_thread` /
+`snapshots_for_thread` / `delete_for_thread` / `clear_for_thread`), so one
+instance can serve many sessions. Writes are optimistic: a stale write returns
+`GraphError::CheckpointVersionConflict` instead of last-write-wins.
+
 ## State History & Time Travel
 
 Every checkpointed step is also a *snapshot*. `get_state_history` lists them, oldest

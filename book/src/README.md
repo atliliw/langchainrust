@@ -8,9 +8,16 @@ all in pure Rust.
 
 - [Quick Start](quick-start.md) — a working agent in 5 minutes (Rust or Python)
 - [Installation](installation.md) — versions, feature flags, MSRV
+- [CLI (`lc`)](cli.md) — scaffold, run, serve, evaluate
 - [Agents](agents.md) — function calling, ReAct, planning, subagents
+- [RAG & Retrieval](rag.md) — hybrid search, RAPTOR, GraphRAG, confidence
 - [MCP Protocol](mcp.md) — client, server, 2026-07-28 compliance
-- [OpenAI-Compatible Server](openai-server.md) — call the runtime from any SDK
+- [A2A Protocol](a2a.md) — discovery, federation, trust, push
+- [Production Runtime](runtime.md) — sessions, auth, metrics, deployment
+- [Security](security.md) — SSRF, secrets, sandboxes, trust
+- [Observability](observability.md) — metrics sinks, cost, circuit breaking
+- [Testing](testing.md) — record/replay, golden datasets, HTTP mock
+- [Core HTTP & Shared Utilities](core-utils.md) — bounded HTTP, structured judge, tolerant JSON
 - [Evaluation](evaluation.md) — evaluators, verifiers, regression gates
 
 ## Why this framework

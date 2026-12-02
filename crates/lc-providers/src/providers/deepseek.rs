@@ -6,6 +6,9 @@ use crate::openai::{OpenAIChat, OpenAIConfig, OpenAIError, StructuredOutputMetho
 use async_trait::async_trait;
 use futures_util::Stream;
 use lc_core::language_models::{BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk};
+use lc_core::model_registry::{
+    CapabilityEnforcement, CapabilityObserver, CapabilityPolicy, ModelCapabilities,
+};
 use lc_core::runnables::Runnable;
 use lc_core::tools::ToolDefinition;
 use lc_core::RunnableConfig;
@@ -15,6 +18,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::env;
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// DeepSeek API endpoint
 pub const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com/v1";
@@ -44,6 +48,14 @@ pub struct DeepSeekConfig {
     pub temperature: Option<f32>,
     /// Maximum number of tokens to generate.
     pub max_tokens: Option<usize>,
+    /// Declared model capabilities, forwarded to the OpenAI transport.
+    pub capabilities: Option<ModelCapabilities>,
+    /// Fallback policy for unsupported declared capabilities.
+    pub capability_policy: CapabilityPolicy,
+    /// When capabilities are checked.
+    pub capability_enforcement: CapabilityEnforcement,
+    /// Optional observer for capability decisions.
+    pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
 }
 
 impl std::fmt::Debug for DeepSeekConfig {
@@ -67,6 +79,10 @@ impl Default for DeepSeekConfig {
             model: "deepseek-chat".to_string(),
             temperature: None,
             max_tokens: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         }
     }
 }
@@ -128,6 +144,30 @@ impl DeepSeekConfig {
         self
     }
 
+    /// Declares which capabilities this model supports.
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets the fallback policy for unsupported declared capabilities.
+    pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.capability_policy = policy;
+        self
+    }
+
+    /// Selects when capabilities are checked.
+    pub fn with_capability_enforcement(mut self, enforcement: CapabilityEnforcement) -> Self {
+        self.capability_enforcement = enforcement;
+        self
+    }
+
+    /// Attaches an observer for capability decisions.
+    pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
+        self.capability_observer = Some(observer);
+        self
+    }
+
     /// Converts into an OpenAI config (reuses the OpenAI implementation)
     pub fn into_openai_config(self) -> OpenAIConfig {
         OpenAIConfig {
@@ -149,7 +189,11 @@ impl DeepSeekConfig {
             prompt_cache: None,
             extra_headers: Vec::new(),
             send_auth: true,
-            ..Default::default()
+            capabilities: self.capabilities,
+            capability_policy: self.capability_policy,
+            capability_enforcement: self.capability_enforcement,
+            capability_observer: self.capability_observer.clone(),
+            provider_slug: "deepseek".to_string(),
         }
     }
 }

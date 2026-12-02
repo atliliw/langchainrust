@@ -3,27 +3,57 @@
 - [Introduction](./README.md)
 - [Quick Start](./quick-start.md)
 - [Installation](./installation.md)
+- [CLI (`lc`)](./cli.md)
 - [Examples](./examples.md)
+
+# Building Blocks
+
 - [LLM Providers](./llm-providers.md)
+- [Capability Negotiation](./capabilities.md)
+- [Prompts](./prompts.md)
+- [Structured Output](./structured-output.md)
+- [Core HTTP & Shared Utilities](./core-utils.md)
+- [Chains](./chains.md)
+- [LCEL Pipelines](./lcel.md)
+- [Streaming](./streaming.md)
+- [Hooks](./hooks.md)
+
+# Agents & Graphs
+
 - [Agents](./agents.md)
-- [RAG & Retrieval](./rag.md)
 - [LangGraph](./langgraph.md)
-- [MCP Protocol](./mcp.md)
-- [OpenAI-Compatible Server](./openai-server.md)
-- [Language Clients (Python / TypeScript)](./sdks.md)
+
+# Retrieval
+
+- [RAG & Retrieval](./rag.md)
 - [Vector Stores](./vector-stores.md)
 - [Embeddings](./embeddings.md)
 - [Memory](./memory.md)
-- [Chains](./chains.md)
+- [Sessions](./sessions.md)
+
+# Protocols & Serving
+
+- [MCP Protocol](./mcp.md)
+- [A2A Protocol](./a2a.md)
+- [OpenAI-Compatible Server](./openai-server.md)
+- [Production Runtime](./runtime.md)
+- [Language Clients (Python / TypeScript)](./sdks.md)
+- [Batch API](./batch.md)
+
+# Quality & Operations
+
 - [Tools](./tools.md)
+- [Tool Macro](./tool-macro.md)
 - [Guardrails](./guardrails.md)
+- [Security](./security.md)
 - [Evaluation](./evaluation.md)
 - [Tracing & Callbacks](./tracing.md)
-- [LCEL Pipelines](./lcel.md)
-- [Streaming](./streaming.md)
-- [Tool Macro](./tool-macro.md)
-- [Hooks](./hooks.md)
+- [Observability](./observability.md)
+- [Caching](./caching.md)
+- [Routing, Fallback & Budgets](./routing.md)
+- [Testing](./testing.md)
+
+# Reference
+
 - [Multimodal](./multimodal.md)
-- [Sessions](./sessions.md)
-- [A2A Protocol](./a2a.md)
 - [Migration Guide](./migration/v0.7-to-v0.8.md)

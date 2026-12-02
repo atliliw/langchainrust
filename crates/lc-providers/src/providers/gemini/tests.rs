@@ -488,3 +488,32 @@ data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done\"}]}}],\"usageM
     assert_eq!(ids[0], "call_get_weather_0");
     assert_eq!(ids[1], "call_get_weather_1");
 }
+
+#[test]
+fn capability_fail_fast_names_tool_calling() {
+    use lc_core::model_registry::ModelCapabilities;
+
+    let config = GeminiConfig::new("test-key").with_capabilities(ModelCapabilities::default());
+    let chat = GeminiChat::new(config).bind_tools(vec![ToolDefinition::new("calc", "math")]);
+
+    let error = chat
+        .prepare_request(vec![Message::human("hi")], false)
+        .unwrap_err();
+    assert!(error.to_string().contains("tool calling"), "{error}");
+}
+
+#[test]
+fn capability_decision_omits_function_declarations() {
+    use lc_core::model_registry::CapabilityDecision;
+
+    let chat = GeminiChat::new(GeminiConfig::new("test-key"))
+        .bind_tools(vec![ToolDefinition::new("calc", "math")]);
+    let decision = CapabilityDecision {
+        native_tools: false,
+        ..CapabilityDecision::default()
+    };
+
+    let request = chat.build_request_with_decision(vec![], Some(&decision));
+    assert!(request.tools.is_none());
+    assert!(request.tool_config.is_none());
+}

@@ -5,6 +5,8 @@
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum AzureOpenAIError {
+    /// Configuration error (missing credentials, capability negotiation).
+    Config(String),
     /// HTTP request error.
     Http(String),
     /// API error (non-2xx response).
@@ -20,6 +22,7 @@ pub enum AzureOpenAIError {
 impl std::fmt::Display for AzureOpenAIError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            AzureOpenAIError::Config(msg) => write!(f, "Azure OpenAI config error: {}", msg),
             AzureOpenAIError::Http(msg) => write!(f, "Azure OpenAI HTTP error: {}", msg),
             AzureOpenAIError::Api(msg) => write!(f, "Azure OpenAI API error: {}", msg),
             AzureOpenAIError::Parse(msg) => write!(f, "Azure OpenAI parse error: {}", msg),

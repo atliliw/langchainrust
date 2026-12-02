@@ -43,6 +43,7 @@
 
 use std::env;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::Stream;
@@ -50,6 +51,10 @@ use hmac::{Hmac, Mac};
 use lc_callbacks::RunType;
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
+};
+use lc_core::model_registry::{
+    Capability, CapabilityDecision, CapabilityEnforcement, CapabilityObserver, CapabilityPolicy,
+    ModelCapabilities,
 };
 use lc_core::runnables::{run_tree_from_config, Runnable};
 use lc_core::tools::{FunctionCall, ToolCall, ToolDefinition};
@@ -160,6 +165,14 @@ pub struct BedrockConfig {
     pub temperature: Option<f32>,
     /// Maximum number of output tokens passed as `inferenceConfig.maxTokens`.
     pub max_tokens: Option<u32>,
+    /// Declared model capabilities.
+    pub capabilities: Option<ModelCapabilities>,
+    /// Fallback policy for unsupported declared capabilities.
+    pub capability_policy: CapabilityPolicy,
+    /// When capabilities are checked.
+    pub capability_enforcement: CapabilityEnforcement,
+    /// Optional observer for capability decisions.
+    pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
 }
 
 impl std::fmt::Debug for BedrockConfig {
@@ -174,6 +187,13 @@ impl std::fmt::Debug for BedrockConfig {
             .field("endpoint", &self.endpoint)
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
+            .field("capabilities", &self.capabilities)
+            .field("capability_policy", &self.capability_policy)
+            .field("capability_enforcement", &self.capability_enforcement)
+            .field(
+                "capability_observer",
+                &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
             .finish()
     }
 }
@@ -194,7 +214,35 @@ impl BedrockConfig {
             endpoint: None,
             temperature: None,
             max_tokens: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         }
+    }
+
+    /// Declares which capabilities this model supports.
+    pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Sets the fallback policy for unsupported declared capabilities.
+    pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
+        self.capability_policy = policy;
+        self
+    }
+
+    /// Selects when capabilities are checked.
+    pub fn with_capability_enforcement(mut self, enforcement: CapabilityEnforcement) -> Self {
+        self.capability_enforcement = enforcement;
+        self
+    }
+
+    /// Attaches an observer for capability decisions.
+    pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
+        self.capability_observer = Some(observer);
+        self
     }
 
     /// Builds the configuration from environment variables.
@@ -238,6 +286,10 @@ impl BedrockConfig {
             endpoint: None,
             temperature: None,
             max_tokens: None,
+            capabilities: None,
+            capability_policy: CapabilityPolicy::default(),
+            capability_enforcement: CapabilityEnforcement::default(),
+            capability_observer: None,
         })
     }
 
@@ -457,7 +509,16 @@ impl BedrockChat {
     }
 
     /// Builds the Converse JSON request body (pure; unit-tested without I/O).
+    #[allow(dead_code)]
     fn build_request_body(&self, messages: &[Message]) -> Result<Value, BedrockError> {
+        self.build_request_body_with_decision(messages, None)
+    }
+
+    fn build_request_body_with_decision(
+        &self,
+        messages: &[Message],
+        decision: Option<&CapabilityDecision>,
+    ) -> Result<Value, BedrockError> {
         let mut system_blocks: Vec<Value> = Vec::new();
         let mut converse_messages: Vec<Value> = Vec::new();
 
@@ -506,41 +567,89 @@ impl BedrockChat {
             body["inferenceConfig"] = Value::Object(inference_config);
         }
 
-        if let Some(tools) = &self.tools {
-            let tool_specs: Vec<Value> = tools
-                .iter()
-                .map(|tool| {
-                    let schema = tool
-                        .function
-                        .parameters
-                        .clone()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-                    let mut spec = json!({
-                        "name": tool.function.name,
-                        "inputSchema": {"json": schema},
-                    });
-                    if let Some(description) = &tool.function.description {
-                        spec["description"] = json!(description);
-                    }
-                    json!({"toolSpec": spec})
-                })
-                .collect();
-            let mut tool_config = json!({"tools": tool_specs});
-            if tools
-                .iter()
-                .any(|tool| tool.function.name == "structured_output")
-            {
-                tool_config["toolChoice"] = json!({"tool": {"name": "structured_output"}});
+        if decision.is_none_or(|decision| decision.native_tools) {
+            if let Some(tools) = &self.tools {
+                let tool_specs: Vec<Value> = tools
+                    .iter()
+                    .map(|tool| {
+                        let schema = tool
+                            .function
+                            .parameters
+                            .clone()
+                            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                        let mut spec = json!({
+                            "name": tool.function.name,
+                            "inputSchema": {"json": schema},
+                        });
+                        if let Some(description) = &tool.function.description {
+                            spec["description"] = json!(description);
+                        }
+                        json!({"toolSpec": spec})
+                    })
+                    .collect();
+                let mut tool_config = json!({"tools": tool_specs});
+                if tools
+                    .iter()
+                    .any(|tool| tool.function.name == "structured_output")
+                {
+                    tool_config["toolChoice"] = json!({"tool": {"name": "structured_output"}});
+                }
+                body["toolConfig"] = tool_config;
             }
-            body["toolConfig"] = tool_config;
         }
 
         Ok(body)
     }
 
     /// Performs one non-streaming Converse call.
+    /// Capabilities this request needs.
+    fn requested_capabilities(&self, messages: &[Message]) -> Vec<Capability> {
+        let mut requested = Vec::new();
+        if self.tools.is_some() {
+            requested.push(Capability::Tools);
+        }
+        if messages.iter().any(crate::capability::message_has_image) {
+            requested.push(Capability::Vision);
+        }
+        if messages.iter().any(crate::capability::message_has_audio) {
+            requested.push(Capability::Audio);
+        }
+        requested
+    }
+
+    /// Resolves capabilities and applies message-level fallbacks.
+    fn prepare_request(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+    ) -> Result<crate::capability::Prepared, BedrockError> {
+        let mut requested = self.requested_capabilities(&messages);
+        if stream {
+            requested.push(Capability::Streaming);
+        }
+        let gate = crate::capability::CapabilityGate {
+            provider: "bedrock",
+            model: &self.config.model_id,
+            capabilities: self.config.capabilities,
+            enforcement: self.config.capability_enforcement,
+            policy: &self.config.capability_policy,
+            observer: self.config.capability_observer.as_ref(),
+        };
+        crate::capability::prepare(&gate, messages, requested, None).map_err(BedrockError::Config)
+    }
+
     async fn chat_internal(&self, messages: &[Message]) -> Result<LLMResult, BedrockError> {
-        let body = self.build_request_body(messages)?;
+        let prepared = self.prepare_request(messages.to_vec(), false)?;
+        self.chat_prepared(prepared.messages, prepared.decision)
+            .await
+    }
+
+    async fn chat_prepared(
+        &self,
+        messages: Vec<Message>,
+        decision: Option<CapabilityDecision>,
+    ) -> Result<LLMResult, BedrockError> {
+        let body = self.build_request_body_with_decision(&messages, decision.as_ref())?;
         let body_bytes = serde_json::to_vec(&body).map_err(|error| {
             BedrockError::Parse(format!("failed to encode request body: {error}"))
         })?;
@@ -613,7 +722,17 @@ impl BedrockChat {
         cancel: Option<lc_core::runnables::CancellationToken>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, BedrockError>> + Send>>, BedrockError>
     {
-        let body = self.build_request_body(messages)?;
+        let prepared = self.prepare_request(messages.to_vec(), true)?;
+
+        if !prepared.streaming(true) {
+            let result = self
+                .chat_prepared(prepared.messages, prepared.decision.clone())
+                .await?;
+            return Ok(crate::capability::single_chunk_stream(result));
+        }
+
+        let body =
+            self.build_request_body_with_decision(&prepared.messages, prepared.decision.as_ref())?;
         let body_bytes = serde_json::to_vec(&body).map_err(|error| {
             BedrockError::Parse(format!("failed to encode request body: {error}"))
         })?;
@@ -2015,6 +2134,14 @@ impl Runnable<Vec<Message>, LLMResult> for BedrockChat {
 
 #[async_trait]
 impl BaseChatModel for BedrockChat {
+    fn uses_json_tool_protocol(&self) -> bool {
+        crate::capability::uses_json_tool_protocol(
+            self.config.capabilities,
+            self.config.capability_enforcement,
+            &self.config.capability_policy,
+        )
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,

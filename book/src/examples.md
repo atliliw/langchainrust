@@ -76,7 +76,7 @@ Examples that call a model read `OPENAI_API_KEY` (and optionally
 |---|---|---|
 | `memory_buffer_memory` | Conversation buffer | — |
 | `memory_context_window` | Fit history into a token budget | — |
-| `memory_vectorstore_memory` | Semantic memory retrieval | — |
+| `vectorstore_memory` | Semantic memory retrieval | — |
 | `memory_sessions` | Multi-turn session lifecycle | — |
 | `sessions_durable` | Event log + checkpoint + recover + fork | key |
 
@@ -102,6 +102,7 @@ Examples that call a model read `OPENAI_API_KEY` (and optionally
 | `langgraph_hitl_command` | interrupt → resume → fork with Graphviz/Mermaid output | — |
 | `langgraph_graph_as_tool` | Compiled graph invoked as a tool by a ReAct agent | — |
 | `langgraph_remote_graph` | Remote graph client + handler over a pluggable transport | — |
+| `langgraph_visualize` | Export a graph as Mermaid / Graphviz | — |
 | `email_read` | Parse an `.eml` message offline | — |
 
 ## Evaluation
@@ -132,6 +133,19 @@ Examples that call a model read `OPENAI_API_KEY` (and optionally
 | `mcp_http_server` | MCP over stateless HTTP | — |
 | `mcp_stdio_server` | MCP over stdio | — |
 | `a2a_http_server` | Expose an agent over A2A | — |
+
+## Providers
+
+These live in `crates/lc-providers/examples` and run with `-p lc-providers`:
+
+| Example | Shows | Env |
+|---|---|---|
+| `capability_negotiation` | Fail-fast, JSON tool fallback, unknown provider | — |
+| `capability_matrix` | Generate the provider × capability matrix | — |
+
+```bash
+cargo run -p lc-providers --example capability_negotiation
+```
 
 ## Observability
 

@@ -14,10 +14,15 @@ use serde_json::Value;
 /// keep order, scalars as-is.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CanJson {
+    /// JSON `null`.
     Null,
+    /// JSON boolean.
     Bool(bool),
+    /// JSON number, kept as its textual form so `1` and `1.0` stay distinct.
     Number(String),
+    /// JSON string.
     String(String),
+    /// JSON array; element order is preserved.
     Array(Vec<CanJson>),
     /// Sorted by key so `{"b":1,"a":2}` === `{"a":2,"b":1}`.
     Object(Vec<(String, CanJson)>),

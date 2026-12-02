@@ -49,6 +49,7 @@ cargo run -p langchainrust --example openai_server --features openai-server
 **Terminal 2 — install the thin client and call it:**
 
 ```bash
+# Not published to PyPI yet — install from the repository:
 pip install -e sdks/python
 
 python - <<'PY'
@@ -74,8 +75,8 @@ print(client.chat.completions.create(
 ## 3. TypeScript: the same endpoint
 
 ```bash
-npm install langchainrust
-# or, from this repository: npm install ./sdks/typescript
+# Not published to npm yet — install from the repository:
+npm install ./sdks/typescript
 ```
 
 ```ts

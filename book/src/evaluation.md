@@ -205,3 +205,105 @@ let report = reliability_report(&original, &swapped);
 
 `cohen_kappa` returns `None` for empty, mismatched or degenerate (single-label)
 samples. `reliability_report` aggregates `agreement`, `kappa` and `ties`.
+
+## Hallucination spans (token-level confidence)
+
+`HallucinationSpanEvaluator` inspects an answer's own token logprobs and merges
+consecutive low-probability tokens into spans. It is a confidence signal, not a
+fact check.
+
+```toml
+[dependencies]
+langchainrust = { version = "0.33", features = ["hallucination-spans"] }
+```
+
+```rust
+use langchainrust::evaluation::HallucinationSpanEvaluator;
+
+let evaluator = HallucinationSpanEvaluator::new()
+    .with_threshold(0.5)
+    .with_max_spans(8);
+
+// From a logprob-capable provider:
+let score = evaluator.evaluate(&logprob_result)?;
+
+// Or from raw tokens:
+let report = evaluator.detect(&token_logprobs);
+for span in report.spans {
+    println!("{span:?}");
+}
+```
+
+`evaluate` returns a `Score`; `detect` returns a `SpanReport` whose `spans` are
+`FlaggedSpan` values (re-exported from `llm-token-visualizer`). Token-level
+evaluation is cheap — no second model call.
+
+This also powers `RAGPipeline::query_with_confidence`:
+
+```rust
+let result = pipeline.query_with_confidence("What changed?").await?;
+println!("mean_prob={:.3}", result.confidence.mean_prob);
+println!("perplexity={:.3}", result.confidence.perplexity);
+```
+
+If the provider returns no logprobs, the pipeline falls back to a plain answer
+and reports `NoLogprobs` rather than declaring low confidence.
+
+## Cost and token accounting
+
+```rust
+use langchainrust::evaluation::{OverallCost, Price, PriceBook, TokenUsage};
+
+let mut book = PriceBook::default_set();
+book.set(
+    "my-model",
+    Price { input_per_1m: 2.5, output_per_1m: 10.0 },   // USD per 1M tokens
+);
+
+let usage = TokenUsage {
+    prompt_tokens: 1_200,
+    completion_tokens: 300,
+    model: Some("my-model".into()),
+};
+let cost = book.estimate(&usage);
+
+let mut total = OverallCost::default();
+total.accumulate(&usage, &book);
+```
+
+Prices are **USD per 1M tokens** (`PriceBook::estimate` requires
+`usage.model`), and `estimate` returns `None` for an unknown model — unknown
+models must not be silently priced at zero if a budget depends on the number.
+- `OverallCost` accumulates per run and carries per-model breakdowns.
+- For live per-call accounting, use `CostTracker` (see
+  [Observability](./observability.md#cost-accounting)).
+
+## Verifiers / best-of-N
+
+`LogprobVerifier` and `JudgeVerifier` score candidate answers so an
+`AgentExecutor` can pick the best one.
+
+```rust
+use langchainrust::evaluation::{JudgeVerifier, LogprobVerifier};
+
+let verifier = LogprobVerifier::new(logprob_llm)
+    .with_max_score(10)
+    .with_top_logprobs(5);
+
+let judge_verifier = JudgeVerifier::new(llm)
+    .with_max_score(10);
+```
+
+`VerificationScore::normalized()` maps the score to `[0, 1]` so verifiers with
+different scales compose. Use logprob verifiers when the model supports them
+(deterministic, cheap); use a judge when only a larger model can assess quality.
+
+## Evaluation checklist
+
+- [ ] Answer-level metrics (exact/contains/RAGAS/faithfulness) for every path.
+- [ ] Trajectory-level metrics for agents (tool choice, steps, cost) — not yet
+  in `lc-evaluation`; assert them in tests via tool-side effects.
+- [ ] Judge reliability: run A/B and B/A, report kappa.
+- [ ] Confidence: enable `hallucination-spans` and record mean probability.
+- [ ] Cost: attach `CostTracker`; fail the run on a budget breach.
+- [ ] Regression: golden dataset from recorded traces, gated in CI.

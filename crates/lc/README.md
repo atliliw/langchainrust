@@ -1,274 +1,166 @@
 # langchainrust
 
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](https://github.com/atliliw/langchainrust#license)
 [![Crates.io](https://img.shields.io/crates/v/langchainrust.svg)](https://crates.io/crates/langchainrust)
 [![Documentation](https://docs.rs/langchainrust/badge.svg)](https://docs.rs/langchainrust)
 [![CI](https://github.com/atliliw/langchainrust/actions/workflows/ci.yml/badge.svg)](https://github.com/atliliw/langchainrust/actions/workflows/ci.yml)
 [![Crates.io Downloads](https://img.shields.io/crates/d/langchainrust.svg)](https://crates.io/crates/langchainrust)
 
-A LangChain-inspired Rust framework for building LLM applications.
+A LangChain-inspired Rust framework for production LLM applications: agents,
+RAG, memory, MCP, A2A, guardrails, evaluation, LangGraph workflows, and a
+deployable HTTP runtime — all in pure Rust.
 
-**What it solves**: Build Agents, RAG, BM25 keyword search, Hybrid retrieval, LangGraph workflows, MCP tools, Guardrails, multi-agent Handoffs — all in pure Rust.
+## Highlights (0.33)
 
----
+- **Capability negotiation** — declare what a model supports; the request path
+  checks tools / structured output / streaming / vision / cache / logprobs before
+  any HTTP call and degrades only when you opted in.
+- **JSON tool mode** — models without native tool calling get a prompt protocol
+  (`{"tool":...}` / `{"final":...}`) with one repair round, selected
+  automatically from the capability declaration.
+- **`lc-runtime`** — stateful sessions, OpenAI-compatible chat (JSON + SSE with
+  usage), constant-time Bearer auth, `/healthz` `/readyz` `/metrics`.
+- **Answer confidence** — low-probability token spans from the answer's own
+  logprobs (`hallucination-spans` feature), no second scoring call.
+- **Five opt-in cache layers** — LLM result, provider prompt cache, semantic
+  retrieval cache, agent response cache, embedding cache.
 
-## Core Features
+## Core features
 
-| Component | Description |
-|-----------|-------------|
-| **LLM** | OpenAI / Ollama / DeepSeek / Moonshot / Zhipu / Qwen / Anthropic Claude / Gemini + Multimodal Vision + Assistants API (with requires_action tool dispatch) |
-| **Embeddings** | OpenAI / DeepSeek / Qwen / Local (ort ONNX Runtime, feature gate) / Mock |
-| **Agents** | ReActAgent / FunctionCallingAgent / Plan-Execute / Handoffs (multi-agent handoff) / Streaming Function Calling / **Supervisor dynamic sub-agent routing (v0.24.0)** / parallel tool calls (bounded concurrency) / **Subagent (v0.30.0: fresh-context child agent, summary-only return, depth cap)** |
-| **A2A** | Agent-to-Agent protocol, AgentCard/Task/Message + Server (with task persistence) + Client over SSE, plus a **WebSocket transport (v0.27.0, `ws` feature: `GET /ws` sharing `/events`' auth and filtering)** and **`sendSubscribe` subscription context (v0.27.0: `id`/`contextId` on the request, optional `context_id` on push frames)** |
-| **MCP** | Model Context Protocol Client + Server (stdio + Streamable HTTP, stateless track, OAuth 2.1), full 6 primitives, MCP tool adapter to BaseTool; **2026-07-28 compliance (v0.30.0: required `resultType`, `ttlMs`/`cacheScope`, deterministic `tools/list` order)** |
-| **Memory** | Buffer / Window / Summary / SummaryBuffer / Persistent / VectorStore (semantic retrieval) / ContextWindow (Truncate + Summarize) |
-| **Sessions** | Multi-turn event-sourced lifecycle (`EventSessionManager` + `EventStore`, fork-from-any-point), pluggable storage |
-| **Chains** | LLMChain / SequentialChain / ConversationChain / RouterChain / RetrievalQA / ConversationRetrieval / Stuff / Refine / MapReduce + Chain streaming |
-| **RAG** | Document splitting (including SemanticSplitter), vector store, semantic retrieval, MultiQuery, HyDE, Reranking, query_with_sources (citation tracing), late chunking (dual-leg hybrid injection, v0.24.0) |
-| **Neural rerank (v0.24.0)** | `AsyncReranker` trait with hosted Cohere / Jina cross-encoders and the `rerank_async` helper (out-of-order index mapping, proxy bypass) |
-| **Small-to-big (v0.24.0)** | `SentenceWindowRetriever` (±N-sentence windows) and `ParentDocumentRetriever` (leaf hits return the whole parent document) |
-| **Structured Output** | with_structured_output, StructuredOutputExt trait + JsonOutputParser fallback, Streaming Structured Output |
-| **BM25** | Keyword search, Chinese/English tokenization, AutoMerging, Chunked |
-| **Hybrid** | BM25 + Vector hybrid retrieval, RRF / weighted linear fusion, MMR diversity re-ranking, Unified index |
-| **LangGraph** | Graph workflows; static and **dynamic in-node interrupt/resume** human-in-the-loop; **state history & fork time travel**; Subgraph; Parallel; Checkpointer (memory/file/SQLite/Postgres/Redis) |
-| **Guardrails** | Input/output safety guardrails, SensitiveInfo / ForbiddenWords / MaxLength, GuardedAgent |
-| **Token Counter** | Tiktoken counting + TokenTrackingLLM usage statistics + ModelPricing cost estimation |
-| **Output Parsers** | StrOutputParser, JsonOutputParser, CommaSeparatedList, Structured, Typed |
-| **Tools** | Calculator / DateTime / Math / URLFetch / Wikipedia / WebSearch / PythonREPL / HTTPTool / FileTool (sandbox) / SQLTool (read-only) / ComputerUseTool / CdpBrowserTool (`browser-cdp`, hop-by-hop SSRF since v0.27.0) |
-| **Vector DB** | InMemory / Qdrant / MongoDB / ChromaDB / Redis / SQLite / PGVector / Pinecone / FileVectorStore |
-| **Document Loaders** | Text / JSON / Markdown / PDF / CSV / HTML + WebScraper / Sitemap / Docx |
-| **Cache** | LLMCache with TTL support |
-| **Prompts** | PromptTemplate / ChatPromptTemplate / FewShotPromptTemplate |
-| **Callbacks** | StdOut / LangSmith / FileHandler / OpenTelemetry |
-| **Evaluation** | ExactMatch / StringDistance / EmbeddingSimilarity / LLMAsJudge / PairwiseJudge / ContainsKeyword / RegexMatch / LengthCheck / Bleu / Faithfulness + RAGAS metrics; v0.24 adds trace→golden dataset bridging (lc-testkit) and `compare_reports` regression gating |
-| **Verifier (v0.30.0)** | `Verifier` trait + `LogprobVerifier` (expectation over score-token logprobs) + `JudgeVerifier` fallback + `best_of_n` candidate selection; OpenAI-compatible providers expose `logprobs` via `LogprobChatModel` |
-| **Judge reliability (v0.30.0)** | `order_swap_consistent` / `cohen_kappa` / `same_family` / `reliability_report` — position-bias, chance-corrected agreement and self-preference accounting |
-| **OpenAI-compatible server (v0.30.0)** | `openai-server` feature: axum router for `GET /v1/models` + `POST /v1/chat/completions` (JSON and SSE), backend abstracted by `ChatBackend` |
-| **Advanced RAG** | CorrectiveRAG (self-correcting) / AdaptiveRAG (adaptive retrieval) / GraphRAG (knowledge graph) |
-| **Model Routing** | RouterLLM with 6 strategies (Fallback / RoundRobin / LeastLatency / LatencyWeighted / LowestCost / InputDirected) |
-| **Deep Research** | Multi-round deep research agent with sub-topic decomposition, parallel search, deduplication, and citation reporting |
-| **Code Interpreter** | LocalSandbox (subprocess + timeout); **WasmSandbox (v0.27.0, `sandbox-wasm` feature: WASI preview1 on the wasmi interpreter, fuel-metered timeouts, no filesystem/network/processes)** |
-| **Batch API** | BatchClient for OpenAI/Anthropic batch inference, 50% cost reduction |
-| **Tracing** | Tracer + SpanGuard (RAII), InMemory / Console / OTel backends, parent-child span tree |
+| Area | What is included |
+|---|---|
+| **LLM** | 10 native providers (OpenAI, Ollama, Anthropic, Gemini, Azure, Cohere, DeepSeek, Qwen, Moonshot, Zhipu, Mistral, Bedrock) + OpenAI-compatible presets (Groq, OpenRouter, xAI, Together, Fireworks, HuggingFace, llama.cpp, Vertex, custom `base_url`); chat, streaming, tools, structured output, vision, thinking |
+| **Agents** | `FunctionCallingAgent`, ReAct, Plan-Execute, Deep Research, Handoffs, Supervisor, GroupChat, Reflexion, Tree-of-Thoughts, LATS, Swarm, Self-Discover, ReWOO, Subagent; approvals, budgets, hooks, compaction, durable resume |
+| **LangGraph** | `StateGraph`, subgraphs, `Send` map-reduce, four streaming modes, in-node interrupt/resume, time travel/fork, Mermaid/Graphviz, remote graphs, SQLite/Postgres/Redis checkpointers |
+| **RAG** | Loaders (text/JSON/Markdown/PDF/CSV/HTML/DOCX/XLSX/PPTX/EPUB/EML/MBOX/SQL/Git/S3/GCS/Notion/Confluence), splitters, BM25, hybrid RRF/weighted, MMR, HyDE, Multi-Query, Self-Query, rerankers (Cohere/Jina/ColBERT), RAPTOR, GraphRAG, contextual retrieval, compression, context editing/injection, late chunking, answer confidence |
+| **MCP** | stdio / Streamable HTTP / stateless clients; server with tools, resources, prompts, completion, tasks, skills, subscriptions, logging, sampling, elicitation; OAuth 2.1, tenancy, gateway, namespaces, timeouts, health/circuit breaker |
+| **A2A** | Agent Card + negotiation + signing, server/client, SSE/WebSocket, push, discovery registry, federation gateway, skill routing, trust registry, rate limiting, resilient client |
+| **Quality** | Guardrails (PII, spotlighting, Rule of Two, retrieval rail, audit, disclosure), evaluation (RAGAS, faithfulness, pairwise, verifiers, judge reliability), OTel/OTLP/LangSmith/Langfuse, metrics sinks, cost tracking |
+| **Serving** | `lc-runtime` (sessions, auth, metrics), OpenAI-compatible router, CLI (`lc init/run/serve/eval`) |
+| **Tooling** | 20+ built-in tools, connectors (S3/GCS/Git/Notion/Confluence/Email/Slack/Discord), browser automation (CDP), computer use, code sandboxes (local/WASM), testing harness (`lc-testkit`) |
 
-Full documentation: [Usage Guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md) | [API Docs](https://docs.rs/langchainrust)
+## Capability negotiation
 
----
+```rust
+use langchainrust::{
+    CapabilityPolicy, ModelCapabilities, OpenAIConfig, ToolsFallback,
+};
 
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                      langchainrust                           │
-├─────────────────────────────────────────────────────────────┤
-│  LLM Layer                                                   │
-│  ├── OpenAIChat / OllamaChat                                 │
-│  ├── DeepSeek / Moonshot / Zhipu / Qwen (OpenAI compatible) │
-│  ├── AnthropicChat (Claude API) / GeminiChat                 │
-│  ├── Function Calling (bind_tools) / Streaming (stream_chat)│
-│  ├── Multimodal Vision (ImageContent + human_with_image)    │
-│  ├── OpenAI Assistants API (with requires_action dispatch)   │
-│  ├── OpenAI Responses API (web_search/file_search/code/...)  │
-│  ├── Anthropic Extended Thinking (with_thinking)             │
-│  ├── RouterLLM (5 strategies + Fallback)                     │
-│  ├── BatchClient (OpenAI/Anthropic batch inference)          │
-│  └── with_structured_output (StructuredOutputExt trait)      │
-├─────────────────────────────────────────────────────────────┤
-│  Embeddings Layer                                            │
-│  ├── OpenAIEmbeddings / DeepSeekEmbeddings                   │
-│  ├── QwenEmbeddings / MockEmbeddings                         │
-│  └── LocalEmbeddings (ort ONNX Runtime, feature gate)       │
-├─────────────────────────────────────────────────────────────┤
-│  Agent Layer                                                 │
-│  ├── ReActAgent / FunctionCallingAgent                      │
-│  ├── Plan-Execute Agent (plan -> execute -> replan)         │
-│  ├── Handoffs (multi-agent handoff) / Streaming FC          │
-│  ├── GuardedAgent (Guardrails safety)                       │
-│  ├── DeepResearchAgent (multi-round research + citations)   │
-│  ├── AgentExecutor (parallel tool calls, bounded concurrency)│
-│  ├── Supervisor (LLM routes tasks to sub-agents, FINISH)    │
-│  ├── A2A Server/Client (Agent-to-Agent protocol)            │
-│  └── LangGraph (StateGraph, Subgraph, Parallel, dynamic     │
-│  │              interrupt/resume, history + fork time-travel)│
-├─────────────────────────────────────────────────────────────┤
-│  MCP Layer                                                   │
-│  ├── StatelessMcpClient (HTTP POST) -> MCPToolAdapter        │
-│  ├── MCPServer (expose BaseTool to host)                     │
-│  └── Full 6 primitives (resources/prompts/completion/...)    │
-├─────────────────────────────────────────────────────────────┤
-│  Retrieval Layer                                             │
-│  ├── RAG (TextSplitter, SemanticSplitter, VectorStore)      │
-│  ├── BM25 (Keyword Search, AutoMerging)                     │
-│  ├── Hybrid (BM25 + Vector, RRF/Weighted fusion, MMR)       │
-│  ├── Neural Rerank (Cohere/Jina) / Sentence-Window / Parent │
-│  ├── HyDE / MultiQuery / Reranking / late chunking          │
-│  ├── CorrectiveRAG (grade + rewrite + hallucination detect) │
-│  ├── AdaptiveRAG (LLM-routed retrieval strategy)            │
-│  ├── GraphRAG (knowledge graph + community detection)       │
-│  └── Loaders (Text/JSON/MD/PDF/CSV/HTML/Docx/Web/Sitemap)  │
-├─────────────────────────────────────────────────────────────┤
-│  Storage Layer                                               │
-│  ├── Vector DB (InMemory, Qdrant, MongoDB, ChromaDB,        │
-│  │              Redis, SQLite, PGVector, Pinecone, File)    │
-│  └── Sessions (EventSessionManager + EventStore)            │
-├─────────────────────────────────────────────────────────────┤
-│  Utility Layer                                               │
-│  ├── Memory (Buffer, Window, Summary, SummaryBuffer, Vector,│
-│  │           ContextWindow[Truncate+Summarize])             │
-│  ├── Chains (LLMChain, SequentialChain, RetrievalQA, ...)   │
-│  │         + Chain streaming (per-token output)              │
-│  ├── Prompts (PromptTemplate, ChatPromptTemplate, FewShot)  │
-│  ├── Tools (Calculator, DateTime, URLFetch, HTTP/File/SQL,  │
-│  │          ComputerUseTool, CodeSandbox)                    │
-│  ├── Output Parsers                                         │
-│  ├── Token Counter (Tiktoken + Cost Tracking)               │
-│  ├── LLM Cache                                              │
-│  ├── Evaluation (10+ evaluators, RAGAS, golden/compare gate)│
-│  ├── Tracing (Tracer + SpanGuard, InMemory/Console/OTel)   │
-│  └── Callbacks (LangSmith, StdOut, FileHandler, Otel)       │
-└─────────────────────────────────────────────────────────────┘
+let config = OpenAIConfig::from_env_result()?
+    .with_model("local-model")
+    .with_capabilities(ModelCapabilities {
+        tools: false,
+        streaming: true,
+        ..ModelCapabilities::default()
+    })
+    .with_capability_policy(CapabilityPolicy {
+        tools: ToolsFallback::JsonMode,
+        ..CapabilityPolicy::default()
+    });
 ```
 
----
+Defaults are fail-fast. Explicit fallbacks: tools → JSON prompt, structured
+output → prompt + parse, streaming → non-streaming, vision → drop images.
+Optional features (cache/logprobs/reasoning/audio) are disabled and recorded,
+never fatal. `ModelRegistry::check` resolves exact entry → provider default →
+undeclared, and never assumes an unknown model supports everything.
 
 ## Installation
 
 ```toml
 [dependencies]
-langchainrust = "0.30.0"
+langchainrust = "0.33"
 tokio = { version = "1.0", features = ["full"] }
-
-# Optional features
-langchainrust = { version = "0.30.0", features = ["mongodb-persistence"] }  # MongoDB storage
-langchainrust = { version = "0.30.0", features = ["qdrant-integration"] }    # Qdrant vector DB
-langchainrust = { version = "0.30.0", features = ["redis-storage"] }         # Redis storage
-langchainrust = { version = "0.30.0", features = ["sqlite-storage"] }        # SQLite storage (+ SQLTool)
-langchainrust = { version = "0.30.0", features = ["pgvector-storage"] }      # PGVector (requires user-configured sqlx/pgvector deps)
-langchainrust = { version = "0.30.0", features = ["local-embeddings"] }      # Local ONNX embeddings (requires ort)
-langchainrust = { version = "0.30.0", features = ["opentelemetry"] }         # OpenTelemetry tracing
-langchainrust = { version = "0.30.0", features = ["openai-server"] }         # OpenAI-compatible HTTP server (v0.30.0)
-# PineconeStore / FileVectorStore require no feature flag, available by default
 ```
 
-### Rust version requirements (MSRV)
+The default build enables `graph` (LangGraph + `ApprovalGate`); the five main
+paths (agents, RAG, sessions, evaluation, tools) are always available.
 
-- **Default features: Rust 1.85+** — this is the workspace MSRV, enforced in CI
-  and used for MSRV-aware dependency resolution (`resolver = "3"`).
-- The local-model features **`local-embeddings`** (ONNX via `ort`),
-  **`fastembed`**, and **`local-candle`** (candle) pull crates that require a
-  newer toolchain (currently **Rust 1.88+**). Cargo cannot declare an MSRV per
-  feature, so this layering is documented rather than compile-enforced: use
-  these three features only with a recent stable Rust. docs.rs builds them on
-  the latest nightly automatically.
+| Feature | Enables |
+|---|---|
+| `graph` *(default)* | LangGraph engine + `ApprovalGate` |
+| `graph-postgres` | Postgres-backed GraphRAG snapshots |
+| `mcp` | MCP client/server |
+| `a2a` | A2A protocol (implies `chains`) |
+| `a2a-server` | A2A HTTP server (pulls axum) |
+| `guardrails` | Input/output guardrails |
+| `chains` | Legacy chains + document chains |
+| `full` | `mcp` + `a2a` + `guardrails` + `chains` + `observability` + `elasticsearch` + `weaviate` + `bedrock` |
+| `openai-server` | OpenAI-compatible axum router |
+| `opentelemetry` / `otlp` | OTel spans / OTLP export |
+| `observability` / `observability-mongodb` | Metrics sinks (JSONL / MongoDB) |
+| `qdrant-integration` / `mongodb-persistence` / `redis-storage` / `sqlite-storage` / `pgvector-storage` / `elasticsearch` / `weaviate` | Vector stores and persistence |
+| `checkpoint-sqlite` / `checkpoint-postgres` / `checkpoint-redis` | Durable LangGraph checkpoints |
+| `local-embeddings` / `fastembed` / `local-candle` | Local embedding backends |
+| `browser-cdp` | CDP browser automation |
+| `vectorstore-memory` | `VectorStoreRetrieverMemory` |
+| `hallucination-spans` | Logprob-based answer confidence (rustc ≥ 1.88) |
 
----
+```toml
+# Example: a production server with guardrails and OTLP export
+langchainrust = { version = "0.33", features = ["openai-server", "guardrails", "otlp"] }
+```
 
-## Quick Start
+### MSRV
+
+- Default features: **Rust 1.85+**.
+- `local-embeddings`, `fastembed`, `local-candle`, and `hallucination-spans`
+  pull crates that require **Rust 1.88+**; Cargo cannot declare an MSRV per
+  feature, so this is documented rather than enforced.
+
+## Quick start
 
 ```rust
-use langchainrust::{OpenAIChat, OpenAIConfig, BaseChatModel};
-use langchainrust::schema::Message;
+use langchainrust::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = OpenAIConfig {
-        api_key: std::env::var("OPENAI_API_KEY")?,
-        base_url: "https://api.openai.com/v1".to_string(),
-        model: "gpt-3.5-turbo".to_string(),
-        ..Default::default()
-    };
+    let executor = AgentBuilder::new()
+        .llm(OpenAIChat::new(OpenAIConfig::from_env_result()?))
+        .system("You are a concise assistant.")
+        .tool(Calculator::new())
+        .max_iterations(5)
+        .build_executor()?;
 
-    let llm = OpenAIChat::new(config);
-
-    let response = llm.chat(vec![
-        Message::system("You are a helpful assistant."),
-        Message::human("What is Rust?"),
-    ], None).await?;
-
-    println!("{}", response.content);
+    println!("{}", executor.invoke("What is 25 * 37?".to_string()).await?);
     Ok(())
 }
 ```
 
-### Multi-Provider Support
+## Production runtime
 
-```rust
-use langchainrust::{
-    DeepSeekChat, MoonshotChat, ZhipuChat, QwenChat,
-    AnthropicChat, OllamaChat,
-};
-
-let deepseek = DeepSeekChat::from_env();
-let moonshot = MoonshotChat::with_model("moonshot-v1-128k");
-let claude = AnthropicChat::from_env();
-let ollama = OllamaChat::new("llama3.2");
+```bash
+cargo run -p lc-runtime
+LC_RUNTIME_BIND=0.0.0.0:8080 LC_RUNTIME_API_KEYS=secret cargo run -p lc-runtime
 ```
 
-### BM25 Keyword Search
-
-```rust
-use langchainrust::{BM25Retriever, Document};
-
-let mut retriever = BM25Retriever::new();
-
-retriever.add_documents_sync(vec![
-    Document::new("Rust is a systems programming language"),
-    Document::new("Python is a scripting language"),
-]);
-
-let results = retriever.search("systems programming", 3);
-
-for result in results {
-    println!("Document: {}", result.document.content);
-    println!("Score: {}", result.score);
-}
-```
-
-More examples in [Usage Guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md).
-
----
+Endpoints: `POST /v1/chat/completions` (JSON + SSE with usage),
+`GET /v1/models`, `/healthz`, `/readyz`, `/metrics`. Sessions are keyed by
+`session_id`; history is trimmed to whole turns and bounded by session count.
+Unsupported OpenAI request fields return `400` instead of being silently
+dropped. See the [`lc-runtime` README](../lc-runtime/README.md) for scope.
 
 ## Examples
 
-The `examples/` directory provides 42 runnable examples covering core functionality:
-
-| Category | Examples | Requires API Key |
-|----------|----------|-----------------|
-| basic | chat / streaming / multi_provider / token_counter / quick_start / responses_api / batch_api / sandbox | Yes |
-| agent | function_calling / multi_tool / assistants / handoffs / plan_execute / deep_research / extended_thinking | Yes |
-| agent SSE | agent_sse_server (axum + SSE) | Yes (`AGENT_SSE_API_KEY`) |
-| rag | bm25_search / document_loaders / file_vectorstore / semantic_splitter / adaptive_rag / corrective_rag / graph_rag | No |
-| langgraph | basic_graph / conditional_edge | No |
-| memory | buffer_memory / context_window / sessions / vectorstore_memory | No |
-| chains | llm_chain / sequential_chain | Yes |
-| lcel | lcel_pipe / lcel_compose | pipe: No / compose: Yes |
-| evaluation | evaluation / ragas_eval | evaluation: No / ragas_eval: Yes |
-| guardrails | guardrails | No |
-| mcp | mcp_http_server / mcp_stdio_server / mcp_server | No |
-| a2a | a2a_http_server | Yes |
-| otel | otel_tracing / otlp_tracing (needs `--features otlp`) | No |
-
-Examples requiring API keys read from environment variables:
+77 runnable examples live in `crates/lc/examples/` (plus provider examples in
+`crates/lc-providers/examples/`). A few entry points:
 
 ```bash
-export OPENAI_API_KEY="your-key"
-cargo run --example basic_chat
+cargo run -p langchainrust --example quickstart_agent
+cargo run -p langchainrust --example rag_bm25_search        # no API key
+cargo run -p langchainrust --example langgraph_basic_graph  # no API key
+cargo run -p lc-providers  --example capability_negotiation
 ```
-
-Examples without API keys (BM25 / LangGraph / Memory / Loader) can run directly — great for quick exploration.
-
----
 
 ## Documentation
 
 | Docs | Content |
-|------|---------|
-| [Usage Guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md) | Detailed usage for all components |
-| [API Docs](https://docs.rs/langchainrust) | Rust API documentation |
-| [Changelog](https://github.com/atliliw/langchainrust/blob/main/CHANGELOG.md) | Release history and breaking changes |
-
----
+|---|---|
+| [Book](https://atliliw.github.io/langchainrust/) | Quick start, agents, RAG, runtime, security, testing |
+| [Usage guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md) | Detailed usage for every module |
+| [API docs](https://docs.rs/langchainrust) | Rust API reference |
+| [Changelog](https://github.com/atliliw/langchainrust/blob/main/CHANGELOG.md) | Releases and breaking changes |
 
 ## Testing
 
@@ -276,13 +168,12 @@ Examples without API keys (BM25 / LangGraph / Memory / Loader) can run directly 
 cargo test
 ```
 
----
+Offline tests use `lc-testkit` record/replay; live provider tests are
+`#[ignore]`d and opt-in.
 
 ## Contributing
 
-Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
-
----
+Contributions welcome! See [CONTRIBUTING.md](https://github.com/atliliw/langchainrust/blob/main/CONTRIBUTING.md).
 
 ## License
 

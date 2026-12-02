@@ -43,6 +43,7 @@ use lc_core::http::HttpClient;
 use lc_core::language_models::{
     BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk, TokenUsage,
 };
+use lc_core::model_registry::{Capability, CapabilityDecision};
 use lc_core::runnables::{run_tree_from_config, Runnable};
 use lc_core::tools::ToolDefinition;
 use lc_core::RunnableConfig;
@@ -288,7 +289,18 @@ impl CohereChat {
     }
 
     /// Builds the API request body for Cohere v2 chat.
+    #[allow(dead_code)]
     fn build_request_body(&self, messages: Vec<Message>, stream: bool) -> serde_json::Value {
+        self.build_request_body_with_decision(messages, stream, None)
+    }
+
+    fn build_request_body_with_decision(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+        decision: Option<&CapabilityDecision>,
+    ) -> serde_json::Value {
+        let stream = stream && decision.is_none_or(|decision| decision.stream);
         let cohere_messages: Vec<serde_json::Value> = messages
             .iter()
             .map(Self::message_to_cohere_format)
@@ -315,12 +327,14 @@ impl CohereChat {
         // 0.25.0: v2 function calling. ToolDefinition serializes to Cohere's
         // OpenAI-compatible tool shape {"type":"function","function":{...}},
         // which v2 accepts natively and returns in the same call shape.
-        if let Some(tools) = &self.config.tools {
-            body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
-        }
+        if decision.is_none_or(|decision| decision.native_tools) {
+            if let Some(tools) = &self.config.tools {
+                body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
+            }
 
-        if let Some(tool_choice) = &self.config.tool_choice {
-            body["tool_choice"] = json!(tool_choice);
+            if let Some(tool_choice) = &self.config.tool_choice {
+                body["tool_choice"] = json!(tool_choice);
+            }
         }
 
         body
@@ -344,10 +358,56 @@ impl CohereChat {
         self
     }
 
+    /// Capabilities this request needs.
+    fn requested_capabilities(&self, messages: &[Message], stream: bool) -> Vec<Capability> {
+        let mut requested = Vec::new();
+        if self.config.tools.is_some() || self.config.tool_choice.is_some() {
+            requested.push(Capability::Tools);
+        }
+        if stream {
+            requested.push(Capability::Streaming);
+        }
+        if messages.iter().any(crate::capability::message_has_image) {
+            requested.push(Capability::Vision);
+        }
+        if messages.iter().any(crate::capability::message_has_audio) {
+            requested.push(Capability::Audio);
+        }
+        requested
+    }
+
+    /// Resolves capabilities and applies message-level fallbacks.
+    fn prepare_request(
+        &self,
+        messages: Vec<Message>,
+        stream: bool,
+    ) -> Result<crate::capability::Prepared, CohereError> {
+        let requested = self.requested_capabilities(&messages, stream);
+        let gate = crate::capability::CapabilityGate {
+            provider: "cohere",
+            model: &self.config.model,
+            capabilities: self.config.capabilities,
+            enforcement: self.config.capability_enforcement,
+            policy: &self.config.capability_policy,
+            observer: self.config.capability_observer.as_ref(),
+        };
+        crate::capability::prepare(&gate, messages, requested, None).map_err(CohereError::Config)
+    }
+
     /// Internal chat implementation.
     async fn chat_internal(&self, messages: Vec<Message>) -> Result<LLMResult, CohereError> {
+        let prepared = self.prepare_request(messages, false)?;
+        self.chat_prepared(prepared.messages, prepared.decision)
+            .await
+    }
+
+    async fn chat_prepared(
+        &self,
+        messages: Vec<Message>,
+        decision: Option<CapabilityDecision>,
+    ) -> Result<LLMResult, CohereError> {
         let url = format!("{}/chat", self.config.base_url);
-        let body = self.build_request_body(messages, false);
+        let body = self.build_request_body_with_decision(messages, false, decision.as_ref());
 
         // 0.25.0: unified HTTP layer — retriable status set, Retry-After and
         // POST pre-dispatch-only retry semantics live in lc_core::http.
@@ -429,7 +489,20 @@ impl CohereChat {
         use std::sync::{Arc, Mutex};
 
         let url = format!("{}/chat", self.config.base_url);
-        let body = self.build_request_body(messages, true);
+        let prepared = self.prepare_request(messages, true)?;
+
+        if !prepared.streaming(true) {
+            let result = self
+                .chat_prepared(prepared.messages, prepared.decision.clone())
+                .await?;
+            return Ok(crate::capability::single_chunk_stream(result));
+        }
+
+        let body = self.build_request_body_with_decision(
+            prepared.messages,
+            true,
+            prepared.decision.as_ref(),
+        );
 
         // 0.25.0: unified HTTP layer. Retries cover establishment only; once
         // the response head arrives the stream runs without reconnecting.
@@ -807,6 +880,14 @@ impl Runnable<Vec<Message>, LLMResult> for CohereChat {
 
 #[async_trait]
 impl BaseChatModel for CohereChat {
+    fn uses_json_tool_protocol(&self) -> bool {
+        crate::capability::uses_json_tool_protocol(
+            self.config.capabilities,
+            self.config.capability_enforcement,
+            &self.config.capability_policy,
+        )
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,

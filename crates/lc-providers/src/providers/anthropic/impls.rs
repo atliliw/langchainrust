@@ -149,6 +149,14 @@ impl BaseLanguageModel<Vec<Message>, LLMResult> for AnthropicChat {
 
 #[async_trait]
 impl BaseChatModel for AnthropicChat {
+    fn uses_json_tool_protocol(&self) -> bool {
+        crate::capability::uses_json_tool_protocol(
+            self.config.capabilities,
+            self.config.capability_enforcement,
+            &self.config.capability_policy,
+        )
+    }
+
     async fn chat(
         &self,
         messages: Vec<Message>,

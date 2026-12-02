@@ -116,6 +116,60 @@ struct ChatRequest {
     /// only the final user message from `messages` is used.
     #[serde(default, alias = "conversation_id")]
     session_id: Option<String>,
+    /// Fields the backend cannot honor yet. They are parsed only to reject
+    /// them explicitly instead of silently dropping them.
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    #[serde(default)]
+    logprobs: Option<Value>,
+    #[serde(default)]
+    n: Option<Value>,
+    #[serde(default)]
+    temperature: Option<Value>,
+    #[serde(default)]
+    max_tokens: Option<Value>,
+    #[serde(default)]
+    top_p: Option<Value>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
+    user: Option<Value>,
+}
+
+/// Rejects request fields the runtime cannot pass through, instead of silently
+/// dropping them (an OpenAI SDK client sending `tools` must not get a
+/// tool-less answer with a 200).
+fn reject_unsupported(request: &ChatRequest) -> Result<(), String> {
+    let mut unsupported = Vec::new();
+    let mut check = |name: &'static str, present: bool| {
+        if present {
+            unsupported.push(name);
+        }
+    };
+    check("tools", request.tools.is_some());
+    check("tool_choice", request.tool_choice.is_some());
+    check("response_format", request.response_format.is_some());
+    check("logprobs", request.logprobs.is_some());
+    check("n", request.n.is_some());
+    check("temperature", request.temperature.is_some());
+    check("max_tokens", request.max_tokens.is_some());
+    check("top_p", request.top_p.is_some());
+    check("stop", request.stop.is_some());
+    check("user", request.user.is_some());
+
+    if unsupported.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "unsupported request field(s): {}; this runtime currently accepts \
+             messages, stream and session_id",
+            unsupported.join(", ")
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -197,6 +251,11 @@ async fn chat_completions<B: ChatBackend + 'static>(
     State(state): State<RuntimeState<B>>,
     Json(request): Json<ChatRequest>,
 ) -> Response {
+    if let Err(message) = reject_unsupported(&request) {
+        state.metrics.record_error();
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
+
     let streaming = request.stream.unwrap_or(false);
     state.metrics.record_chat(streaming);
 
@@ -309,6 +368,8 @@ async fn stream_events<B: ChatBackend + 'static>(
     let model = state.config.model.clone();
     let mut text = String::new();
     let mut usage: Option<TokenUsage> = None;
+    let mut finish_reason: Option<String> = None;
+    let mut had_tools = false;
 
     while let Some(item) = stream.next().await {
         match item {
@@ -318,6 +379,10 @@ async fn stream_events<B: ChatBackend + 'static>(
                 }
                 text.push_str(&chunk.text);
                 let has_tools = chunk.tool_calls.is_some();
+                had_tools |= has_tools;
+                if let Some(reason) = &chunk.finish_reason {
+                    finish_reason = Some(reason.clone());
+                }
                 let mut delta = json!({ "content": chunk.text });
                 if let Some(calls) = &chunk.tool_calls {
                     delta["tool_calls"] = wire_tool_call_deltas(calls);
@@ -355,12 +420,19 @@ async fn stream_events<B: ChatBackend + 'static>(
         }
     }
 
+    let final_reason = finish_reason.unwrap_or_else(|| {
+        if had_tools {
+            "tool_calls".to_string()
+        } else {
+            "stop".to_string()
+        }
+    });
     let finish = json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": final_reason }]
     });
     let _ = tx.send(Ok(Event::default().data(finish.to_string()))).await;
 
@@ -401,6 +473,13 @@ fn completion_json(model: &str, result: &LLMResult) -> Value {
     if let Some(calls) = &result.tool_calls {
         message["tool_calls"] = wire_tool_calls(calls);
     }
+    let finish_reason = result.finish_reason.clone().unwrap_or_else(|| {
+        if result.tool_calls.is_some() {
+            "tool_calls".to_string()
+        } else {
+            "stop".to_string()
+        }
+    });
     json!({
         "id": completion_id(),
         "object": "chat.completion",
@@ -409,7 +488,7 @@ fn completion_json(model: &str, result: &LLMResult) -> Value {
         "choices": [{
             "index": 0,
             "message": message,
-            "finish_reason": if result.tool_calls.is_some() { "tool_calls" } else { "stop" }
+            "finish_reason": finish_reason
         }],
         "usage": result.token_usage.as_ref().map(usage_json)
     })
@@ -801,5 +880,29 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn rejects_tools_instead_of_dropping_them() {
+        let request: ChatRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "t"}}]
+        }))
+        .unwrap();
+
+        let error = reject_unsupported(&request).unwrap_err();
+        assert!(error.contains("tools"), "{error}");
+    }
+
+    #[test]
+    fn accepts_the_supported_request_shape() {
+        let request: ChatRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "session_id": "s1"
+        }))
+        .unwrap();
+
+        assert!(reject_unsupported(&request).is_ok());
     }
 }

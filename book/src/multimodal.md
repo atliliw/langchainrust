@@ -48,7 +48,7 @@ let transcript = llm.transcribe(audio).await?;
 OpenAI-specific with voice options:
 
 ```rust
-use langchainrust::openai::OpenAIChat;
+use langchainrust::OpenAIChat;
 
 // Provider-specific method with more control
 let transcript = llm.whisper_transcribe(audio).await?;
@@ -62,7 +62,7 @@ use langchainrust::MultimodalModel;
 let speech = llm.generate_speech("Hello, world!").await?;
 
 // Provider-specific with voice selection
-use langchainrust::openai::TtsVoice;
+use langchainrust::language_models::openai::TtsVoice;
 let speech = llm.tts_generate("Hello!", TtsVoice::Alloy).await?;
 // Voices: Alloy, Echo, Fable, Onyx, Nova, Shimmer
 ```
@@ -75,7 +75,7 @@ use langchainrust::MultimodalModel;
 let image = llm.generate_image("A cat wearing a hat").await?;
 
 // Provider-specific with size control
-use langchainrust::openai::DallEImageSize;
+use langchainrust::language_models::openai::DallEImageSize;
 let image = llm.dalle_generate("A cat wearing a hat", DallEImageSize::S1024).await?;
 // Sizes: S256, S512, S1024, S1792x1024, S1024x1792
 ```

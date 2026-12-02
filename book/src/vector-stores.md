@@ -108,6 +108,145 @@ and mapped to Weaviate UUIDs.
 server-filterable); `similarity_search_with_filter` is unsupported;
 `count`/`clear` are class-wide.
 
+## Pinecone
+
+```rust
+use langchainrust::PineconeStore;
+
+let store = PineconeStore::new("api-key", "https://index-xxxx.svc.pinecone.io")
+    .with_namespace("tenant-a");
+```
+
+`with_namespace` scopes upsert / query / delete / stats to one Pinecone
+namespace. Pinecone intentionally lacks fetch-by-id: `get_document`,
+`get_embedding`, and `clear` return explicit `StorageError`s; `count` uses
+`describe_index_stats`.
+
+## LanceDB
+
+```rust
+use langchainrust::{LanceDBConfig, LanceDBVectorStore};
+
+let store = LanceDBVectorStore::new(
+    LanceDBConfig::new("http://localhost:1337", "documents"),
+);
+```
+
+`LanceDBConfig` also accepts `with_api_key` / `with_region` for LanceDB Cloud,
+and `from_env_result()` reads `LANCEDB_URI` / `LANCEDB_TABLE_NAME`.
+
+## Neo4j
+
+```rust
+use langchainrust::{Neo4jConfig, Neo4jVectorStore};
+
+let store = Neo4jVectorStore::new(
+    Neo4jConfig::new("bolt://localhost:7687", "neo4j", "password", "doc_index"),
+);
+```
+
+Combines vector search with graph relationships; node label, properties, and
+index name are configurable.
+
+## Milvus
+
+```rust
+use langchainrust::{MilvusConfig, MilvusVectorStore};
+
+let store = MilvusVectorStore::new(
+    MilvusConfig::new("http://localhost:19530", "lc_docs", 1536),
+)?;
+```
+
+Uses the Milvus v2 REST API and lazily creates the collection. Distance is
+returned as the score with per-metric semantics documented on the store
+(COSINE: higher is better; L2: lower is better).
+
+## Redis
+
+```rust
+use langchainrust::{RedisDocumentStore, RedisStoreConfig};
+
+let store = RedisDocumentStore::new(RedisStoreConfig::new("redis://127.0.0.1:6379"))
+    .await?;
+```
+
+## SQLite
+
+```rust
+use langchainrust::{SQLiteDocumentStore, SQLiteStoreConfig};
+
+let store = SQLiteDocumentStore::new(SQLiteStoreConfig::new("./vectors.db"))?;
+```
+
+Bundled SQLite, no external service; good for local agents and tests.
+
+## MongoDB
+
+```rust
+# #[cfg(feature = "mongodb-persistence")]
+# async fn mongo() -> Result<(), Box<dyn std::error::Error>> {
+use langchainrust::{MongoChunkedDocumentStore, MongoStoreConfig};
+
+let store = MongoChunkedDocumentStore::new(
+    MongoStoreConfig::new("mongodb://localhost:27017", "app"),
+).await?;
+store.create_indexes().await?;
+# Ok(()) }
+```
+
+## PGVector
+
+```rust
+# #[cfg(feature = "pgvector-storage")]
+# async fn pg() -> Result<(), Box<dyn std::error::Error>> {
+use langchainrust::{PGVectorConfig, PGVectorStore};
+
+let store = PGVectorStore::connect(
+    "postgres://postgres:postgres@localhost:5432/vectors",
+    "documents",
+    1536,
+).await?;
+# Ok(()) }
+```
+
+`PGVectorConfig::new(database_url, table, dimension)` is the config form.
+Metadata filters bind as SQL parameters (text vs `float8`, guarded by
+`jsonb_typeof`), never as string interpolation.
+
+## Namespaces, upserts, pagination
+
+Every backend that supports them exposes the same trait methods; unsupported
+backends return `UnsupportedFilter` instead of silently crossing tenants.
+
+```rust
+use langchainrust::vector_stores::{VectorStore, VectorStoreBatch};
+
+// Idempotent re-ingestion: documents with an id are replaced, not duplicated.
+store.upsert_documents(docs, embeddings).await?;
+store.upsert_document(doc, embedding).await?;
+
+// Tenant isolation.
+store.add_documents_in_namespace(docs, embeddings, "tenant-a").await?;
+store.upsert_documents_in_namespace(docs, embeddings, "tenant-a").await?;
+let hits = store.search_in_namespace(&query_vec, 5, "tenant-a").await?;
+store.delete_in_namespace("doc-1", "tenant-a").await?;
+
+// Deterministic pagination: `scan_after` returns (documents, next_cursor).
+let (page, cursor) = store.scan_after(None, 100).await?;
+let (next, cursor) = store.scan_after(cursor.as_deref(), 100).await?;
+
+// Multi-step writes (commit all or roll back).
+let mut batch = store.begin_batch().await?;
+batch.add(vec![doc], vec![embedding]).await?;
+batch.delete("old-id").await?;
+batch.commit().await?;
+```
+
+Backends that implement strict namespace isolation today: in-memory, file,
+PGVector, Qdrant, Chroma. Others either support namespaces natively (Pinecone,
+Elasticsearch, Weaviate) or return `UnsupportedFilter`.
+
 ## Document & Builder Pattern
 
 ```rust

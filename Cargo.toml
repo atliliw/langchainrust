@@ -15,6 +15,7 @@ members = [
     "crates/lc-embeddings",
     "crates/lc-vector-stores",
     "crates/lc-rag",
+    "crates/lc-runtime",
     "crates/lc-memory",
     "crates/lc-chains",
     "crates/lc-agents",

@@ -1004,3 +1004,57 @@ mod tests_prompt_cache_and_raw_schema {
         assert!(body.get("top_logprobs").is_none());
     }
 }
+
+#[test]
+fn declared_tools_unsupported_with_json_mode_reports_json_protocol() {
+    use lc_core::model_registry::{CapabilityPolicy, ModelCapabilities, ToolsFallback};
+
+    let config = OpenAIConfig::new("key")
+        .with_capabilities(ModelCapabilities {
+            tools: false,
+            ..ModelCapabilities::default()
+        })
+        .with_capability_policy(CapabilityPolicy {
+            tools: ToolsFallback::JsonMode,
+            ..CapabilityPolicy::default()
+        });
+
+    assert!(OpenAIChat::new(config).uses_json_tool_protocol());
+    assert!(!OpenAIChat::new(OpenAIConfig::new("key")).uses_json_tool_protocol());
+}
+
+#[test]
+fn declared_tools_unsupported_with_fail_fast_keeps_native_protocol() {
+    use lc_core::model_registry::ModelCapabilities;
+
+    let config = OpenAIConfig::new("key").with_capabilities(ModelCapabilities {
+        tools: false,
+        ..ModelCapabilities::default()
+    });
+
+    assert!(!OpenAIChat::new(config).uses_json_tool_protocol());
+}
+
+#[tokio::test]
+async fn capability_error_uses_the_configured_provider_slug() {
+    use lc_core::model_registry::ModelCapabilities;
+    use lc_core::tools::ToolDefinition;
+
+    let config = OpenAIConfig::new("key")
+        .with_model("deepseek-chat")
+        .with_provider_slug("deepseek")
+        .with_capabilities(ModelCapabilities {
+            tools: false,
+            ..ModelCapabilities::default()
+        });
+    let chat = OpenAIChat::new(config).bind_tools(vec![ToolDefinition::new("t", "d")]);
+
+    let error = chat
+        .chat(vec![lc_schema::Message::human("hi")], None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("deepseek/deepseek-chat"),
+        "{error}"
+    );
+}

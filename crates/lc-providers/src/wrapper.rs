@@ -147,6 +147,10 @@ where
                 as Box<dyn BaseChatModel<Error = ProviderError> + Send + Sync>
         })
     }
+
+    fn uses_json_tool_protocol(&self) -> bool {
+        self.inner.uses_json_tool_protocol()
+    }
 }
 
 /// Adapter normalizing a boxed `BaseChatModel`'s error to `ProviderError`.
@@ -258,6 +262,9 @@ where
             .await
             .map_err(Into::into)?;
         Ok(Box::pin(stream.map(|r| r.map_err(Into::into))))
+    }
+    fn uses_json_tool_protocol(&self) -> bool {
+        self.inner.uses_json_tool_protocol()
     }
 }
 

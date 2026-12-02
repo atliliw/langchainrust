@@ -14,6 +14,8 @@
 //! Export failures are returned as [`ObsError`]; the framework logs a `warn` and
 //! the main flow continues — sinks never interrupt the agent.
 
+#![warn(missing_docs)]
+
 mod jsonl;
 #[cfg(feature = "mongodb")]
 mod mongo;

@@ -86,17 +86,43 @@ messages are persisted after a successful completion (streaming included), and
 history is trimmed to `max_messages`.
 
 Session ids are limited to ASCII letters, digits, `-`, `_`, and 128 characters.
+The in-memory store keeps at most `max_sessions` sessions (default `1024`,
+oldest evicted first) and `max_messages` messages per session. `max_messages` is
+rounded **down to an even number**, so trimming always removes whole turns and a
+history never starts with an assistant message.
+
 Batch 1 stores sessions in memory only; the store is behind a trait so a
 file/Postgres backend can be added without changing the HTTP layer.
 
+## Unsupported request fields
+
+The runtime accepts `messages`, `stream`, `session_id` / `conversation_id`, and
+`model`. Other OpenAI fields (`tools`, `tool_choice`, `response_format`,
+`logprobs`, `n`, `temperature`, `max_tokens`, `top_p`, `stop`, `user`) are
+**rejected with `400`** rather than silently dropped — a client that sends
+`tools` must not receive a tool-less 200.
+
 ## Metrics
 
-`/metrics` exposes counters for requests, streaming requests, errors, prompt
-and completion tokens, plus the active session gauge.
+`/metrics` exposes:
+
+| Metric | Type |
+|---|---|
+| `lc_requests_total` | counter |
+| `lc_chat_requests_total` | counter |
+| `lc_stream_requests_total` | counter |
+| `lc_errors_total` | counter |
+| `lc_tokens_total{direction="prompt"\|"completion"}` | counter |
+| `lc_active_sessions` | gauge |
 
 ## Boundaries
 
-- In-memory sessions only (batch 1).
+- In-memory sessions only (batch 1); session state is lost on restart.
 - `messages[].content` must be a string; multimodal parts are rejected.
 - The streaming request timeout covers stream creation, not the full stream.
-- No tenancy, quotas, rate limiting, Docker/Helm, or embeddings yet.
+- `/readyz` reports process readiness, not downstream provider reachability.
+- No tenancy, quotas, rate limiting, TLS, Docker/Helm, embeddings, or responses
+  yet; those are later batches.
+- The binary serves a bare `BaseChatModel`. Chains/agents can be served by
+  constructing `ModelBackend` with an adapter, but the default binary does not
+  wire an agent executor.

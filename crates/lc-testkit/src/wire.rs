@@ -21,14 +21,18 @@ use std::sync::{Arc, Mutex};
 /// A canned response served by the loopback server.
 #[derive(Clone, Debug)]
 pub struct WireResponse {
+    /// HTTP status code.
     pub status: u16,
+    /// `Content-Type` header value (`application/json`, `text/event-stream`, …).
     pub content_type: &'static str,
     /// Extra headers emitted verbatim (e.g. `Retry-After`, `MCP-Protocol-Version`).
     pub headers: Vec<(String, String)>,
+    /// Response body.
     pub body: String,
 }
 
 impl WireResponse {
+    /// A JSON response with the given status and body.
     pub fn json(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
@@ -38,6 +42,7 @@ impl WireResponse {
         }
     }
 
+    /// A `text/event-stream` response (`200 OK`) carrying pre-framed SSE text.
     pub fn sse_stream(body: impl Into<String>) -> Self {
         Self {
             status: 200,
@@ -47,6 +52,7 @@ impl WireResponse {
         }
     }
 
+    /// Adds one response header.
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self

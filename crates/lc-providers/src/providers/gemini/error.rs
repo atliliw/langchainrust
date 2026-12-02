@@ -5,6 +5,8 @@
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum GeminiError {
+    /// Configuration error (capability negotiation).
+    Config(String),
     /// Gemini API-returned error
     ApiError(String),
     /// HTTP request error
@@ -23,6 +25,7 @@ pub enum GeminiError {
 impl std::fmt::Display for GeminiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            GeminiError::Config(msg) => write!(f, "Gemini config error: {}", msg),
             GeminiError::ApiError(msg) => write!(f, "Gemini API error: {}", msg),
             GeminiError::HttpError(msg) => write!(f, "Gemini HTTP error: {}", msg),
             GeminiError::ParseError(msg) => write!(f, "Gemini parse error: {}", msg),

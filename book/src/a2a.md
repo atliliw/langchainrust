@@ -119,6 +119,47 @@ let server = A2AServer::new(chain).with_store(store);
 
 Remaining limits: advisory locks require every writer to cooperate (same store type) and a filesystem with working record locks (NFS behavior depends on mount options); readers see snapshots, not a transactionally consistent view across a concurrent `list`.
 
+## Serving an AgentExecutor
+
+`A2AServer` takes a `BaseChain`. Wrap an existing agent executor with
+`AgentExecutorChain`:
+
+```rust
+use std::sync::Arc;
+use langchainrust::a2a::AgentExecutorChain;
+
+let chain = Arc::new(AgentExecutorChain::new(Arc::new(executor)));
+let server = langchainrust::a2a::A2AServer::new(chain);
+```
+
+The adapter forwards `invoke` to `AgentExecutor::invoke`, so the executor's
+tools, budget, approvals, and tracing all apply to A2A calls.
+
+### `ServeConfig`
+
+```rust
+use langchainrust::a2a::ServeConfig;
+
+let config = ServeConfig {
+    bind: "0.0.0.0".into(),
+    port: 3000,
+    auth_token: Some("secret".into()),
+    cors_origins: vec!["https://app.example".into()],
+    ..ServeConfig::default()
+};
+
+server.serve_with(config).await?;
+```
+
+Security defaults (B7):
+
+- `bind` defaults to `127.0.0.1`; a non-loopback bind **requires** an
+  `auth_token` (or `insecure_public = true`, which is explicitly reckless).
+- Cross-origin requests are denied unless the exact origin is listed in
+  `cors_origins`; loopback development origins are always allowed.
+- `ServeConfig::for_port(port)` is the loopback convenience constructor.
+- TLS is not built in — terminate it at a proxy.
+
 ## A2A Client (Call Remote Agent)
 
 ```rust
@@ -148,13 +189,191 @@ let task = client.cancel_task(&task.id).await?;
 
 | Capability | Status |
 |---|---|
-| `tasks/send` / `tasks/get` / `tasks/cancel` | Implemented |
+| `tasks/send`, `tasks/get`, `tasks/cancel` | Implemented |
+| Official `message/send`, `message/stream`, `task/get`, `task/cancel` | Implemented |
+| `tasks/resubscribe` (re-attach to a running task) | Implemented |
 | Agent Card discovery | Implemented |
 | v1.0.1 `supportedInterfaces` + negotiation | Implemented (0.22.0) |
-| Card signing JWS HS256 | Implemented (0.22.0; ES256 / full JCS → 0.22.1) |
+| Card signing JWS HS256 | Implemented (0.22.0) |
 | API key / Static Bearer auth | Implemented |
-| gRPC binding | → 0.22.1 (tonic codegen needs protoc) |
-| OAuth / OIDC | Planned (0.22.1) |
-| Task state machine / streaming push / TLS | Planned |
+| Push notifications (`tasks/pushNotificationConfig/*`) | Implemented (config; delivery is caller-driven) |
+| Discovery registry / skill search | Implemented |
+| Federation gateway + data contracts | Implemented |
+| Skill routing / tiered delegation | Implemented |
+| Resilient client (retry, reconnect, fallback) | Implemented |
+| Rate limiting | Implemented |
+| Trust registry / sandbox policy | Implemented |
+| gRPC binding | Not implemented |
+| OAuth / OIDC for A2A | Not implemented |
+| Built-in TLS | Not implemented (terminate at a proxy) |
 
 A deployment walkthrough lives at `docs/internal/deployment/a2a-http-server-deployment.md`; the runnable example is `crates/lc/examples/a2a_http_server.rs`.
+
+## Discovery and Skill Search
+
+`AgentRegistry` is an in-process catalog of known peers; `RegistryClient` talks
+to a remote catalog.
+
+```rust
+use langchainrust::a2a::discovery::{AgentRegistry, RegistryClient};
+
+let registry = AgentRegistry::new();
+registry.register(card)?;                       // or upsert to replace
+let peers = registry.search_skill("billing");
+let eu_peers = registry.filter_data_class("eu-only");
+
+let client = RegistryClient::new("https://registry.example")?;
+let catalog = client.fetch_catalog().await?;
+let matches = client.search_skill("summarize").await?;
+```
+
+Use the registry for local fan-out; use `RegistryClient` when peers are
+published by an external service.
+
+## Skill Routing and Tiered Delegation
+
+Route a skill id to a local chain:
+
+```rust
+use std::sync::Arc;
+use langchainrust::a2a::router::SkillMapRouter;
+
+let router = SkillMapRouter::new()
+    .with_skill("summarize", summarize_chain)
+    .with_skill("translate", translate_chain);
+```
+
+`SkillAffinityRouter` matches a requested skill against advertised skills with a
+minimum score and an optional fallback. For multi-agent fleets,
+`HierarchyPolicy` and `DelegationGuard` bound who may delegate to whom and how
+many hops a request may take.
+
+```rust
+use langchainrust::a2a::scale::{DelegationGuard, HierarchyPolicy};
+
+let hierarchy = HierarchyPolicy::new()
+    .with_orchestrator("https://orchestrator.example")
+    .with_worker("https://worker.example");
+
+let guard = DelegationGuard::new(3);   // max hops
+```
+
+## Federation Gateway
+
+The gateway sits between your organization and peers, enforcing call policy and
+data contracts.
+
+```rust
+use langchainrust::a2a::gateway::{CallPolicy, DataContract, FederationGateway};
+
+let policy = CallPolicy::new()
+    .allow_caller_org("partner.example")
+    .allow_skill("summarize")
+    .with_max_payload_size(1 << 20);
+
+let contract = DataContract::new("internal", "support", "7d", false);
+
+let gateway = FederationGateway::new("our-org", policy)
+    .with_contract(contract)
+    .with_route("summarize", peer_client)
+    .minimize_metadata(true);
+```
+
+- `DataContract::admits` is **fail-closed**: an unadvertised data class never
+  admits.
+- `minimize_metadata(true)` strips fields the peer does not need.
+- `enforce` runs policy/contract checks before dispatch; rejections carry a
+  `GatewayError`.
+
+## Resilient Client
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use langchainrust::a2a::resilient::{ResilienceConfig, ResilientA2AClient};
+
+let config = ResilienceConfig {
+    max_transport_retries: 3,
+    retry_base_delay: Duration::from_millis(200),
+    max_reconnect_attempts: 5,
+    ..ResilienceConfig::default()
+};
+
+let client = ResilientA2AClient::new(primary, config)
+    .with_fallback(backup);
+```
+
+- Transport retries apply only to transient `Http`/`Timeout` failures.
+- SSE disconnects are re-established up to `max_reconnect_attempts`.
+- Fallbacks are tried in order after the primary.
+- `wait_for_task` honors the overall deadline.
+
+## Rate Limiting
+
+```rust
+use langchainrust::a2a::rate_limiter::RateLimiter;
+
+let limiter = RateLimiter::new(8, 120);   // 8 concurrent, 120 req/min
+let permit = limiter.try_acquire().await?; // non-blocking; held for the request
+```
+
+Saturated callers receive a structured `RateLimitError`; use it on the server
+side per tenant or per peer.
+
+## Push Notifications
+
+The server stores per-task webhook configuration; delivery is left to the
+caller (the framework does not spawn background webhooks).
+
+```rust
+use langchainrust::a2a::PushNotificationConfig;
+
+let cfg = PushNotificationConfig::new("https://client.example/a2a/hook")
+    .with_token("shared-secret");
+```
+
+| Route | Purpose |
+|---|---|
+| `tasks/pushNotificationConfig/set` | Register/update a webhook |
+| `tasks/pushNotificationConfig/get` | Read one configuration |
+| `tasks/pushNotificationConfig/list` | List all configurations |
+| `tasks/pushNotificationConfig/delete` | Remove one |
+
+`tasks/resubscribe` re-attaches to an existing task's event stream; the client
+side exposes `next()` over `TaskPushNotification` values.
+
+## Trust and Sandbox Policy
+
+```rust
+use std::sync::Arc;
+use langchainrust::a2a::security::{
+    SandboxConfig, TrustConfig, TrustRegistry, TrustRole, TrustedAgent,
+};
+
+let registry = TrustRegistry::new(TrustConfig::new(3, 0.8))
+    .with_agent(TrustedAgent::new("https://peer.example", "peer", TrustRole::Leaf));
+
+let client = langchainrust::a2a::A2AClient::builder("https://peer.example")
+    .trust_registry(Arc::new(registry))
+    .require_card_signature(true)
+    .sandbox(Arc::new(SandboxConfig::new().with_max_payload(1 << 20)))
+    .build()?;
+```
+
+- `TrustConfig::new(max_delegation_depth, trust_decay)` models trust decay per
+  hop.
+- `TrustRole` separates orchestrators from workers.
+- `SandboxConfig` limits file/network access a remote agent can request.
+- `revoke(url)` removes trust immediately.
+
+## Official SDK Interop
+
+The server accepts the official method names (`message/send`, `message/stream`,
+`task/get`, `task/cancel`). The interop test is gated behind
+`--features official-sdk` because `a2a-rs` requires rustc ≥ 1.96 while the
+workspace MSRV is 1.85.
+
+```bash
+cargo test -p lc-a2a --features official-sdk --test official_sdk_interop
+```
+

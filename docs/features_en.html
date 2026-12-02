@@ -594,6 +594,7 @@
                 <a href="#mcp-full" class="nav-item">🔌 MCP Primitives</a>
                 <a href="#a2a" class="nav-item new">🌐 A2A Agent Protocol v0.4.1</a>
                 <a href="#openai-server" class="nav-item new">🔌 OpenAI-Compatible Server v0.30.0</a>
+                <a href="#runtime" class="nav-item new">🚀 Production Runtime v0.33.0</a>
                 </div>
 
                 <div class="nav-section">
@@ -3147,8 +3148,34 @@ assert!(store.supports_native_hybrid());
                     <div class="feature-card"><h3>Endpoints</h3><p>GET /v1/models + POST /v1/chat/completions (JSON and SSE)</p></div>
                     <div class="feature-card"><h3>Backend abstraction</h3><p>ChatBackend trait; ModelBackend adapts any BaseChatModel</p></div>
                     <div class="feature-card"><h3>Streaming</h3><p>stream: true → SSE chunks followed by [DONE]</p></div>
-                    <div class="feature-card"><h3>Scope</h3><p>tool role / tool_calls not mapped yet; sampling belongs to the backend configuration</p></div>
+                    <div class="feature-card"><h3>Scope</h3><p>Stateless: no sessions. <code>tool</code> role and <code>tool_calls</code> are mapped; top-level <code>tools</code> / sampling fields are ignored by this demo router</p></div>
                 </div>
+                <hr class="divider">
+            </section>
+
+            <section class="module" id="runtime" style="animation-delay: 0.95s;">
+                <div class="module-header">
+                    <span class="module-icon">🚀</span>
+                    <h2>7.4 Production runtime (<code>lc-runtime</code>) <span class="badge new">v0.33.0</span></h2>
+                </div>
+                <div class="card">
+                    <p><strong>A deployable service, not a demo.</strong><code>lc-runtime</code> is a separate crate: stateful sessions, OpenAI-compatible chat with real SSE usage, constant-time Bearer auth, and Prometheus metrics. It never binds a hard-coded address.</p>
+                </div>
+                <div class="card-grid">
+                    <div class="feature-card"><h3>Stateful sessions</h3><p><code>session_id</code> / <code>conversation_id</code> loads stored history and persists the turn; history is trimmed to whole turns and the store is bounded (default 1024 sessions)</p></div>
+                    <div class="feature-card"><h3>OpenAI-compatible chat</h3><p><code>POST /v1/chat/completions</code> (JSON and SSE); the final stream chunk carries <code>usage</code>, then <code>[DONE]</code></p></div>
+                    <div class="feature-card"><h3>Explicit request validation</h3><p>Unsupported fields (<code>tools</code>, <code>temperature</code>, <code>max_tokens</code>, <code>n</code>, <code>logprobs</code>, …) return <code>400</code> instead of being silently dropped</p></div>
+                    <div class="feature-card"><h3>Ops endpoints</h3><p><code>/healthz</code>, <code>/readyz</code>, <code>/metrics</code> (requests, streams, errors, tokens, active sessions)</p></div>
+                    <div class="feature-card"><h3>Auth</h3><p>Multiple Bearer keys compared with <code>constant_time_eq</code>; probe endpoints stay unauthenticated; loopback default bind</p></div>
+                    <div class="feature-card"><h3>Config</h3><p>TOML via <code>LC_RUNTIME_CONFIG</code> + env overrides; graceful shutdown on SIGINT/SIGTERM</p></div>
+                </div>
+                <table class="data-table"><thead><tr><th>Endpoint</th><th>Behavior</th></tr></thead><tbody>
+                    <tr><td><code>POST /v1/chat/completions</code></td><td>JSON or SSE; streaming usage chunk; session persistence</td></tr>
+                    <tr><td><code>GET /v1/models</code></td><td>Configured model id</td></tr>
+                    <tr><td><code>GET /healthz</code> / <code>/readyz</code></td><td>Liveness / readiness probes</td></tr>
+                    <tr><td><code>GET /metrics</code></td><td>Prometheus text exposition</td></tr>
+                </tbody></table>
+                <div class="notice-box"><p><strong>Batch-1 boundaries</strong>: in-memory sessions, a bare chat model binary, no tenancy/quotas/rate limiting/TLS/embeddings/responses/deployment manifests yet. Those are later batches.</p></div>
                 <hr class="divider">
             </section>
 

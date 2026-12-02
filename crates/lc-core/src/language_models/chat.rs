@@ -177,6 +177,17 @@ pub trait BaseChatModel: BaseLanguageModel<Vec<Message>, LLMResult> {
         self.chat(full_messages, None).await
     }
 
+    /// Whether this model expects the JSON tool protocol instead of native
+    /// `tool_calls`.
+    ///
+    /// Defaults to `false` (native). A provider whose declared capabilities
+    /// say tools are unsupported **and** whose policy is
+    /// `ToolsFallback::JsonMode` overrides this to `true`, so an agent can
+    /// switch protocols instead of silently losing its tools.
+    fn uses_json_tool_protocol(&self) -> bool {
+        false
+    }
+
     /// Bind tool definitions for function calling.
     ///
     /// Returns `Some(model)` with the tools attached when the provider

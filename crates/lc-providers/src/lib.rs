@@ -22,6 +22,8 @@ mod sampling;
 mod stream_finalize;
 mod wrapper;
 
+pub(crate) mod capability;
+
 /// LLMClient — zero-config unified entry point.
 pub mod capabilities;
 pub mod client;

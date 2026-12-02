@@ -4,7 +4,8 @@ Zero-dependency client for the **OpenAI-compatible** endpoint exposed by
 `lc serve` (or any OpenAI-compatible server). Node 18+ (global `fetch`).
 
 ```bash
-npm install langchainrust
+# Not published to npm yet — install from the repository:
+npm install ./sdks/typescript
 ```
 
 ```ts

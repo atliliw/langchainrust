@@ -81,7 +81,10 @@ print(client.chat.completions.create(
 ))
 ```
 
-Tool calling works too — send a `tools` array and read `tool_calls` back.
+Tool calling: this demo router maps `tool` role messages and `tool_calls`
+responses, but it does **not** accept a top-level `tools` array. Bind tools on
+the backend model (`OpenAIChat::bind_tools`) to get `tool_calls` back. For a
+stateful server with explicit request validation, use `lc-runtime`.
 
 ---
 

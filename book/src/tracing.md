@@ -89,3 +89,57 @@ let run = RunTree::new("my_chain", RunType::Chain, serde_json::json!({"input": "
 
 let child = run.create_child("llm_step", RunType::Llm, serde_json::json!({"prompt": "..."}));
 ```
+
+## Batched export and disk park
+
+`BatchExporter` batches completed trace events, retries with backoff, and parks
+undeliverable batches on disk so a restart can replay them.
+
+```rust
+use std::sync::Arc;
+use langchainrust::callbacks::{
+    BatchExporter, EdgeBuffer, LangfuseConfig, LangfuseSink,
+};
+
+let sink = Arc::new(LangfuseSink::new(LangfuseConfig::new(
+    "pk-lf-...",
+    "sk-lf-...",
+    "https://cloud.langfuse.com",   // mandatory; no silent managed-cloud default
+)));
+
+let buffer = Arc::new(EdgeBuffer::open("./langfuse-buffer", 10_000)?);
+let exporter = BatchExporter::with_defaults(sink, buffer);
+
+exporter.record(event);          // append to the pending batch
+exporter.flush().await?;          // deliver what is pending
+exporter.replay().await?;         // re-send parked batches, oldest first
+```
+
+- `BatchExporter::new(sink, buffer, batch_size, policy)` controls batch size and
+  the retry policy; `with_flush_interval(...)` bounds how long a partial batch
+  waits.
+- `LangfuseConfig::from_env()` reads `LANGFUSE_PUBLIC_KEY` /
+  `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASE_URL`; all three are required.
+- `LangfuseSink` sends `trace-create` / `generation-create` events to the
+  Ingestion API with HMAC-SHA256 signing.
+- `LangSmithHandler` (`callbacks::LangSmithHandler::from_env()`) is the
+  equivalent for LangSmith.
+
+## MCP instrumentation
+
+MCP clients can emit one OTel span per JSON-RPC call:
+
+```rust
+# #[cfg(feature = "opentelemetry")]
+# {
+use std::sync::Arc;
+use langchainrust::mcp::instrument::McpInstrumentation;
+
+let instrumentation = Arc::new(McpInstrumentation::from_global());
+let client = client.with_instrumentation(instrumentation);
+# }
+```
+
+`with_instrumentation` exists on the stateless, stdio, and Streamable HTTP
+clients. Spans carry the MCP method/name and the same `trace_id` as the parent
+run, so MCP calls join the agent trace instead of appearing as a separate tree.

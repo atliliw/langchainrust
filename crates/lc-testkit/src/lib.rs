@@ -9,6 +9,8 @@
 //!
 //! Data format and usage are described in `docs/internal/v0.16.0/HARNESS_DESIGN.md` Part A.
 
+#![warn(missing_docs)]
+
 mod canon;
 mod error;
 mod golden;

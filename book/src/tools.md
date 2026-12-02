@@ -111,3 +111,90 @@ let tool = ComputerUseTool::new_anthropic("sk-...", 1920, 1080);
 
 - [Tool macro](tool-macro.md) — derive a typed tool in one attribute
 - [Full usage guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md)
+
+## Tool catalog
+
+### Core
+
+| Tool | Notes |
+|---|---|
+| `Calculator` | Arithmetic expressions |
+| `SimpleMathTool` | Powers, roots, trig, constants |
+| `DateTimeTool` | Current time, arithmetic, formatting |
+| `PythonREPLTool` | Python execution; **disabled by default** |
+| `DuckDuckGoSearchTool` | Keyless web search |
+| `WikipediaTool` | Wikipedia search + summary |
+| `URLFetchTool` | Fetch a page through the SSRF guard |
+| `FileTool::new(base_path)` | Read/write inside a base directory |
+| `HTTPTool::new()` | HTTP requests with SSRF protection |
+| `SQLTool::new(path)` | Read-only SQLite queries (feature-gated) |
+| `ComputerUseTool` | Screen interaction (Anthropic API or native) |
+| `SandboxTool` | Code execution (see [Security](./security.md)) |
+
+### Hosted search
+
+`HostedSearchTool` wraps a `SearchBackend` (Tavily / Serper / Exa):
+
+```rust
+use langchainrust::tools::HostedSearchTool;
+
+let search = HostedSearchTool::new(tavily_backend);
+```
+
+Prefer a hosted backend when you need result quality or rate limits beyond
+DuckDuckGo.
+
+### Object stores and SaaS
+
+| Tool | Constructor |
+|---|---|
+| `S3GetTool` | unit struct — public/presigned URL |
+| `S3PutTool` | `S3PutTool::new()` — SigV4 signing |
+| `GcsGetTool` | unit struct |
+| `GcsPutTool` | unit struct — media upload |
+| `GitFilesTool` | reads a local working tree |
+| `EmailTool` | unit struct — EML/MBOX parsing |
+| `NotionPageTool` | `NotionPageTool::new(token)` |
+| `ConfluencePageTool` | `ConfluencePageTool::new(base_url, auth_header)` |
+| `SlackWebhookTool` | `SlackWebhookTool::new(url)` |
+| `DiscordWebhookTool` | `DiscordWebhookTool::new(url)` |
+
+All network access goes through `lc_core::ssrf`, so a model-supplied URL cannot
+reach private ranges. Webhook URLs are bound at construction, never taken from
+model output.
+
+### Browser automation
+
+Feature `browser-cdp`:
+
+```toml
+langchainrust = { version = "0.33", features = ["browser-cdp"] }
+```
+
+| Type | Use |
+|---|---|
+| `CdpBrowser` | Connect to a CDP endpoint |
+| `ChromeLauncher` / `ChromeSession` | Start/stop a local headless Chrome |
+
+Actions: navigate, extract, click, type, press key, screenshot, wait for a
+condition, close. Loopback CDP clients bypass system proxies automatically.
+
+### Skills
+
+`Skill` / `SkillFrontmatter` load `SKILL.md`-style capability documents (name,
+description, version, body) for discovery and prompt injection. The same shape
+is what MCP `skills/list` / `skills/get` serves.
+
+## Writing a tool
+
+Implement `BaseTool` (or use the [`tool` macro](tool-macro.md)). Keep the input
+schema strict and the output textual — the agent sees the description and the
+JSON schema, nothing else.
+
+Security rules for new tools:
+
+1. Validate every path against a base directory.
+2. Route every URL through `lc_core::ssrf`.
+3. Bound response sizes and execution time.
+4. Never interpolate model output into a shell command.
+5. Return errors as data (`Err(ToolError::...)`), not panics.
