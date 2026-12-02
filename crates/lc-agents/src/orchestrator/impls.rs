@@ -5,6 +5,7 @@
 //! into [`Orchestrator::run_with_context`].
 
 use async_trait::async_trait;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use lc_core::language_models::BaseChatModel;
 use lc_rag::RetrieverTrait;
 
@@ -29,7 +30,7 @@ impl Orchestrator for PlanExecuteAgent {
             "PlanExecuteAgent start, trace_id = {}",
             ctx.trace_id
         );
-        self.run(&input)
+        self.run_with_context_ledger(&input, ctx)
             .await
             .map_err(|e| AgentError::Other(format!("PlanExecute: {e}")))
     }
@@ -55,9 +56,34 @@ where
             "AdaptiveRAG start, trace_id = {}",
             ctx.trace_id
         );
-        self.invoke(&input)
-            .await
-            .map_err(|e| AgentError::Other(format!("AdaptiveRAG: {e}")))
+        let result = match self.invoke(&input).await {
+            Ok(result) => result,
+            Err(error) => {
+                let message = format!("AdaptiveRAG: {error}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("AdaptiveRAG")
+                        .error(message.clone())
+                })
+                .await;
+                return Err(AgentError::Other(message));
+            }
+        };
+        let reason = result.decision.to_string();
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Plan)
+                .orchestrator("AdaptiveRAG")
+                .reason(reason)
+                .output_hash(content_hash(&result.answer))
+        })
+        .await;
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Finish)
+                .orchestrator("AdaptiveRAG")
+                .output_hash(content_hash(&result.answer))
+        })
+        .await;
+        Ok(result)
     }
 }
 
@@ -81,9 +107,38 @@ where
             "CorrectiveRAGAgent start, trace_id = {}",
             ctx.trace_id
         );
-        self.invoke(&input)
-            .await
-            .map_err(|e| AgentError::Other(format!("CorrectiveRAG: {e}")))
+        let result = match self.invoke(&input).await {
+            Ok(result) => result,
+            Err(error) => {
+                let message = format!("CorrectiveRAG: {error}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("CorrectiveRAG")
+                        .error(message.clone())
+                })
+                .await;
+                return Err(AgentError::Other(message));
+            }
+        };
+        let reason = format!(
+            "grounded={} sources={}",
+            result.grounded,
+            result.sources.len()
+        );
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Plan)
+                .orchestrator("CorrectiveRAG")
+                .reason(reason)
+                .output_hash(content_hash(&result.answer))
+        })
+        .await;
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Finish)
+                .orchestrator("CorrectiveRAG")
+                .output_hash(content_hash(&result.answer))
+        })
+        .await;
+        Ok(result)
     }
 }
 
@@ -106,8 +161,18 @@ where
             "DeepResearchAgent start, trace_id = {}",
             ctx.trace_id
         );
-        self.research(&input)
-            .await
-            .map_err(|e| AgentError::Other(format!("DeepResearch: {e}")))
+        match self.research_with_context(&input, ctx).await {
+            Ok(report) => Ok(report),
+            Err(error) => {
+                let message = error.to_string();
+                ctx.record_with(|| {
+                    lc_core::decision::DecisionEvent::new(lc_core::decision::DecisionKind::Error)
+                        .orchestrator("DeepResearch")
+                        .error(message.clone())
+                })
+                .await;
+                Err(AgentError::Other(format!("DeepResearch: {message}")))
+            }
+        }
     }
 }

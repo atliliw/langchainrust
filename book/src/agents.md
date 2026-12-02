@@ -631,3 +631,137 @@ mode.
 | Many parallel angles | `MultiQueryRetriever` (RAG layer) |
 | Iterative query refinement | `IterativeRetriever` (RAG layer) |
 
+## Decision Ledger
+
+Orchestrators make decisions that used to live only in local variables: which
+worker to route to, whom to hand control to, who speaks next. Attach a
+`RunLedger` to the run context and those decisions are recorded in one uniform
+format.
+
+```rust
+use std::sync::Arc;
+use langchainrust::{DecisionKind, MemoryLedger, RunLedger};
+use langchainrust::agents::RunContext;
+
+let ledger = Arc::new(MemoryLedger::new());
+let ctx = RunContext::new("trace-1").with_ledger(ledger.clone());
+
+supervisor.run_with_context(task, &ctx).await?;
+
+let events = ledger.load("trace-1").await?;
+for event in events {
+    println!(
+        "{} {:?} {:?} -> {:?}",
+        event.seq, event.kind, event.from, event.to
+    );
+}
+```
+
+The ledger is wired into these orchestration patterns:
+
+| Orchestrator | Events |
+|---|---|
+| `Supervisor` | `Route`, `Stage`, `Finish`, `Error` |
+| `Swarm` | `Handoff`, `Finish`, `Error` |
+| `GroupChat` | `Select`, `Speak`, `Finish`, `Error` |
+| `HandoffManager` | `Handoff`, `Finish`, `Error` |
+| `SubagentTool` | `Handoff` (spawn), `Stage` (return), `Error` |
+| `FanOutFanIn` / `SequentialPipeline` | `FanOut`, `Stage`, `Finish`, `Error` |
+| `PlanExecute` / `ReWOO` / `SelfDiscover` | `Plan`, `Stage`, `Finish`, `Error` |
+| `Reflexion` | `Attempt`, `Finish`, `Error` |
+| `DeepResearch` | `Plan`, `Stage`, `Finish` |
+| `AdaptiveRAG` / `CorrectiveRAGAgent` | final `Plan`, `Finish`, `Error` summary |
+| `TreeOfThoughts` / `LATS` | one summary `Plan` + `Finish` |
+| LangGraph | `Stage` per completed node, `Interrupt` for suspended nodes, `Error` for failures |
+
+### Properties
+
+- **Opt-in.** Without `with_ledger`, `record_with` returns immediately: no event
+  is constructed, no prompt is hashed, behavior is unchanged.
+- **Automatic.** Once attached, orchestrators record at their decision points;
+  you do not add per-step logging.
+- **Hashed by default.** Events carry `input_hash` / `output_hash`
+  (`content_hash`, FNV-1a 64), not prompt text.
+- **Best-effort.** A ledger write failure logs a warning and does not abort the
+  run.
+- **Tree-shaped.** Nested calls receive `parent_step_id`, so a Supervisor →
+  worker → subagent run can be reconstructed as a tree.
+- **Idempotent.** `(run_id, seq)` is the key; duplicate appends are no-ops.
+- **Sequence ownership.** Clone and pass the same `RunContext` through nested
+  work. Independent contexts that write concurrently must use distinct run ids;
+  they do not share an allocator.
+
+### Persistent ledger
+
+Enable the facade's `observability` feature and use `JsonLinesLedger`:
+
+```rust
+# #[cfg(feature = "observability")]
+# async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+use std::sync::Arc;
+use langchainrust::JsonLinesLedger;
+
+let ledger = Arc::new(JsonLinesLedger::new("./runs").await?);
+# Ok(()) }
+```
+
+One file per run (`<run_id>.jsonl`), one event per line. Loading skips a
+half-written trailing line instead of failing the run. Multiple instances in
+one process coordinate writes; do not write the same ledger directory from
+separate processes concurrently.
+
+Database backends use the same `RunLedger` contract:
+
+```rust
+# #[cfg(feature = "ledger-sqlite")]
+# fn sqlite() -> Result<(), Box<dyn std::error::Error>> {
+use langchainrust::SqliteLedger;
+let ledger = std::sync::Arc::new(SqliteLedger::open("./runs.db")?);
+# Ok(()) }
+```
+
+```rust
+# #[cfg(feature = "ledger-postgres")]
+# async fn postgres() -> Result<(), Box<dyn std::error::Error>> {
+use langchainrust::PostgresLedger;
+let ledger = std::sync::Arc::new(PostgresLedger::connect("postgres://…").await?);
+# Ok(()) }
+```
+
+### Payload policy
+
+Built-in patterns record hashes and do not attach full payloads. Custom events
+can attach payloads directly; `record_payloads` preserves those payloads when
+enabled (the default strips them):
+
+```rust
+use langchainrust::agents::DecisionPolicy;
+
+let ctx = RunContext::new("trace-1")
+    .with_ledger(ledger)
+    .with_decision_policy(DecisionPolicy {
+        record_payloads: true,
+        ..DecisionPolicy::default()
+    });
+```
+
+`record_payloads` off (the default) strips `input_payload` / `output_payload`
+from every custom event. Built-in orchestrators treat ledger write failures as
+best-effort and log a warning. Call `RunContext::record_checked` directly when
+the calling code must propagate a ledger write error.
+
+### Scope
+
+Built-in orchestration patterns are wired at their decision points. Search-style
+patterns (`TreeOfThoughts`, `LATS`) record one summary event — nodes explored,
+best path, iterations — rather than every internal state, because a single run
+can explore hundreds of nodes. `AdaptiveRAG` / `CorrectiveRAGAgent` record only
+their final decision summary; internal retrieval and grading stages are not
+recorded. See `docs/internal/v0.33.0/DECISION_LEDGER_PLAN.md`.
+
+Print a run's chain:
+
+```bash
+lc ledger show run-123 --dir ./runs
+```
+

@@ -18,6 +18,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
+
 use super::{Orchestrator, RunContext};
 use crate::task::AgentTask;
 use crate::AgentError;
@@ -378,7 +380,27 @@ impl LatsAgent {
             }
         }
 
-        self.best_result(&nodes)
+        let result = self.best_result(&nodes)?;
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Plan)
+                .orchestrator("LATS")
+                .to(format!("{} nodes", result.nodes.len()))
+                .reason(format!(
+                    "iterations={} best_path={} success={}",
+                    result.iterations,
+                    result.best_path.len(),
+                    result.success
+                ))
+                .output_hash(content_hash(&result.answer))
+        })
+        .await;
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Finish)
+                .orchestrator("LATS")
+                .output_hash(content_hash(&result.answer))
+        })
+        .await;
+        Ok(result)
     }
 
     async fn rollout(

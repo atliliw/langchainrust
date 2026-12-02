@@ -90,6 +90,7 @@ paths (agents, RAG, sessions, evaluation, tools) are always available.
 | `openai-server` | OpenAI-compatible axum router |
 | `opentelemetry` / `otlp` | OTel spans / OTLP export |
 | `observability` / `observability-mongodb` | Metrics sinks (JSONL / MongoDB) |
+| `ledger-sqlite` / `ledger-postgres` | Decision-ledger backends (SQLite / Postgres) |
 | `qdrant-integration` / `mongodb-persistence` / `redis-storage` / `sqlite-storage` / `pgvector-storage` / `elasticsearch` / `weaviate` | Vector stores and persistence |
 | `checkpoint-sqlite` / `checkpoint-postgres` / `checkpoint-redis` | Durable LangGraph checkpoints |
 | `local-embeddings` / `fastembed` / `local-candle` | Local embedding backends |

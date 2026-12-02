@@ -12,7 +12,9 @@ use crate::node::GraphNode;
 use crate::send::SendRouter;
 use crate::state::{Reducer, StateSchema};
 use crate::subgraph::SubgraphNode;
+use lc_shared::decision::RunLedger;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
@@ -57,6 +59,12 @@ pub struct CompiledGraph<S: StateSchema> {
     pub(super) max_concurrency: Option<usize>,
     pub(super) interrupt_before: Vec<String>,
     pub(super) interrupt_after: Vec<String>,
+    /// Optional decision ledger: one `Stage` event per node execution.
+    pub(super) decision_ledger: Option<Arc<dyn RunLedger>>,
+    pub(super) decision_run_id: String,
+    pub(super) decision_trace_id: String,
+    pub(super) decision_seq: Arc<AtomicU64>,
+    pub(super) decision_seq_initialized: Arc<tokio::sync::OnceCell<()>>,
 
     pub(super) runtime_nodes: Arc<RwLock<HashMap<String, Arc<dyn GraphNode<S>>>>>,
     pub(super) runtime_edges: Arc<RwLock<Vec<GraphEdge>>>,
@@ -104,6 +112,11 @@ impl<S: StateSchema> CompiledGraph<S> {
             max_concurrency: None,
             interrupt_before: Vec::new(),
             interrupt_after: Vec::new(),
+            decision_ledger: None,
+            decision_run_id: String::new(),
+            decision_trace_id: String::new(),
+            decision_seq: Arc::new(AtomicU64::new(0)),
+            decision_seq_initialized: Arc::new(tokio::sync::OnceCell::new()),
             runtime_nodes: Arc::new(RwLock::new(HashMap::new())),
             runtime_edges: Arc::new(RwLock::new(Vec::new())),
             runtime_conditional_routers: Arc::new(RwLock::new(HashMap::new())),
@@ -173,6 +186,24 @@ impl<S: StateSchema> CompiledGraph<S> {
                 cp, namespace,
             ))));
         }
+        self
+    }
+
+    /// Records one `Stage` decision per node execution in `ledger`, under
+    /// `run_id`. A failing node records an `Error` instead.
+    ///
+    /// The ledger is the same [`RunLedger`](lc_shared::decision::RunLedger) used
+    /// by `lc-agents` orchestrators. Use one shared run context/sequence source
+    /// when combining their events; independent contexts should use distinct
+    /// run ids because each owns a separate sequence counter.
+    pub fn with_decision_ledger(
+        mut self,
+        ledger: Arc<dyn RunLedger>,
+        run_id: impl Into<String>,
+    ) -> Self {
+        self.decision_run_id = run_id.into();
+        self.decision_trace_id = self.decision_run_id.clone();
+        self.decision_ledger = Some(ledger);
         self
     }
 

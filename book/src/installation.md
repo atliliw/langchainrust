@@ -54,6 +54,8 @@ features = ["qdrant-integration"]  # Optional features
 | `checkpoint-redis` | Durable LangGraph Redis checkpointer |
 | `observability` | `JsonLinesSink` + metrics sink surface |
 | `observability-mongodb` | MongoDB metrics sink |
+| `ledger-sqlite` | `SqliteLedger` (bundled SQLite decision ledger) |
+| `ledger-postgres` | `PostgresLedger` (Postgres decision ledger) |
 | `opentelemetry` | OTel spans for chains/LLMs/tools/MCP |
 | `otlp` | OTLP HTTP/JSON exporter (implies `opentelemetry`) |
 | `browser-cdp` | CDP browser tool (`ws://`, no TLS stack) |

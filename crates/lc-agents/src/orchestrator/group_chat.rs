@@ -42,6 +42,7 @@
 //! ```
 
 use async_trait::async_trait;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -555,6 +556,12 @@ impl GroupChat {
                 .last()
                 .map(|m| m.content.clone())
                 .ok_or(GroupChatError::MaxRoundsExceeded { rounds: 0 })?;
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Finish)
+                    .orchestrator("GroupChat")
+                    .output_hash(content_hash(&answer))
+            })
+            .await;
             return Ok(GroupChatResult {
                 answer,
                 rounds: transcript.len(),
@@ -594,6 +601,12 @@ impl GroupChat {
                     } else {
                         answer
                     };
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Finish)
+                            .orchestrator("GroupChat")
+                            .output_hash(content_hash(&answer))
+                    })
+                    .await;
                     return Ok(GroupChatResult {
                         answer,
                         rounds: transcript.len(),
@@ -602,18 +615,38 @@ impl GroupChat {
                 }
             };
 
+            let select_step = ctx
+                .record_with(|| {
+                    DecisionEvent::new(DecisionKind::Select)
+                        .orchestrator("GroupChat")
+                        .round(round)
+                        .to(speaker.clone())
+                        .reason(self.selector_kind())
+                })
+                .await;
+            let speaker_ctx = ctx.clone().with_parent_step(select_step);
+
             let participant = self
                 .participant(&speaker)
                 .ok_or_else(|| GroupChatError::UnknownSpeaker(speaker.clone()))?;
             let task = self.worker_task(participant, &objective, round, &transcript, &input);
 
-            match participant.agent.run_with_context(task, ctx).await {
+            match participant.agent.run_with_context(task, &speaker_ctx).await {
                 Ok(content) => {
                     let message = GroupMessage {
                         round,
                         speaker,
                         content,
                     };
+                    speaker_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Speak)
+                                .orchestrator("GroupChat")
+                                .round(round)
+                                .from(message.speaker.clone())
+                                .output_hash(content_hash(&message.content))
+                        })
+                        .await;
                     self.persist_message(&message)?;
                     transcript.push(message);
                     produced = true;
@@ -628,6 +661,13 @@ impl GroupChat {
                             .last()
                             .map(|m| m.content.clone())
                             .unwrap_or_default();
+                        ctx.record_with(|| {
+                            DecisionEvent::new(DecisionKind::Finish)
+                                .orchestrator("GroupChat")
+                                .round(round)
+                                .output_hash(content_hash(&answer))
+                        })
+                        .await;
                         return Ok(GroupChatResult {
                             answer,
                             rounds: transcript.len(),
@@ -636,6 +676,15 @@ impl GroupChat {
                     }
                 }
                 Err(source) if self.fail_fast => {
+                    speaker_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Error)
+                                .orchestrator("GroupChat")
+                                .round(round)
+                                .from(speaker.clone())
+                                .error(source.to_string())
+                        })
+                        .await;
                     return Err(GroupChatError::WorkerFailed {
                         speaker,
                         round,
@@ -649,6 +698,15 @@ impl GroupChat {
                          recording a placeholder and continuing: {source} trace_id={}",
                         ctx.trace_id
                     );
+                    speaker_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Error)
+                                .orchestrator("GroupChat")
+                                .round(round)
+                                .from(speaker.clone())
+                                .error(source.to_string())
+                        })
+                        .await;
                     let message = GroupMessage {
                         round,
                         speaker: speaker.clone(),
@@ -663,6 +721,15 @@ impl GroupChat {
                     // message: this is a failed run, not a degraded one.
                     if failed.len() >= self.participants.len() && !produced {
                         if let Some((speaker, round, source)) = last_failure.take() {
+                            let message = source.to_string();
+                            ctx.record_with(|| {
+                                DecisionEvent::new(DecisionKind::Error)
+                                    .orchestrator("GroupChat")
+                                    .round(round)
+                                    .from(speaker.clone())
+                                    .error(message)
+                            })
+                            .await;
                             return Err(GroupChatError::WorkerFailed {
                                 speaker,
                                 round,
@@ -676,6 +743,15 @@ impl GroupChat {
 
         if !produced {
             if let Some((speaker, round, source)) = last_failure.take() {
+                let message = source.to_string();
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("GroupChat")
+                        .round(round)
+                        .from(speaker.clone())
+                        .error(message)
+                })
+                .await;
                 return Err(GroupChatError::WorkerFailed {
                     speaker,
                     round,
@@ -688,6 +764,12 @@ impl GroupChat {
             .last()
             .map(|m| m.content.clone())
             .ok_or(GroupChatError::MaxRoundsExceeded { rounds: 0 })?;
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Finish)
+                .orchestrator("GroupChat")
+                .output_hash(content_hash(&answer))
+        })
+        .await;
         Ok(GroupChatResult {
             answer,
             rounds: transcript.len(),
@@ -774,6 +856,15 @@ impl GroupChat {
                     }
                 }
             }
+        }
+    }
+
+    /// Stable label of the configured speaker selector, recorded on `Select`.
+    fn selector_kind(&self) -> &'static str {
+        match &self.config.selector {
+            SpeakerSelector::RoundRobin => "round_robin",
+            SpeakerSelector::Keyword(_) => "keyword",
+            SpeakerSelector::Llm(_) => "llm",
         }
     }
 

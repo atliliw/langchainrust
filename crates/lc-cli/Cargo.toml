@@ -19,3 +19,4 @@ futures-util = "0.3"
 async-trait = "0.1"
 axum = "0.8"
 langchainrust = { path = "../lc", version = "0.33.0", features = ["openai-server", "chains", "a2a-server", "mcp"] }
+lc-observability = { path = "../lc-observability", version = "0.33.0" }

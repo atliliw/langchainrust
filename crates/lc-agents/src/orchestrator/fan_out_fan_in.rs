@@ -1,6 +1,7 @@
 //! Fan-out/fan-in orchestrator `FanOutFanIn` (a form of Supervisor, P2-3).
 
 use async_trait::async_trait;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -82,28 +83,69 @@ impl Orchestrator for FanOutFanIn {
             ctx.trace_id
         );
 
+        let fan_out_step = ctx
+            .record_with(|| {
+                DecisionEvent::new(DecisionKind::FanOut)
+                    .orchestrator("FanOutFanIn")
+                    .to(format!("{} workers", self.workers.len()))
+                    .task(input.objective.clone())
+            })
+            .await;
+        let branch_ctx = if fan_out_step.is_empty() {
+            ctx.clone()
+        } else {
+            ctx.clone().with_parent_step(fan_out_step)
+        };
+
         let futures = self.workers.iter().enumerate().map(|(i, worker)| {
             let worker = worker.clone();
             let input = input.clone();
-            let ctx = ctx.clone();
+            let ctx = branch_ctx.clone();
             let sem = self.semaphore.clone();
             async move {
                 let _permit = sem
                     .acquire_owned()
                     .await
                     .map_err(|e| AgentError::Other(format!("FanOutFanIn semaphore: {e}")))?;
-                worker
+                let output = worker
                     .run_with_context(input, &ctx)
                     .await
-                    .map_err(|e| AgentError::Other(format!("worker {i} failed: {e}")))
+                    .map_err(|e| AgentError::Other(format!("worker {i} failed: {e}")))?;
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Stage)
+                        .orchestrator("FanOutFanIn")
+                        .round(i + 1)
+                        .from(format!("worker-{i}"))
+                        .output_hash(content_hash(&output))
+                })
+                .await;
+                Ok::<String, AgentError>(output)
             }
         });
 
         let outputs = futures_util::future::join_all(futures).await;
         let mut results = Vec::with_capacity(outputs.len());
         for output in outputs {
-            results.push(output?);
+            match output {
+                Ok(output) => results.push(output),
+                Err(error) => {
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("FanOutFanIn")
+                            .error(error.to_string())
+                    })
+                    .await;
+                    return Err(error);
+                }
+            }
         }
-        Ok((self.aggregator)(results))
+        let aggregated = (self.aggregator)(results);
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Finish)
+                .orchestrator("FanOutFanIn")
+                .output_hash(content_hash(&aggregated))
+        })
+        .await;
+        Ok(aggregated)
     }
 }

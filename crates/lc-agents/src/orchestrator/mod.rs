@@ -20,9 +20,11 @@
 //! let output = plan_agent.run_with_context("目标".to_string(), &ctx).await?;
 //! ```
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use lc_core::decision::{now_ms, DecisionEvent, LedgerError, RunLedger};
 use lc_core::runnables::RunnableConfig;
 use serde_json::Value;
 
@@ -118,18 +120,57 @@ pub trait Orchestrator: Send + Sync {
     }
 }
 
+/// Policy for decision recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DecisionPolicy {
+    /// Preserve payloads explicitly attached to custom events. Built-in
+    /// orchestrators record hashes and do not attach full payloads.
+    pub record_payloads: bool,
+}
+
 /// Orchestrator run context.
 ///
 /// `trace_id` propagates across multi-agent / cross-step call chains (P1-4);
 /// `shared_state` provides a JSON workspace shared across steps.
-#[derive(Debug, Clone)]
+///
+/// `run_id` identifies one orchestration run. When a [`ledger`](Self::ledger) is
+/// attached, orchestrators record their decisions through [`RunContext::record`];
+/// without one, nothing is recorded and behavior is unchanged.
+#[derive(Clone)]
+#[non_exhaustive]
 pub struct RunContext {
+    /// Stable id of this orchestration run.
+    pub run_id: String,
     /// Trace ID: shared across the whole call chain, for log/audit/metric correlation.
     pub trace_id: String,
+    /// Parent run id for a separately-started nested run.
+    pub parent_run_id: Option<String>,
     /// Workspace shared across steps (optional).
     pub shared_state: Option<Arc<Mutex<Value>>>,
     /// Optional run-level deadline/cancellation shared by orchestrators.
     pub governor: Option<Arc<RunGovernor>>,
+    /// Optional decision ledger. `None` records nothing.
+    pub ledger: Option<Arc<dyn RunLedger>>,
+    /// Recording policy for custom event payloads.
+    pub decision_policy: DecisionPolicy,
+    /// Enclosing decision step, used to build the decision tree.
+    pub(crate) parent_step_id: Option<String>,
+    /// Monotonic event sequence shared by every nested orchestrator.
+    pub(crate) seq: Arc<AtomicU64>,
+    /// Lazily initializes the sequence from persisted events when resuming a run.
+    seq_initialized: Arc<tokio::sync::OnceCell<()>>,
+}
+
+impl std::fmt::Debug for RunContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunContext")
+            .field("run_id", &self.run_id)
+            .field("trace_id", &self.trace_id)
+            .field("parent_run_id", &self.parent_run_id)
+            .field("has_ledger", &self.ledger.is_some())
+            .field("parent_step_id", &self.parent_step_id)
+            .finish()
+    }
 }
 
 /// Exact usage reported by a worker after one run.
@@ -152,12 +193,20 @@ pub fn generate_trace_id() -> String {
 }
 
 impl RunContext {
-    /// Creates a context with the given `trace_id`.
+    /// Creates a context with the given `trace_id`; `run_id` defaults to it.
     pub fn new(trace_id: impl Into<String>) -> Self {
+        let trace_id = trace_id.into();
         Self {
-            trace_id: trace_id.into(),
+            run_id: trace_id.clone(),
+            trace_id,
+            parent_run_id: None,
             shared_state: None,
             governor: None,
+            ledger: None,
+            decision_policy: DecisionPolicy::default(),
+            parent_step_id: None,
+            seq: Arc::new(AtomicU64::new(0)),
+            seq_initialized: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 
@@ -179,6 +228,130 @@ impl RunContext {
         self
     }
 
+    /// Overrides the run id (defaults to `trace_id`).
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        let run_id = run_id.into();
+        if self.run_id != run_id {
+            self.seq = Arc::new(AtomicU64::new(0));
+            self.seq_initialized = Arc::new(tokio::sync::OnceCell::new());
+        }
+        self.run_id = run_id;
+        self
+    }
+
+    /// Attaches a decision ledger. Without one, no decision is recorded.
+    pub fn with_ledger(mut self, ledger: Arc<dyn RunLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// Sets the recording policy for custom event payloads.
+    pub fn with_decision_policy(mut self, policy: DecisionPolicy) -> Self {
+        self.decision_policy = policy;
+        self
+    }
+
+    /// Marks this run as nested under a parent run.
+    pub fn with_parent_run_id(mut self, parent_run_id: impl Into<String>) -> Self {
+        self.parent_run_id = Some(parent_run_id.into());
+        self
+    }
+
+    /// Marks every decision recorded through this context as a child of
+    /// `step_id`, so nested orchestrators form a tree.
+    pub fn with_parent_step(mut self, step_id: impl Into<String>) -> Self {
+        self.parent_step_id = Some(step_id.into());
+        self
+    }
+
+    /// Records one decision.
+    ///
+    /// Fills `run_id`, `trace_id`, `seq`, `step_id`, `parent_step_id`, and
+    /// `timestamp_ms`, then appends to the ledger when one is attached. A ledger
+    /// failure is logged and does not interrupt the run. Returns the event's
+    /// `step_id`, which callers pass to [`with_parent_step`](Self::with_parent_step)
+    /// for nested calls.
+    pub async fn record(&self, event: DecisionEvent) -> String {
+        self.record_with(|| event).await
+    }
+
+    /// Records one decision, building the event only when a ledger is attached.
+    ///
+    /// Use this at hot decision points so prompt hashing and event construction
+    /// cost nothing when the ledger is disabled. Returns an empty step id when no
+    /// ledger is attached.
+    pub async fn record_with<F>(&self, build: F) -> String
+    where
+        F: FnOnce() -> DecisionEvent,
+    {
+        match self.record_checked(build).await {
+            Ok(step_id) => step_id,
+            Err(error) => {
+                log::warn!(
+                    target: "lc_agents::decision",
+                    "decision ledger append failed (run_id={}): {error}",
+                    self.run_id
+                );
+                String::new()
+            }
+        }
+    }
+
+    /// Like [`record_with`](Self::record_with), but returns the ledger error
+    /// instead of logging it. Use this where an audit write must fail the run.
+    pub async fn record_checked<F>(&self, build: F) -> Result<String, LedgerError>
+    where
+        F: FnOnce() -> DecisionEvent,
+    {
+        let Some(ledger) = &self.ledger else {
+            return Ok(String::new());
+        };
+
+        self.seq_initialized
+            .get_or_try_init(|| async {
+                let events = ledger.load(&self.run_id).await?;
+                let max_seq = events.iter().map(|event| event.seq).max().unwrap_or(0);
+                self.seq.fetch_max(max_seq, Ordering::Relaxed);
+                Ok::<(), LedgerError>(())
+            })
+            .await?;
+
+        let event = self.prepare_event(build());
+        ledger.append(&event).await?;
+        Ok(event.step_id)
+    }
+
+    /// Fills identity fields and applies the payload policy.
+    fn prepare_event(&self, mut event: DecisionEvent) -> DecisionEvent {
+        if !self.decision_policy.record_payloads {
+            event.input_payload = None;
+            event.output_payload = None;
+        }
+
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        event.schema_version = lc_core::decision::DECISION_SCHEMA_VERSION;
+        if event.run_id.is_empty() {
+            event.run_id = self.run_id.clone();
+        }
+        if event.trace_id.is_empty() {
+            event.trace_id = self.trace_id.clone();
+        }
+        event.seq = seq;
+        if event.step_id.is_empty() {
+            event.step_id = format!("{}#{}", self.run_id, seq);
+        }
+        if event.parent_step_id.is_none() {
+            event.parent_step_id = self.parent_step_id.clone();
+        }
+        if event.parent_run_id.is_none() {
+            event.parent_run_id = self.parent_run_id.clone();
+        }
+        if event.timestamp_ms == 0 {
+            event.timestamp_ms = now_ms();
+        }
+        event
+    }
+
     /// Extracts `trace_id` from the LCEL [`RunnableConfig`] (reads
     /// `metadata["trace_id"]`), generating one if missing. Used to thread the
     /// LCEL pipeline's trace through to the orchestrator.
@@ -189,6 +362,10 @@ impl RunContext {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(generate_trace_id);
-        Self::new(trace_id)
+        let mut ctx = Self::new(trace_id);
+        if let Some(run_id) = config.metadata.get("run_id").and_then(|v| v.as_str()) {
+            ctx = ctx.with_run_id(run_id);
+        }
+        ctx
     }
 }

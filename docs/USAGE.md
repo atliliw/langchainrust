@@ -3379,6 +3379,32 @@ let executor = AgentExecutor::new(agent, tools)
 ---
 
 
+#### 5.1.12 决策账本（v0.33）
+
+内置编排模式可以选择把决策事件写入共享的 `RunLedger`。未配置账本时，
+不会构造事件或计算内容哈希。内置编排器对写入失败采用 best-effort；
+需要让写入错误中止调用时，请直接使用 `RunContext::record_checked`。
+
+```rust,ignore
+use std::sync::Arc;
+use langchainrust::{JsonLinesLedger, RunLedger};
+use langchainrust::agents::RunContext;
+
+let ledger = Arc::new(JsonLinesLedger::new("./runs").await?);
+let ctx = RunContext::new("run-123").with_ledger(ledger.clone());
+orchestrator.run_with_context(input, &ctx).await?;
+let events = ledger.load("run-123").await?;
+```
+
+JSONL 后端为每个 run 写入一个 `<run_id>.jsonl` 文件。门面 crate 的
+`ledger-sqlite` 和 `ledger-postgres` feature 提供数据库后端。
+内置事件只保存内容哈希，不附带完整提示词或响应。自定义事件可以附带 payload，
+并通过 `DecisionPolicy { record_payloads: true }` 保留它们。CLI 可用
+`lc ledger show <run_id>` 和
+`lc ledger explain <run_id>` 查看 JSONL 账本。嵌套任务应传递同一个
+`RunContext`；独立 context 应使用不同的 run id。多个 JSONL 实例会在同一
+进程内协调写入，但不要让多个进程同时写同一个账本目录。
+
 ### 5.3 Plan-Execute Agent
 
 **解决什么问题**：普通单循环 Agent（`FunctionCallingAgent` / `ReActAgent`）适合"一步能想清楚"的任务——想一步、干一步、再看结果。但像"先调研、再写代码、最后解释要点"这类复杂多步骤任务，模型一步想不出完整方案，直接动手又容易走偏。Plan-Execute Agent 把大任务拆成"先规划 → 逐步执行 → 失败重规划"的循环：先用 LLM 把任务拆成若干可执行步骤，每步交给一个单循环 Agent 执行，某一步失败就重新规划（而不是硬着头皮继续），全部完成后总结出最终结果。适用于复杂、多步骤、允许中途调整计划的任务。

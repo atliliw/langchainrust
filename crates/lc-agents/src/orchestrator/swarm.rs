@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use serde_json::{json, Map, Value};
 
 use super::{Orchestrator, RunContext};
@@ -370,14 +371,27 @@ impl Swarm {
         ctx: &RunContext,
     ) -> Result<SwarmResult, SwarmError> {
         let mut current = self.config.entry.clone();
+        let mut current_ctx = ctx.clone();
         let mut context_variables = Map::new();
         let mut handoffs: Vec<SwarmHandoff> = Vec::new();
         let mut rounds = 0usize;
 
         loop {
-            let agent = self
-                .agent(&current)
-                .ok_or_else(|| SwarmError::UnknownAgent(current.clone()))?;
+            let agent = match self.agent(&current) {
+                Some(agent) => agent,
+                None => {
+                    let message = format!("unknown swarm agent '{current}'");
+                    current_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Error)
+                                .orchestrator("Swarm")
+                                .from(current.clone())
+                                .error(message)
+                        })
+                        .await;
+                    return Err(SwarmError::UnknownAgent(current.clone()));
+                }
+            };
             rounds += 1;
             log::debug!(
                 target: "lc_agents::swarm",
@@ -388,18 +402,46 @@ impl Swarm {
             );
 
             let envelope = swarm_envelope(objective, agent, &context_variables, &handoffs);
-            let reply = agent
+            let envelope_hash = ctx.ledger.is_some().then(|| content_hash(&envelope));
+            let reply = match agent
                 .agent
-                .run_with_context(AgentTask::new(envelope), ctx)
+                .run_with_context(AgentTask::new(envelope), &current_ctx)
                 .await
-                .map_err(|source| SwarmError::AgentFailed {
-                    agent: agent.name.clone(),
-                    round: rounds,
-                    source,
-                })?;
+            {
+                Ok(reply) => reply,
+                Err(source) => {
+                    let message = format!(
+                        "swarm agent '{}' failed on round {rounds}: {source}",
+                        agent.name
+                    );
+                    current_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Error)
+                                .orchestrator("Swarm")
+                                .round(rounds)
+                                .from(agent.name.clone())
+                                .error(message)
+                        })
+                        .await;
+                    return Err(SwarmError::AgentFailed {
+                        agent: agent.name.clone(),
+                        round: rounds,
+                        source,
+                    });
+                }
+            };
 
             match parse_swarm_decision(&reply) {
                 Some(SwarmDecision::Answer(answer)) => {
+                    current_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Finish)
+                                .orchestrator("Swarm")
+                                .round(rounds)
+                                .from(agent.name.clone())
+                                .output_hash(content_hash(&answer))
+                        })
+                        .await;
                     return Ok(SwarmResult {
                         answer,
                         agent: agent.name.clone(),
@@ -414,6 +456,20 @@ impl Swarm {
                     context,
                 }) => {
                     if !agent.handoffs.iter().any(|allowed| allowed == &target) {
+                        let message = format!(
+                            "swarm agent '{}' may not hand off to '{target}' on round {rounds}",
+                            agent.name
+                        );
+                        current_ctx
+                            .record_with(|| {
+                                DecisionEvent::new(DecisionKind::Error)
+                                    .orchestrator("Swarm")
+                                    .round(rounds)
+                                    .from(agent.name.clone())
+                                    .to(target.clone())
+                                    .error(message)
+                            })
+                            .await;
                         return Err(SwarmError::HandoffNotAllowed {
                             from: agent.name.clone(),
                             to: target,
@@ -421,6 +477,20 @@ impl Swarm {
                         });
                     }
                     if handoffs.len() >= self.config.max_handoffs {
+                        let message = format!(
+                            "swarm exceeded its {}-handoff budget on round {rounds}",
+                            self.config.max_handoffs
+                        );
+                        current_ctx
+                            .record_with(|| {
+                                DecisionEvent::new(DecisionKind::Error)
+                                    .orchestrator("Swarm")
+                                    .round(rounds)
+                                    .from(agent.name.clone())
+                                    .to(target.clone())
+                                    .error(message)
+                            })
+                            .await;
                         return Err(SwarmError::MaxHandoffsExceeded {
                             max: self.config.max_handoffs,
                         });
@@ -428,15 +498,41 @@ impl Swarm {
                     for (key, value) in context {
                         context_variables.insert(key, value);
                     }
+                    let reason_for_event = reason.clone();
                     handoffs.push(SwarmHandoff {
                         from: agent.name.clone(),
                         to: target.clone(),
                         round: rounds,
                         reason,
                     });
+                    let handoff_step = current_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Handoff)
+                                .orchestrator("Swarm")
+                                .round(rounds)
+                                .from(agent.name.clone())
+                                .to(target.clone())
+                                .maybe_reason(reason_for_event)
+                                .input_hash(envelope_hash.clone().unwrap_or_default())
+                        })
+                        .await;
                     current = target;
+                    current_ctx = ctx.clone().with_parent_step(handoff_step);
                 }
                 None => {
+                    let message = format!(
+                        "swarm agent '{}' produced an unparseable handoff on round {rounds}",
+                        agent.name
+                    );
+                    current_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Error)
+                                .orchestrator("Swarm")
+                                .round(rounds)
+                                .from(agent.name.clone())
+                                .error(message)
+                        })
+                        .await;
                     return Err(SwarmError::UnparseableHandoff {
                         agent: agent.name.clone(),
                         round: rounds,

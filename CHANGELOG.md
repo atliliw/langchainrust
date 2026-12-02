@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Decision ledger (`lc-core`, `lc-agents`, `lc-observability`)**:
+  `DecisionEvent` / `DecisionKind` / `RunLedger` record orchestration decisions
+  (route, handoff, select/speak, stage, finish, error, interrupt) under a run id.
+  `RunContext` gains `run_id`, `parent_step_id`, and an opt-in `ledger`;
+  Supervisor, Swarm, GroupChat, HandoffManager, Subagent, FanOut/Sequential,
+  Plan-Execute, Reflexion, ReWOO, SelfDiscover, DeepResearch, ToT, LATS,
+  AdaptiveRAG, and CorrectiveRAG record summary decisions automatically when one
+  is attached; LangGraph nodes record through
+  `CompiledGraph::with_decision_ledger`. Nothing is built or hashed when no
+  ledger is present. `MemoryLedger` ships in `lc-shared`; `JsonLinesLedger`,
+  `SqliteLedger` (`ledger-sqlite`), and `PostgresLedger` (`ledger-postgres`)
+  implement the same contract, with `(run_id, seq)` idempotency. AdaptiveRAG
+  and CorrectiveRAG internal stages are not recorded. `DecisionPolicy` controls
+  whether payloads explicitly attached to custom events are preserved; built-in
+  events record hashes only. `lc ledger show|explain
+  <run_id>` prints the raw chain or a plain-language summary.
 - **Capability negotiation (`lc-core`, `lc-providers`)**: `ModelCapabilities`
   gains `streaming` / `structured_output` / `prompt_cache` / `logprobs`;
   `ModelRegistry::check` resolves exact entries, then provider defaults, and

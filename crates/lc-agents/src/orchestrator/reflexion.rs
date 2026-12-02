@@ -15,6 +15,7 @@
 //! - **reflector** — turns the failure feedback into a lesson for the next try.
 
 use async_trait::async_trait;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -179,18 +180,72 @@ impl ReflexionAgent {
             );
 
             let actor_task = AgentTask::new(reflexion_actor_envelope(objective, &reflections));
-            let answer = self.actor.run_with_context(actor_task, ctx).await?;
+            let answer = match self.actor.run_with_context(actor_task, ctx).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let message = format!("Reflexion actor failed on attempt {attempt}: {error}");
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("Reflexion")
+                            .round(attempt)
+                            .error(message)
+                    })
+                    .await;
+                    return Err(error);
+                }
+            };
 
             let eval_task = AgentTask::new(reflexion_eval_envelope(objective, &answer));
-            let verdict_text = self.evaluator.run_with_context(eval_task, ctx).await?;
-            let verdict = parse_review_verdict(&verdict_text).ok_or_else(|| {
-                AgentError::Other(format!(
-                    "Reflexion: unparseable evaluation on attempt {attempt}: {verdict_text}"
-                ))
-            })?;
+            let verdict_text = match self.evaluator.run_with_context(eval_task, ctx).await {
+                Ok(verdict) => verdict,
+                Err(error) => {
+                    let message =
+                        format!("Reflexion evaluator failed on attempt {attempt}: {error}");
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("Reflexion")
+                            .round(attempt)
+                            .error(message)
+                    })
+                    .await;
+                    return Err(error);
+                }
+            };
+            let verdict = match parse_review_verdict(&verdict_text) {
+                Some(verdict) => verdict,
+                None => {
+                    let message = format!(
+                        "Reflexion: unparseable evaluation on attempt {attempt}: {verdict_text}"
+                    );
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("Reflexion")
+                            .round(attempt)
+                            .error(message.clone())
+                    })
+                    .await;
+                    return Err(AgentError::Other(message));
+                }
+            };
             let score = parse_score(&verdict_text);
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Attempt)
+                    .orchestrator("Reflexion")
+                    .round(attempt)
+                    .from("actor")
+                    .reason(verdict.feedback.clone())
+                    .output_hash(content_hash(&answer))
+            })
+            .await;
 
             if verdict.passed || attempt == self.config.max_attempts {
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Finish)
+                        .orchestrator("Reflexion")
+                        .round(attempt)
+                        .output_hash(content_hash(&answer))
+                })
+                .await;
                 attempts.push(ReflexionAttempt {
                     attempt,
                     answer: answer.clone(),
@@ -212,7 +267,21 @@ impl ReflexionAgent {
                 &verdict.feedback,
                 &reflections,
             ));
-            let reflection = self.reflector.run_with_context(reflect_task, ctx).await?;
+            let reflection = match self.reflector.run_with_context(reflect_task, ctx).await {
+                Ok(reflection) => reflection,
+                Err(error) => {
+                    let message =
+                        format!("Reflexion reflector failed on attempt {attempt}: {error}");
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("Reflexion")
+                            .round(attempt)
+                            .error(message)
+                    })
+                    .await;
+                    return Err(error);
+                }
+            };
             reflections.push(reflection.clone());
             attempts.push(ReflexionAttempt {
                 attempt,

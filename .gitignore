@@ -37,6 +37,11 @@ crates/lc/tests/
 
 # Documentation (internal only)
 /docs/internal/
+!/docs/internal/
+/docs/internal/*
+!/docs/internal/v0.33.0/
+/docs/internal/v0.33.0/*
+!/docs/internal/v0.33.0/DECISION_LEDGER_BUGFIXES.md
 
 # Temp
 *.tmp

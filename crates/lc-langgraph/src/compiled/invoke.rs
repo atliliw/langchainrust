@@ -7,7 +7,9 @@ use crate::errors::{GraphError, GraphResult};
 use crate::node::{NodeConfig, INTERRUPT_PAYLOAD_KEY, INTERRUPT_RESUME_KEY};
 use crate::state::{StateSchema, StateUpdate};
 use crate::END;
+use lc_shared::decision::{now_ms, DecisionEvent, DecisionKind};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 impl<S: StateSchema> CompiledGraph<S> {
@@ -128,7 +130,7 @@ impl<S: StateSchema> CompiledGraph<S> {
         config: NodeConfig,
     ) -> GraphResult<StateUpdate<S>> {
         let node = self.get_node(current_node).await?;
-        match node.execute(state, Some(config)).await {
+        let result = match node.execute(state, Some(config)).await {
             Err(GraphError::InterruptRequest { ref payload }) => {
                 if let Some(ref cp) = self.checkpointer {
                     // H1: a runtime interrupt suspends the CURRENT node before it
@@ -154,19 +156,72 @@ impl<S: StateSchema> CompiledGraph<S> {
                             serde_json::Value::String(checkpoint_id),
                         );
                     }
-                    return Err(GraphError::DynamicInterrupt {
+                    Err(GraphError::DynamicInterrupt {
                         node: current_node.to_string(),
                         payload: enriched,
-                    });
+                    })
+                } else {
+                    Err(GraphError::DynamicInterrupt {
+                        node: current_node.to_string(),
+                        payload: payload.clone(),
+                    })
                 }
-                Err(GraphError::DynamicInterrupt {
-                    node: current_node.to_string(),
-                    payload: payload.clone(),
-                })
             }
             other => other,
+        };
+
+        if let Some(ledger) = &self.decision_ledger {
+            let initialized = self
+                .decision_seq_initialized
+                .get_or_try_init(|| async {
+                    let events = ledger.load(&self.decision_run_id).await?;
+                    let max_seq = events.iter().map(|event| event.seq).max().unwrap_or(0);
+                    self.decision_seq.fetch_max(max_seq, Ordering::Relaxed);
+                    Ok::<(), lc_shared::decision::LedgerError>(())
+                })
+                .await;
+            if let Err(error) = initialized {
+                log::warn!(
+                    target: "lc_langgraph::decision",
+                    "could not initialize decision sequence: {error}"
+                );
+                return result;
+            }
+            let seq = self
+                .decision_seq
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            let kind = match &result {
+                Ok(_) => DecisionKind::Stage,
+                Err(GraphError::DynamicInterrupt { .. }) => DecisionKind::Interrupt,
+                Err(_) => DecisionKind::Error,
+            };
+            let mut event = DecisionEvent::new(kind)
+                .orchestrator("LangGraph")
+                .run_id(self.decision_run_id.clone())
+                .trace_id(self.decision_trace_id.clone())
+                .seq(seq)
+                .round(recursion_count)
+                .to(current_node.to_string());
+            event.step_id = format!("{}#{}", self.decision_run_id, seq);
+            event.timestamp_ms = now_ms();
+            match &result {
+                Err(GraphError::DynamicInterrupt { .. }) => {
+                    event = event.reason("node suspended for external input");
+                }
+                Err(error) => event = event.error(error.to_string()),
+                Ok(_) => {}
+            }
+            if let Err(error) = ledger.append(&event).await {
+                log::warn!(
+                    target: "lc_langgraph::decision",
+                    "decision ledger append failed: {error}"
+                );
+            }
         }
+        result
     }
+
     /// Run the graph from its entry point with the given input state.
     pub async fn invoke(&self, input: S) -> GraphResult<GraphInvocation<S>> {
         self.invoke_with_config(input, NodeConfig::default()).await

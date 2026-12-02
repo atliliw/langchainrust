@@ -3343,6 +3343,34 @@ Tool observations are zipped back to the actions in the **model's call order** (
 ---
 
 
+#### 5.1.12 Decision Ledger (v0.33)
+
+Built-in orchestration patterns can optionally write decision events to a shared
+`RunLedger`. Without a ledger, event construction and content hashing are
+skipped. Writes from built-in orchestrators are best-effort; use
+`RunContext::record_checked` when the calling code must propagate a write error.
+
+```rust,ignore
+use std::sync::Arc;
+use langchainrust::{JsonLinesLedger, RunLedger};
+use langchainrust::agents::RunContext;
+
+let ledger = Arc::new(JsonLinesLedger::new("./runs").await?);
+let ctx = RunContext::new("run-123").with_ledger(ledger.clone());
+orchestrator.run_with_context(input, &ctx).await?;
+let events = ledger.load("run-123").await?;
+```
+
+The JSONL backend writes one `<run_id>.jsonl` file per run. The optional
+`ledger-sqlite` and `ledger-postgres` facade features provide database backends.
+Built-in events store content hashes and omit full prompt or response payloads.
+Custom events may attach payloads; `DecisionPolicy { record_payloads: true }`
+preserves those payloads. Run the CLI with `lc ledger show <run_id>` and
+`lc ledger explain <run_id>`. Pass the same `RunContext` through nested work;
+independent contexts must use distinct run ids. Multiple JSONL instances in one
+process coordinate writes, but separate processes must not concurrently write
+the same ledger directory.
+
 ### 5.3 Plan-Execute Agent
 
 A plain single-loop Agent (`FunctionCallingAgent` / `ReActAgent`) suits tasks that can be thought through in one step — think, act, observe the result. But for complex multi-step tasks like "research first, then write code, then explain key points", the model cannot produce a complete plan in a single step, and diving straight in tends to go off track. The Plan-Execute Agent breaks a big task into a "plan first → execute step by step → re-plan on failure" loop: it first uses an LLM to decompose the task into executable steps, hands each step to a single-loop Agent, re-plans when a step fails (instead of stubbornly continuing), and finally summarizes the result once all steps complete. Suited for complex, multi-step tasks that allow mid-course plan adjustments.

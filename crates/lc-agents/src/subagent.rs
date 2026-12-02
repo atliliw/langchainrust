@@ -45,6 +45,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::executor::{AgentError, AgentExecutor};
+use crate::orchestrator::RunContext;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use lc_core::tools::{BaseTool, ToolError};
 
 /// Configuration for one subagent tool.
@@ -97,6 +99,8 @@ pub struct SubagentTool {
     config: SubagentConfig,
     factory: SubagentFactory,
     depth: usize,
+    /// Optional parent run context used to record spawn/return decisions.
+    run_context: Option<RunContext>,
 }
 
 impl SubagentTool {
@@ -106,7 +110,14 @@ impl SubagentTool {
             config,
             factory,
             depth: 0,
+            run_context: None,
         }
+    }
+
+    /// Attaches the parent run context so spawn/return decisions are recorded.
+    pub fn with_run_context(mut self, ctx: RunContext) -> Self {
+        self.run_context = Some(ctx);
+        self
     }
 
     /// Sets the current depth (used by a factory when wiring nested subagents).
@@ -170,18 +181,79 @@ impl BaseTool for SubagentTool {
             ))
         })?;
 
+        let spawn_step = if let Some(ctx) = &self.run_context {
+            let task = args.task.clone();
+            let name = self.config.name.clone();
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Handoff)
+                    .orchestrator("Subagent")
+                    .round(self.depth + 1)
+                    .from("parent")
+                    .to(name)
+                    .task(task)
+            })
+            .await
+        } else {
+            String::new()
+        };
+        let child_ctx = match &self.run_context {
+            Some(ctx) if !spawn_step.is_empty() => Some(ctx.clone().with_parent_step(spawn_step)),
+            Some(ctx) => Some(ctx.clone()),
+            None => None,
+        };
+
         // A fresh executor is built per call: no parent messages, no shared
         // scratchpad. The child only sees `task`.
-        let child = (self.factory)(self.depth + 1).map_err(|e| {
-            ToolError::ExecutionFailed(format!(
-                "subagent '{}' factory failed: {e}",
-                self.config.name
-            ))
-        })?;
+        let child = match (self.factory)(self.depth + 1) {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(ctx) = &child_ctx {
+                    let message = error.to_string();
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("Subagent")
+                            .to(self.config.name.clone())
+                            .error(message)
+                    })
+                    .await;
+                }
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subagent '{}' factory failed: {error}",
+                    self.config.name
+                )));
+            }
+        };
 
-        let output = child.invoke(args.task).await.map_err(|e| {
-            ToolError::ExecutionFailed(format!("subagent '{}' failed: {e}", self.config.name))
-        })?;
+        let output = match child.invoke(args.task).await {
+            Ok(output) => output,
+            Err(error) => {
+                if let Some(ctx) = &child_ctx {
+                    let message = error.to_string();
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("Subagent")
+                            .to(self.config.name.clone())
+                            .error(message)
+                    })
+                    .await;
+                }
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subagent '{}' failed: {error}",
+                    self.config.name
+                )));
+            }
+        };
+
+        if let Some(ctx) = &child_ctx {
+            let name = self.config.name.clone();
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Stage)
+                    .orchestrator("Subagent")
+                    .from(name)
+                    .output_hash(content_hash(&output))
+            })
+            .await;
+        }
 
         // Only the final answer crosses the boundary. `AgentExecutor::invoke`
         // already returns the finish output (not intermediate steps), but we

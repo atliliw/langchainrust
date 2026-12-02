@@ -17,6 +17,7 @@
 //! JSON structure, so weaker models still work.
 
 use async_trait::async_trait;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -257,27 +258,84 @@ impl SelfDiscoverAgent {
     ) -> Result<SelfDiscoverResult, AgentError> {
         let envelope =
             self_discover_envelope(objective, &self.config.modules, self.config.max_structures);
-        let response = self
+        let response = match self
             .composer
             .run_with_context(AgentTask::new(envelope), ctx)
-            .await?;
-        let mut structures = parse_structures(&response).ok_or_else(|| {
-            AgentError::Other(format!(
-                "SelfDiscover: unparseable reasoning structures: {response}"
-            ))
-        })?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let message = format!("SelfDiscover composer failed: {error}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("SelfDiscover")
+                        .error(message)
+                })
+                .await;
+                return Err(error);
+            }
+        };
+        let mut structures = match parse_structures(&response) {
+            Some(structures) => structures,
+            None => {
+                let message = format!("SelfDiscover: unparseable reasoning structures: {response}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("SelfDiscover")
+                        .error(message.clone())
+                })
+                .await;
+                return Err(AgentError::Other(message));
+            }
+        };
         structures.truncate(self.config.max_structures);
 
-        let used_structure = structures
-            .first()
-            .cloned()
-            .ok_or_else(|| AgentError::Other("SelfDiscover: no structures".to_string()))?;
+        let used_structure = match structures.first() {
+            Some(structure) => structure.clone(),
+            None => {
+                let message = "SelfDiscover: no structures".to_string();
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("SelfDiscover")
+                        .error(message.clone())
+                })
+                .await;
+                return Err(AgentError::Other(message));
+            }
+        };
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Plan)
+                .orchestrator("SelfDiscover")
+                .to(used_structure.name.clone())
+                .task(objective.to_string())
+                .output_hash(content_hash(&response))
+        })
+        .await;
 
         let solve_envelope = self_discover_solve_envelope(objective, &used_structure);
-        let answer = self
+        let answer = match self
             .solver
             .run_with_context(AgentTask::new(solve_envelope), ctx)
-            .await?;
+            .await
+        {
+            Ok(answer) => answer,
+            Err(error) => {
+                let message = format!("SelfDiscover solver failed: {error}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("SelfDiscover")
+                        .error(message)
+                })
+                .await;
+                return Err(error);
+            }
+        };
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Finish)
+                .orchestrator("SelfDiscover")
+                .output_hash(content_hash(&answer))
+        })
+        .await;
 
         Ok(SelfDiscoverResult {
             answer,

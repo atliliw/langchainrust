@@ -214,6 +214,28 @@ The durable backends also expose per-call thread methods
 instance can serve many sessions. Writes are optimistic: a stale write returns
 `GraphError::CheckpointVersionConflict` instead of last-write-wins.
 
+### Decision ledger
+
+Attach the same ledger used by agent orchestrators to record one `Stage` event
+per node execution:
+
+```rust
+use std::sync::Arc;
+use langchainrust::JsonLinesLedger;
+
+let ledger = Arc::new(JsonLinesLedger::new("./runs").await?);
+let graph = graph
+    .compile()?
+    .with_decision_ledger(ledger, "run-123");
+```
+
+A failing node records an `Error`; a node requesting external input records an
+`Interrupt` and keeps the existing suspend/resume behavior. The sequence resumes
+after the last persisted event for this run. The `lc ledger show run-123`
+displays events written under that `run_id`. Give a graph its own run id if an
+agent context independently records events: their sequence counters are
+separate, and overlapping `(run_id, seq)` keys are treated as duplicate appends.
+
 ## State History & Time Travel
 
 Every checkpointed step is also a *snapshot*. `get_state_history` lists them, oldest

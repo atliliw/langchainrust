@@ -18,6 +18,7 @@
 //! [`super::parse_review_verdict`]).
 
 use async_trait::async_trait;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -227,18 +228,37 @@ impl Orchestrator for Supervisor {
             );
 
             let envelope = supervisor_envelope(&objective, &names, round, &history);
-            let decision_text = self
-                .supervisor_llm
-                .run_with_context(envelope, ctx)
-                .await
-                .map_err(|e| {
-                    AgentError::Other(format!("Supervisor router (round {round}): {e}"))
-                })?;
-            let decision = parse_supervisor_decision(&decision_text).ok_or_else(|| {
-                AgentError::Other(format!(
-                    "Supervisor: unparseable routing decision (round {round}): {decision_text}"
-                ))
-            })?;
+            let envelope_hash = ctx.ledger.is_some().then(|| content_hash(&envelope));
+            let decision_text = match self.supervisor_llm.run_with_context(envelope, ctx).await {
+                Ok(decision) => decision,
+                Err(error) => {
+                    let message = format!("Supervisor router (round {round}): {error}");
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("Supervisor")
+                            .round(round + 1)
+                            .error(message.clone())
+                    })
+                    .await;
+                    return Err(AgentError::Other(message));
+                }
+            };
+            let decision = match parse_supervisor_decision(&decision_text) {
+                Some(decision) => decision,
+                None => {
+                    let message = format!(
+                        "Supervisor: unparseable routing decision (round {round}): {decision_text}"
+                    );
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("Supervisor")
+                            .round(round + 1)
+                            .error(message.clone())
+                    })
+                    .await;
+                    return Err(AgentError::Other(message));
+                }
+            };
 
             match decision {
                 SupervisorNext::Finish { answer } => {
@@ -247,6 +267,13 @@ impl Orchestrator for Supervisor {
                         "Supervisor finished on round {}",
                         round + 1
                     );
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Finish)
+                            .orchestrator("Supervisor")
+                            .round(round + 1)
+                            .output_hash(content_hash(&answer))
+                    })
+                    .await;
                     return Ok(answer);
                 }
                 SupervisorNext::Work { worker, task } => {
@@ -260,6 +287,20 @@ impl Orchestrator for Supervisor {
                             ))
                         })?;
 
+                    let route_step = ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Route)
+                                .orchestrator("Supervisor")
+                                .round(round + 1)
+                                .from("Supervisor")
+                                .to(worker.clone())
+                                .task(task.clone())
+                                .reason(decision_text.clone())
+                                .input_hash(envelope_hash.clone().unwrap_or_default())
+                        })
+                        .await;
+                    let worker_ctx = ctx.clone().with_parent_step(route_step);
+
                     // Each delegation is a fresh sub-agent task; the parent task's
                     // constraints (expected output / tool allowlist) propagate so
                     // the sub-agent stays inside the same contract.
@@ -271,23 +312,47 @@ impl Orchestrator for Supervisor {
 
                     // The worker runs its own full lifecycle here; only its text
                     // output is folded back into the supervisor scratchpad.
-                    let output =
-                        worker_orch
-                            .run_with_context(sub_task, ctx)
-                            .await
-                            .map_err(|e| {
-                                AgentError::Other(format!(
-                                    "Supervisor worker '{worker}' (round {round}): {e}"
-                                ))
-                            })?;
+                    let output = match worker_orch.run_with_context(sub_task, &worker_ctx).await {
+                        Ok(output) => output,
+                        Err(error) => {
+                            let message =
+                                format!("Supervisor worker '{worker}' (round {round}): {error}");
+                            worker_ctx
+                                .record_with(|| {
+                                    DecisionEvent::new(DecisionKind::Error)
+                                        .orchestrator("Supervisor")
+                                        .round(round + 1)
+                                        .from(worker.clone())
+                                        .error(message.clone())
+                                })
+                                .await;
+                            return Err(AgentError::Other(message));
+                        }
+                    };
+                    worker_ctx
+                        .record_with(|| {
+                            DecisionEvent::new(DecisionKind::Stage)
+                                .orchestrator("Supervisor")
+                                .round(round + 1)
+                                .from(worker.clone())
+                                .output_hash(content_hash(&output))
+                        })
+                        .await;
                     history.push((worker, output));
                 }
             }
         }
 
-        Err(AgentError::Other(format!(
+        let message = format!(
             "Supervisor: did not reach {SUPERVISOR_FINISH} within {} delegation round(s)",
             self.max_rounds
-        )))
+        );
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Error)
+                .orchestrator("Supervisor")
+                .error(message.clone())
+        })
+        .await;
+        Err(AgentError::Other(message))
     }
 }

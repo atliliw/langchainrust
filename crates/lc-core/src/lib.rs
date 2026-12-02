@@ -39,6 +39,13 @@ pub use cost::{
 };
 pub use crypto::constant_time_eq;
 pub use json_parse::{parse_llm_json, parse_llm_json_with_retry, LlmJsonParseError};
+/// Decision ledger lives in `lc-shared` so `lc-langgraph` can use it without
+/// depending on `lc-core`; re-exported here for existing `lc_core::decision` paths.
+pub use lc_shared::decision;
+pub use lc_shared::decision::{
+    content_hash, now_ms, DecisionEvent, DecisionKind, DecisionUsage, LedgerError, MemoryLedger,
+    RunLedger, DECISION_SCHEMA_VERSION,
+};
 pub use model_registry::{
     resolve_capabilities, Capability, CapabilityAction, CapabilityActionKind, CapabilityCheck,
     CapabilityDecision, CapabilityEnforcement, CapabilityError, CapabilityEvent,

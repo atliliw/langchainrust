@@ -5,12 +5,14 @@
 //! - `lc run`           run the current project (`cargo run` passthrough)
 //! - `lc serve`         serve an OpenAI-compatible endpoint
 //! - `lc eval`          run an evaluation over a JSONL dataset
+//! - `lc ledger`        inspect a run's decision ledger (show / explain)
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 mod eval;
 mod init;
+mod ledger;
 mod run;
 mod serve;
 
@@ -77,6 +79,31 @@ enum Command {
         #[arg(long, default_value = "exact")]
         scorer: String,
     },
+    /// Inspect a run's decision ledger.
+    Ledger {
+        #[command(subcommand)]
+        command: LedgerCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum LedgerCommand {
+    /// Print the decision ledger for one run.
+    Show {
+        /// Run id to inspect.
+        run_id: String,
+        /// Directory holding the per-run JSONL files.
+        #[arg(long, default_value = "./runs")]
+        dir: PathBuf,
+    },
+    /// Print a plain-language summary of the decision chain.
+    Explain {
+        /// Run id to inspect.
+        run_id: String,
+        /// Directory holding the per-run JSONL files.
+        #[arg(long, default_value = "./runs")]
+        dir: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -112,5 +139,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
             scorer,
         } => eval::run(&dataset, &output, &scorer).await,
+        Command::Ledger { command } => match command {
+            LedgerCommand::Show { run_id, dir } => ledger::show(&dir, &run_id).await,
+            LedgerCommand::Explain { run_id, dir } => ledger::explain(&dir, &run_id).await,
+        },
     }
 }

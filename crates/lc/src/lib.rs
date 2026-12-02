@@ -168,11 +168,21 @@ pub use core::observability::{AgentMetrics, MetricsSink, ObsError, ObsEvent};
 // `MetricsSink` interface — a facade user can construct/export to `JsonLinesSink` (default
 // `jsonl`) and `MongoSink` (`observability-mongodb`) directly.
 #[cfg(feature = "observability")]
+pub use lc_observability::JsonLinesLedger;
+#[cfg(feature = "observability")]
 pub use lc_observability::JsonLinesSink;
 #[cfg(feature = "observability-mongodb")]
 pub use lc_observability::MongoSink;
+#[cfg(feature = "ledger-postgres")]
+pub use lc_observability::PostgresLedger;
+#[cfg(feature = "ledger-sqlite")]
+pub use lc_observability::SqliteLedger;
 // B13 (0.22.4): `BudgetExceeded` is renamed at the umbrella boundary because
 // the agent executor already exports its own `agents::BudgetExceeded` enum.
+pub use core::decision::{
+    content_hash, DecisionEvent, DecisionKind, DecisionUsage, LedgerError, MemoryLedger, RunLedger,
+    DECISION_SCHEMA_VERSION,
+};
 pub use core::router_llm::BudgetExceeded as RouterBudgetExceeded;
 pub use core::router_llm::{
     BudgetKind, ModelRateLimit, RateLimitReason, RouterBudget, RouterError, RouterLLM,

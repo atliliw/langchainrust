@@ -327,6 +327,8 @@ surfaces are opt-in:
 | `otlp` | OTLP HTTP/JSON exporter |
 | `observability` | `MetricsSink` + `JsonLinesSink` |
 | `observability-mongodb` | MongoDB observation sink |
+| `ledger-sqlite` | `SqliteLedger` decision ledger (bundled SQLite) |
+| `ledger-postgres` | `PostgresLedger` decision ledger |
 | `qdrant-integration` | Qdrant vector store |
 | `mongodb-persistence` | MongoDB memory + vector store + checkpoints |
 | `redis-storage` | Redis vector store |

@@ -9,6 +9,8 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::base::AgentExecutor;
+use crate::orchestrator::RunContext;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use lc_core::tools::BaseTool;
 use lc_core::tools::ToolError;
 
@@ -38,6 +40,8 @@ pub struct HandoffManager {
     state: Mutex<HandoffState>,
     /// Handoff depth limit; exceeding it is rejected (P1-7).
     max_handoff_depth: usize,
+    /// Optional run context used to record handoff decisions.
+    run_context: Option<RunContext>,
 }
 
 /// Marker for the conversation-summary segment in handoff input (P2-4).
@@ -73,7 +77,18 @@ impl HandoffManager {
                 history: Vec::new(),
             }),
             max_handoff_depth: 10,
+            run_context: None,
         }
+    }
+
+    /// Attaches a run context so handoffs are recorded in its decision ledger.
+    ///
+    /// A manager usually serves one session/run; attach the context before
+    /// calling [`handoff_tools`](Self::handoff_tools) so tool-triggered handoffs
+    /// are recorded too.
+    pub fn with_run_context(mut self, ctx: RunContext) -> Self {
+        self.run_context = Some(ctx);
+        self
     }
 
     /// Sets the handoff depth limit (default 10, P1-7).
@@ -156,6 +171,16 @@ impl HandoffManager {
         let result = match result {
             Ok(r) => r,
             Err(e) => {
+                if let Some(ctx) = &self.run_context {
+                    let message = e.to_string();
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("HandoffManager")
+                            .to(handoff.target_agent.clone())
+                            .error(message)
+                    })
+                    .await;
+                }
                 let _ = HANDOFF_CHAIN.try_with(|chain| chain.borrow_mut().pop());
                 return Err(e);
             }
@@ -172,12 +197,27 @@ impl HandoffManager {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.history.push(HandoffRecord {
-                from_agent: from,
+                from_agent: from.clone(),
                 to_agent: handoff.target_agent.clone(),
                 task: handoff.task.clone(),
                 result: result.clone(),
                 timestamp: Utc::now().to_rfc3339(),
             });
+        }
+
+        if let Some(ctx) = &self.run_context {
+            let target = handoff.target_agent.clone();
+            let task = handoff.task.clone();
+            let from = from.clone();
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Handoff)
+                    .orchestrator("HandoffManager")
+                    .from(from)
+                    .to(target)
+                    .task(task)
+                    .output_hash(content_hash(&result))
+            })
+            .await;
         }
 
         Ok(HandoffResult {
@@ -205,14 +245,37 @@ impl HandoffManager {
         };
         // Scope a fresh chain for this invocation so concurrent `run()`s never
         // observe or corrupt one another's traversal state (0.22.0 H-A7).
-        HANDOFF_CHAIN
+        let result = HANDOFF_CHAIN
             .scope(RefCell::new(vec![primary]), async move {
                 executor
                     .invoke(input)
                     .await
                     .map_err(|e| HandoffError::ExecutionError(e.to_string()))
             })
-            .await
+            .await;
+
+        if let Some(ctx) = &self.run_context {
+            match &result {
+                Ok(answer) => {
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Finish)
+                            .orchestrator("HandoffManager")
+                            .output_hash(content_hash(answer))
+                    })
+                    .await;
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Error)
+                            .orchestrator("HandoffManager")
+                            .error(message)
+                    })
+                    .await;
+                }
+            }
+        }
+        result
     }
 
     /// Gets the handoff history

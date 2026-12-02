@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::future::join_all;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -337,13 +338,54 @@ impl ReWooAgent {
         ctx: &RunContext,
     ) -> Result<ReWooResult, AgentError> {
         let envelope = rewoo_plan_envelope(objective, &self.config.tools);
-        let response = self
+        let response = match self
             .planner
             .run_with_context(AgentTask::new(envelope), ctx)
-            .await?;
-        let plan = parse_rewoo_plan(&response)
-            .ok_or_else(|| ReWooError::UnparseablePlan(response.clone()))?;
-        plan.validate()?;
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let message = format!("ReWOO planner failed: {error}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("ReWOO")
+                        .error(message)
+                })
+                .await;
+                return Err(error);
+            }
+        };
+        let plan = match parse_rewoo_plan(&response) {
+            Some(plan) => plan,
+            None => {
+                let message = format!("ReWOO: unparseable plan: {response}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("ReWOO")
+                        .error(message.clone())
+                })
+                .await;
+                return Err(ReWooError::UnparseablePlan(response).into());
+            }
+        };
+        if let Err(error) = plan.validate() {
+            let message = error.to_string();
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Error)
+                    .orchestrator("ReWOO")
+                    .error(message)
+            })
+            .await;
+            return Err(error.into());
+        }
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Plan)
+                .orchestrator("ReWOO")
+                .to(format!("{} steps", plan.steps.len()))
+                .task(objective.to_string())
+                .output_hash(content_hash(&response))
+        })
+        .await;
 
         let mut outputs: HashMap<String, String> = HashMap::new();
         let mut observations: Vec<ReWooObservation> = Vec::new();
@@ -365,6 +407,13 @@ impl ReWooAgent {
                     .iter()
                     .map(|&index| plan.steps[index].id.clone())
                     .collect();
+                let message = format!("ReWOO: plan contains a cycle at {blocked:?}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("ReWOO")
+                        .error(message)
+                })
+                .await;
                 return Err(ReWooError::Cycle(blocked).into());
             }
 
@@ -377,10 +426,30 @@ impl ReWooAgent {
                 }
             });
             let mut finished: Vec<(usize, ReWooObservation)> =
-                join_all(runs).await.into_iter().collect::<Result<_, _>>()?;
+                match join_all(runs).await.into_iter().collect::<Result<_, _>>() {
+                    Ok(finished) => finished,
+                    Err(error) => {
+                        let message = format!("ReWOO tool execution failed: {error}");
+                        ctx.record_with(|| {
+                            DecisionEvent::new(DecisionKind::Error)
+                                .orchestrator("ReWOO")
+                                .error(message)
+                        })
+                        .await;
+                        return Err(error);
+                    }
+                };
             finished.sort_by_key(|(index, _)| *index);
 
             for (index, observation) in finished {
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Stage)
+                        .orchestrator("ReWOO")
+                        .from(observation.tool.clone())
+                        .to(observation.step.clone())
+                        .output_hash(content_hash(&observation.output))
+                })
+                .await;
                 outputs.insert(observation.step.clone(), observation.output.clone());
                 observations.push(observation);
                 pending.retain(|&pending_index| pending_index != index);
@@ -388,10 +457,29 @@ impl ReWooAgent {
         }
 
         let solve_envelope = rewoo_solve_envelope(objective, &plan, &observations);
-        let answer = self
+        let answer = match self
             .solver
             .run_with_context(AgentTask::new(solve_envelope), ctx)
-            .await?;
+            .await
+        {
+            Ok(answer) => answer,
+            Err(error) => {
+                let message = format!("ReWOO solver failed: {error}");
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("ReWOO")
+                        .error(message)
+                })
+                .await;
+                return Err(error);
+            }
+        };
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Finish)
+                .orchestrator("ReWOO")
+                .output_hash(content_hash(&answer))
+        })
+        .await;
 
         Ok(ReWooResult {
             answer,

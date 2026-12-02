@@ -124,6 +124,9 @@ local-candle = ["lc-embeddings/local-candle"]
 vectorstore-memory = ["lc-memory/vectorstore-memory"]
 observability = ["dep:lc-observability"]
 observability-mongodb = ["observability", "lc-observability/mongodb"]
+# Durable decision-ledger backends (SQLite / Postgres).
+ledger-sqlite = ["observability", "lc-observability/ledger-sqlite"]
+ledger-postgres = ["observability", "lc-observability/ledger-postgres"]
 # B6 (0.22.4): CDP browser tool. Forwards to lc-tools/browser-cdp
 # (tokio-tungstenite, plain `ws://`, no TLS stack pulled in).
 browser-cdp = ["lc-tools/browser-cdp"]

@@ -3483,6 +3483,7 @@ dependencies = [
  "clap",
  "futures-util",
  "langchainrust",
+ "lc-observability",
  "serde",
  "serde_json",
  "tokio",
@@ -3701,6 +3702,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
+ "lc-shared",
+ "log",
  "mongodb",
  "redis",
  "reqwest 0.12.28",
@@ -3765,13 +3768,16 @@ version = "0.33.0"
 dependencies = [
  "async-trait",
  "lc-core",
+ "log",
  "mongodb",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]
@@ -3899,9 +3905,11 @@ dependencies = [
 name = "lc-shared"
 version = "0.33.0"
 dependencies = [
+ "async-trait",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]

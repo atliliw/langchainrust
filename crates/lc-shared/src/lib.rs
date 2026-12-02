@@ -34,7 +34,14 @@ pub mod tools {
 // parser with lc-core's `json_parse` instead of duplicating strict parsing.
 pub mod json_repair;
 
+/// Decision ledger types: `DecisionEvent`, `RunLedger`, `MemoryLedger`.
+pub mod decision;
+
 // Flat re-exports for convenience
+pub use decision::{
+    content_hash, now_ms, DecisionEvent, DecisionKind, DecisionUsage, LedgerError, MemoryLedger,
+    RunLedger, DECISION_SCHEMA_VERSION,
+};
 pub use document_types::{ChunkDocument, Document, SearchResult, VectorDocument};
 pub use json_repair::{
     parse_tolerant_json, repair_json, repair_partial_json, JsonRepairError, JsonRepairPipeline,

@@ -5,6 +5,7 @@ use super::*;
 use crate::task::AgentTask;
 use crate::AgentError;
 use async_trait::async_trait;
+use lc_core::decision::{DecisionKind, MemoryLedger, RunLedger};
 use lc_core::runnables::RunnableConfig;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -978,4 +979,50 @@ async fn task_adapter_records_exact_usage() {
     assert_eq!(output, format!("done: {}", "x".repeat(10_000)));
     assert_eq!(governor.used_tokens(), 42);
     assert!((governor.used_cost_usd() - 0.5).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn supervisor_records_route_stage_and_finish_in_ledger() {
+    let (researcher, _, _) = sup_worker("researcher", false);
+    let (writer, _, _) = sup_worker("writer", false);
+    let (router, _) = scripted_router(route_research_then_write, None);
+    let sup = Supervisor::new(
+        router,
+        vec![
+            ("researcher".to_string(), researcher),
+            ("writer".to_string(), writer),
+        ],
+        5,
+    );
+
+    let ledger = Arc::new(MemoryLedger::new());
+    let ctx = RunContext::new("ledger-trace")
+        .with_run_id("ledger-run")
+        .with_ledger(ledger.clone());
+
+    sup.run_with_context(AgentTask::new("做个调研并成稿"), &ctx)
+        .await
+        .unwrap();
+
+    let events = ledger.load("ledger-run").await.unwrap();
+    let routes: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == DecisionKind::Route)
+        .collect();
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0].to.as_deref(), Some("researcher"));
+    assert_eq!(routes[1].to.as_deref(), Some("writer"));
+    assert_eq!(events.last().unwrap().kind, DecisionKind::Finish);
+
+    // Each worker run is a Stage event hanging off the Route that delegated it.
+    let stages: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == DecisionKind::Stage)
+        .collect();
+    assert_eq!(stages.len(), 2);
+    assert!(stages[0].parent_step_id.is_some());
+    assert_eq!(
+        stages[0].parent_step_id.as_deref(),
+        Some(routes[0].step_id.as_str())
+    );
 }

@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use super::{Orchestrator, RunContext};
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
+
 use crate::task::AgentTask;
 use crate::AgentError;
 
@@ -264,6 +266,20 @@ impl TreeOfThoughts {
         let answer = best.content.clone();
         let best_path = self.path_of(&states, best.id);
         let nodes = states.len().saturating_sub(1);
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Plan)
+                .orchestrator("TreeOfThoughts")
+                .to(format!("{nodes} nodes"))
+                .reason(format!("best_path={}", best_path.len()))
+                .output_hash(content_hash(&answer))
+        })
+        .await;
+        ctx.record_with(|| {
+            DecisionEvent::new(DecisionKind::Finish)
+                .orchestrator("TreeOfThoughts")
+                .output_hash(content_hash(&answer))
+        })
+        .await;
         Ok(TotResult {
             answer,
             best_path,

@@ -17,6 +17,7 @@ lc --help
 | `lc run [args...]` | Run the current project (`cargo run` passthrough) |
 | `lc serve` | Serve an OpenAI-compatible endpoint |
 | `lc eval` | Score a JSONL dataset and write a JSON report |
+| `lc ledger` | Print the decision ledger recorded for one run |
 
 ## `lc init`
 
@@ -89,3 +90,35 @@ Each line of the dataset is one JSON object:
 
 For programmatic evaluation (RAGAS, faithfulness, pairwise judges, verifier),
 see [Evaluation](./evaluation.md).
+
+## `lc ledger`
+
+Inspects the decision chain recorded by an orchestrator or graph for one run.
+
+```bash
+lc ledger show run-123
+lc ledger show run-123 --dir ./runs
+
+lc ledger explain run-123
+```
+
+`show` prints the raw event list (`seq`, orchestrator, kind, `from → to`,
+reason, error):
+
+```
+run run-123
+[   1] Supervisor     route   Supervisor -> Researcher  (needs facts)
+[   2] Supervisor     stage   Researcher -> -            (out=fnv1a64:ab12…)
+[   3] Supervisor     route   Supervisor -> Writer      (facts are enough)
+[   4] Supervisor     finish  - -> -
+```
+
+`explain` prints the same chain as plain-language sentences and a final
+“ended with / without recorded errors” line.
+
+- Files are one JSON line per event under `<dir>/<run_id>.jsonl` (default
+  `./runs`).
+- Both commands only read the ledger; they never re-run the agent or the model.
+- See [Agents → Decision Ledger](./agents.md#decision-ledger) for how to attach a
+  ledger, and the `ledger-sqlite` / `ledger-postgres` features for database
+  backends.

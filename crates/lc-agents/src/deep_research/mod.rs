@@ -44,6 +44,9 @@ pub use searcher::{SearchCollector, SearchResult};
 pub use synthesizer::SynthesisOutput;
 pub use types::{Citation, ResearchReport};
 
+use crate::orchestrator::RunContext;
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
+
 use lc_core::language_models::BaseChatModel;
 use lc_core::runnables::RunnableConfig;
 use lc_core::tools::BaseTool;
@@ -123,6 +126,24 @@ impl<M: BaseChatModel> DeepResearchAgent<M> {
         topic: &str,
         config: Option<&RunnableConfig>,
     ) -> Result<ResearchReport, ResearchError> {
+        self.research_with_config_ctx(topic, config, None).await
+    }
+
+    /// Runs the full pipeline and records plan/round decisions in `ctx`'s ledger.
+    pub async fn research_with_context(
+        &self,
+        topic: &str,
+        ctx: &RunContext,
+    ) -> Result<ResearchReport, ResearchError> {
+        self.research_with_config_ctx(topic, None, Some(ctx)).await
+    }
+
+    async fn research_with_config_ctx(
+        &self,
+        topic: &str,
+        config: Option<&RunnableConfig>,
+        ctx: Option<&RunContext>,
+    ) -> Result<ResearchReport, ResearchError> {
         if self.searchers.is_empty() {
             return Err(ResearchError::Search(
                 "no search tools configured; add at least one with with_searcher()".to_string(),
@@ -132,6 +153,15 @@ impl<M: BaseChatModel> DeepResearchAgent<M> {
         let mut all_results: Vec<SearchResult> = Vec::new();
         let mut rounds_completed: usize = 0;
         let current_plan = self.plan(topic, config).await?;
+        if let Some(ctx) = ctx {
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Plan)
+                    .orchestrator("DeepResearch")
+                    .task(topic.to_string())
+                    .to(format!("{} subtopics", current_plan.subtopics.len()))
+            })
+            .await;
+        }
         let mut follow_up_queries: Vec<String> = Vec::new();
 
         for round in 0..self.max_rounds {
@@ -152,6 +182,15 @@ impl<M: BaseChatModel> DeepResearchAgent<M> {
             all_results = SearchCollector::dedup(all_results);
 
             rounds_completed = round + 1;
+            if let Some(ctx) = ctx {
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Stage)
+                        .orchestrator("DeepResearch")
+                        .round(round + 1)
+                        .to(format!("{} queries", queries.len()))
+                })
+                .await;
+            }
 
             // Synthesize report from accumulated results
             let (markdown, gaps) = self
@@ -166,6 +205,14 @@ impl<M: BaseChatModel> DeepResearchAgent<M> {
 
             if gaps.is_empty() || round + 1 >= self.max_rounds {
                 let citations = self.build_citations(&all_results);
+                if let Some(ctx) = ctx {
+                    ctx.record_with(|| {
+                        DecisionEvent::new(DecisionKind::Finish)
+                            .orchestrator("DeepResearch")
+                            .output_hash(content_hash(&markdown))
+                    })
+                    .await;
+                }
                 return Ok(ResearchReport {
                     markdown,
                     citations,
@@ -193,6 +240,14 @@ impl<M: BaseChatModel> DeepResearchAgent<M> {
             )
             .await?;
         let citations = self.build_citations(&all_results);
+        if let Some(ctx) = ctx {
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Finish)
+                    .orchestrator("DeepResearch")
+                    .output_hash(content_hash(&markdown))
+            })
+            .await;
+        }
         Ok(ResearchReport {
             markdown,
             citations,

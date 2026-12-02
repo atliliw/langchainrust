@@ -2,13 +2,25 @@
 
 use std::sync::Arc;
 
+use crate::orchestrator::RunContext;
 use crate::{AgentError, AgentExecutor, BaseAgent, FunctionCallingAgent};
+use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
 use lc_core::language_models::BaseChatModel;
 use lc_core::tools::BaseTool;
 use lc_providers::ProviderError;
 
 use super::plan::{Plan, PlanStep, StepStatus};
 use super::planner::Planner;
+
+/// Records a decision when a run context is attached; a no-op otherwise.
+async fn record_decision<F>(ctx: Option<&RunContext>, build: F)
+where
+    F: FnOnce() -> DecisionEvent,
+{
+    if let Some(ctx) = ctx {
+        ctx.record_with(build).await;
+    }
+}
 
 /// Plan-Execute Agent error type
 #[derive(Debug, thiserror::Error)]
@@ -119,11 +131,46 @@ impl PlanExecuteAgent {
         objective: &str,
         config: Option<&lc_core::runnables::RunnableConfig>,
     ) -> Result<String, PlanExecuteError> {
+        self.run_with_config_ctx(objective, config, None).await
+    }
+
+    /// Runs the full task and records plan/step decisions in `ctx`'s ledger.
+    pub async fn run_with_context_ledger(
+        &self,
+        objective: &str,
+        ctx: &RunContext,
+    ) -> Result<String, PlanExecuteError> {
+        self.run_with_config_ctx(objective, None, Some(ctx)).await
+    }
+
+    async fn run_with_config_ctx(
+        &self,
+        objective: &str,
+        config: Option<&lc_core::runnables::RunnableConfig>,
+        ctx: Option<&RunContext>,
+    ) -> Result<String, PlanExecuteError> {
         let planner = Planner::new(self.llm.clone());
-        let mut plan = planner
-            .plan(objective, config)
-            .await
-            .map_err(|e| PlanExecuteError::PlanningError(e.to_string()))?;
+        let mut plan = match planner.plan(objective, config).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                let error = PlanExecuteError::PlanningError(error.to_string());
+                let message = error.to_string();
+                record_decision(ctx, || {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("PlanExecute")
+                        .error(message)
+                })
+                .await;
+                return Err(error);
+            }
+        };
+        record_decision(ctx, || {
+            DecisionEvent::new(DecisionKind::Plan)
+                .orchestrator("PlanExecute")
+                .task(objective.to_string())
+                .to(format!("{} steps", plan.steps.len()))
+        })
+        .await;
 
         for replan_count in 0..=self.max_replans {
             let pending_ids: Vec<usize> = plan
@@ -148,9 +195,27 @@ impl PlanExecuteAgent {
                 };
 
                 match self.execute_step(&step_desc, config).await {
-                    Ok(result) => plan.mark_completed(step_id, result),
+                    Ok(result) => {
+                        record_decision(ctx, || {
+                            DecisionEvent::new(DecisionKind::Stage)
+                                .orchestrator("PlanExecute")
+                                .round(step_id + 1)
+                                .from(step_desc.clone())
+                                .output_hash(content_hash(&result))
+                        })
+                        .await;
+                        plan.mark_completed(step_id, result)
+                    }
                     Err(e) => {
                         let error_msg = e.to_string();
+                        record_decision(ctx, || {
+                            DecisionEvent::new(DecisionKind::Error)
+                                .orchestrator("PlanExecute")
+                                .round(step_id + 1)
+                                .from(step_desc.clone())
+                                .error(error_msg.clone())
+                        })
+                        .await;
                         plan.mark_failed(step_id, error_msg.clone());
                         if replan_count < self.max_replans {
                             // 0.22.0 C4 fix: carry the already-completed steps
@@ -181,6 +246,13 @@ impl PlanExecuteAgent {
                                 .replan(objective, &step_desc, &error_msg, &completed_block, config)
                                 .await
                                 .map_err(|e| PlanExecuteError::PlanningError(e.to_string()))?;
+                            record_decision(ctx, || {
+                                DecisionEvent::new(DecisionKind::Plan)
+                                    .orchestrator("PlanExecute")
+                                    .to("replan")
+                                    .reason(error_msg.clone())
+                            })
+                            .await;
                             // Splice the completed steps (with results) back at
                             // the front so they show up in the summary and are
                             // not re-executed (only Pending steps run).
@@ -203,6 +275,13 @@ impl PlanExecuteAgent {
                             failed = true;
                             break;
                         } else {
+                            record_decision(ctx, || {
+                                DecisionEvent::new(DecisionKind::Error)
+                                    .orchestrator("PlanExecute")
+                                    .from(step_desc.clone())
+                                    .error(error_msg.clone())
+                            })
+                            .await;
                             return Err(PlanExecuteError::MaxReplansReached {
                                 step: step_desc,
                                 reason: error_msg,
@@ -225,9 +304,22 @@ impl PlanExecuteAgent {
                         )
                     })
                     .collect();
-                return Ok(summary.join("\n"));
+                let summary = summary.join("\n");
+                record_decision(ctx, || {
+                    DecisionEvent::new(DecisionKind::Finish)
+                        .orchestrator("PlanExecute")
+                        .output_hash(content_hash(&summary))
+                })
+                .await;
+                return Ok(summary);
             }
         }
+        record_decision(ctx, || {
+            DecisionEvent::new(DecisionKind::Error)
+                .orchestrator("PlanExecute")
+                .error("plan incomplete")
+        })
+        .await;
         Err(PlanExecuteError::PlanIncomplete)
     }
 
