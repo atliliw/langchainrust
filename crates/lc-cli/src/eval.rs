@@ -5,12 +5,28 @@
 
 use std::path::Path;
 
+use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::json;
 
 use langchainrust::core::Runnable;
 use langchainrust::evaluation::{Evaluator, ExactMatch, StringDistance};
 use langchainrust::prelude::*;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Scorer {
+    Exact,
+    Distance,
+}
+
+impl Scorer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Distance => "distance",
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct EvalLine {
@@ -23,7 +39,7 @@ struct EvalLine {
 pub async fn run(
     dataset: &Path,
     output: &Path,
-    scorer: &str,
+    scorer: Scorer,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(dataset)?;
     let llm = OpenAIChat::new(OpenAIConfig::from_env_result()?);
@@ -47,12 +63,12 @@ pub async fn run(
         };
 
         let score = match scorer {
-            "distance" => {
+            Scorer::Distance => {
                 StringDistance
                     .eval(&rec.input, &prediction, &rec.expected)
                     .await?
             }
-            _ => {
+            Scorer::Exact => {
                 ExactMatch
                     .eval(&rec.input, &prediction, &rec.expected)
                     .await?
@@ -72,7 +88,7 @@ pub async fn run(
     let report = json!({
         "total": rows.len(),
         "passed": passed,
-        "scorer": scorer,
+        "scorer": scorer.name(),
         "rows": rows,
     });
     std::fs::write(output, serde_json::to_string_pretty(&report)?)?;

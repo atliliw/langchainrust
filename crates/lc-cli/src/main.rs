@@ -74,8 +74,8 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
         /// Scoring metric: exact | distance.
-        #[arg(long, default_value = "exact")]
-        scorer: String,
+        #[arg(long, value_enum, default_value = "exact")]
+        scorer: eval::Scorer,
     },
 }
 
@@ -111,6 +111,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dataset,
             output,
             scorer,
-        } => eval::run(&dataset, &output, &scorer).await,
+        } => eval::run(&dataset, &output, scorer).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scorer_rejects_unknown_values_before_execution() {
+        let result = Cli::try_parse_from([
+            "lc",
+            "eval",
+            "--dataset",
+            "input.jsonl",
+            "--output",
+            "report.json",
+            "--scorer",
+            "distnace",
+        ]);
+        let error = match result {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("invalid scorer accepted"),
+        };
+        assert!(error.contains("exact"));
+        assert!(error.contains("distance"));
     }
 }

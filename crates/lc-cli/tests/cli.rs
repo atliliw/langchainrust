@@ -117,3 +117,60 @@ fn eval_writes_report() {
     assert!(report.contains("\"passed\": 1"), "report: {report}");
     assert!(report.contains("\"input\": \"q\""));
 }
+
+#[test]
+fn eval_validates_and_reports_the_actual_scorer() {
+    let dir = scratch("scorer");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dataset = dir.join("dataset.jsonl");
+    let report = dir.join("report.json");
+    std::fs::write(
+        &dataset,
+        "{\"input\":\"q\",\"expected\":\"hello\",\"actual\":\"hallo\"}\n",
+    )
+    .unwrap();
+    let mut scores = Vec::new();
+    for scorer in ["exact", "distance"] {
+        let out = bin()
+            .env("OPENAI_API_KEY", "test")
+            .args([
+                "eval",
+                "--dataset",
+                dataset.to_str().unwrap(),
+                "--output",
+                report.to_str().unwrap(),
+                "--scorer",
+                scorer,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        assert_eq!(value["scorer"], scorer);
+        scores.push(value["rows"][0]["score"].as_f64().unwrap());
+    }
+    assert_ne!(scores[0], scores[1]);
+    std::fs::write(&report, "keep").unwrap();
+    let out = bin()
+        .env_remove("OPENAI_API_KEY")
+        .args([
+            "eval",
+            "--dataset",
+            dataset.to_str().unwrap(),
+            "--output",
+            report.to_str().unwrap(),
+            "--scorer",
+            "distnace",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("exact") && error.contains("distance"));
+    assert_eq!(std::fs::read_to_string(report).unwrap(), "keep");
+}
