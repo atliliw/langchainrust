@@ -25,7 +25,9 @@ pub struct RunGovernor {
     max_total_tokens: Option<usize>,
     used_tokens: Arc<AtomicUsize>,
     max_total_cost_usd: Option<f64>,
-    used_cost_micros: Arc<AtomicU64>,
+    /// Cumulative cost stored as `f64` bits. Integer micro-dollars rounded every
+    /// sub-micro charge to zero, letting a run exceed its budget unnoticed.
+    used_cost_bits: Arc<AtomicU64>,
 }
 
 impl RunGovernor {
@@ -37,7 +39,7 @@ impl RunGovernor {
             max_total_tokens: None,
             used_tokens: Arc::new(AtomicUsize::new(0)),
             max_total_cost_usd: None,
-            used_cost_micros: Arc::new(AtomicU64::new(0)),
+            used_cost_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
         }
     }
 
@@ -83,10 +85,26 @@ impl RunGovernor {
     }
 
     /// Records exact USD spend reported by a worker.
+    ///
+    /// The accumulator is an `f64` stored in an atomic word: adding each charge
+    /// as a whole number of micro-dollars dropped sub-micro charges, so many
+    /// small calls could exceed the budget while the governor still read zero.
     pub fn record_cost_usd(&self, cost_usd: f64) {
-        if cost_usd > 0.0 {
-            self.used_cost_micros
-                .fetch_add((cost_usd * 1_000_000.0) as u64, Ordering::SeqCst);
+        if !cost_usd.is_finite() || cost_usd <= 0.0 {
+            return;
+        }
+        let mut current = self.used_cost_bits.load(Ordering::SeqCst);
+        loop {
+            let next = (f64::from_bits(current) + cost_usd).to_bits();
+            match self.used_cost_bits.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
         }
     }
 
@@ -97,7 +115,7 @@ impl RunGovernor {
 
     /// Aggregate USD recorded so far.
     pub fn used_cost_usd(&self) -> f64 {
-        self.used_cost_micros.load(Ordering::SeqCst) as f64 / 1_000_000.0
+        f64::from_bits(self.used_cost_bits.load(Ordering::SeqCst))
     }
 
     /// True when the deadline has passed or cancellation was signalled.
@@ -171,5 +189,18 @@ mod tests {
 
         let expired = RunGovernor::new().with_deadline(Instant::now() - Duration::from_secs(1));
         assert!(expired.is_exhausted());
+    }
+
+    #[test]
+    fn sub_micro_costs_accumulate_and_trip_the_budget() {
+        let governor = RunGovernor::new().with_max_total_cost_usd(0.000005);
+        for _ in 0..5 {
+            governor.record_cost_usd(0.000002);
+        }
+        assert!((governor.used_cost_usd() - 0.00001).abs() < 1e-12);
+        assert!(
+            governor.check().is_err(),
+            "accumulated spend exceeds the cap"
+        );
     }
 }

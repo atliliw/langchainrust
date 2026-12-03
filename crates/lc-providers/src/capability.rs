@@ -9,7 +9,7 @@ use lc_core::language_models::{LLMResult, StreamChunk};
 use lc_core::model_registry::{
     resolve_capabilities, Capability, CapabilityAction, CapabilityCheck, CapabilityDecision,
     CapabilityEnforcement, CapabilityEvent, CapabilityObserver, CapabilityPolicy,
-    ModelCapabilities,
+    ModelCapabilities, ModelRegistry,
 };
 use lc_schema::{ContentPart, Message};
 use std::pin::Pin;
@@ -185,6 +185,17 @@ impl CapabilityGate<'_> {
             });
         }
     }
+}
+
+/// Capabilities declared by a registry for one model, if it knows the model or
+/// its provider. Unknown models return `None` (never "supports everything").
+pub(crate) fn registry_capabilities(
+    registry: &ModelRegistry,
+    provider: &str,
+    model: &str,
+) -> Option<ModelCapabilities> {
+    let check = registry.check(provider, model, &[]);
+    check.declared.then_some(check.capabilities)
 }
 
 /// Whether a declared model has opted into the JSON tool protocol.

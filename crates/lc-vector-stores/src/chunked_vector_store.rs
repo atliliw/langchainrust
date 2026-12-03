@@ -62,12 +62,43 @@ impl ChunkedVectorStore {
         }
     }
 
+    /// Validates the query against the configured dimension. An empty store
+    /// returns an empty result, but a non-empty store rejects empty/mismatched
+    /// queries instead of scoring everything as `0.0`.
+    fn validate_query_dimension(
+        &self,
+        vectors: &HashMap<String, VectorEntry>,
+        query_embedding: &[f32],
+    ) -> Result<(), VectorStoreError> {
+        if vectors.is_empty() {
+            return Ok(());
+        }
+        if query_embedding.is_empty() {
+            return Err(VectorStoreError::StorageError(
+                "query embedding is empty; the store contains non-empty vectors".to_string(),
+            ));
+        }
+        if query_embedding.len() != self.vector_size {
+            return Err(VectorStoreError::StorageError(format!(
+                "query embedding dimension {} does not match stored dimension {}",
+                query_embedding.len(),
+                self.vector_size
+            )));
+        }
+        Ok(())
+    }
+
     /// Adds a chunk vector (chunk_id + embedding)
     pub async fn add_chunk_vector(
         &self,
         chunk_id: impl Into<String>,
         embedding: Vec<f32>,
     ) -> Result<(), VectorStoreError> {
+        if embedding.is_empty() {
+            return Err(VectorStoreError::StorageError(
+                "embedding is empty; every chunk needs a vector".to_string(),
+            ));
+        }
         if embedding.len() != self.vector_size {
             return Err(VectorStoreError::StorageError(format!(
                 "embedding dimension mismatch: expected {}, got {}",
@@ -100,6 +131,22 @@ impl ChunkedVectorStore {
                 "chunk_id count and embedding count mismatch".to_string(),
             ));
         }
+        // Validate the whole batch first: a bad later vector must not leave the
+        // earlier ones inserted.
+        for (index, embedding) in embeddings.iter().enumerate() {
+            if embedding.is_empty() {
+                return Err(VectorStoreError::StorageError(format!(
+                    "embedding at index {index} is empty; every chunk needs a vector"
+                )));
+            }
+            if embedding.len() != self.vector_size {
+                return Err(VectorStoreError::StorageError(format!(
+                    "embedding dimension {} does not match stored dimension {} at index {index}",
+                    embedding.len(),
+                    self.vector_size
+                )));
+            }
+        }
 
         for (chunk_id, embedding) in chunk_ids.into_iter().zip(embeddings) {
             self.add_chunk_vector(chunk_id, embedding).await?;
@@ -115,10 +162,24 @@ impl ChunkedVectorStore {
         chunk_size: usize,
         embeddings_fn: impl Fn(&str) -> Vec<f32>,
     ) -> Result<(String, Vec<String>), VectorStoreError> {
+        // Replacing a parent replaces its chunk set; the old chunk vectors must
+        // not stay in the index, or they occupy ranking slots with no document.
+        let previous_chunks = match &document.id {
+            Some(parent_id) => self.document_store.get_chunks_for_parent(parent_id).await?,
+            None => Vec::new(),
+        };
+
         let (parent_id, chunk_ids) = self
             .document_store
             .add_parent_document(document, chunk_size)
             .await?;
+
+        {
+            let mut vectors = self.vectors.write().await;
+            for old in &previous_chunks {
+                vectors.remove(&old.chunk_id);
+            }
+        }
 
         for chunk_id in &chunk_ids {
             let chunk = self
@@ -162,19 +223,40 @@ impl VectorStore for ChunkedVectorStore {
                 "document count and embedding count mismatch".to_string(),
             ));
         }
+        // Validate the whole batch before the first insert so a bad vector does
+        // not leave earlier documents and vectors behind.
+        for (index, embedding) in embeddings.iter().enumerate() {
+            if embedding.is_empty() {
+                return Err(VectorStoreError::StorageError(format!(
+                    "embedding at index {index} is empty; every document needs a vector"
+                )));
+            }
+            if embedding.len() != self.vector_size {
+                return Err(VectorStoreError::StorageError(format!(
+                    "embedding dimension {} does not match stored dimension {} at index {index}",
+                    embedding.len(),
+                    self.vector_size
+                )));
+            }
+        }
 
         let mut ids = Vec::new();
 
-        for (doc, embedding) in documents.into_iter().zip(embeddings) {
-            let chunk_id = doc
+        for (document, embedding) in documents.into_iter().zip(embeddings) {
+            // One id for both stores: the document store must store under the
+            // same id the vector index uses, otherwise the returned id cannot
+            // retrieve the document.
+            let chunk_id = document
                 .id
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let mut document = document;
+            document.id = Some(chunk_id.clone());
 
-            self.document_store.add_document(doc).await?;
-            self.add_chunk_vector(chunk_id.clone(), embedding).await?;
+            let stored_id = self.document_store.add_document(document).await?;
+            self.add_chunk_vector(stored_id.clone(), embedding).await?;
 
-            ids.push(chunk_id);
+            ids.push(stored_id);
         }
 
         Ok(ids)
@@ -198,6 +280,7 @@ impl VectorStore for ChunkedVectorStore {
         min_score: Option<f32>,
     ) -> Result<Vec<SearchResult>, VectorStoreError> {
         let vectors = self.vectors.read().await;
+        self.validate_query_dimension(&vectors, query_embedding)?;
 
         // compute similarity for all vectors, filter by threshold first, then take top-k (Q2)
         let mut results: Vec<(String, f32)> = vectors
@@ -257,6 +340,7 @@ impl VectorStore for ChunkedVectorStore {
         };
 
         let vectors = self.vectors.read().await;
+        self.validate_query_dimension(&vectors, query_embedding)?;
 
         // 1. score everything
         let mut scored: Vec<(String, f32)> = vectors
@@ -313,8 +397,21 @@ impl VectorStore for ChunkedVectorStore {
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
+        // Remove every vector belonging to the parent's chunks, not only the
+        // parent-id entry, so deleted documents cannot occupy ranking slots.
+        let chunk_ids: Vec<String> = self
+            .document_store
+            .get_chunks_for_parent(id)
+            .await?
+            .into_iter()
+            .map(|chunk| chunk.chunk_id)
+            .collect();
+
         let mut vectors = self.vectors.write().await;
         vectors.remove(id);
+        for chunk_id in chunk_ids {
+            vectors.remove(&chunk_id);
+        }
 
         self.document_store.delete_document(id).await?;
 
@@ -566,5 +663,74 @@ mod tests {
             .await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn add_documents_returns_ids_that_retrieve_the_documents() {
+        let doc_store = Arc::new(ChunkedDocumentStore::new());
+        let store = ChunkedVectorStore::new(doc_store, 3);
+
+        let ids = store
+            .add_documents(vec![Document::new("content")], vec![vec![1.0, 0.0, 0.0]])
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert!(store.get_document(&ids[0]).await.unwrap().is_some());
+
+        let results = store.similarity_search(&[1.0, 0.0, 0.0], 1).await.unwrap();
+        assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_bad_batch_leaves_no_partial_documents() {
+        let doc_store = Arc::new(ChunkedDocumentStore::new());
+        let store = ChunkedVectorStore::new(doc_store, 3);
+
+        let error = store
+            .add_documents(
+                vec![Document::new("good"), Document::new("bad")],
+                vec![vec![1.0, 0.0, 0.0], vec![1.0, 0.0]],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("dimension"), "{error}");
+        assert_eq!(store.count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_query_with_the_wrong_dimension_is_rejected() {
+        let doc_store = Arc::new(ChunkedDocumentStore::new());
+        let store = ChunkedVectorStore::new(doc_store, 3);
+        store
+            .add_chunk_vector("chunk", vec![1.0, 0.0, 0.0])
+            .await
+            .unwrap();
+
+        let error = store.similarity_search(&[1.0], 1).await.unwrap_err();
+        assert!(error.to_string().contains("dimension"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn replacing_a_parent_drops_its_old_chunk_vectors() {
+        let doc_store = Arc::new(ChunkedDocumentStore::new());
+        let store = ChunkedVectorStore::new(doc_store, 3);
+
+        let (_, old_chunks) = store
+            .add_parent_document(Document::new("a".repeat(100)).with_id("parent"), 10, |_| {
+                vec![1.0, 0.0, 0.0]
+            })
+            .await
+            .unwrap();
+        assert!(old_chunks.len() > 1);
+        assert_eq!(store.vector_count().await, old_chunks.len());
+
+        let (_, new_chunks) = store
+            .add_parent_document(Document::new("short").with_id("parent"), 10, |_| {
+                vec![1.0, 0.0, 0.0]
+            })
+            .await
+            .unwrap();
+        assert_eq!(new_chunks.len(), 1);
+        assert_eq!(store.vector_count().await, 1);
     }
 }

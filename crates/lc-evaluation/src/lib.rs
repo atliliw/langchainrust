@@ -38,6 +38,7 @@ mod ragas;
 mod results;
 mod rules;
 mod runner;
+mod trajectory;
 pub mod verifier;
 
 pub use judge_reliability::{
@@ -68,6 +69,9 @@ pub use ragas::{AnswerRelevancy, ContextPrecision, ContextRecall};
 pub use results::{EmbeddingSimilarity, ExactMatch, LLMAsJudge, StringDistance};
 pub use rules::{ContainsKeyword, LengthCheck, RegexMatch};
 pub use runner::{percentile, EvalRunner, ExampleReport, FailureRecord, Report, ScoreSummary};
+pub use trajectory::{
+    ToolExpectation, Trajectory, TrajectoryEvaluator, TrajectoryScore, TrajectoryStep,
+};
 
 #[cfg(test)]
 mod integration_tests;

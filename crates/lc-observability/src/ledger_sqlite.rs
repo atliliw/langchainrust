@@ -38,6 +38,10 @@ impl SqliteLedger {
                 seq INTEGER NOT NULL,
                 payload TEXT NOT NULL,
                 PRIMARY KEY (run_id, seq)
+            );
+            CREATE TABLE IF NOT EXISTS decision_sequences (
+                run_id TEXT PRIMARY KEY,
+                next_seq INTEGER NOT NULL
             );",
         )
         .map_err(|error| LedgerError::Backend(format!("sqlite schema: {error}")))?;
@@ -49,6 +53,27 @@ impl SqliteLedger {
 
 #[async_trait]
 impl RunLedger for SqliteLedger {
+    async fn next_sequence(&self, run_id: &str, floor: u64) -> Result<u64, LedgerError> {
+        let floor = i64::try_from(floor).map_err(|_| {
+            LedgerError::Backend(format!("sqlite sequence exceeds INTEGER range: {floor}"))
+        })?;
+        let conn = self.conn.lock().unwrap_or_else(|error| error.into_inner());
+        // One atomic statement: first allocation stores floor + 1; later calls
+        // advance past both the stored value and any newly observed floor.
+        let next: i64 = conn
+            .query_row(
+                "INSERT INTO decision_sequences (run_id, next_seq) VALUES (?1, ?2 + 1)
+                 ON CONFLICT(run_id) DO UPDATE
+                     SET next_seq = MAX(decision_sequences.next_seq, ?2) + 1
+                 RETURNING next_seq",
+                params![run_id, floor],
+                |row| row.get(0),
+            )
+            .map_err(|error| LedgerError::Backend(format!("sqlite sequence: {error}")))?;
+        u64::try_from(next)
+            .map_err(|_| LedgerError::Backend(format!("sqlite sequence is negative: {next}")))
+    }
+
     async fn append(&self, event: &DecisionEvent) -> Result<(), LedgerError> {
         let payload = serde_json::to_string(event)
             .map_err(|error| LedgerError::Serialization(error.to_string()))?;
@@ -109,5 +134,17 @@ mod tests {
 
         let events = ledger.load("r1").await.unwrap();
         assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn sequence_allocation_is_atomic_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.db");
+        let first = SqliteLedger::open(&path).unwrap();
+        let second = SqliteLedger::open(&path).unwrap();
+
+        assert_eq!(first.next_sequence("r1", 0).await.unwrap(), 1);
+        assert_eq!(second.next_sequence("r1", 0).await.unwrap(), 2);
+        assert_eq!(first.next_sequence("r1", 10).await.unwrap(), 11);
     }
 }

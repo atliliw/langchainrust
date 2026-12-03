@@ -8,6 +8,7 @@ repository = "https://github.com/atliliw/langchainrust"
 rust-version.workspace = true
 
 [dependencies]
+fs4 = "1.1"
 lc-shared = { path = "../lc-shared", version = "0.33.0" }
 lc-core = { path = "../lc-core", version = "0.33.0" }
 lc-embeddings = { path = "../lc-embeddings", version = "0.33.0" }

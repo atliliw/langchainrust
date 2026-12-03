@@ -336,6 +336,23 @@ impl BaseChatModel for OpenAICompatibleChat {
     }
 }
 
+#[async_trait]
+impl lc_core::language_models::LogprobChatModel for OpenAICompatibleChat {
+    type Error = ProviderError;
+
+    async fn chat_with_logprobs(
+        &self,
+        messages: Vec<Message>,
+        top_logprobs: usize,
+        config: Option<lc_core::RunnableConfig>,
+    ) -> Result<lc_core::language_models::LogprobResult, Self::Error> {
+        self.inner
+            .chat_with_logprobs(messages, top_logprobs, config)
+            .await
+            .map_err(ProviderError::from)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

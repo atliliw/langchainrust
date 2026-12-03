@@ -145,6 +145,16 @@ impl ZhipuConfig {
         self
     }
 
+    /// Fills `capabilities` from a model registry (exact entry, then provider default).
+    pub fn with_registry_capabilities(mut self, registry: &lc_core::ModelRegistry) -> Self {
+        if let Some(capabilities) =
+            crate::capability::registry_capabilities(registry, "zhipu", &self.model)
+        {
+            self.capabilities = Some(capabilities);
+        }
+        self
+    }
+
     /// Sets the fallback policy for unsupported declared capabilities.
     pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
         self.capability_policy = policy;

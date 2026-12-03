@@ -118,6 +118,60 @@ pub trait Orchestrator: Send + Sync {
     fn last_usage(&self) -> Option<RunUsage> {
         None
     }
+
+    /// Usage-aware entry point: returns this run's output **and** the usage it
+    /// reported, so concurrent workers cannot confuse their records.
+    ///
+    /// The default wraps [`run_with_context`](Self::run_with_context) and then
+    /// reads [`last_usage_for`](Self::last_usage_for). Implementations that can
+    /// measure a call directly should override this; a shared worker invoked
+    /// with cloned contexts (e.g. `FanOutFanIn` branches) must not rely on
+    /// last-write-wins state.
+    async fn run_with_context_measured(
+        &self,
+        input: Self::Input,
+        ctx: &RunContext,
+    ) -> Result<OrchestratorOutcome<Self::Output>, AgentError>
+    where
+        Self::Input: Send,
+    {
+        let outcome = self.run_with_context(input, ctx).await;
+        let usage = self.last_usage_for(ctx);
+        Ok(OrchestratorOutcome {
+            output: outcome,
+            usage,
+            usage_recorded: false,
+        })
+    }
+
+    /// Usage of the run that just finished for `ctx`, consumed on read.
+    ///
+    /// `last_usage` reads mutable state on the worker and is only correct when
+    /// calls are serialized. Implementations that can report usage per run
+    /// override this so concurrent workers cannot overwrite each other's
+    /// numbers. The default keeps single-caller implementations working.
+    fn last_usage_for(&self, _ctx: &RunContext) -> Option<RunUsage> {
+        self.last_usage()
+    }
+}
+
+/// One orchestrator run plus the usage it reported.
+///
+/// `output` may itself be an error: usage spent before the failure is still
+/// carried, so aggregate budgets see it. The outer `Result` of
+/// [`Orchestrator::run_with_context_measured`] only reports failures to start
+/// the run at all.
+pub struct OrchestratorOutcome<Output> {
+    /// The run's output, or its error after usage was recorded.
+    pub output: Result<Output, AgentError>,
+    /// Usage of this run, when the implementation can report it.
+    pub usage: Option<RunUsage>,
+    /// Whether `usage` was already added to `ctx.governor` by the worker.
+    ///
+    /// Adapters record only when this is `false`, so a measured worker that
+    /// accumulates its own usage (e.g. `ExecutorOrchestrator`) is not counted
+    /// twice when wrapped by `TaskAdapter`.
+    pub usage_recorded: bool,
 }
 
 /// Policy for decision recording.
@@ -328,23 +382,28 @@ impl RunContext {
             })
             .await?;
 
-        let event = self.prepare_event(build());
+        let initialized = self.seq.load(Ordering::Relaxed);
+        let next_seq = ledger.next_sequence(&self.run_id, initialized).await?;
+        self.seq.store(next_seq, Ordering::Relaxed);
+
+        let event = self.prepare_event(build(), next_seq);
         ledger.append(&event).await?;
         Ok(event.step_id)
     }
 
     /// Fills identity fields and applies the payload policy.
-    fn prepare_event(&self, mut event: DecisionEvent) -> DecisionEvent {
+    fn prepare_event(&self, mut event: DecisionEvent, seq: u64) -> DecisionEvent {
         if !self.decision_policy.record_payloads {
             event.input_payload = None;
             event.output_payload = None;
         }
 
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         event.schema_version = lc_core::decision::DECISION_SCHEMA_VERSION;
-        if event.run_id.is_empty() {
-            event.run_id = self.run_id.clone();
-        }
+        // The sequence was allocated for this context's run. Letting the event
+        // keep a different run_id would write it under that run with a sequence
+        // that belongs to this one, where the ledger could drop it as a
+        // duplicate. The context is the single source of run identity.
+        event.run_id = self.run_id.clone();
         if event.trace_id.is_empty() {
             event.trace_id = self.trace_id.clone();
         }

@@ -15,6 +15,11 @@ use uuid::Uuid;
 
 /// Rejects a batch whose embeddings disagree on dimension (F-28).
 fn validate_batch_dimensions(embeddings: &[Vec<f32>]) -> Result<(), VectorStoreError> {
+    if let Some((index, _)) = embeddings.iter().enumerate().find(|(_, e)| e.is_empty()) {
+        return Err(VectorStoreError::StorageError(format!(
+            "embedding at index {index} is empty; every document needs a vector"
+        )));
+    }
     if let Some(expected) = embeddings.first().map(|e| e.len()) {
         if let Some((i, emb)) = embeddings
             .iter()
@@ -66,10 +71,40 @@ fn insert_batch(
     Ok(ids)
 }
 
+/// Establishes or checks the store-wide dimension for a new batch.
+fn enforce_store_dimension(
+    slot: &mut Option<usize>,
+    embeddings: &[Vec<f32>],
+) -> Result<(), VectorStoreError> {
+    validate_batch_dimensions(embeddings)?;
+    let Some(batch_dimension) = embeddings
+        .iter()
+        .find(|embedding| !embedding.is_empty())
+        .map(|embedding| embedding.len())
+    else {
+        return Ok(());
+    };
+    match *slot {
+        Some(existing) if existing != batch_dimension => {
+            Err(VectorStoreError::StorageError(format!(
+                "embedding dimension {batch_dimension} does not match store dimension {existing}"
+            )))
+        }
+        Some(_) => Ok(()),
+        None => {
+            *slot = Some(batch_dimension);
+            Ok(())
+        }
+    }
+}
+
 /// In-memory vector store
 pub struct InMemoryVectorStore {
     /// Document storage
     documents: Arc<RwLock<HashMap<String, VectorDocument>>>,
+    /// Dimension established by the first non-empty embedding; later batches
+    /// must match it, not just agree among themselves.
+    dimension: Arc<RwLock<Option<usize>>>,
 }
 
 impl InMemoryVectorStore {
@@ -77,6 +112,7 @@ impl InMemoryVectorStore {
     pub fn new() -> Self {
         Self {
             documents: Arc::new(RwLock::new(HashMap::new())),
+            dimension: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -84,12 +120,19 @@ impl InMemoryVectorStore {
     /// The old code swallowed a mismatch with `cosine_similarity(...).unwrap_or(0.0)`,
     /// silently returning garbled all-zero ordering; now it's an explicit error.
     fn validate_query_dimension(
-        &self,
+        dimension: Option<usize>,
         store: &HashMap<String, VectorDocument>,
         query_embedding: &[f32],
     ) -> Result<(), VectorStoreError> {
-        if let Some((_, first)) = store.iter().next() {
-            let stored = first.embedding.len();
+        if store.is_empty() {
+            return Ok(());
+        }
+        if query_embedding.is_empty() {
+            return Err(VectorStoreError::StorageError(
+                "query embedding is empty; the store contains non-empty vectors".to_string(),
+            ));
+        }
+        if let Some(stored) = dimension {
             if query_embedding.len() != stored {
                 return Err(VectorStoreError::StorageError(format!(
                     "query embedding dimension {} does not match stored dimension {}",
@@ -117,7 +160,14 @@ impl VectorStore for InMemoryVectorStore {
     ) -> Result<Vec<String>, VectorStoreError> {
         // F-28: `insert_batch` rejects a mismatched batch up front instead of
         // silently storing vectors that a later search would mismatch.
+        if documents.len() != embeddings.len() {
+            return Err(VectorStoreError::StorageError(
+                "document count and embedding count mismatch".to_string(),
+            ));
+        }
+        let mut dimension = self.dimension.write().await;
         let mut store = self.documents.write().await;
+        enforce_store_dimension(&mut dimension, &embeddings)?;
         insert_batch(&mut store, documents, embeddings, "")
     }
 
@@ -128,7 +178,14 @@ impl VectorStore for InMemoryVectorStore {
         namespace: &str,
     ) -> Result<Vec<String>, VectorStoreError> {
         validate_namespace(namespace)?;
+        if documents.len() != embeddings.len() {
+            return Err(VectorStoreError::StorageError(
+                "document count and embedding count mismatch".to_string(),
+            ));
+        }
+        let mut dimension = self.dimension.write().await;
         let mut store = self.documents.write().await;
+        enforce_store_dimension(&mut dimension, &embeddings)?;
         insert_batch(&mut store, documents, embeddings, namespace)
     }
 
@@ -146,7 +203,8 @@ impl VectorStore for InMemoryVectorStore {
         }
         // Validate before deleting anything so a bad batch cannot erase the
         // previous versions and then fail.
-        validate_batch_dimensions(&embeddings)?;
+        let mut dimension = self.dimension.write().await;
+        enforce_store_dimension(&mut dimension, &embeddings)?;
         let mut store = self.documents.write().await;
         for document in &documents {
             if let Some(id) = &document.id {
@@ -174,10 +232,9 @@ impl VectorStore for InMemoryVectorStore {
         k: usize,
         min_score: Option<f32>,
     ) -> Result<Vec<SearchResult>, VectorStoreError> {
+        let dimension = self.dimension.read().await;
         let store = self.documents.read().await;
-
-        // F-28: dimension mismatch is a caller error, not a silent all-zero zero.
-        self.validate_query_dimension(&store, query_embedding)?;
+        Self::validate_query_dimension(*dimension, &store, query_embedding)?;
 
         // compute similarity for all documents, filter by threshold first, then take top-k (Q2)
         let mut results: Vec<SearchResult> = store
@@ -212,10 +269,9 @@ impl VectorStore for InMemoryVectorStore {
         k: usize,
         filter: Option<&MetadataFilter>,
     ) -> Result<Vec<SearchResult>, VectorStoreError> {
+        let dimension = self.dimension.read().await;
         let store = self.documents.read().await;
-
-        // F-28: dimension mismatch is a caller error, not a silent all-zero zero.
-        self.validate_query_dimension(&store, query_embedding)?;
+        Self::validate_query_dimension(*dimension, &store, query_embedding)?;
 
         // S3: in-memory metadata filtering — filter documents by the condition first, then compute similarity and take top-k.
         let mut results: Vec<SearchResult> = store
@@ -246,6 +302,7 @@ impl VectorStore for InMemoryVectorStore {
         namespace: &str,
     ) -> Result<Vec<SearchResult>, VectorStoreError> {
         validate_namespace(namespace)?;
+        let dimension = self.dimension.read().await;
         let store = self.documents.read().await;
 
         let in_namespace = |key: &str| -> bool {
@@ -257,16 +314,11 @@ impl VectorStore for InMemoryVectorStore {
             }
         };
 
-        // Validate the query dimension against the first document that is
-        // actually visible in this namespace (not against another tenant).
-        if let Some((_, first)) = store.iter().find(|(key, _)| in_namespace(key)) {
-            if query_embedding.len() != first.embedding.len() {
-                return Err(VectorStoreError::StorageError(format!(
-                    "query embedding dimension {} does not match stored dimension {}",
-                    query_embedding.len(),
-                    first.embedding.len()
-                )));
-            }
+        // Use the store-wide dimension under the same snapshot as the documents
+        // instead of an arbitrary first document, which made results depend on
+        // HashMap iteration order.
+        if store.keys().any(|key| in_namespace(key)) {
+            Self::validate_query_dimension(*dimension, &store, query_embedding)?;
         }
 
         let mut results: Vec<SearchResult> = store
@@ -361,7 +413,9 @@ impl VectorStore for InMemoryVectorStore {
     }
 
     async fn clear(&self) -> Result<(), VectorStoreError> {
+        let mut dimension = self.dimension.write().await;
         let mut store = self.documents.write().await;
+        *dimension = None;
         store.clear();
         Ok(())
     }
@@ -618,5 +672,72 @@ mod tests {
             .unwrap();
         let base = store.similarity_search(&query, 5).await.unwrap();
         assert_eq!(none.len(), base.len());
+    }
+}
+
+#[cfg(test)]
+mod dimension_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_later_batch_must_match_the_store_dimension() {
+        let store = InMemoryVectorStore::new();
+        store
+            .add_documents(vec![Document::new("three")], vec![vec![0.1, 0.2, 0.3]])
+            .await
+            .unwrap();
+
+        let error = store
+            .add_documents(vec![Document::new("four")], vec![vec![0.1, 0.2, 0.3, 0.4]])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("store dimension"), "{error}");
+    }
+
+    /// A rejected batch must not fix the store dimension on its way out,
+    /// otherwise the next, valid batch is compared against a phantom shape.
+    #[tokio::test]
+    async fn a_failed_batch_does_not_fix_the_store_dimension() {
+        let store = InMemoryVectorStore::new();
+        let error = store
+            .add_documents(
+                vec![Document::new("bad")],
+                vec![vec![0.1, 0.2], vec![0.3, 0.4]],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("mismatch"), "{error}");
+
+        store
+            .add_documents(vec![Document::new("three")], vec![vec![0.1, 0.2, 0.3]])
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod empty_embedding_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_embeddings_are_rejected_on_insert() {
+        let store = InMemoryVectorStore::new();
+        let error = store
+            .add_documents(vec![Document::new("bad")], vec![Vec::new()])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("empty"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_query_is_rejected_when_documents_exist() {
+        let store = InMemoryVectorStore::new();
+        store
+            .add_documents(vec![Document::new("ok")], vec![vec![0.1, 0.2, 0.3]])
+            .await
+            .unwrap();
+
+        let error = store.similarity_search(&[], 1).await.unwrap_err();
+        assert!(error.to_string().contains("empty"), "{error}");
     }
 }

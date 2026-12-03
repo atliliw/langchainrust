@@ -45,6 +45,10 @@ pub struct OllamaConfig {
     pub tools: Option<Vec<ToolDefinition>>,
     /// Tool choice strategy ("auto", "none", or specific tool name).
     pub tool_choice: Option<String>,
+    /// Native structured-output constraint (`response_format: json_schema`).
+    pub json_schema: Option<lc_core::JsonSchemaOutput>,
+    /// Repeat penalty (`repeat_penalty`).
+    pub repeat_penalty: Option<f32>,
     /// Declared model capabilities.
     pub capabilities: Option<ModelCapabilities>,
     /// Fallback policy for unsupported declared capabilities.
@@ -66,6 +70,8 @@ impl std::fmt::Debug for OllamaConfig {
             .field("streaming", &self.streaming)
             .field("tools", &self.tools)
             .field("tool_choice", &self.tool_choice)
+            .field("json_schema", &self.json_schema)
+            .field("repeat_penalty", &self.repeat_penalty)
             .field("capabilities", &self.capabilities)
             .field("capability_policy", &self.capability_policy)
             .field("capability_enforcement", &self.capability_enforcement)
@@ -88,6 +94,8 @@ impl Default for OllamaConfig {
             streaming: false,
             tools: None,
             tool_choice: None,
+            json_schema: None,
+            repeat_penalty: None,
             capabilities: None,
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
@@ -136,9 +144,31 @@ impl OllamaConfig {
         self
     }
 
+    /// Sets `repeat_penalty`.
+    pub fn with_repeat_penalty(mut self, penalty: f32) -> Self {
+        self.repeat_penalty = Some(penalty);
+        self
+    }
+
+    /// Sets a native structured-output constraint from a JSON Schema.
+    pub fn with_json_schema(mut self, output: lc_core::JsonSchemaOutput) -> Self {
+        self.json_schema = Some(output);
+        self
+    }
+
     /// Declares which capabilities this model supports.
     pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
         self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Fills `capabilities` from a model registry (exact entry, then provider default).
+    pub fn with_registry_capabilities(mut self, registry: &lc_core::ModelRegistry) -> Self {
+        if let Some(capabilities) =
+            crate::capability::registry_capabilities(registry, "ollama", &self.model)
+        {
+            self.capabilities = Some(capabilities);
+        }
         self
     }
 

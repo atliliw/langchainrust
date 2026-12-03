@@ -143,6 +143,9 @@ impl AgentExecutor {
         &self,
         messages: Vec<lc_schema::Message>,
     ) -> Result<AgentEventResultStream, AgentError> {
+        // Apply the same history cap as the non-streaming path so toggling
+        // `stream` does not change which turns reach the model.
+        let messages = super::engine::truncate_chat_messages(messages, self.max_chat_messages);
         self.validate_messages(&messages)?;
         let input = messages
             .iter()
@@ -393,7 +396,7 @@ impl AgentExecutor {
                         metrics.compactions += 1;
                     }
                 }
-                let output = {
+                let (plan_result, usage) = {
                     // Must not shadow the outer tx: the closure's `move` would carry it
                     // away, and the ToolStart/FinalAnswer below would no longer be able
                     // to use the outer tx.
@@ -416,37 +419,35 @@ impl AgentExecutor {
                             }
                         }) as Pin<Box<dyn Future<Output = ()> + Send>>
                     };
-                    match agent
-                        .plan_stream(
+                    agent
+                        .plan_stream_measured(
                             &intermediate_steps,
                             &inputs,
                             &mut on_token,
                             plan_config.as_ref(),
                         )
                         .await
-                    {
-                        Ok(o) => o,
-                        Err(e) => {
-                            let msg = e.to_string();
-                            emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
-                                .await;
-                            for hook in &hooks {
-                                hook.on_error(&HookError::Other(msg.clone()));
-                            }
-                            publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start)
-                                .await;
-                            let _ = tx.send(Err(AgentError::Other(msg))).await;
-                            return;
-                        }
-                    }
                 };
-                let usage = agent.last_token_usage();
                 // P2-9: accumulate the real token usage after the LLM call (same semantics
-                // as plan_cached on the invoke path).
+                // as plan_cached on the invoke path), including a failed planning round.
                 metrics.llm_calls += 1;
                 if let Some(u) = &usage {
                     metrics.add_token_usage(u);
                 }
+                let output = match plan_result {
+                    Ok(output) => output,
+                    Err(error) => {
+                        let msg = error.to_string();
+                        emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
+                            .await;
+                        for hook in &hooks {
+                            hook.on_error(&HookError::Other(msg.clone()));
+                        }
+                        publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
+                        let _ = tx.send(Err(AgentError::Other(msg))).await;
+                        return;
+                    }
+                };
                 run_after_completion_hooks(&hooks, &output, usage.as_ref());
                 // Budget gate: cumulative tokens after the LLM call. Over the limit →
                 // send Err and stop.

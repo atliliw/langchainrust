@@ -17,6 +17,9 @@ pub struct RuntimeConfig {
     pub max_messages: usize,
     /// Maximum number of sessions retained in memory.
     pub max_sessions: usize,
+    /// Prefix session ids with the API key's scope id, so different keys cannot
+    /// read each other's history.
+    pub session_scope_by_key: bool,
     /// Per-request timeout in seconds.
     pub request_timeout_secs: u64,
 }
@@ -30,6 +33,7 @@ impl Default for RuntimeConfig {
             model: "default".to_string(),
             max_messages: 200,
             max_sessions: 1024,
+            session_scope_by_key: false,
             request_timeout_secs: 120,
         }
     }
@@ -62,6 +66,7 @@ struct AuthSection {
 struct SessionSection {
     max_messages: Option<usize>,
     max_sessions: Option<usize>,
+    scope_by_key: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -81,6 +86,7 @@ impl RuntimeConfig {
     /// - `LC_RUNTIME_MODEL`
     /// - `LC_RUNTIME_MAX_MESSAGES`
     /// - `LC_RUNTIME_MAX_SESSIONS`
+    /// - `LC_RUNTIME_SESSION_SCOPE_BY_KEY` (`true` / `false`)
     /// - `LC_RUNTIME_REQUEST_TIMEOUT_SECS`
     pub fn load() -> Result<Self, String> {
         let mut config = match env::var("LC_RUNTIME_CONFIG") {
@@ -115,6 +121,11 @@ impl RuntimeConfig {
             config.max_sessions = value
                 .parse()
                 .map_err(|_| "LC_RUNTIME_MAX_SESSIONS must be an integer".to_string())?;
+        }
+        if let Ok(value) = env::var("LC_RUNTIME_SESSION_SCOPE_BY_KEY") {
+            config.session_scope_by_key = value
+                .parse()
+                .map_err(|_| "LC_RUNTIME_SESSION_SCOPE_BY_KEY must be true or false".to_string())?;
         }
         if let Ok(value) = env::var("LC_RUNTIME_REQUEST_TIMEOUT_SECS") {
             config.request_timeout_secs = value
@@ -152,6 +163,9 @@ impl RuntimeConfig {
         }
         if let Some(max) = file.sessions.max_sessions {
             config.max_sessions = max;
+        }
+        if let Some(scope) = file.sessions.scope_by_key {
+            config.session_scope_by_key = scope;
         }
         if let Some(name) = file.model.name {
             config.model = name;

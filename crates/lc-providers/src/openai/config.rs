@@ -370,6 +370,18 @@ impl OpenAIConfig {
         self.provider_slug = slug.into();
         self
     }
+
+    /// Fills `capabilities` from a [`ModelRegistry`](lc_core::ModelRegistry).
+    ///
+    /// Exact model entries win, then the provider default. An undeclared model
+    /// leaves `capabilities` untouched (unknown never means "supports all").
+    pub fn with_registry_capabilities(mut self, registry: &lc_core::ModelRegistry) -> Self {
+        let check = registry.check(&self.provider_slug, &self.model, &[]);
+        if check.declared {
+            self.capabilities = Some(check.capabilities);
+        }
+        self
+    }
 }
 
 #[cfg(test)]

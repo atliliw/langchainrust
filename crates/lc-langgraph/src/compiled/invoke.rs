@@ -187,10 +187,23 @@ impl<S: StateSchema> CompiledGraph<S> {
                 );
                 return result;
             }
-            let seq = self
-                .decision_seq
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
+            let seq = match ledger
+                .next_sequence(
+                    &self.decision_run_id,
+                    self.decision_seq.load(Ordering::Relaxed),
+                )
+                .await
+            {
+                Ok(seq) => seq,
+                Err(error) => {
+                    log::warn!(
+                        target: "lc_langgraph::decision",
+                        "could not allocate decision sequence: {error}"
+                    );
+                    return result;
+                }
+            };
+            self.decision_seq.store(seq, Ordering::Relaxed);
             let kind = match &result {
                 Ok(_) => DecisionKind::Stage,
                 Err(GraphError::DynamicInterrupt { .. }) => DecisionKind::Interrupt,

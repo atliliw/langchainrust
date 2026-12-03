@@ -18,7 +18,7 @@
 //!   budget gates (`lc-agents::executor::BudgetConfig::max_cost_usd`), keeping
 //!   enforcement policy out of the measurement primitive.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -282,6 +282,40 @@ struct Inner {
     /// calls fold into a `None`-keyed bucket so the global aggregate remains the
     /// union of all scopes.
     by_scope: HashMap<Option<String>, ScopeCosts>,
+    /// Stream ids whose finalization already applied. A canceled finalizer is
+    /// retried by the Drop guard; this set makes the retry a no-op instead of
+    /// counting the call, tokens, and record a second time.
+    finalized_streams: HashSet<u64>,
+    /// Insertion order for `finalized_streams`, so the cap evicts only the
+    /// oldest ids instead of clearing the whole table (which would re-admit a
+    /// just-finalized stream and double-count its retry).
+    finalized_order: VecDeque<u64>,
+    /// Stream ids whose Cost event was already exported. Kept separate from
+    /// accounting so a retry can re-send an event that was cancelled mid-export
+    /// without recording the call again.
+    notified_streams: HashSet<u64>,
+}
+
+/// Caps the set of finalized stream ids, evicting oldest-first.
+const MAX_TRACKED_STREAMS: usize = 100_000;
+
+/// Claims `stream_id` for accounting; `false` means it already ran.
+fn claim_stream(inner: &mut Inner, stream_id: u64) -> bool {
+    if inner.finalized_streams.contains(&stream_id) {
+        return false;
+    }
+    while inner.finalized_order.len() >= MAX_TRACKED_STREAMS {
+        match inner.finalized_order.pop_front() {
+            Some(oldest) => {
+                inner.finalized_streams.remove(&oldest);
+                inner.notified_streams.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+    inner.finalized_streams.insert(stream_id);
+    inner.finalized_order.push_back(stream_id);
+    true
 }
 
 /// Thread-safe cumulative cost tracker.
@@ -362,6 +396,15 @@ impl CostTracker {
     /// The pricing table backing this tracker.
     pub fn pricing(&self) -> &PricingTable {
         &self.table
+    }
+
+    /// Scope label carried by emitted events.
+    ///
+    /// An explicit per-call run scope wins; when the caller passes none (plain
+    /// [`record`](Self::record)), fall back to the tracker's `with_scope` label
+    /// instead of dropping the label.
+    fn event_scope(&self, scope: Option<&str>) -> Option<String> {
+        scope.or(self.scope.as_deref()).map(str::to_string)
     }
 
     /// Records one LLM call and returns its USD cost.
@@ -465,7 +508,7 @@ impl CostTracker {
         if let Some(sink) = &self.sink {
             let evt = ObsEvent::Cost(crate::observability::CostEvent {
                 trace_id: trace_id.map(str::to_string),
-                scope: self.scope.clone(),
+                scope: self.event_scope(scope),
                 provider: provider.map(str::to_string),
                 model: model.to_string(),
                 prompt_tokens,
@@ -478,6 +521,293 @@ impl CostTracker {
         }
 
         cost
+    }
+
+    /// Starts a streaming call and folds its first usage chunk into the
+    /// aggregates.
+    ///
+    /// Like [`record_scoped`](Self::record_scoped) this counts one call, but it
+    /// **defers** the per-call `record` and the `Cost` event until
+    /// [`finish_stream_scoped`](Self::finish_stream_scoped), so both carry the
+    /// complete stream totals instead of only the first chunk.
+    pub async fn begin_stream_scoped(
+        &self,
+        scope: Option<&str>,
+        provider: Option<&str>,
+        model: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    ) -> f64 {
+        let priced = self.table.get(provider, model).is_some();
+        let cost = match self.table.get(provider, model) {
+            Some(pricing) => pricing.cost_of(prompt_tokens, completion_tokens),
+            None => {
+                log::warn!(
+                    "lc_core::cost: model '{model}' has no price in the pricing table \
+                     -> cost recorded as $0 (usage/tokens still counted); add it to \
+                     PricingTable or `with_model_only` to price it"
+                );
+                0.0
+            }
+        };
+        let key = match provider {
+            Some(provider) => format!("{provider}/{model}"),
+            None => model.to_string(),
+        };
+
+        let mut inner = self.inner.lock().await;
+        inner.calls += 1;
+        inner.prompt_tokens += prompt_tokens;
+        inner.completion_tokens += completion_tokens;
+        inner.total_cost_usd += cost;
+        let entry = inner.by_model.entry(key).or_default();
+        entry.calls += 1;
+        entry.unpriced_calls += usize::from(!priced);
+        entry.prompt_tokens += prompt_tokens;
+        entry.completion_tokens += completion_tokens;
+        entry.cost_usd += cost;
+        let scoped = inner.by_scope.entry(scope.map(str::to_string)).or_default();
+        scoped.total += cost;
+        scoped.llm += cost;
+        scoped.unpriced_calls += usize::from(!priced);
+        cost
+    }
+
+    /// Adds usage from a later chunk of an already-recorded streaming call.
+    ///
+    /// [`record_scoped`](Self::record_scoped) counts a new call, pushes a
+    /// per-call record, and emits a `Cost` event. Streaming providers that
+    /// report a running cumulative usage on every chunk would then be counted
+    /// as many calls. The first usage-bearing chunk records the call; later
+    /// increments only add the delta to the token / cost aggregates (global,
+    /// per-model, per-scope) so `calls` / `unpriced_calls` stay at one and the
+    /// per-call buffer does not contain partial rows.
+    pub async fn record_stream_increment_scoped(
+        &self,
+        scope: Option<&str>,
+        provider: Option<&str>,
+        model: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    ) -> f64 {
+        let cost = self
+            .table
+            .get(provider, model)
+            .map(|pricing| pricing.cost_of(prompt_tokens, completion_tokens))
+            .unwrap_or(0.0);
+        let key = match provider {
+            Some(provider) => format!("{provider}/{model}"),
+            None => model.to_string(),
+        };
+
+        let mut inner = self.inner.lock().await;
+        inner.prompt_tokens += prompt_tokens;
+        inner.completion_tokens += completion_tokens;
+        inner.total_cost_usd += cost;
+        let entry = inner.by_model.entry(key).or_default();
+        entry.prompt_tokens += prompt_tokens;
+        entry.completion_tokens += completion_tokens;
+        entry.cost_usd += cost;
+        let scoped = inner.by_scope.entry(scope.map(str::to_string)).or_default();
+        scoped.total += cost;
+        scoped.llm += cost;
+        cost
+    }
+
+    /// Finishes a streaming call with its cumulative totals.
+    ///
+    /// The aggregate counters were updated incrementally by
+    /// [`begin_stream_scoped`](Self::begin_stream_scoped) and
+    /// [`record_stream_increment_scoped`](Self::record_stream_increment_scoped);
+    /// this pushes exactly one per-call [`CostRecord`] and emits exactly one
+    /// `Cost` event, both carrying the complete stream usage.
+    pub async fn finish_stream_scoped(
+        &self,
+        trace_id: Option<&str>,
+        scope: Option<&str>,
+        provider: Option<&str>,
+        model: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    ) -> f64 {
+        let priced = self.table.get(provider, model).is_some();
+        let cost = self
+            .table
+            .get(provider, model)
+            .map(|pricing| pricing.cost_of(prompt_tokens, completion_tokens))
+            .unwrap_or(0.0);
+        let record = CostRecord {
+            provider: provider.map(str::to_string),
+            model: model.to_string(),
+            prompt_tokens,
+            completion_tokens,
+            cost_usd: cost,
+            priced,
+        };
+        // Emit the event before appending the record: if this await is
+        // cancelled, no partial per-call record exists and a retry can run the
+        // whole finalization again.
+        if let Some(sink) = &self.sink {
+            let evt = ObsEvent::Cost(crate::observability::CostEvent {
+                trace_id: trace_id.map(str::to_string),
+                scope: self.event_scope(scope),
+                provider: provider.map(str::to_string),
+                model: model.to_string(),
+                prompt_tokens,
+                completion_tokens,
+                cost_usd: cost,
+            });
+            if let Err(e) = sink.export(&evt).await {
+                log::warn!(target: "lc_core::cost", "cost event export failed: {e}");
+            }
+        }
+
+        {
+            let mut inner = self.inner.lock().await;
+            self.push_record(&mut inner, record);
+        }
+
+        cost
+    }
+
+    /// Finalizes a streamed call exactly once.
+    ///
+    /// Returns `None` when `stream_id` was already finalized (a retry after the
+    /// finalizer future was cancelled), so the retry cannot count the call or
+    /// push a second record.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_stream_once(
+        &self,
+        stream_id: u64,
+        trace_id: Option<&str>,
+        scope: Option<&str>,
+        provider: Option<&str>,
+        model: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    ) -> Option<f64> {
+        let priced = self.table.get(provider, model).is_some();
+        let cost = self
+            .table
+            .get(provider, model)
+            .map(|pricing| pricing.cost_of(prompt_tokens, completion_tokens))
+            .unwrap_or(0.0);
+        let record = CostRecord {
+            provider: provider.map(str::to_string),
+            model: model.to_string(),
+            prompt_tokens,
+            completion_tokens,
+            cost_usd: cost,
+            priced,
+        };
+        let (accounted, notified) = {
+            let mut inner = self.inner.lock().await;
+            let accounted = claim_stream(&mut inner, stream_id);
+            if accounted {
+                self.push_record(&mut inner, record);
+            }
+            (accounted, inner.notified_streams.contains(&stream_id))
+        };
+        // The accounting is idempotent, but the event is retried if a previous
+        // attempt was cancelled mid-export: losing a monitoring event is worse
+        // than re-sending it in that narrow window.
+        if !notified {
+            if let Some(sink) = &self.sink {
+                let evt = ObsEvent::Cost(crate::observability::CostEvent {
+                    trace_id: trace_id.map(str::to_string),
+                    scope: self.event_scope(scope),
+                    provider: provider.map(str::to_string),
+                    model: model.to_string(),
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd: cost,
+                });
+                if let Err(e) = sink.export(&evt).await {
+                    log::warn!(target: "lc_core::cost", "cost event export failed: {e}");
+                }
+            }
+            let mut inner = self.inner.lock().await;
+            inner.notified_streams.insert(stream_id);
+        }
+        accounted.then_some(cost)
+    }
+
+    /// Records the estimated usage of a streamed call exactly once.
+    ///
+    /// This is the estimate counterpart of
+    /// [`finish_stream_once`](Self::finish_stream_once): the call count, token
+    /// aggregates, per-scope spend, and the single `CostRecord` all move in one
+    /// locked step, and a retry for the same `stream_id` is a no-op.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_stream_estimate_once(
+        &self,
+        stream_id: u64,
+        trace_id: Option<&str>,
+        scope: Option<&str>,
+        provider: Option<&str>,
+        model: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    ) -> Option<f64> {
+        let priced = self.table.get(provider, model).is_some();
+        let cost = self
+            .table
+            .get(provider, model)
+            .map(|pricing| pricing.cost_of(prompt_tokens, completion_tokens))
+            .unwrap_or(0.0);
+        let key = match provider {
+            Some(provider) => format!("{provider}/{model}"),
+            None => model.to_string(),
+        };
+        let record = CostRecord {
+            provider: provider.map(str::to_string),
+            model: model.to_string(),
+            prompt_tokens,
+            completion_tokens,
+            cost_usd: cost,
+            priced,
+        };
+        let (accounted, notified) = {
+            let mut inner = self.inner.lock().await;
+            let accounted = claim_stream(&mut inner, stream_id);
+            if accounted {
+                inner.calls += 1;
+                inner.prompt_tokens += prompt_tokens;
+                inner.completion_tokens += completion_tokens;
+                inner.total_cost_usd += cost;
+                let entry = inner.by_model.entry(key).or_default();
+                entry.calls += 1;
+                entry.unpriced_calls += usize::from(!priced);
+                entry.prompt_tokens += prompt_tokens;
+                entry.completion_tokens += completion_tokens;
+                entry.cost_usd += cost;
+                let scoped = inner.by_scope.entry(scope.map(str::to_string)).or_default();
+                scoped.total += cost;
+                scoped.llm += cost;
+                scoped.unpriced_calls += usize::from(!priced);
+                self.push_record(&mut inner, record);
+            }
+            (accounted, inner.notified_streams.contains(&stream_id))
+        };
+        if !notified {
+            if let Some(sink) = &self.sink {
+                let evt = ObsEvent::Cost(crate::observability::CostEvent {
+                    trace_id: trace_id.map(str::to_string),
+                    scope: self.event_scope(scope),
+                    provider: provider.map(str::to_string),
+                    model: model.to_string(),
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd: cost,
+                });
+                if let Err(e) = sink.export(&evt).await {
+                    log::warn!(target: "lc_core::cost", "cost event export failed: {e}");
+                }
+            }
+            let mut inner = self.inner.lock().await;
+            inner.notified_streams.insert(stream_id);
+        }
+        accounted.then_some(cost)
     }
 
     /// Records one call from a provider-annotated [`TokenUsage`].
@@ -514,8 +844,11 @@ impl CostTracker {
         model: &str,
         cost_usd: f64,
     ) {
-        if cost_usd < 0.0 {
-            log::warn!(target: "lc_core::cost", "negative cost {cost_usd} for {model} ignored");
+        if !cost_usd.is_finite() || cost_usd < 0.0 {
+            log::warn!(
+                target: "lc_core::cost",
+                "non-finite or negative cost {cost_usd} for {model} ignored"
+            );
             return;
         }
         {
@@ -551,7 +884,7 @@ impl CostTracker {
         if let Some(sink) = &self.sink {
             let evt = ObsEvent::Cost(crate::observability::CostEvent {
                 trace_id: trace_id.map(str::to_string),
-                scope: self.scope.clone(),
+                scope: self.event_scope(scope),
                 provider: provider.map(str::to_string),
                 model: model.to_string(),
                 prompt_tokens: 0,
@@ -962,5 +1295,112 @@ mod tests {
         assert_eq!(tracker.report().await.calls, 8);
         // 4 * 0.75 + 3 * 4.80 (haiku) + 0.75 (final scoped) = 3.0 + 14.4 + 0.75 = 18.15
         assert!((tracker.total_cost_usd().await - 18.15).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn stream_increments_do_not_add_calls_or_records() {
+        let tracker = CostTracker::with_builtin_prices();
+        tracker
+            .begin_stream_scoped(Some("run"), Some("openai"), "gpt-4o-mini", 100, 10)
+            .await;
+        let increment = tracker
+            .record_stream_increment_scoped(Some("run"), Some("openai"), "gpt-4o-mini", 10, 5)
+            .await;
+        assert!(increment > 0.0);
+        let final_cost = tracker
+            .finish_stream_scoped(None, Some("run"), Some("openai"), "gpt-4o-mini", 110, 15)
+            .await;
+        assert!(final_cost > increment);
+
+        let report = tracker.report().await;
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.prompt_tokens, 110);
+        assert_eq!(report.completion_tokens, 15);
+        assert_eq!(tracker.run_cost_breakdown("run").await.unpriced_calls, 0);
+        let records = tracker.records().await;
+        assert_eq!(records.len(), 1);
+        // The one record carries the whole stream, not just its first chunk.
+        assert_eq!(records[0].prompt_tokens, 110);
+        assert_eq!(records[0].completion_tokens, 15);
+    }
+}
+
+#[cfg(test)]
+mod scope_event_tests {
+    use super::*;
+    use crate::observability::ObsError;
+
+    #[derive(Default)]
+    struct CaptureSink(std::sync::Mutex<Vec<ObsEvent>>);
+
+    #[async_trait::async_trait]
+    impl MetricsSink for CaptureSink {
+        async fn export(&self, event: &ObsEvent) -> Result<(), ObsError> {
+            self.0.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cost_events_carry_the_run_scope() {
+        let sink = Arc::new(CaptureSink::default());
+        let tracker = CostTracker::with_builtin_prices().with_metrics_sink(sink.clone());
+
+        tracker
+            .record_scoped(None, Some("run-a"), Some("openai"), "gpt-4o-mini", 10, 5)
+            .await;
+        tracker
+            .record_cost_scoped(
+                None,
+                Some("run-b"),
+                CostType::Tool,
+                Some("search"),
+                "web",
+                0.01,
+            )
+            .await;
+
+        let events = sink.0.lock().unwrap();
+        let scopes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ObsEvent::Cost(cost) => Some(cost.scope.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            scopes,
+            vec![Some("run-a".to_string()), Some("run-b".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_record_falls_back_to_the_tracker_scope() {
+        let sink = Arc::new(CaptureSink::default());
+        let tracker = CostTracker::with_builtin_prices()
+            .with_scope("run-a")
+            .with_metrics_sink(sink.clone());
+
+        tracker.record(Some("openai"), "gpt-4o-mini", 10, 5).await;
+
+        let events = sink.0.lock().unwrap();
+        let scope = match &events[0] {
+            ObsEvent::Cost(cost) => cost.scope.clone(),
+            _ => panic!("expected a cost event"),
+        };
+        assert_eq!(scope.as_deref(), Some("run-a"));
+    }
+
+    #[tokio::test]
+    async fn non_finite_costs_are_rejected() {
+        let tracker = CostTracker::with_builtin_prices();
+        tracker
+            .record_cost_scoped(None, Some("run"), CostType::Tool, None, "tool", f64::NAN)
+            .await;
+        tracker.record(Some("openai"), "gpt-4o-mini", 100, 10).await;
+
+        let total = tracker.total_cost_usd().await;
+        assert!(total.is_finite(), "NaN must not poison the accumulator");
+        assert!(tracker.run_cost_usd("run").await.is_finite());
     }
 }

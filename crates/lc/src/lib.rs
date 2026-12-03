@@ -230,7 +230,8 @@ pub use evaluation::{
     EvalError, EvalRunner, Evaluator, ExactMatch, Example, Faithfulness, LLMAsJudge, LengthCheck,
     MetricDelta, OverallCost, PairedSignificance, PairwiseEvaluator, PairwiseJudge, Predictor,
     Price, PriceBook, RagEvaluator, RegexMatch, Regression, Report, ReportComparison, Score,
-    StringDistance, Verdict,
+    StringDistance, ToolExpectation, Trajectory, TrajectoryEvaluator, TrajectoryScore,
+    TrajectoryStep, Verdict,
 };
 #[cfg(feature = "guardrails")]
 pub use guardrails::{
@@ -355,7 +356,8 @@ pub use retrieval::{
     Tokenizer,
 };
 pub use retrieval::{
-    BM25Reranker, KeywordReranker, Reranker, RerankingConfig, RerankingError, RerankingExecutor,
+    BM25Reranker, CrossEncoder, KeywordReranker, LocalCrossEncoderReranker, Reranker,
+    RerankingConfig, RerankingError, RerankingExecutor,
 };
 // v0.23/v0.24 retrieval depth: hosted neural rerankers, small-to-big retrieval,
 // MMR diversity selection and the token-level late-chunking entry points.

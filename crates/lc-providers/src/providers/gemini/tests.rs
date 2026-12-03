@@ -25,6 +25,21 @@ fn assert_billed_chat_uses_predispatch_only_retry() {
 }
 
 #[test]
+fn configured_schema_and_cache_are_negotiated_as_required_capabilities() {
+    let config = GeminiConfig::new("test-key")
+        .with_json_schema(lc_core::JsonSchemaOutput::new(
+            "out",
+            json!({"type": "object", "properties": {"value": {"type": "integer"}}}),
+        ))
+        .with_cached_content("caches/abc");
+    let chat = GeminiChat::new(config);
+
+    let requested = chat.requested_capabilities(&[], false);
+    assert!(requested.contains(&Capability::StructuredOutput));
+    assert!(requested.contains(&Capability::PromptCache));
+}
+
+#[test]
 fn test_bind_tools_creates_new_chat_with_tools() {
     let config = GeminiConfig::new("test-key");
     let chat = GeminiChat::new(config);
@@ -516,4 +531,24 @@ fn capability_decision_omits_function_declarations() {
     let request = chat.build_request_with_decision(vec![], Some(&decision));
     assert!(request.tools.is_none());
     assert!(request.tool_config.is_none());
+}
+
+#[test]
+fn native_json_schema_lands_in_generation_config() {
+    use lc_core::JsonSchemaOutput;
+    use serde_json::json;
+
+    let schema = JsonSchemaOutput::new(
+        "out",
+        json!({"type": "object", "properties": {"value": {"type": "integer"}}}),
+    );
+    let chat = GeminiChat::new(GeminiConfig::new("test-key").with_json_schema(schema));
+
+    let request = chat.build_request(vec![Message::human("hi")]);
+    let generation = request.generation_config.expect("generation config");
+    assert_eq!(
+        generation.response_mime_type.as_deref(),
+        Some("application/json")
+    );
+    assert!(generation.response_schema.is_some());
 }

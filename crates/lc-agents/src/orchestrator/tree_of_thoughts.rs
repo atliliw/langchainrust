@@ -183,110 +183,130 @@ impl TreeOfThoughts {
         objective: &str,
         ctx: &RunContext,
     ) -> Result<TotResult, AgentError> {
-        let mut states: Vec<ThoughtState> = vec![ThoughtState {
-            id: 0,
-            parent: None,
-            content: String::new(),
-            score: None,
-        }];
-        let mut next_id = 1usize;
-        let mut frontier: Vec<usize> = vec![0];
+        let outcome: Result<TotResult, AgentError> = async {
+            let mut states: Vec<ThoughtState> = vec![ThoughtState {
+                id: 0,
+                parent: None,
+                content: String::new(),
+                score: None,
+            }];
+            let mut next_id = 1usize;
+            let mut frontier: Vec<usize> = vec![0];
 
-        for depth in 0..self.config.depth {
-            ctx.check_governor()?;
-            if frontier.is_empty() || next_id.saturating_sub(1) >= self.config.max_nodes {
-                break;
-            }
+            for depth in 0..self.config.depth {
+                ctx.check_governor()?;
+                if frontier.is_empty() || next_id.saturating_sub(1) >= self.config.max_nodes {
+                    break;
+                }
 
-            // Highest-scoring states first; the root has no score.
-            frontier.sort_by(|left, right| {
-                score_of(&states, *right)
-                    .partial_cmp(&score_of(&states, *left))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            frontier.truncate(self.config.beam_width);
+                // Highest-scoring states first; the root has no score.
+                frontier.sort_by(|left, right| {
+                    score_of(&states, *right)
+                        .partial_cmp(&score_of(&states, *left))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                frontier.truncate(self.config.beam_width);
 
-            let mut children: Vec<usize> = Vec::new();
-            for state_id in &frontier {
-                let path = self.path_of(&states, *state_id);
-                let envelope = tot_generate_envelope(objective, &path, self.config.breadth);
-                let response = self
-                    .generator
-                    .run_with_context(AgentTask::new(envelope), ctx)
-                    .await?;
-                let thoughts = parse_thoughts(&response).ok_or_else(|| {
-                    AgentError::Other(format!(
-                        "TreeOfThoughts: unparseable thoughts at depth {depth}: {response}"
-                    ))
-                })?;
-
-                for thought in thoughts {
-                    if next_id.saturating_sub(1) >= self.config.max_nodes {
-                        break;
-                    }
-                    let evaluation = tot_evaluate_envelope(objective, &path, &thought);
-                    let score_text = self
-                        .evaluator
-                        .run_with_context(AgentTask::new(evaluation), ctx)
+                let mut children: Vec<usize> = Vec::new();
+                for state_id in &frontier {
+                    let path = self.path_of(&states, *state_id);
+                    let envelope = tot_generate_envelope(objective, &path, self.config.breadth);
+                    let response = self
+                        .generator
+                        .run_with_context(AgentTask::new(envelope), ctx)
                         .await?;
-                    let score = parse_tot_score(&score_text).ok_or_else(|| {
+                    let thoughts = parse_thoughts(&response).ok_or_else(|| {
                         AgentError::Other(format!(
-                            "TreeOfThoughts: unparseable score at depth {depth}: {score_text}"
+                            "TreeOfThoughts: unparseable thoughts at depth {depth}: {response}"
                         ))
                     })?;
-                    states.push(ThoughtState {
-                        id: next_id,
-                        parent: Some(*state_id),
-                        content: thought,
-                        score: Some(score),
-                    });
-                    children.push(next_id);
-                    next_id += 1;
+
+                    for thought in thoughts {
+                        if next_id.saturating_sub(1) >= self.config.max_nodes {
+                            break;
+                        }
+                        let evaluation = tot_evaluate_envelope(objective, &path, &thought);
+                        let score_text = self
+                            .evaluator
+                            .run_with_context(AgentTask::new(evaluation), ctx)
+                            .await?;
+                        let score = parse_tot_score(&score_text).ok_or_else(|| {
+                            AgentError::Other(format!(
+                                "TreeOfThoughts: unparseable score at depth {depth}: {score_text}"
+                            ))
+                        })?;
+                        states.push(ThoughtState {
+                            id: next_id,
+                            parent: Some(*state_id),
+                            content: thought,
+                            score: Some(score),
+                        });
+                        children.push(next_id);
+                        next_id += 1;
+                    }
                 }
+
+                if children.is_empty() {
+                    break;
+                }
+                frontier = children;
             }
 
-            if children.is_empty() {
-                break;
-            }
-            frontier = children;
-        }
+            let best = states
+                .iter()
+                .skip(1)
+                .filter(|state| state.score.is_some())
+                .max_by(|left, right| {
+                    left.score
+                        .partial_cmp(&right.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .ok_or_else(|| {
+                    AgentError::Other("TreeOfThoughts: no thoughts were generated".to_string())
+                })?;
 
-        let best = states
-            .iter()
-            .skip(1)
-            .filter(|state| state.score.is_some())
-            .max_by(|left, right| {
-                left.score
-                    .partial_cmp(&right.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            let answer = best.content.clone();
+            let best_path = self.path_of(&states, best.id);
+            let nodes = states.len().saturating_sub(1);
+            Ok(TotResult {
+                answer,
+                best_path,
+                states,
+                nodes,
             })
-            .ok_or_else(|| {
-                AgentError::Other("TreeOfThoughts: no thoughts were generated".to_string())
-            })?;
+        }
+        .await;
 
-        let answer = best.content.clone();
-        let best_path = self.path_of(&states, best.id);
-        let nodes = states.len().saturating_sub(1);
-        ctx.record_with(|| {
-            DecisionEvent::new(DecisionKind::Plan)
-                .orchestrator("TreeOfThoughts")
-                .to(format!("{nodes} nodes"))
-                .reason(format!("best_path={}", best_path.len()))
-                .output_hash(content_hash(&answer))
-        })
-        .await;
-        ctx.record_with(|| {
-            DecisionEvent::new(DecisionKind::Finish)
-                .orchestrator("TreeOfThoughts")
-                .output_hash(content_hash(&answer))
-        })
-        .await;
-        Ok(TotResult {
-            answer,
-            best_path,
-            states,
-            nodes,
-        })
+        // A failed search still made decisions; record the failure so the run
+        // ledger never ends without an outcome event.
+        match outcome {
+            Ok(result) => {
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Plan)
+                        .orchestrator("TreeOfThoughts")
+                        .to(format!("{} nodes", result.nodes))
+                        .reason(format!("best_path={}", result.best_path.len()))
+                        .output_hash(content_hash(&result.answer))
+                })
+                .await;
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Finish)
+                        .orchestrator("TreeOfThoughts")
+                        .output_hash(content_hash(&result.answer))
+                })
+                .await;
+                Ok(result)
+            }
+            Err(error) => {
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("TreeOfThoughts")
+                        .error(error.to_string())
+                })
+                .await;
+                Err(error)
+            }
+        }
     }
 
     fn path_of(&self, states: &[ThoughtState], mut id: usize) -> Vec<String> {

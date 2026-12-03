@@ -165,6 +165,8 @@ pub struct BedrockConfig {
     pub temperature: Option<f32>,
     /// Maximum number of output tokens passed as `inferenceConfig.maxTokens`.
     pub max_tokens: Option<u32>,
+    /// Adds a Converse `cachePoint` block to the system prefix.
+    pub prompt_cache: bool,
     /// Declared model capabilities.
     pub capabilities: Option<ModelCapabilities>,
     /// Fallback policy for unsupported declared capabilities.
@@ -187,6 +189,7 @@ impl std::fmt::Debug for BedrockConfig {
             .field("endpoint", &self.endpoint)
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
+            .field("prompt_cache", &self.prompt_cache)
             .field("capabilities", &self.capabilities)
             .field("capability_policy", &self.capability_policy)
             .field("capability_enforcement", &self.capability_enforcement)
@@ -214,6 +217,7 @@ impl BedrockConfig {
             endpoint: None,
             temperature: None,
             max_tokens: None,
+            prompt_cache: false,
             capabilities: None,
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
@@ -221,9 +225,25 @@ impl BedrockConfig {
         }
     }
 
+    /// Adds a Converse `cachePoint` block to the system prefix.
+    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
+        self.prompt_cache = enabled;
+        self
+    }
+
     /// Declares which capabilities this model supports.
     pub fn with_capabilities(mut self, capabilities: ModelCapabilities) -> Self {
         self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// Fills `capabilities` from a model registry (exact entry, then provider default).
+    pub fn with_registry_capabilities(mut self, registry: &lc_core::ModelRegistry) -> Self {
+        if let Some(capabilities) =
+            crate::capability::registry_capabilities(registry, "bedrock", &self.model_id)
+        {
+            self.capabilities = Some(capabilities);
+        }
         self
     }
 
@@ -286,6 +306,7 @@ impl BedrockConfig {
             endpoint: None,
             temperature: None,
             max_tokens: None,
+            prompt_cache: false,
             capabilities: None,
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
@@ -551,6 +572,10 @@ impl BedrockChat {
             ));
         }
 
+        if self.config.prompt_cache && decision.is_none_or(|decision| decision.prompt_cache) {
+            system_blocks.push(json!({"cachePoint": {"type": "default"}}));
+        }
+
         let mut body = json!({ "messages": converse_messages });
         if !system_blocks.is_empty() {
             body["system"] = Value::Array(system_blocks);
@@ -607,6 +632,9 @@ impl BedrockChat {
         let mut requested = Vec::new();
         if self.tools.is_some() {
             requested.push(Capability::Tools);
+        }
+        if self.config.prompt_cache {
+            requested.push(Capability::PromptCache);
         }
         if messages.iter().any(crate::capability::message_has_image) {
             requested.push(Capability::Vision);
@@ -3064,5 +3092,26 @@ mod tests {
         let chat = BedrockChat::new(config());
         let error = chat.build_request_body(&[]).expect_err("no messages");
         assert!(matches!(error, BedrockError::Config(_)));
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_cache_adds_a_cache_point() {
+        let config =
+            BedrockConfig::new("us-east-1", "anthropic.claude-3-5-sonnet").with_prompt_cache(true);
+        let chat = BedrockChat::new(config);
+        let body = chat
+            .build_request_body(&[Message::system("be terse"), Message::human("hi")])
+            .unwrap();
+
+        let system = body["system"].as_array().expect("system blocks");
+        assert!(
+            system.iter().any(|block| block.get("cachePoint").is_some()),
+            "{system:?}"
+        );
     }
 }

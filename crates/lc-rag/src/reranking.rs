@@ -111,6 +111,43 @@ pub trait Reranker: Send + Sync {
     fn score(&self, query: &str, documents: &[Document]) -> Result<Vec<f32>, RerankingError>;
 }
 
+/// A local cross-encoder: scores `(query, document)` pairs jointly.
+///
+/// Implement this around a local ONNX / candle / llama.cpp cross-encoder model;
+/// [`LocalCrossEncoderReranker`] adapts it to the [`Reranker`] interface without
+/// pulling a model runtime into the crate.
+pub trait CrossEncoder: Send + Sync {
+    /// Returns one score per document, in input order.
+    fn score_pairs(&self, query: &str, documents: &[&str]) -> Result<Vec<f32>, RerankingError>;
+}
+
+/// Adapts a local [`CrossEncoder`] to the [`Reranker`] trait.
+pub struct LocalCrossEncoderReranker<C: CrossEncoder> {
+    encoder: C,
+}
+
+impl<C: CrossEncoder> LocalCrossEncoderReranker<C> {
+    /// Wraps `encoder`.
+    pub fn new(encoder: C) -> Self {
+        Self { encoder }
+    }
+
+    /// Returns the wrapped encoder.
+    pub fn encoder(&self) -> &C {
+        &self.encoder
+    }
+}
+
+impl<C: CrossEncoder> Reranker for LocalCrossEncoderReranker<C> {
+    fn score(&self, query: &str, documents: &[Document]) -> Result<Vec<f32>, RerankingError> {
+        let texts: Vec<&str> = documents
+            .iter()
+            .map(|document| document.page_content())
+            .collect();
+        self.encoder.score_pairs(query, &texts)
+    }
+}
+
 /// A simple keyword-matching Reranker
 pub struct KeywordReranker {
     /// Keyword weights (optional)
@@ -718,5 +755,33 @@ mod tests {
         let results = executor.rerank_documents("Rust", documents).unwrap();
 
         assert_eq!(results.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod local_cross_encoder_tests {
+    use super::*;
+
+    struct MockEncoder;
+
+    impl CrossEncoder for MockEncoder {
+        fn score_pairs(&self, query: &str, documents: &[&str]) -> Result<Vec<f32>, RerankingError> {
+            Ok(documents
+                .iter()
+                .map(|document| if document.contains(query) { 1.0 } else { 0.0 })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn local_cross_encoder_scores_documents_in_order() {
+        let reranker = LocalCrossEncoderReranker::new(MockEncoder);
+        let documents = vec![
+            Document::new("rust is a systems language"),
+            Document::new("python is a scripting language"),
+        ];
+
+        let scores = reranker.score("rust", &documents).unwrap();
+        assert_eq!(scores, vec![1.0, 0.0]);
     }
 }

@@ -285,123 +285,143 @@ impl LatsAgent {
         objective: &str,
         ctx: &RunContext,
     ) -> Result<LatsResult, AgentError> {
-        let mut nodes = vec![LatsNode {
-            id: 0,
-            parent: None,
-            depth: 0,
-            action: String::new(),
-            observation: String::new(),
-            visits: 0,
-            value: 0.0,
-            terminal: false,
-            success: false,
-        }];
+        let outcome: Result<LatsResult, AgentError> = async {
+            let mut nodes = vec![LatsNode {
+                id: 0,
+                parent: None,
+                depth: 0,
+                action: String::new(),
+                observation: String::new(),
+                visits: 0,
+                value: 0.0,
+                terminal: false,
+                success: false,
+            }];
 
-        for _ in 0..self.config.iterations {
-            ctx.check_governor()?;
-            // 1. Select.
-            let mut current = 0usize;
-            loop {
-                let node = &nodes[current];
-                if node.terminal || node.depth >= self.config.depth {
-                    break;
+            for _ in 0..self.config.iterations {
+                ctx.check_governor()?;
+                // 1. Select.
+                let mut current = 0usize;
+                loop {
+                    let node = &nodes[current];
+                    if node.terminal || node.depth >= self.config.depth {
+                        break;
+                    }
+                    let children: Vec<usize> = nodes
+                        .iter()
+                        .filter(|candidate| candidate.parent == Some(current))
+                        .map(|candidate| candidate.id)
+                        .collect();
+                    if children.is_empty() {
+                        break;
+                    }
+                    let parent_visits = node.visits.max(1);
+                    current = *children
+                        .iter()
+                        .max_by(|left, right| {
+                            uct(&nodes, parent_visits, **left, self.config.exploration)
+                                .partial_cmp(&uct(
+                                    &nodes,
+                                    parent_visits,
+                                    **right,
+                                    self.config.exploration,
+                                ))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .unwrap_or(&current);
                 }
-                let children: Vec<usize> = nodes
-                    .iter()
-                    .filter(|candidate| candidate.parent == Some(current))
-                    .map(|candidate| candidate.id)
-                    .collect();
-                if children.is_empty() {
-                    break;
+
+                // 2. Expand.
+                let mut expanded: Vec<usize> = Vec::new();
+                let can_expand = {
+                    let node = &nodes[current];
+                    !node.terminal && node.depth < self.config.depth
+                };
+                if can_expand {
+                    let child_depth = nodes[current].depth + 1;
+                    let path = path_of(&nodes, current);
+                    let envelope = lats_expand_envelope(objective, &path, self.config.children);
+                    let response = self
+                        .expander
+                        .run_with_context(AgentTask::new(envelope), ctx)
+                        .await?;
+                    let actions = parse_lats_actions(&response).ok_or_else(|| {
+                        AgentError::Other(format!(
+                            "LATS: unparseable actions at node {current}: {response}"
+                        ))
+                    })?;
+                    for action in actions.into_iter().take(self.config.children) {
+                        let outcome = self.environment.step(&path, &action, ctx).await?;
+                        let id = nodes.len();
+                        nodes.push(LatsNode {
+                            id,
+                            parent: Some(current),
+                            depth: child_depth,
+                            action,
+                            observation: outcome.observation,
+                            visits: 0,
+                            value: 0.0,
+                            terminal: outcome.done,
+                            success: outcome.done && outcome.success,
+                        });
+                        expanded.push(id);
+                    }
                 }
-                let parent_visits = node.visits.max(1);
-                current = *children
-                    .iter()
-                    .max_by(|left, right| {
-                        uct(&nodes, parent_visits, **left, self.config.exploration)
-                            .partial_cmp(&uct(
-                                &nodes,
-                                parent_visits,
-                                **right,
-                                self.config.exploration,
-                            ))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .unwrap_or(&current);
+
+                // 3. Simulate from the new node (or the selected one when the
+                //    expansion produced nothing).
+                let start = expanded.first().copied().unwrap_or(current);
+                let value = self.rollout(objective, &nodes, start, ctx).await?;
+
+                // 4. Backpropagate.
+                let mut cursor = Some(start);
+                while let Some(id) = cursor {
+                    nodes[id].visits += 1;
+                    nodes[id].value += value;
+                    cursor = nodes[id].parent;
+                }
             }
 
-            // 2. Expand.
-            let mut expanded: Vec<usize> = Vec::new();
-            let can_expand = {
-                let node = &nodes[current];
-                !node.terminal && node.depth < self.config.depth
-            };
-            if can_expand {
-                let child_depth = nodes[current].depth + 1;
-                let path = path_of(&nodes, current);
-                let envelope = lats_expand_envelope(objective, &path, self.config.children);
-                let response = self
-                    .expander
-                    .run_with_context(AgentTask::new(envelope), ctx)
-                    .await?;
-                let actions = parse_lats_actions(&response).ok_or_else(|| {
-                    AgentError::Other(format!(
-                        "LATS: unparseable actions at node {current}: {response}"
-                    ))
-                })?;
-                for action in actions.into_iter().take(self.config.children) {
-                    let outcome = self.environment.step(&path, &action, ctx).await?;
-                    let id = nodes.len();
-                    nodes.push(LatsNode {
-                        id,
-                        parent: Some(current),
-                        depth: child_depth,
-                        action,
-                        observation: outcome.observation,
-                        visits: 0,
-                        value: 0.0,
-                        terminal: outcome.done,
-                        success: outcome.done && outcome.success,
-                    });
-                    expanded.push(id);
-                }
+            let result = self.best_result(&nodes)?;
+            Ok(result)
+        }
+        .await;
+
+        // A failed search still made decisions; record the failure so the run
+        // ledger never ends without an outcome event.
+        match outcome {
+            Ok(result) => {
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Plan)
+                        .orchestrator("LATS")
+                        .to(format!("{} nodes", result.nodes.len()))
+                        .reason(format!(
+                            "iterations={} best_path={} success={}",
+                            result.iterations,
+                            result.best_path.len(),
+                            result.success
+                        ))
+                        .output_hash(content_hash(&result.answer))
+                })
+                .await;
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Finish)
+                        .orchestrator("LATS")
+                        .output_hash(content_hash(&result.answer))
+                })
+                .await;
+                Ok(result)
             }
-
-            // 3. Simulate from the new node (or the selected one when the
-            //    expansion produced nothing).
-            let start = expanded.first().copied().unwrap_or(current);
-            let value = self.rollout(objective, &nodes, start, ctx).await?;
-
-            // 4. Backpropagate.
-            let mut cursor = Some(start);
-            while let Some(id) = cursor {
-                nodes[id].visits += 1;
-                nodes[id].value += value;
-                cursor = nodes[id].parent;
+            Err(error) => {
+                ctx.record_with(|| {
+                    DecisionEvent::new(DecisionKind::Error)
+                        .orchestrator("LATS")
+                        .error(error.to_string())
+                })
+                .await;
+                Err(error)
             }
         }
-
-        let result = self.best_result(&nodes)?;
-        ctx.record_with(|| {
-            DecisionEvent::new(DecisionKind::Plan)
-                .orchestrator("LATS")
-                .to(format!("{} nodes", result.nodes.len()))
-                .reason(format!(
-                    "iterations={} best_path={} success={}",
-                    result.iterations,
-                    result.best_path.len(),
-                    result.success
-                ))
-                .output_hash(content_hash(&result.answer))
-        })
-        .await;
-        ctx.record_with(|| {
-            DecisionEvent::new(DecisionKind::Finish)
-                .orchestrator("LATS")
-                .output_hash(content_hash(&result.answer))
-        })
-        .await;
-        Ok(result)
     }
 
     async fn rollout(

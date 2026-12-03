@@ -157,6 +157,27 @@ where
     }
 }
 
+#[async_trait]
+impl<L> lc_core::language_models::LogprobChatModel for ChatModelWrapper<L>
+where
+    L: BaseChatModel + lc_core::language_models::LogprobChatModel + Send + Sync,
+    <L as lc_core::language_models::LogprobChatModel>::Error: Into<ProviderError>,
+{
+    type Error = ProviderError;
+
+    async fn chat_with_logprobs(
+        &self,
+        messages: Vec<Message>,
+        top_logprobs: usize,
+        config: Option<RunnableConfig>,
+    ) -> Result<lc_core::language_models::LogprobResult, Self::Error> {
+        self.inner
+            .chat_with_logprobs(messages, top_logprobs, config)
+            .await
+            .map_err(Into::into)
+    }
+}
+
 /// Adapter normalizing a boxed `BaseChatModel`'s error to `ProviderError`.
 ///
 /// `BaseChatModel::bind_tools` returns `Box<dyn BaseChatModel<Error = Self::Error>>`,

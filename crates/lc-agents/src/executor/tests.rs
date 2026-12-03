@@ -2301,3 +2301,38 @@ async fn t7_parallel_invoke_inherits_default_wrapping() {
         "both parallel observations must inherit default wrapping, got: {out}"
     );
 }
+
+#[test]
+fn chat_history_under_the_cap_keeps_the_system_message() {
+    let messages = vec![
+        lc_schema::Message::system("be concise"),
+        lc_schema::Message::human("hi"),
+    ];
+    let kept = super::engine::truncate_chat_messages(messages.clone(), 200);
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0].message_type, lc_schema::MessageType::System);
+    assert_eq!(kept[1].content, "hi");
+}
+
+#[test]
+fn chat_history_truncation_drops_whole_turns() {
+    let messages = vec![
+        lc_schema::Message::system("instructions"),
+        lc_schema::Message::human("old question"),
+        lc_schema::Message::ai("old answer"),
+        lc_schema::Message::human("new question"),
+        lc_schema::Message::ai("new answer"),
+    ];
+    let kept = super::engine::truncate_chat_messages(messages, 3);
+    let kinds: Vec<_> = kept.iter().map(|m| m.message_type.clone()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            lc_schema::MessageType::System,
+            lc_schema::MessageType::Human,
+            lc_schema::MessageType::AI,
+        ]
+    );
+    assert_eq!(kept[1].content, "new question");
+    assert_eq!(kept[2].content, "new answer");
+}

@@ -22,10 +22,10 @@ use lc_core::language_models::{LLMResult, StreamChunk, TokenUsage};
 use lc_schema::Message;
 use lc_shared::tools::ToolCall;
 
-use crate::auth;
+use crate::auth::{self, AuthKeyId};
 use crate::config::RuntimeConfig;
 use crate::metrics::Metrics;
-use crate::session::SessionStore;
+use crate::session::{SessionLocks, SessionStore};
 
 /// Shared server state.
 pub struct RuntimeState<B: ChatBackend + 'static> {
@@ -35,8 +35,23 @@ pub struct RuntimeState<B: ChatBackend + 'static> {
     pub config: Arc<RuntimeConfig>,
     /// Session storage.
     pub sessions: Arc<dyn SessionStore>,
+    /// Per-session serialization locks.
+    pub locks: Arc<SessionLocks>,
     /// Process metrics.
     pub metrics: Arc<Metrics>,
+}
+
+impl<B: ChatBackend + 'static> RuntimeState<B> {
+    /// Prefixes a session id with the caller's key scope when enabled.
+    fn scoped_session(&self, session_id: &str, key: Option<&AuthKeyId>) -> String {
+        if !self.config.session_scope_by_key {
+            return session_id.to_string();
+        }
+        match key {
+            Some(key) => format!("{}_{session_id}", key.0),
+            None => session_id.to_string(),
+        }
+    }
 }
 
 impl<B: ChatBackend + 'static> Clone for RuntimeState<B> {
@@ -45,6 +60,7 @@ impl<B: ChatBackend + 'static> Clone for RuntimeState<B> {
             backend: Arc::clone(&self.backend),
             config: Arc::clone(&self.config),
             sessions: Arc::clone(&self.sessions),
+            locks: Arc::clone(&self.locks),
             metrics: Arc::clone(&self.metrics),
         }
     }
@@ -251,6 +267,7 @@ fn build_context(
 
 async fn chat_completions<B: ChatBackend + 'static>(
     State(state): State<RuntimeState<B>>,
+    key: Option<axum::Extension<AuthKeyId>>,
     Json(request): Json<ChatRequest>,
 ) -> Response {
     if let Err(message) = reject_unsupported(&request) {
@@ -261,7 +278,19 @@ async fn chat_completions<B: ChatBackend + 'static>(
     let streaming = request.stream.unwrap_or(false);
     state.metrics.record_chat(streaming);
 
-    let history = match &request.session_id {
+    let session_id = request
+        .session_id
+        .as_deref()
+        .map(|id| state.scoped_session(id, key.as_ref().map(|key| &key.0)));
+
+    // Serialize one request per session: read history, generate, append under
+    // the same guard so a concurrent request cannot answer from stale history.
+    let session_lock = match &session_id {
+        Some(session_id) => Some(state.locks.lock(session_id).await),
+        None => None,
+    };
+
+    let history = match &session_id {
         Some(session_id) => match state.sessions.history(session_id).await {
             Ok(history) => history,
             Err(error) => {
@@ -279,11 +308,10 @@ async fn chat_completions<B: ChatBackend + 'static>(
         }
     };
 
-    let session_id = request.session_id.clone();
     if streaming {
-        stream_completion(state, messages, user, session_id).await
+        stream_completion(state, messages, user, session_id, session_lock).await
     } else {
-        complete(state, messages, user, session_id).await
+        complete(state, messages, user, session_id, session_lock).await
     }
 }
 
@@ -292,6 +320,7 @@ async fn complete<B: ChatBackend + 'static>(
     messages: Vec<Message>,
     user: Option<Message>,
     session_id: Option<String>,
+    _session_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Response {
     let timeout = Duration::from_secs(state.config.request_timeout_secs);
     let result = match tokio::time::timeout(timeout, state.backend.complete(messages)).await {
@@ -308,7 +337,12 @@ async fn complete<B: ChatBackend + 'static>(
 
     state.metrics.record_usage(result.token_usage.as_ref());
     if let (Some(session_id), Some(user)) = (session_id, user) {
-        let assistant = Message::ai(result.content.clone());
+        let assistant = match &result.tool_calls {
+            Some(calls) if !calls.is_empty() => {
+                Message::ai_with_tool_calls(result.content.clone(), calls.clone())
+            }
+            _ => Message::ai(result.content.clone()),
+        };
         if let Err(error) = state
             .sessions
             .append_turn(&session_id, user, assistant)
@@ -327,6 +361,7 @@ async fn stream_completion<B: ChatBackend + 'static>(
     messages: Vec<Message>,
     user: Option<Message>,
     session_id: Option<String>,
+    session_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Response {
     let timeout = Duration::from_secs(state.config.request_timeout_secs);
     let stream = match tokio::time::timeout(timeout, state.backend.stream_chat(messages)).await {
@@ -344,7 +379,7 @@ async fn stream_completion<B: ChatBackend + 'static>(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
     let task_state = state.clone();
     tokio::spawn(async move {
-        stream_events(task_state, stream, user, session_id, tx).await;
+        stream_events(task_state, stream, user, session_id, tx, session_lock).await;
     });
 
     Sse::new(receiver_stream(rx)).into_response()
@@ -364,6 +399,7 @@ async fn stream_events<B: ChatBackend + 'static>(
     user: Option<Message>,
     session_id: Option<String>,
     tx: mpsc::Sender<Result<Event, Infallible>>,
+    _session_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) {
     let id = completion_id();
     let created = now();
@@ -372,8 +408,25 @@ async fn stream_events<B: ChatBackend + 'static>(
     let mut usage: Option<TokenUsage> = None;
     let mut finish_reason: Option<String> = None;
     let mut had_tools = false;
+    let mut tool_calls: Option<Vec<ToolCall>> = None;
+    let idle_timeout = Duration::from_secs(state.config.request_timeout_secs);
 
-    while let Some(item) = stream.next().await {
+    loop {
+        let item = match tokio::time::timeout(idle_timeout, stream.next()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                state.metrics.record_error();
+                let payload = json!({
+                    "error": { "message": "stream idle timeout", "type": "server_error" }
+                });
+                let _ = tx
+                    .send(Ok(Event::default().data(payload.to_string())))
+                    .await;
+                // A failed stream must not send the success terminator.
+                return;
+            }
+        };
         match item {
             Ok(chunk) => {
                 if let Some(reported) = chunk.token_usage.clone() {
@@ -382,6 +435,11 @@ async fn stream_events<B: ChatBackend + 'static>(
                 text.push_str(&chunk.text);
                 let has_tools = chunk.tool_calls.is_some();
                 had_tools |= has_tools;
+                if let Some(ref calls) = chunk.tool_calls {
+                    if !calls.is_empty() {
+                        tool_calls = Some(calls.clone());
+                    }
+                }
                 if let Some(reason) = &chunk.finish_reason {
                     finish_reason = Some(reason.clone());
                 }
@@ -416,7 +474,7 @@ async fn stream_events<B: ChatBackend + 'static>(
                 let _ = tx
                     .send(Ok(Event::default().data(payload.to_string())))
                     .await;
-                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                // A failed stream must not send the success terminator.
                 return;
             }
         }
@@ -455,7 +513,10 @@ async fn stream_events<B: ChatBackend + 'static>(
     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
 
     if let (Some(session_id), Some(user)) = (session_id, user) {
-        let assistant = Message::ai(text);
+        let assistant = match tool_calls {
+            Some(calls) => Message::ai_with_tool_calls(text, calls),
+            None => Message::ai(text),
+        };
         if let Err(error) = state
             .sessions
             .append_turn(&session_id, user, assistant)
@@ -584,6 +645,7 @@ pub async fn run<B: ChatBackend + 'static>(
         backend,
         config: Arc::new(config),
         sessions,
+        locks: Arc::new(SessionLocks::new()),
         metrics: Arc::new(Metrics::default()),
     };
     let app = router(state);
@@ -710,12 +772,14 @@ mod tests {
             model: "mock-model".to_string(),
             max_messages: 20,
             max_sessions: 1024,
+            session_scope_by_key: false,
             request_timeout_secs: 5,
         };
         router(RuntimeState {
             backend,
             config: Arc::new(config),
             sessions: Arc::new(MemorySessionStore::new(20)),
+            locks: Arc::new(SessionLocks::new()),
             metrics: Arc::new(Metrics::default()),
         })
     }

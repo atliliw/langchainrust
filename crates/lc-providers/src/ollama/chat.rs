@@ -275,6 +275,10 @@ impl OllamaChat {
             body["top_p"] = json!(top_p);
         }
 
+        if let Some(penalty) = self.config.repeat_penalty {
+            body["repeat_penalty"] = json!(penalty);
+        }
+
         if decision.is_none_or(|decision| decision.native_tools) {
             if let Some(tools) = &self.config.tools {
                 body["tools"] = serde_json::to_value(tools).unwrap_or(serde_json::Value::Null);
@@ -289,6 +293,19 @@ impl OllamaChat {
                     Ok(json_value) if json_value.is_object() => body["tool_choice"] = json_value,
                     _ => body["tool_choice"] = json!(tool_choice),
                 }
+            }
+        }
+
+        if decision.is_none_or(|decision| decision.structured_output) {
+            if let Some(output) = &self.config.json_schema {
+                body["response_format"] = json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": output.name(),
+                        "schema": output.schema(),
+                        "strict": output.is_strict(),
+                    },
+                });
             }
         }
 
@@ -374,6 +391,9 @@ impl OllamaChat {
         if messages.iter().any(crate::capability::message_has_audio) {
             requested.push(Capability::Audio);
         }
+        if self.config.json_schema.is_some() {
+            requested.push(Capability::StructuredOutput);
+        }
         requested
     }
 
@@ -392,7 +412,12 @@ impl OllamaChat {
             policy: &self.config.capability_policy,
             observer: self.config.capability_observer.as_ref(),
         };
-        crate::capability::prepare(&gate, messages, requested, None).map_err(OllamaError::Config)
+        let schema = self
+            .config
+            .json_schema
+            .as_ref()
+            .map(|output| output.schema());
+        crate::capability::prepare(&gate, messages, requested, schema).map_err(OllamaError::Config)
     }
 
     async fn chat_internal(&self, messages: Vec<Message>) -> Result<LLMResult, OllamaError> {
@@ -1361,5 +1386,42 @@ mod null_content_tests {
             body["tool_choice"],
             serde_json::json!({"type": "function", "function": {"name": "structured_output"}}),
         );
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+    use lc_core::JsonSchemaOutput;
+    use lc_schema::Message;
+    use serde_json::json;
+
+    #[test]
+    fn native_json_schema_lands_in_request_body() {
+        let schema = JsonSchemaOutput::new(
+            "out",
+            json!({"type": "object", "properties": {"value": {"type": "integer"}}}),
+        );
+        let chat = OllamaChat::with_config(OllamaConfig::new("m").with_json_schema(schema));
+
+        let body = chat.build_request_body(vec![Message::human("hi")], false);
+        assert_eq!(body["response_format"]["type"], json!("json_schema"));
+        assert!(body["response_format"]["json_schema"]["schema"]["properties"].is_object());
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+    use lc_schema::Message;
+
+    #[test]
+    fn repeat_penalty_lands_in_the_request_body() {
+        let chat = OllamaChat::with_config(OllamaConfig::new("m").with_repeat_penalty(1.2));
+        let body = chat.build_request_body(vec![Message::human("hi")], false);
+        let value = body["repeat_penalty"]
+            .as_f64()
+            .expect("repeat_penalty must serialize as a number");
+        assert!((value - 1.2).abs() < 1e-6, "got {value}");
     }
 }

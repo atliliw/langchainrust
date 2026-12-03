@@ -88,6 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model: "mock-model".to_string(),
         max_messages: 20,
         max_sessions: 1024,
+        session_scope_by_key: false,
         request_timeout_secs: 10,
     };
     let sessions = Arc::new(

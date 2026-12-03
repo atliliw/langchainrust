@@ -137,7 +137,8 @@ pub use colbert_finetune::{
 };
 pub use neural_rerank::{rerank_async, AsyncReranker, CohereRerank, JinaRerank};
 pub use reranking::{
-    BM25Reranker, KeywordReranker, Reranker, RerankingConfig, RerankingError, RerankingExecutor,
+    BM25Reranker, CrossEncoder, KeywordReranker, LocalCrossEncoderReranker, Reranker,
+    RerankingConfig, RerankingError, RerankingExecutor,
 };
 
 #[cfg(feature = "graph-postgres")]

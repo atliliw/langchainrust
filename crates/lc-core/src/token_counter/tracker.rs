@@ -1,10 +1,13 @@
 //! Token-tracking LLM wrapper and cost estimation
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::language_models::{BaseLanguageModel, LLMResult, StreamChunk, TokenUsage};
+use crate::language_models::{
+    BaseLanguageModel, LLMResult, LogprobChatModel, LogprobResult, StreamChunk, TokenUsage,
+};
 use crate::observability::{MetricsSink, ObsEvent, TokenUsageEvent};
 use crate::runnables::Runnable;
 use crate::runnables::{RUN_META_COST_SCOPE, RUN_META_TRACE_ID};
@@ -61,6 +64,154 @@ pub struct TokenTrackingLLM<L: BaseChatModel> {
     /// Provider slug used when pricing calls (`"openai"`, ...); `None` prices by
     /// model-only table entries.
     provider: Option<String>,
+}
+
+/// Everything needed to close out a streamed call exactly once, whether the
+/// consumer drains the stream or drops it early.
+struct StreamFinalizeState {
+    recorded: Arc<Mutex<TokenUsage>>,
+    text: Arc<Mutex<String>>,
+    usage: Arc<Mutex<TrackerTokenUsage>>,
+    counter: Arc<dyn TokenCounter>,
+    estimated_prompt: usize,
+    tracker: Option<Arc<CostTracker>>,
+    sink: Option<Arc<dyn MetricsSink>>,
+    provider: Option<String>,
+    model: String,
+    trace: Option<String>,
+    scope: Option<String>,
+    /// Runtime captured when the stream was created, so Drop can still schedule
+    /// finalization when the stream is dropped outside `Handle::try_current`.
+    handle: Option<tokio::runtime::Handle>,
+    /// Serializes finalization attempts; a canceled attempt releases it and a
+    /// retry re-runs from the start.
+    finalize_lock: Arc<Mutex<()>>,
+    /// Stable id for this stream. `CostTracker` uses it to make finalization
+    /// idempotent across retries.
+    stream_id: u64,
+    /// Whether the estimated usage was already added to the tracker's own
+    /// cumulative counter.
+    usage_added: Arc<AtomicBool>,
+    /// Whether the estimated-usage token event was already exported.
+    estimate_event_sent: Arc<AtomicBool>,
+}
+
+static STREAM_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+async fn finalize_stream(state: Arc<StreamFinalizeState>, done: Arc<AtomicBool>) {
+    let _guard = state.finalize_lock.lock().await;
+    if done.load(Ordering::Acquire) {
+        return;
+    }
+
+    let (prompt, completion, total) = {
+        let recorded = state.recorded.lock().await;
+        (
+            recorded.prompt_tokens,
+            recorded.completion_tokens,
+            recorded.total_tokens,
+        )
+    };
+    if prompt > 0 || completion > 0 || total > 0 {
+        // Aggregates were recorded chunk by chunk; close the single per-call
+        // record and Cost event with the complete stream totals. `stream_id`
+        // makes a retry after cancellation a no-op.
+        if let Some(tracker) = &state.tracker {
+            tracker
+                .finish_stream_once(
+                    state.stream_id,
+                    state.trace.as_deref(),
+                    state.scope.as_deref(),
+                    state.provider.as_deref(),
+                    &state.model,
+                    prompt,
+                    completion,
+                )
+                .await;
+        }
+        done.store(true, Ordering::Release);
+        return;
+    }
+
+    // The stream never reported usage: estimate from the text delivered so far.
+    let completion = state.counter.count_tokens(&state.text.lock().await) as usize;
+    let prompt = state.estimated_prompt;
+    let total = prompt + completion;
+    if !state.usage_added.load(Ordering::Acquire) {
+        state.usage.lock().await.add(prompt, completion);
+        state.usage_added.store(true, Ordering::Release);
+    }
+    // Mark the estimate event only after the export returns, so a cancelled
+    // export is retried instead of being permanently treated as sent.
+    if !state.estimate_event_sent.load(Ordering::Acquire) {
+        if let Some(sink) = &state.sink {
+            let evt = ObsEvent::TokenUsage(TokenUsageEvent {
+                usage: TokenUsage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: total,
+                    ..TokenUsage::default()
+                },
+                trace_id: state.trace.clone(),
+                provider: state.provider.clone(),
+                model: Some(state.model.clone()),
+            });
+            if let Err(e) = sink.export(&evt).await {
+                log::warn!(target: "lc_core::token_counter", "token usage export failed: {e}");
+            }
+        }
+        state.estimate_event_sent.store(true, Ordering::Release);
+    }
+    if let Some(tracker) = &state.tracker {
+        tracker
+            .record_stream_estimate_once(
+                state.stream_id,
+                state.trace.as_deref(),
+                state.scope.as_deref(),
+                state.provider.as_deref(),
+                &state.model,
+                prompt,
+                completion,
+            )
+            .await;
+    }
+    done.store(true, Ordering::Release);
+}
+
+/// Drop guard that finalizes a streamed call if the consumer stops early.
+///
+/// The terminal `finish` future calls [`StreamFinalizer::finalize`] on normal
+/// completion. Dropping the stream before that future is polled runs the same
+/// finalization in a spawned task, so token totals, the per-call cost record,
+/// and the Cost event stay consistent.
+struct StreamFinalizer {
+    state: Arc<StreamFinalizeState>,
+    done: Arc<AtomicBool>,
+}
+
+impl StreamFinalizer {
+    async fn finalize(&self) {
+        finalize_stream(self.state.clone(), self.done.clone()).await;
+    }
+}
+
+impl Drop for StreamFinalizer {
+    fn drop(&mut self) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.state.handle.clone());
+        let Some(handle) = handle else {
+            return;
+        };
+        let state = self.state.clone();
+        let done = self.done.clone();
+        handle.spawn(async move {
+            finalize_stream(state, done).await;
+        });
+    }
 }
 
 impl<L: BaseChatModel> TokenTrackingLLM<L> {
@@ -358,61 +509,116 @@ where
         let sink = self.metrics_sink.clone();
         let cost_tracker = self.cost_tracker.clone();
         let provider = self.provider.clone();
-        // F-15: a forwarded stream may carry `token_usage` on *every* delta chunk
-        // (compatible endpoints report running totals per chunk). Count the first
-        // usage-bearing chunk only, so usage/cost are not multiplied by the number
-        // of chunks. Mirrors the once-guard in `router_llm/mod.rs`.
-        let recorded_once = Arc::new(AtomicBool::new(false));
-        let finished_recorded = recorded_once.clone();
+        // A stream may carry `token_usage` on several chunks. Compatible
+        // endpoints report running cumulative totals, so record the delta of
+        // each component as soon as it grows. Deferring everything to the end
+        // of the stream would lose the whole call when the provider errors or
+        // the consumer stops polling early: dropping the stream skips the
+        // terminal future entirely.
+        let recorded: Arc<Mutex<TokenUsage>> = Arc::new(Mutex::new(TokenUsage::default()));
         let text = Arc::new(Mutex::new(String::new()));
-        let finished_text = text.clone();
-        let finished_tracker = cost_tracker.clone();
-        let finished_usage = usage.clone();
-        let finished_provider = provider.clone();
-        let finished_model = model_name.clone();
-        let finished_scope = cost_scope.clone();
-        let finished_trace = trace_id.clone();
-        let counter = self.counter.clone();
+        let finalizer = StreamFinalizer {
+            state: Arc::new(StreamFinalizeState {
+                recorded: recorded.clone(),
+                text: text.clone(),
+                usage: usage.clone(),
+                counter: self.counter.clone(),
+                estimated_prompt,
+                tracker: cost_tracker.clone(),
+                sink: sink.clone(),
+                provider: provider.clone(),
+                model: model_name.clone(),
+                trace: trace_id.clone(),
+                scope: cost_scope.clone(),
+                handle: tokio::runtime::Handle::try_current().ok(),
+                finalize_lock: Arc::new(Mutex::new(())),
+                stream_id: STREAM_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+                usage_added: Arc::new(AtomicBool::new(false)),
+                estimate_event_sent: Arc::new(AtomicBool::new(false)),
+            }),
+            done: Arc::new(AtomicBool::new(false)),
+        };
         let stream = stream.then(move |item| {
-            let cost_scope = cost_scope.clone();
-            let trace_id = trace_id.clone();
+            let recorded = recorded.clone();
+            let text = text.clone();
             let usage = usage.clone();
             let sink = sink.clone();
             let cost_tracker = cost_tracker.clone();
             let provider = provider.clone();
             let model_name = model_name.clone();
-            let recorded_once = recorded_once.clone();
-            let text = text.clone();
+            let cost_scope = cost_scope.clone();
+            let trace_id = trace_id.clone();
             async move {
                 if let Ok(chunk) = &item {
                     text.lock().await.push_str(&chunk.text);
-                    if let Some(u) = &chunk.token_usage {
-                        // Skip every usage-bearing chunk after the first.
-                        if recorded_once.swap(true, Ordering::Relaxed) {
-                            return item;
-                        }
-                        usage.lock().await.add(u.prompt_tokens, u.completion_tokens);
-                        if let Some(tracker) = &cost_tracker {
-                            tracker
-                                .record_scoped(
-                                    trace_id.as_deref(),
-                                    cost_scope.as_deref(),
-                                    provider.as_deref(),
-                                    &model_name,
-                                    u.prompt_tokens,
-                                    u.completion_tokens,
-                                )
-                                .await;
-                        }
-                        if let Some(sink) = &sink {
-                            let evt = ObsEvent::TokenUsage(TokenUsageEvent {
-                                usage: u.clone(),
-                                trace_id: trace_id.clone(),
-                                provider: provider.clone(),
-                                model: Some(model_name.clone()),
-                            });
-                            if let Err(e) = sink.export(&evt).await {
-                                log::warn!(target: "lc_core::token_counter", "token usage export failed: {e}");
+                    if let Some(reported) = &chunk.token_usage {
+                        let (prompt, completion, first_usage) = {
+                            let mut recorded = recorded.lock().await;
+                            let first_usage = recorded.prompt_tokens == 0
+                                && recorded.completion_tokens == 0
+                                && recorded.total_tokens == 0;
+                            let prompt = reported
+                                .prompt_tokens
+                                .saturating_sub(recorded.prompt_tokens);
+                            let completion = reported
+                                .completion_tokens
+                                .saturating_sub(recorded.completion_tokens);
+                            recorded.prompt_tokens =
+                                recorded.prompt_tokens.max(reported.prompt_tokens);
+                            recorded.completion_tokens =
+                                recorded.completion_tokens.max(reported.completion_tokens);
+                            recorded.total_tokens =
+                                recorded.total_tokens.max(reported.total_tokens);
+                            (prompt, completion, first_usage)
+                        };
+                        if prompt > 0 || completion > 0 {
+                            usage.lock().await.add(prompt, completion);
+                            if let Some(tracker) = &cost_tracker {
+                                if first_usage {
+                                    tracker
+                                        .begin_stream_scoped(
+                                            cost_scope.as_deref(),
+                                            provider.as_deref(),
+                                            &model_name,
+                                            prompt,
+                                            completion,
+                                        )
+                                        .await;
+                                } else {
+                                    // Later chunks of the same streaming call
+                                    // must not count as extra model calls.
+                                    tracker
+                                        .record_stream_increment_scoped(
+                                            cost_scope.as_deref(),
+                                            provider.as_deref(),
+                                            &model_name,
+                                            prompt,
+                                            completion,
+                                        )
+                                        .await;
+                                }
+                            }
+                            if let Some(sink) = &sink {
+                                // Emit the delta, not a running snapshot: sinks
+                                // that sum token events would otherwise count
+                                // the same tokens once per chunk.
+                                let evt = ObsEvent::TokenUsage(TokenUsageEvent {
+                                    usage: TokenUsage {
+                                        prompt_tokens: prompt,
+                                        completion_tokens: completion,
+                                        total_tokens: prompt + completion,
+                                        ..TokenUsage::default()
+                                    },
+                                    trace_id: trace_id.clone(),
+                                    provider: provider.clone(),
+                                    model: Some(model_name.clone()),
+                                });
+                                if let Err(e) = sink.export(&evt).await {
+                                    log::warn!(
+                                        target: "lc_core::token_counter",
+                                        "token usage export failed: {e}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -421,25 +627,10 @@ where
             }
         });
         let finish = futures_util::stream::once(async move {
-            if !finished_recorded.swap(true, Ordering::Relaxed) {
-                let completion = counter.count_tokens(&finished_text.lock().await) as usize;
-                finished_usage
-                    .lock()
-                    .await
-                    .add(estimated_prompt, completion);
-                if let Some(tracker) = finished_tracker {
-                    tracker
-                        .record_scoped(
-                            finished_trace.as_deref(),
-                            finished_scope.as_deref(),
-                            finished_provider.as_deref(),
-                            &finished_model,
-                            estimated_prompt,
-                            completion,
-                        )
-                        .await;
-                }
-            }
+            // Normal completion: close out once. If the consumer drops the
+            // stream before this future is polled, `StreamFinalizer`'s Drop
+            // runs the same finalization in a spawned task.
+            finalizer.finalize().await;
             None::<Result<StreamChunk, L::Error>>
         })
         .filter_map(|item| async move { item });
@@ -497,6 +688,86 @@ impl ModelPricing {
     pub fn calculate(&self, prompt: usize, completion: usize) -> f64 {
         (prompt as f64 / 1000.0) * self.prompt_price_per_1k
             + (completion as f64 / 1000.0) * self.completion_price_per_1k
+    }
+}
+
+#[async_trait]
+impl<L> LogprobChatModel for TokenTrackingLLM<L>
+where
+    L: BaseChatModel + LogprobChatModel + Send + Sync,
+{
+    type Error = <L as LogprobChatModel>::Error;
+
+    async fn chat_with_logprobs(
+        &self,
+        messages: Vec<Message>,
+        top_logprobs: usize,
+        config: Option<RunnableConfig>,
+    ) -> Result<LogprobResult, Self::Error> {
+        let estimated_prompt = self.counter.count_messages(&messages);
+        let cost_scope = read_cost_scope(config.as_ref()).map(str::to_string);
+        let trace_id = read_trace_id(config.as_ref()).map(str::to_string);
+
+        let result = self
+            .llm
+            .chat_with_logprobs(messages, top_logprobs, config)
+            .await?;
+
+        let (prompt, completion) = result
+            .token_usage
+            .as_ref()
+            .map(|usage| (usage.prompt_tokens, usage.completion_tokens))
+            .unwrap_or((
+                estimated_prompt as usize,
+                self.counter.count_tokens(&result.content) as usize,
+            ));
+
+        self.usage.lock().await.add(prompt, completion);
+
+        let model = if result.model.is_empty() {
+            self.llm.model_name().to_string()
+        } else {
+            result.model.clone()
+        };
+
+        if let Some(tracker) = &self.cost_tracker {
+            tracker
+                .record_scoped(
+                    trace_id.as_deref(),
+                    cost_scope.as_deref(),
+                    self.provider.as_deref(),
+                    self.llm.model_name(),
+                    prompt,
+                    completion,
+                )
+                .await;
+        }
+
+        if let Some(sink) = &self.metrics_sink {
+            let event = ObsEvent::TokenUsage(TokenUsageEvent {
+                usage: TokenUsage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: result
+                        .token_usage
+                        .as_ref()
+                        .map(|usage| usage.total_tokens)
+                        .unwrap_or(prompt + completion),
+                    ..TokenUsage::default()
+                },
+                trace_id,
+                provider: self.provider.clone(),
+                model: Some(model),
+            });
+            if let Err(error) = sink.export(&event).await {
+                log::warn!(
+                    target: "lc_core::token_counter",
+                    "token usage export failed: {error}"
+                );
+            }
+        }
+
+        Ok(result)
     }
 }
 
@@ -790,6 +1061,73 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 100);
         assert_eq!(usage.completion_tokens, 20);
         assert_eq!(usage.total_tokens, 120);
+    }
+
+    /// Usage reported before the consumer stops polling must already be
+    /// recorded: dropping the stream skips the terminal accounting future.
+    #[tokio::test]
+    async fn stream_usage_is_recorded_without_reaching_the_end() {
+        use crate::cost::{ModelPrice, PricingTable};
+
+        let table = PricingTable::new().with("mock", "mock-model", ModelPrice::new(1.0, 2.0));
+        let tracker = Arc::new(CostTracker::new(Arc::new(table)));
+        let llm = MockChatModel {
+            chat_usage: None,
+            stream_usage: Some(TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                total_tokens: 120,
+                ..TokenUsage::default()
+            }),
+            tool_capable: false,
+            stream_usage_every_chunk: true,
+        };
+        let tracked = TokenTrackingLLM::new(llm, Arc::new(CharRatioCounter::new(4)))
+            .with_provider("mock")
+            .with_cost_tracker(tracker.clone());
+
+        let mut stream = tracked
+            .stream_chat(vec![Message::human("hi")], None)
+            .await
+            .unwrap();
+        assert!(stream.next().await.is_some());
+        drop(stream);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let usage = tracked.get_usage().await;
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 20);
+        assert_eq!(usage.total_tokens, 120);
+        // The Drop finalizer closes the per-call record and cost event even
+        // though the terminal future never ran.
+        assert_eq!(tracker.records().await.len(), 1);
+        assert!((tracker.total_cost_usd().await - 0.14).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn stream_estimate_is_recorded_without_reaching_the_end() {
+        let tracker = Arc::new(CostTracker::with_builtin_prices());
+        let llm = MockChatModel {
+            chat_usage: None,
+            stream_usage: None,
+            tool_capable: false,
+            stream_usage_every_chunk: false,
+        };
+        let tracked = TokenTrackingLLM::new(llm, Arc::new(CharRatioCounter::new(4)))
+            .with_cost_tracker(tracker.clone());
+
+        let mut stream = tracked
+            .stream_chat(vec![Message::human("hi")], None)
+            .await
+            .unwrap();
+        assert!(stream.next().await.is_some());
+        drop(stream);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let usage = tracked.get_usage().await;
+        assert!(usage.total_tokens > 0, "estimate should still be recorded");
+        assert_eq!(tracker.records().await.len(), 1);
+        assert_eq!(tracker.report().await.calls, 1);
     }
 
     #[tokio::test]

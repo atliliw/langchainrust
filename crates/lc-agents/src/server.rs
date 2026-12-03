@@ -316,9 +316,15 @@ async fn chat_completions<B: ChatBackend + 'static>(
                 });
                 let finish_reason = if let Some(calls) = &result.tool_calls {
                     message["tool_calls"] = wire_tool_calls(calls);
-                    "tool_calls"
+                    result
+                        .finish_reason
+                        .clone()
+                        .unwrap_or_else(|| "tool_calls".to_string())
                 } else {
-                    "stop"
+                    result
+                        .finish_reason
+                        .clone()
+                        .unwrap_or_else(|| "stop".to_string())
                 };
                 Json(json!({
                     "id": completion_id(),
@@ -351,9 +357,15 @@ async fn stream_completion<B: ChatBackend + 'static>(
     let id = completion_id();
     let created = now();
     let model = state.model;
+    let id_tail = id.clone();
+    let model_tail = model.clone();
 
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let terminal_failed = failed.clone();
+    let terminal_reason: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let reason_for_map = terminal_reason.clone();
+    let reason_for_tail = terminal_reason.clone();
     let events = futures_util::stream::unfold((stream, false), |(mut stream, ended)| async move {
         if ended {
             return None;
@@ -370,11 +382,16 @@ async fn stream_completion<B: ChatBackend + 'static>(
                 if let Some(calls) = &chunk.tool_calls {
                     delta["tool_calls"] = wire_tool_call_deltas(calls);
                 }
-                let finish_reason = if has_tools {
-                    Value::String("tool_calls".to_string())
-                } else {
-                    Value::Null
-                };
+                if let Some(reason) = &chunk.finish_reason {
+                    if let Ok(mut slot) = reason_for_map.lock() {
+                        *slot = Some(reason.clone());
+                    }
+                } else if has_tools {
+                    if let Ok(mut slot) = reason_for_map.lock() {
+                        *slot = Some("tool_calls".to_string());
+                    }
+                }
+                let finish_reason = Value::Null;
                 json!({
                     "id": id,
                     "object": "chat.completion.chunk",
@@ -397,12 +414,26 @@ async fn stream_completion<B: ChatBackend + 'static>(
     .chain(
         futures_util::stream::once(async move {
             if terminal_failed.load(std::sync::atomic::Ordering::Relaxed) {
-                None
-            } else {
-                Some(Ok(Event::default().data("[DONE]")))
+                return Vec::new();
             }
+            let reason = reason_for_tail
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+                .unwrap_or_else(|| "stop".to_string());
+            let terminal = json!({
+                "id": id_tail,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_tail,
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": reason }]
+            });
+            vec![
+                Ok::<Event, Infallible>(Event::default().data(terminal.to_string())),
+                Ok(Event::default().data("[DONE]")),
+            ]
         })
-        .filter_map(std::future::ready),
+        .flat_map(futures_util::stream::iter),
     );
 
     Sse::new(events).into_response()

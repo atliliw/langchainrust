@@ -194,8 +194,11 @@ enum TailFix {
 /// append. A missing file is an empty branch; only the trailing torn line is
 /// tolerated.
 fn read_events_with_tail(path: &Path) -> Result<(Vec<SessionEvent>, TailFix), SessionError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    // Byte-oriented: a crash while writing a multi-byte character leaves an
+    // invalid UTF-8 tail. `read_to_string` would reject the whole file, losing
+    // every complete line before it.
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok((Vec::new(), TailFix::None))
         }
@@ -209,39 +212,49 @@ fn read_events_with_tail(path: &Path) -> Result<(Vec<SessionEvent>, TailFix), Se
 
     let mut events = Vec::new();
     let mut torn = false;
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<SessionEvent>(line) {
-            Ok(event) => events.push(event),
-            // A crash during an append can leave a torn final line. Ignore
-            // only the trailing one; corruption in the middle is an error.
-            Err(error) if lines.peek().is_none() => {
-                torn = true;
-                log::warn!(
-                    target: "lc_sessions::events::file_store",
-                    "ignoring torn trailing event in {}: {error}",
-                    path.display()
-                );
+    let len = bytes.len();
+    let mut start = 0usize;
+
+    while start < len {
+        let newline = bytes[start..].iter().position(|byte| *byte == b'\n');
+        let end = newline.map(|offset| start + offset).unwrap_or(len);
+        let line = &bytes[start..end];
+        let is_last = end == len;
+
+        if !line.iter().all(|byte| byte.is_ascii_whitespace()) {
+            match serde_json::from_slice::<SessionEvent>(line) {
+                Ok(event) => events.push(event),
+                // A crash during an append can leave a torn final line. Ignore
+                // only the trailing one; corruption in the middle is an error.
+                Err(error) if is_last => {
+                    torn = true;
+                    log::warn!(
+                        target: "lc_sessions::events::file_store",
+                        "ignoring torn trailing event in {}: {error}",
+                        path.display()
+                    );
+                }
+                Err(error) => {
+                    return Err(SessionError::StoreError(format!(
+                        "parse {}: {error}",
+                        path.display()
+                    )))
+                }
             }
-            Err(error) => {
-                return Err(SessionError::StoreError(format!(
-                    "parse {}: {error}",
-                    path.display()
-                )))
-            }
         }
+
+        if is_last {
+            break;
+        }
+        start = end + 1;
     }
     events.sort_by_key(|event| event.id);
 
-    let tail = if text.is_empty() || text.ends_with('\n') {
+    let tail = if bytes.is_empty() || bytes.last() == Some(&b'\n') {
         TailFix::None
     } else if torn {
         // Drop the torn bytes, keeping every complete line.
-        let keep = text
-            .as_bytes()
+        let keep = bytes
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map(|position| position as u64 + 1)

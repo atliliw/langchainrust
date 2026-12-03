@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 
-use super::{Orchestrator, RunContext};
+use super::{Orchestrator, OrchestratorOutcome, RunContext};
 use crate::task::AgentTask;
 use crate::AgentError;
 
@@ -42,6 +42,14 @@ impl Orchestrator for TaskAdapter {
         task: Self::Input,
         ctx: &RunContext,
     ) -> Result<Self::Output, AgentError> {
+        self.run_with_context_measured(task, ctx).await?.output
+    }
+
+    async fn run_with_context_measured(
+        &self,
+        task: Self::Input,
+        ctx: &RunContext,
+    ) -> Result<OrchestratorOutcome<Self::Output>, AgentError> {
         log::debug!(
             target: "lc_agents::orchestrator",
             "TaskAdapter dispatch objective='{}' trace_id = {}",
@@ -52,28 +60,50 @@ impl Orchestrator for TaskAdapter {
             governor.check()?;
         }
         let objective_chars = task.objective.chars().count();
-        let output = self.inner.run_with_context(task.objective, ctx).await?;
-        if let Some(governor) = &ctx.governor {
-            match self.inner.last_usage() {
-                Some(usage) => {
-                    if let Some(tokens) = usage.tokens {
-                        governor.record_tokens(tokens);
-                    } else {
-                        // The worker ran but did not report tokens.
-                        governor.record_estimated_tokens(objective_chars + output.chars().count());
+        // The inner measured entry point returns this run's usage together
+        // with its output, so parallel branches sharing one context cannot
+        // overwrite or consume each other's records.
+        let mut outcome = self
+            .inner
+            .run_with_context_measured(task.objective, ctx)
+            .await?;
+        if !outcome.usage_recorded {
+            if let Some(governor) = &ctx.governor {
+                match outcome.usage {
+                    Some(usage) => {
+                        if let Some(tokens) = usage.tokens {
+                            governor.record_tokens(tokens);
+                        } else {
+                            // The worker ran but did not report tokens.
+                            let output_chars = outcome
+                                .output
+                                .as_ref()
+                                .map(|output| output.chars().count())
+                                .unwrap_or(0);
+                            governor.record_estimated_tokens(objective_chars + output_chars);
+                        }
+                        if let Some(cost) = usage.cost_usd {
+                            governor.record_cost_usd(cost);
+                        }
                     }
-                    if let Some(cost) = usage.cost_usd {
-                        governor.record_cost_usd(cost);
+                    None => {
+                        // No usage reporting: keep the documented chars/4
+                        // estimate so the aggregate cap still bounds a
+                        // multi-worker run.
+                        let output_chars = outcome
+                            .output
+                            .as_ref()
+                            .map(|output| output.chars().count())
+                            .unwrap_or(0);
+                        governor.record_estimated_tokens(objective_chars + output_chars);
                     }
-                }
-                None => {
-                    // No usage reporting: keep the documented chars/4 estimate
-                    // so the aggregate cap still bounds a multi-worker run.
-                    governor.record_estimated_tokens(objective_chars + output.chars().count());
                 }
             }
+            // Whether or not a governor is attached, mark the usage as handled
+            // so an outer adapter does not record it again.
+            outcome.usage_recorded = true;
         }
-        Ok(output)
+        Ok(outcome)
     }
 }
 

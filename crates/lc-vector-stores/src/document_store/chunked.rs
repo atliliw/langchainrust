@@ -291,8 +291,8 @@ impl ChunkedDocumentStoreTrait for InMemoryChunkedDocumentStore {
         &self,
         parent_id: &str,
     ) -> Result<Vec<ChunkDocument>, VectorStoreError> {
-        let mapping = lock_error(self.parent_to_chunks.read())?;
         let chunks = lock_error(self.chunks.read())?;
+        let mapping = lock_error(self.parent_to_chunks.read())?;
 
         let chunk_ids = mapping.get(parent_id).cloned().unwrap_or_default();
 
@@ -318,6 +318,14 @@ impl ChunkedDocumentStoreTrait for InMemoryChunkedDocumentStore {
             mapping.get(parent_id).cloned().unwrap_or_default()
         };
 
+        // Lock order is parents → chunks → mapping everywhere, matching the
+        // write paths. Holding chunks first and waiting for the mapping while a
+        // reader holds the mapping and waits for chunks deadlocks.
+        {
+            let mut parents = lock_error(self.parent_docs.write())?;
+            parents.remove(parent_id);
+        }
+
         {
             let mut chunks = lock_error(self.chunks.write())?;
             for chunk_id in &chunk_ids {
@@ -328,11 +336,6 @@ impl ChunkedDocumentStoreTrait for InMemoryChunkedDocumentStore {
         {
             let mut mapping = lock_error(self.parent_to_chunks.write())?;
             mapping.remove(parent_id);
-        }
-
-        {
-            let mut parents = lock_error(self.parent_docs.write())?;
-            parents.remove(parent_id);
         }
 
         Ok(())
@@ -411,8 +414,8 @@ impl ChunkedDocumentStoreTrait for InMemoryChunkedDocumentStore {
         &self,
         parent_id: &str,
     ) -> Result<Vec<ChunkDocument>, VectorStoreError> {
-        let mapping = lock_error(self.parent_to_chunks.read())?;
         let chunks = lock_error(self.chunks.read())?;
+        let mapping = lock_error(self.parent_to_chunks.read())?;
 
         let chunk_ids = mapping.get(parent_id).cloned().unwrap_or_default();
 

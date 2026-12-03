@@ -4,10 +4,48 @@
 //! so a file/Postgres backend can be added without touching the HTTP layer.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use lc_schema::Message;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
+
+/// Per-session serialization: one request at a time may run for a session id.
+///
+/// Without this, two concurrent requests both read the same history, call the
+/// model, and append in completion order — the second answer never sees the
+/// first request.
+#[derive(Debug, Default)]
+pub struct SessionLocks {
+    inner: RwLock<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl SessionLocks {
+    /// Creates an empty lock registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires the session's exclusive lock. The guard is held until dropped.
+    pub async fn lock(&self, session_id: &str) -> OwnedMutexGuard<()> {
+        let mut map = self.inner.write().await;
+        // Drop unlocked entries so the registry does not grow forever.
+        if map.len() > 4096 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        let lock = map
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        drop(map);
+        lock.lock_owned().await
+    }
+
+    /// Number of tracked session locks (metrics/tests).
+    pub async fn count(&self) -> usize {
+        self.inner.read().await.len()
+    }
+}
 
 /// Session storage errors.
 #[derive(Debug, thiserror::Error)]

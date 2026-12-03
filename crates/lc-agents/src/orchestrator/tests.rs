@@ -1026,3 +1026,45 @@ async fn supervisor_records_route_stage_and_finish_in_ledger() {
         Some(routes[0].step_id.as_str())
     );
 }
+
+#[tokio::test]
+async fn events_use_the_context_run_id() {
+    let ledger = Arc::new(MemoryLedger::new());
+    let ctx = RunContext::new("trace-a")
+        .with_run_id("run-a")
+        .with_ledger(ledger.clone());
+
+    ctx.record(
+        DecisionEvent::new(DecisionKind::Route)
+            .run_id("run-b")
+            .to("worker"),
+    )
+    .await;
+
+    assert_eq!(ledger.load("run-a").await.unwrap().len(), 1);
+    assert!(ledger.load("run-b").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn independent_contexts_share_sequence_allocation() {
+    let ledger: Arc<dyn RunLedger> = Arc::new(MemoryLedger::default());
+    let first = RunContext::new("trace-a")
+        .with_run_id("shared-run")
+        .with_ledger(ledger.clone());
+    let second = RunContext::new("trace-b")
+        .with_run_id("shared-run")
+        .with_ledger(ledger.clone());
+
+    let first_step = first
+        .record(DecisionEvent::new(DecisionKind::Route).to("a"))
+        .await;
+    let second_step = second
+        .record(DecisionEvent::new(DecisionKind::Route).to("b"))
+        .await;
+
+    assert_ne!(first_step, second_step);
+    let events = ledger.load("shared-run").await.unwrap();
+    assert_eq!(events.len(), 2);
+    let sequences: Vec<u64> = events.iter().map(|event| event.seq).collect();
+    assert_eq!(sequences, vec![1, 2]);
+}

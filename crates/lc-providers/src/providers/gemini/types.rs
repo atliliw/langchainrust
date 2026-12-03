@@ -19,6 +19,8 @@ pub(crate) struct GeminiRequest {
     pub(crate) tools: Option<Vec<GeminiToolDeclaration>>,
     #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
     pub(crate) tool_config: Option<GeminiToolConfig>,
+    #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
+    pub(crate) cached_content: Option<String>,
 }
 
 /// Gemini tool declaration wrapper (contains functionDeclarations array).
@@ -143,6 +145,14 @@ pub(crate) struct GeminiGenerationConfig {
     pub(crate) top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) top_k: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) response_mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) response_schema: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) frequency_penalty: Option<f32>,
 }
 
 // 0.25.0 B2: response-only structs. The Generative Language API answers in

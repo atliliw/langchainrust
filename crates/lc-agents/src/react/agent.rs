@@ -50,6 +50,142 @@ pub struct ReActAgent {
 }
 
 impl ReActAgent {
+    async fn plan_with_usage(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        // Get the user input
+        let input = match inputs.get("input") {
+            Some(input) => input,
+            None => {
+                return (
+                    Err(AgentError::Other(
+                        "Missing input parameter 'input'".to_string(),
+                    )),
+                    None,
+                )
+            }
+        };
+
+        // Get the conversation history (if any)
+        let history = inputs.get("history").map(|s| s.as_str());
+
+        // Build the prompt
+        let prompt_text = self.build_prompt(input, intermediate_steps, history);
+
+        // Create the message
+        let messages = vec![Message::human(prompt_text)];
+
+        // Call the LLM. A18: forward the executor's config verbatim so the
+        // provider fires `on_llm_*` for this planning round.
+        let result = match crate::retry::retry_chat(
+            self.llm.as_ref(),
+            messages,
+            config.cloned(),
+            &crate::retry::RetryConfig::default(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return (
+                    Err(AgentError::Other(format!("LLM call failed: {}", error))),
+                    None,
+                )
+            }
+        };
+
+        // The usage belongs to this call; keep the shared field for callers of
+        // `last_token_usage`, but return it directly so concurrent invocations
+        // do not read each other's numbers.
+        let usage = result.token_usage.clone();
+        if let Ok(mut guard) = self.last_token_usage.lock() {
+            *guard = usage.clone();
+        }
+
+        // Parse the output
+        (
+            self.parse_with_repair(&result.content, intermediate_steps),
+            usage,
+        )
+    }
+
+    async fn plan_stream_with_usage(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        let input = match inputs.get("input") {
+            Some(input) => input,
+            None => {
+                return (
+                    Err(AgentError::Other(
+                        "Missing input parameter 'input'".to_string(),
+                    )),
+                    None,
+                )
+            }
+        };
+        let history = inputs.get("history").map(|s| s.as_str());
+        let prompt_text = self.build_prompt(input, intermediate_steps, history);
+        let messages = vec![Message::human(prompt_text)];
+
+        // A18: stream planning carries the same config as non-streaming plan.
+        let mut stream = match self.llm.stream_chat(messages, config.cloned()).await {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!(
+                    "stream_chat unavailable ({}), falling back to non-streaming plan",
+                    e
+                );
+                let (output, usage) = self
+                    .plan_with_usage(intermediate_steps, inputs, config)
+                    .await;
+                let output = match output {
+                    Ok(output) => output,
+                    Err(error) => return (Err(error), usage),
+                };
+                if let AgentOutput::Finish(finish) = &output {
+                    on_token(finish.output().unwrap_or("").to_string()).await;
+                }
+                return (Ok(output), usage);
+            }
+        };
+
+        // Token by token: forward the chunk live (cloned into an owned String),
+        // then append to the full text.
+        // Parsing only happens after the stream ends, so the Action / Final
+        // Answer decision for a single ReAct step is unaffected.
+        let mut full = String::new();
+        let mut usage: Option<TokenUsage> = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    return (
+                        Err(AgentError::Other(format!("LLM stream error: {}", error))),
+                        usage,
+                    )
+                }
+            };
+            if !chunk.text.is_empty() {
+                on_token(chunk.text.clone()).await;
+            }
+            full.push_str(&chunk.text);
+            if chunk.token_usage.is_some() {
+                usage = chunk.token_usage;
+            }
+        }
+        if let Ok(mut guard) = self.last_token_usage.lock() {
+            *guard = usage.clone();
+        }
+        (self.parse_with_repair(&full, intermediate_steps), usage)
+    }
+
     /// Creates a new ReAct Agent
     ///
     /// # Parameters
@@ -206,38 +342,19 @@ impl BaseAgent for ReActAgent {
         inputs: &HashMap<String, String>,
         config: Option<&RunnableConfig>,
     ) -> Result<AgentOutput, AgentError> {
-        // Get the user input
-        let input = inputs
-            .get("input")
-            .ok_or_else(|| AgentError::Other("Missing input parameter 'input'".to_string()))?;
+        self.plan_with_usage(intermediate_steps, inputs, config)
+            .await
+            .0
+    }
 
-        // Get the conversation history (if any)
-        let history = inputs.get("history").map(|s| s.as_str());
-
-        // Build the prompt
-        let prompt_text = self.build_prompt(input, intermediate_steps, history);
-
-        // Create the message
-        let messages = vec![Message::human(prompt_text)];
-
-        // Call the LLM. A18: forward the executor's config verbatim so the
-        // provider fires `on_llm_*` for this planning round.
-        let result = crate::retry::retry_chat(
-            self.llm.as_ref(),
-            messages,
-            config.cloned(),
-            &crate::retry::RetryConfig::default(),
-        )
-        .await
-        .map_err(|e| AgentError::Other(format!("LLM call failed: {}", e)))?;
-
-        // P1-5: record token usage for the executor's metrics.
-        if let Ok(mut guard) = self.last_token_usage.lock() {
-            *guard = result.token_usage.clone();
-        }
-
-        // Parse the output
-        self.parse_with_repair(&result.content, intermediate_steps)
+    async fn plan_measured(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        self.plan_with_usage(intermediate_steps, inputs, config)
+            .await
     }
 
     /// Streaming plan (F3): forwards model output token by token, accumulating
@@ -262,49 +379,20 @@ impl BaseAgent for ReActAgent {
         on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
         config: Option<&RunnableConfig>,
     ) -> Result<AgentOutput, AgentError> {
-        let input = inputs
-            .get("input")
-            .ok_or_else(|| AgentError::Other("Missing input parameter 'input'".to_string()))?;
-        let history = inputs.get("history").map(|s| s.as_str());
-        let prompt_text = self.build_prompt(input, intermediate_steps, history);
-        let messages = vec![Message::human(prompt_text)];
+        self.plan_stream_with_usage(intermediate_steps, inputs, on_token, config)
+            .await
+            .0
+    }
 
-        // A18: stream planning carries the same config as non-streaming plan.
-        let mut stream = match self.llm.stream_chat(messages, config.cloned()).await {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!(
-                    "stream_chat unavailable ({}), falling back to non-streaming plan",
-                    e
-                );
-                let output = self.plan(intermediate_steps, inputs, config).await?;
-                if let AgentOutput::Finish(finish) = &output {
-                    on_token(finish.output().unwrap_or("").to_string()).await;
-                }
-                return Ok(output);
-            }
-        };
-
-        // Token by token: forward the chunk live (cloned into an owned String),
-        // then append to the full text.
-        // Parsing only happens after the stream ends, so the Action / Final
-        // Answer decision for a single ReAct step is unaffected.
-        let mut full = String::new();
-        let mut usage: Option<TokenUsage> = None;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| AgentError::Other(format!("LLM stream error: {}", e)))?;
-            if !chunk.text.is_empty() {
-                on_token(chunk.text.clone()).await;
-            }
-            full.push_str(&chunk.text);
-            if chunk.token_usage.is_some() {
-                usage = chunk.token_usage;
-            }
-        }
-        if let Ok(mut guard) = self.last_token_usage.lock() {
-            *guard = usage;
-        }
-        self.parse_with_repair(&full, intermediate_steps)
+    async fn plan_stream_measured(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        self.plan_stream_with_usage(intermediate_steps, inputs, on_token, config)
+            .await
     }
 
     /// Returns the allowed tools list

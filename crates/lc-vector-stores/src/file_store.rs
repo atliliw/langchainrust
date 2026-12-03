@@ -21,7 +21,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -38,15 +38,25 @@ fn insert_batch(
         ));
     }
 
-    let mut ids = Vec::new();
-    for (doc, embedding) in documents.into_iter().zip(embeddings) {
-        if !embedding.is_empty() && embedding.len() != data.dimension {
+    // Validate the whole batch before mutating anything, so a bad embedding in
+    // the middle cannot leave earlier items in memory while returning an error.
+    for (index, embedding) in embeddings.iter().enumerate() {
+        if embedding.is_empty() {
+            return Err(VectorStoreError::StorageError(format!(
+                "embedding at index {index} is empty; every document needs a vector"
+            )));
+        }
+        if embedding.len() != data.dimension {
             return Err(VectorStoreError::StorageError(format!(
                 "embedding dimension {} does not match storage dimension {}",
                 embedding.len(),
                 data.dimension
             )));
         }
+    }
+
+    let mut ids = Vec::new();
+    for (doc, embedding) in documents.into_iter().zip(embeddings) {
         let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
         data.documents.insert(
             namespaced_storage_key(namespace, &id),
@@ -64,8 +74,133 @@ fn insert_batch(
     Ok(ids)
 }
 
+/// Rejects a query whose dimension differs from the store's vectors instead of
+/// silently scoring every document as zero similarity.
+fn validate_query_dimension(
+    data: &FileStoreData,
+    query_embedding: &[f32],
+) -> Result<(), VectorStoreError> {
+    if data.documents.is_empty() {
+        return Ok(());
+    }
+    if query_embedding.is_empty() {
+        return Err(VectorStoreError::StorageError(
+            "query embedding is empty; the store contains non-empty vectors".to_string(),
+        ));
+    }
+    if query_embedding.len() != data.dimension {
+        return Err(VectorStoreError::StorageError(format!(
+            "query embedding dimension {} does not match stored dimension {}",
+            query_embedding.len(),
+            data.dimension
+        )));
+    }
+    Ok(())
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Cross-instance exclusive lock backed by an OS advisory record lock
+/// (`flock` on Unix, `LockFileEx` on Windows) on `<store>.lock`.
+///
+/// The in-process `revision` mutex only serializes writes inside one
+/// `FileVectorStore`; two instances pointed at the same path could both read
+/// the same revision, pass the check, and then overwrite each other. Holding
+/// this guard across the check-and-write makes that window atomic.
+///
+/// The OS releases the lock when the holder exits, so a crashed writer never
+/// leaves a stale lock behind, and a live but slow writer keeps ownership for
+/// as long as its file handle is open. Contenders retry with a bounded
+/// deadline instead of guessing from the lock file's timestamp.
+struct FileLock {
+    file: std::fs::File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Dropping the handle would also release it; unlock eagerly so the
+        // window closes before the rest of the guard is torn down.
+        let _ = fs4::FileExt::unlock(&self.file);
+    }
+}
+
+const LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+async fn acquire_file_lock(path: &Path) -> Result<FileLock, VectorStoreError> {
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| {
+            VectorStoreError::StorageError(format!(
+                "failed to open vector store lock {}: {error}",
+                lock_path.display()
+            ))
+        })?;
+    let deadline = std::time::Instant::now() + LOCK_WAIT_TIMEOUT;
+
+    loop {
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => return Ok(FileLock { file }),
+            Err(fs4::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(VectorStoreError::StorageError(format!(
+                        "timed out waiting for vector store lock {}",
+                        lock_path.display()
+                    )));
+                }
+                tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
+            }
+            Err(fs4::TryLockError::Error(error)) => {
+                return Err(VectorStoreError::StorageError(format!(
+                    "failed to acquire vector store lock {}: {error}",
+                    lock_path.display()
+                )))
+            }
+        }
+    }
+}
+
+/// Writes to a temporary file, then renames, so a crash cannot leave a torn JSON file.
+///
+/// The temporary name includes the complete original file name plus a unique
+/// suffix: `data.json` and `data.bin` in one directory must not share
+/// `data.json.tmp`, and two writers on the same store must not share a temp
+/// file even if a lock is ever bypassed.
+async fn write_file(path: &Path, bytes: &[u8]) -> Result<(), VectorStoreError> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vector-store".to_string());
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}", Uuid::new_v4()));
+    let result = async {
+        tokio::fs::write(&tmp_path, bytes).await.map_err(|e| {
+            VectorStoreError::StorageError(format!("failed to write temporary file: {e}"))
+        })?;
+        tokio::fs::rename(&tmp_path, path)
+            .await
+            .map_err(|e| VectorStoreError::StorageError(format!("failed to rename file: {e}")))
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+    result
+}
+
 /// Persistent data structure (serialized as JSON)
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct FileStoreData {
     /// Vector dimension (for validation)
     dimension: usize,
@@ -85,9 +220,22 @@ pub struct FileVectorStore {
     dimension: usize,
     /// In-memory data (kept in sync with the file)
     data: RwLock<FileStoreData>,
+    /// Hash of the file content this instance last read/wrote. Used to detect
+    /// another instance overwriting the file behind our back.
+    revision: tokio::sync::Mutex<u64>,
 }
 
 impl FileVectorStore {
+    /// Reads and parses the backing file, returning its data and content hash.
+    async fn load_data(path: &Path) -> Result<(FileStoreData, u64), VectorStoreError> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| VectorStoreError::StorageError(format!("failed to read file: {}", e)))?;
+        let data = serde_json::from_slice::<FileStoreData>(&bytes)
+            .map_err(|e| VectorStoreError::StorageError(format!("failed to parse file: {}", e)))?;
+        Ok((data, hash_bytes(&bytes)))
+    }
+
     /// Creates or loads a file vector store
     ///
     /// If the file already exists, loads its data; otherwise creates an empty store.
@@ -96,15 +244,12 @@ impl FileVectorStore {
     /// * `path` - storage file path (a `.json` extension is recommended)
     /// * `dimension` - vector dimension (for validation; when a file exists the file wins)
     pub async fn new(path: PathBuf, dimension: usize) -> Result<Self, VectorStoreError> {
-        let data = if path.exists() {
-            let content = tokio::fs::read_to_string(&path).await.map_err(|e| {
-                VectorStoreError::StorageError(format!("failed to read file: {}", e))
-            })?;
-            serde_json::from_str::<FileStoreData>(&content).map_err(|e| {
-                VectorStoreError::StorageError(format!("failed to parse file: {}", e))
-            })?
+        let (data, revision) = if path.exists() {
+            Self::load_data(&path).await?
         } else {
-            // ensure the parent directory exists
+            // The lock lives next to the store file, so the parent directory
+            // must exist before opening it; otherwise a fresh nested path fails
+            // before it ever reaches the create branch.
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     tokio::fs::create_dir_all(parent).await.map_err(|e| {
@@ -112,34 +257,63 @@ impl FileVectorStore {
                     })?;
                 }
             }
-            let data = FileStoreData {
-                dimension,
-                documents: HashMap::new(),
-            };
-            // persist an empty file on first creation so path.exists() is true
-            Self::persist(&data, &path).await?;
-            data
+            // The first creator also races other instances: hold the same lock
+            // and re-check after acquiring it, so two `new` calls cannot both
+            // initialize the file.
+            let _lock = acquire_file_lock(&path).await?;
+            if path.exists() {
+                Self::load_data(&path).await?
+            } else {
+                let data = FileStoreData {
+                    dimension,
+                    documents: HashMap::new(),
+                };
+                let json = serde_json::to_vec(&data).map_err(|e| {
+                    VectorStoreError::StorageError(format!("failed to serialize: {}", e))
+                })?;
+                write_file(&path, &json).await?;
+                let revision = hash_bytes(&json);
+                (data, revision)
+            }
         };
 
         Ok(Self {
             path,
             dimension: data.dimension,
             data: RwLock::new(data),
+            revision: tokio::sync::Mutex::new(revision),
         })
     }
 
-    /// Persists the current data to disk
-    async fn persist(data: &FileStoreData, path: &PathBuf) -> Result<(), VectorStoreError> {
-        let json = serde_json::to_string(data)
+    /// Persists the current data to disk.
+    ///
+    /// Refuses to write when the file changed since this instance last read or
+    /// wrote it: two `FileVectorStore` instances on one path would otherwise
+    /// silently overwrite each other's inserts.
+    async fn persist(&self, data: &FileStoreData) -> Result<(), VectorStoreError> {
+        let json = serde_json::to_vec(data)
             .map_err(|e| VectorStoreError::StorageError(format!("failed to serialize: {}", e)))?;
-        // write to a temporary file first, then rename, to avoid corruption from a mid-write power loss
-        let tmp_path = path.with_extension("json.tmp");
-        tokio::fs::write(&tmp_path, &json).await.map_err(|e| {
-            VectorStoreError::StorageError(format!("failed to write temporary file: {}", e))
-        })?;
-        tokio::fs::rename(&tmp_path, path)
-            .await
-            .map_err(|e| VectorStoreError::StorageError(format!("failed to rename file: {}", e)))?;
+        let _lock = acquire_file_lock(&self.path).await?;
+        let mut revision = self.revision.lock().await;
+
+        match tokio::fs::read(&self.path).await {
+            Ok(current) if hash_bytes(&current) != *revision => {
+                return Err(VectorStoreError::StorageError(
+                    "vector store file was modified by another instance; reload before writing"
+                        .to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(VectorStoreError::StorageError(format!(
+                    "failed to read file before write: {error}"
+                )))
+            }
+        }
+
+        write_file(&self.path, &json).await?;
+        *revision = hash_bytes(&json);
         Ok(())
     }
 
@@ -162,8 +336,13 @@ impl VectorStore for FileVectorStore {
         embeddings: Vec<Vec<f32>>,
     ) -> Result<Vec<String>, VectorStoreError> {
         let mut data = self.data.write().await;
-        let ids = insert_batch(&mut data, documents, embeddings, "")?;
-        Self::persist(&data, &self.path).await?;
+        // Mutate a copy and commit only after the disk write completes. If the
+        // task is cancelled while waiting for persistence (or the write fails),
+        // the in-memory state still matches the file.
+        let mut updated = data.clone();
+        let ids = insert_batch(&mut updated, documents, embeddings, "")?;
+        self.persist(&updated).await?;
+        *data = updated;
         Ok(ids)
     }
 
@@ -175,8 +354,10 @@ impl VectorStore for FileVectorStore {
     ) -> Result<Vec<String>, VectorStoreError> {
         validate_namespace(namespace)?;
         let mut data = self.data.write().await;
-        let ids = insert_batch(&mut data, documents, embeddings, namespace)?;
-        Self::persist(&data, &self.path).await?;
+        let mut updated = data.clone();
+        let ids = insert_batch(&mut updated, documents, embeddings, namespace)?;
+        self.persist(&updated).await?;
+        *data = updated;
         Ok(ids)
     }
 
@@ -193,24 +374,33 @@ impl VectorStore for FileVectorStore {
             ));
         }
         let mut data = self.data.write().await;
-        // Validate every embedding before deleting the previous versions.
-        for embedding in &embeddings {
-            if !embedding.is_empty() && embedding.len() != data.dimension {
+        let mut updated = data.clone();
+        // Validate every embedding before deleting the previous versions: an
+        // invalid batch must leave the current data untouched.
+        for (index, embedding) in embeddings.iter().enumerate() {
+            if embedding.is_empty() {
+                return Err(VectorStoreError::StorageError(format!(
+                    "embedding at index {index} is empty; every document needs a vector"
+                )));
+            }
+            if embedding.len() != updated.dimension {
                 return Err(VectorStoreError::StorageError(format!(
                     "embedding dimension {} does not match storage dimension {}",
                     embedding.len(),
-                    data.dimension
+                    updated.dimension
                 )));
             }
         }
         for document in &documents {
             if let Some(id) = &document.id {
-                data.documents
+                updated
+                    .documents
                     .remove(&namespaced_storage_key(namespace, id));
             }
         }
-        let ids = insert_batch(&mut data, documents, embeddings, namespace)?;
-        Self::persist(&data, &self.path).await?;
+        let ids = insert_batch(&mut updated, documents, embeddings, namespace)?;
+        self.persist(&updated).await?;
+        *data = updated;
         Ok(ids)
     }
 
@@ -220,6 +410,7 @@ impl VectorStore for FileVectorStore {
         k: usize,
     ) -> Result<Vec<SearchResult>, VectorStoreError> {
         let data = self.data.read().await;
+        validate_query_dimension(&data, query_embedding)?;
 
         let mut results: Vec<SearchResult> = data
             .documents
@@ -250,6 +441,7 @@ impl VectorStore for FileVectorStore {
         filter: Option<&MetadataFilter>,
     ) -> Result<Vec<SearchResult>, VectorStoreError> {
         let data = self.data.read().await;
+        validate_query_dimension(&data, query_embedding)?;
 
         let mut results: Vec<SearchResult> = data
             .documents
@@ -281,6 +473,7 @@ impl VectorStore for FileVectorStore {
     ) -> Result<Vec<SearchResult>, VectorStoreError> {
         validate_namespace(namespace)?;
         let data = self.data.read().await;
+        validate_query_dimension(&data, query_embedding)?;
 
         let in_namespace = |key: &str| -> bool {
             if namespace.is_empty() {
@@ -312,13 +505,15 @@ impl VectorStore for FileVectorStore {
     async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
         validate_namespace(namespace)?;
         let mut data = self.data.write().await;
+        let mut updated = data.clone();
         let key = namespaced_storage_key(namespace, id);
-        if data.documents.remove(&key).is_none() {
+        if updated.documents.remove(&key).is_none() {
             return Err(VectorStoreError::DocumentNotFound(format!(
                 "{id} (namespace '{namespace}')"
             )));
         }
-        Self::persist(&data, &self.path).await?;
+        self.persist(&updated).await?;
+        *data = updated;
         Ok(())
     }
 
@@ -373,10 +568,13 @@ impl VectorStore for FileVectorStore {
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
         let mut data = self.data.write().await;
-        data.documents
+        let mut updated = data.clone();
+        updated
+            .documents
             .remove(id)
             .ok_or_else(|| VectorStoreError::DocumentNotFound(id.to_string()))?;
-        Self::persist(&data, &self.path).await?;
+        self.persist(&updated).await?;
+        *data = updated;
         Ok(())
     }
 
@@ -387,8 +585,10 @@ impl VectorStore for FileVectorStore {
 
     async fn clear(&self) -> Result<(), VectorStoreError> {
         let mut data = self.data.write().await;
-        data.documents.clear();
-        Self::persist(&data, &self.path).await?;
+        let mut updated = data.clone();
+        updated.documents.clear();
+        self.persist(&updated).await?;
+        *data = updated;
         Ok(())
     }
 }
@@ -600,5 +800,110 @@ mod tests {
             .unwrap();
         let base = store.similarity_search(&query, 5).await.unwrap();
         assert_eq!(none.len(), base.len());
+    }
+}
+
+#[cfg(test)]
+mod consistency_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    async fn store(dir: &TempDir, dimension: usize) -> FileVectorStore {
+        FileVectorStore::new(dir.path().join("vectors.json"), dimension)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_bad_embedding_does_not_leave_half_a_batch() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir, 3).await;
+
+        let error = store
+            .add_documents(
+                vec![Document::new("good"), Document::new("bad")],
+                vec![vec![0.1, 0.2, 0.3], vec![0.1, 0.2]],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, VectorStoreError::StorageError(_)));
+        assert_eq!(store.count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_dimension_query_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let store = store(&dir, 3).await;
+        store
+            .add_documents(vec![Document::new("doc")], vec![vec![0.1, 0.2, 0.3]])
+            .await
+            .unwrap();
+
+        let error = store.similarity_search(&[0.1, 0.2], 1).await.unwrap_err();
+        assert!(error.to_string().contains("dimension"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_second_instance_refuses_to_overwrite_the_file() {
+        let dir = TempDir::new().unwrap();
+        let first = store(&dir, 3).await;
+        let second = store(&dir, 3).await;
+
+        first
+            .add_documents(vec![Document::new("first")], vec![vec![0.1, 0.2, 0.3]])
+            .await
+            .unwrap();
+        let error = second
+            .add_documents(vec![Document::new("second")], vec![vec![0.4, 0.5, 0.6]])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("modified by another instance"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod upsert_rollback_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn a_failed_upsert_keeps_the_original_document() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rollback.json");
+        let store = FileVectorStore::new(path.clone(), 3).await.unwrap();
+        let ids = store
+            .add_documents(
+                vec![Document::new("original").with_id("doc-1")],
+                vec![vec![0.1, 0.2, 0.3]],
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids, vec!["doc-1".to_string()]);
+
+        let error = store
+            .upsert_documents_in_namespace(
+                vec![Document::new("updated").with_id("doc-1")],
+                vec![Vec::new()],
+                "",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("empty"), "{error}");
+
+        assert_eq!(store.count().await, 1);
+        let kept = store.get_document("doc-1").await.unwrap().unwrap();
+        assert_eq!(kept.content, "original");
+
+        // A later successful write must not persist the failed deletion.
+        store
+            .add_documents(vec![Document::new("second")], vec![vec![0.4, 0.5, 0.6]])
+            .await
+            .unwrap();
+        let reopened = FileVectorStore::new(path, 3).await.unwrap();
+        assert_eq!(reopened.count().await, 2);
+        assert!(reopened.get_document("doc-1").await.unwrap().is_some());
     }
 }

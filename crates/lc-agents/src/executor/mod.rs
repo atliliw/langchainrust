@@ -135,6 +135,38 @@ pub trait BaseAgent: Send + Sync {
         Ok(output)
     }
 
+    /// Plans and returns the usage of **this** call.
+    ///
+    /// The default wraps [`BaseAgent::plan`] and then reads
+    /// [`last_token_usage`](BaseAgent::last_token_usage); implementations that
+    /// share one agent between concurrent calls should override this and return
+    /// the usage captured inside their own planning future. The usage is
+    /// returned even when planning fails, because tokens may already have been
+    /// spent before a parse/repair step failed.
+    async fn plan_measured(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        let result = self.plan(intermediate_steps, inputs, config).await;
+        (result, self.last_token_usage())
+    }
+
+    /// Streaming counterpart of [`plan_measured`](BaseAgent::plan_measured).
+    async fn plan_stream_measured(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        let result = self
+            .plan_stream(intermediate_steps, inputs, on_token, config)
+            .await;
+        (result, self.last_token_usage())
+    }
+
     /// Check that USD-budgeted calls have verifiable price tracking.
     fn validate_cost_budget(
         &self,

@@ -12,10 +12,91 @@ use crate::state::StateSchema;
 use futures_util::future::join_all;
 use futures_util::Stream;
 use futures_util::StreamExt;
+use lc_shared::decision::{now_ms, DecisionEvent, DecisionKind};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use tokio_stream::wrappers::ReceiverStream;
+
+/// Records the streaming node outcome in the graph's decision ledger, matching
+/// the events `invoke` writes for the same node.
+async fn record_stream_decision<S, T>(
+    graph: &CompiledGraph<S>,
+    node: &str,
+    round: usize,
+    result: &Result<T, GraphError>,
+) where
+    S: StateSchema,
+{
+    let Some(ledger) = &graph.decision_ledger else {
+        return;
+    };
+
+    let initialized = graph
+        .decision_seq_initialized
+        .get_or_try_init(|| async {
+            let events = ledger.load(&graph.decision_run_id).await?;
+            let max_seq = events.iter().map(|event| event.seq).max().unwrap_or(0);
+            graph.decision_seq.fetch_max(max_seq, Ordering::Relaxed);
+            Ok::<(), lc_shared::decision::LedgerError>(())
+        })
+        .await;
+    if let Err(error) = initialized {
+        log::warn!(
+            target: "lc_langgraph::decision",
+            "could not initialize decision sequence: {error}"
+        );
+        return;
+    }
+
+    let seq = match ledger
+        .next_sequence(
+            &graph.decision_run_id,
+            graph.decision_seq.load(Ordering::Relaxed),
+        )
+        .await
+    {
+        Ok(seq) => seq,
+        Err(error) => {
+            log::warn!(
+                target: "lc_langgraph::decision",
+                "could not allocate decision sequence: {error}"
+            );
+            return;
+        }
+    };
+    graph.decision_seq.store(seq, Ordering::Relaxed);
+    let kind = match result {
+        Ok(_) => DecisionKind::Stage,
+        Err(GraphError::DynamicInterrupt { .. }) | Err(GraphError::InterruptRequest { .. }) => {
+            DecisionKind::Interrupt
+        }
+        Err(_) => DecisionKind::Error,
+    };
+    let mut event = DecisionEvent::new(kind)
+        .orchestrator("LangGraph")
+        .run_id(graph.decision_run_id.clone())
+        .trace_id(graph.decision_trace_id.clone())
+        .seq(seq)
+        .round(round)
+        .to(node.to_string());
+    event.step_id = format!("{}#{}", graph.decision_run_id, seq);
+    event.timestamp_ms = now_ms();
+    match result {
+        Err(GraphError::DynamicInterrupt { .. }) | Err(GraphError::InterruptRequest { .. }) => {
+            event = event.reason("node suspended for external input");
+        }
+        Err(error) => event = event.error(error.to_string()),
+        Ok(_) => {}
+    }
+    if let Err(error) = ledger.append(&event).await {
+        log::warn!(
+            target: "lc_langgraph::decision",
+            "decision ledger append failed: {error}"
+        );
+    }
+}
 
 impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
     /// Stream graph execution as a true async stream.
@@ -165,6 +246,8 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
                         }
                         result
                     };
+
+                    record_stream_decision(&graph, &current_node, recursion_count, &executed).await;
 
                     let update = match executed {
                         Ok(u) => u,

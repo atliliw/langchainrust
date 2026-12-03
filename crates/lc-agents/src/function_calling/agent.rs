@@ -17,6 +17,22 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+/// Combines the usage of the original reply and its JSON-repair round.
+fn combine_usage(first: Option<TokenUsage>, second: Option<TokenUsage>) -> Option<TokenUsage> {
+    match (first, second) {
+        (None, None) => None,
+        (Some(usage), None) | (None, Some(usage)) => Some(usage),
+        (Some(mut first), Some(second)) => {
+            first.prompt_tokens += second.prompt_tokens;
+            first.completion_tokens += second.completion_tokens;
+            first.total_tokens += second.total_tokens;
+            first.cache_read_tokens += second.cache_read_tokens;
+            first.cache_creation_tokens += second.cache_creation_tokens;
+            Some(first)
+        }
+    }
+}
+
 /// How the agent asks the model to call tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolCallingMode {
@@ -63,6 +79,189 @@ pub struct FunctionCallingAgent {
 }
 
 impl FunctionCallingAgent {
+    async fn plan_with_usage(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        let messages = match self.build_messages(inputs, intermediate_steps) {
+            Ok(messages) => messages,
+            Err(error) => return (Err(error), None),
+        };
+
+        // A18: forward the executor's config so the provider dispatches the
+        // planning-round `on_llm_*` callbacks.
+        let result: LLMResult = match crate::retry::retry_chat(
+            self.llm.as_ref(),
+            messages.clone(),
+            config.cloned(),
+            &crate::retry::RetryConfig::default(),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return (
+                    Err(AgentError::Other(format!("LLM call failed: {}", error))),
+                    None,
+                )
+            }
+        };
+
+        // The usage belongs to this call; keep the shared field for callers of
+        // `last_token_usage`, but return the value directly to the executor so
+        // concurrent invocations cannot read each other's numbers.
+        let usage = result.token_usage.clone();
+        if let Ok(mut guard) = self.last_token_usage.write() {
+            *guard = usage.clone();
+        }
+
+        if let Some(tool_calls) = &result.tool_calls {
+            if !tool_calls.is_empty() {
+                return (Ok(Self::output_from_tool_calls(tool_calls)), usage);
+            }
+        }
+
+        if self.tool_mode == ToolCallingMode::Json {
+            let (parsed, repair_usage) = self
+                .parse_json_with_repair(&messages, &result.content, config)
+                .await;
+            return (parsed, combine_usage(usage, repair_usage));
+        }
+
+        (
+            Ok(AgentOutput::Finish(AgentFinish::new(
+                result.content.clone(),
+                String::new(),
+            ))),
+            usage,
+        )
+    }
+
+    async fn plan_stream_with_usage(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        // JSON mode buffers the protocol reply: only a final answer is emitted,
+        // so protocol JSON never reaches the caller's token stream.
+        if self.tool_mode == ToolCallingMode::Json {
+            let (output, usage) = self
+                .plan_with_usage(intermediate_steps, inputs, config)
+                .await;
+            let output = match output {
+                Ok(output) => output,
+                Err(error) => return (Err(error), usage),
+            };
+            if let AgentOutput::Finish(finish) = &output {
+                on_token(finish.output().unwrap_or("").to_string()).await;
+            }
+            return (Ok(output), usage);
+        }
+
+        let messages = match self.build_messages(inputs, intermediate_steps) {
+            Ok(messages) => messages,
+            Err(error) => return (Err(error), None),
+        };
+
+        // A18: stream planning carries the same config as non-streaming plan.
+        let mut stream = match self.llm.stream_chat(messages, config.cloned()).await {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!(
+                    "stream_chat unavailable ({}), falling back to non-streaming plan",
+                    e
+                );
+                let (output, usage) = self
+                    .plan_with_usage(intermediate_steps, inputs, config)
+                    .await;
+                let output = match output {
+                    Ok(output) => output,
+                    Err(error) => return (Err(error), usage),
+                };
+                if let AgentOutput::Finish(finish) = &output {
+                    on_token(finish.output().unwrap_or("").to_string()).await;
+                }
+                return (Ok(output), usage);
+            }
+        };
+
+        // Token by token: forward non-empty text, accumulate the full text + the
+        // last non-None usage, and the last non-empty set of complete tool calls
+        // (providers attach them to the terminal chunk).
+        let mut full = String::new();
+        let mut usage: Option<TokenUsage> = None;
+        let mut tool_calls: Option<Vec<ToolCall>> = None;
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    return (
+                        Err(AgentError::Other(format!("LLM stream error: {}", error))),
+                        usage,
+                    )
+                }
+            };
+            if !chunk.text.is_empty() {
+                on_token(chunk.text.clone()).await;
+            }
+            full.push_str(&chunk.text);
+            if chunk.token_usage.is_some() {
+                usage = chunk.token_usage;
+            }
+            // 0.20.0 S3.2: take the last non-empty tool_calls set so a tool-call
+            // step is returned natively below instead of falling back.
+            if let Some(tc) = &chunk.tool_calls {
+                if !tc.is_empty() {
+                    tool_calls = Some(tc.clone());
+                }
+            }
+        }
+        if let Ok(mut guard) = self.last_token_usage.write() {
+            *guard = usage.clone();
+        }
+
+        // 0.20.0 S3.2: tool-call steps stream natively — return the accumulated
+        // tool_calls as Action/Actions. Mixed steps keep both: the text already
+        // streamed via on_token, the tool calls preserved here.
+        if let Some(tc) = &tool_calls {
+            return (Ok(Self::output_from_tool_calls(tc)), usage);
+        }
+
+        // Neither text nor tool_calls on the stream (a provider without streaming
+        // tool-call support on a tool-call step, or an empty reply): fall back to
+        // non-streaming plan() so the agent loop does not end early on an empty
+        // Finish.
+        if full.trim().is_empty() {
+            log::debug!(
+                "streamed plan produced neither text nor tool_calls, \
+                 falling back to non-streaming plan"
+            );
+            let (output, fallback_usage) = self
+                .plan_with_usage(intermediate_steps, inputs, config)
+                .await;
+            // The streamed call consumed tokens even though it yielded no text;
+            // the fallback's usage is additional, not a replacement.
+            let combined = combine_usage(usage, fallback_usage);
+            let output = match output {
+                Ok(output) => output,
+                Err(error) => return (Err(error), combined),
+            };
+            if let AgentOutput::Finish(finish) = &output {
+                on_token(finish.output().unwrap_or("").to_string()).await;
+            }
+            return (Ok(output), combined);
+        }
+
+        (
+            Ok(AgentOutput::Finish(AgentFinish::new(full, String::new()))),
+            usage,
+        )
+    }
+
     /// Creates a new Function Calling Agent
     ///
     /// # Parameters
@@ -190,9 +389,9 @@ impl FunctionCallingAgent {
         messages: &[Message],
         content: &str,
         config: Option<&RunnableConfig>,
-    ) -> Result<AgentOutput, AgentError> {
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
         match parse_json_mode_output(content) {
-            Ok(output) => Ok(output),
+            Ok(output) => (Ok(output), None),
             Err(first_error) => {
                 let mut repair = messages.to_vec();
                 if !content.is_empty() {
@@ -205,27 +404,37 @@ impl FunctionCallingAgent {
                      {{\"final\":\"<answer>\"}}. No markdown fences."
                 )));
 
-                let retried = crate::retry::retry_chat(
+                let retried = match crate::retry::retry_chat(
                     self.llm.as_ref(),
                     repair,
                     config.cloned(),
                     &crate::retry::RetryConfig::default(),
                 )
                 .await
-                .map_err(|e| {
-                    AgentError::Other(format!("LLM call failed during JSON repair: {e}"))
-                })?;
+                {
+                    Ok(retried) => retried,
+                    Err(error) => {
+                        return (
+                            Err(AgentError::Other(format!(
+                                "LLM call failed during JSON repair: {error}"
+                            ))),
+                            None,
+                        )
+                    }
+                };
 
+                let repair_usage = retried.token_usage.clone();
                 if let Ok(mut guard) = self.last_token_usage.write() {
-                    *guard = retried.token_usage.clone();
+                    *guard = repair_usage.clone();
                 }
 
-                parse_json_mode_output(&retried.content).map_err(|second_error| {
+                let parsed = parse_json_mode_output(&retried.content).map_err(|second_error| {
                     AgentError::Other(format!(
                         "JSON tool mode parse failed after one repair: \
                          first={first_error}; second={second_error}"
                     ))
-                })
+                });
+                (parsed, repair_usage)
             }
         }
     }
@@ -261,9 +470,11 @@ impl FunctionCallingAgent {
             messages[0] = Message::system(format!(
                 "{system_content}\n\nYou can use these tools (JSON schema):\n{tools_json}\n\n\
                  Reply with exactly one JSON object and nothing else.\n\
-                 To call a tool: {{\"tool\":\"<name>\",\"input\":<json matching its parameters>}}\n\
+                 To call one tool: {{\"tool\":\"<name>\",\"input\":<json matching its parameters>}}\n\
+                 To call several tools in one round: \
+                 {{\"tool_calls\":[{{\"tool\":\"<name>\",\"input\":<...>}}, ...]}}\n\
                  To finish: {{\"final\":\"<answer>\"}}\n\
-                 Call at most one tool per reply. Do not use markdown fences."
+                 Do not use markdown fences."
             ));
             for step in intermediate_steps {
                 messages.push(Message::ai(action_to_json(&step.action)));
@@ -512,40 +723,19 @@ impl BaseAgent for FunctionCallingAgent {
         inputs: &HashMap<String, String>,
         config: Option<&RunnableConfig>,
     ) -> Result<AgentOutput, AgentError> {
-        let messages = self.build_messages(inputs, intermediate_steps)?;
+        self.plan_with_usage(intermediate_steps, inputs, config)
+            .await
+            .0
+    }
 
-        // A18: forward the executor's config so the provider dispatches the
-        // planning-round `on_llm_*` callbacks.
-        let result: LLMResult = crate::retry::retry_chat(
-            self.llm.as_ref(),
-            messages.clone(),
-            config.cloned(),
-            &crate::retry::RetryConfig::default(),
-        )
-        .await
-        .map_err(|e| AgentError::Other(format!("LLM call failed: {}", e)))?;
-
-        // P1-5: record token usage for the executor's metrics.
-        if let Ok(mut guard) = self.last_token_usage.write() {
-            *guard = result.token_usage.clone();
-        }
-
-        if let Some(tool_calls) = &result.tool_calls {
-            if !tool_calls.is_empty() {
-                return Ok(Self::output_from_tool_calls(tool_calls));
-            }
-        }
-
-        if self.tool_mode == ToolCallingMode::Json {
-            return self
-                .parse_json_with_repair(&messages, &result.content, config)
-                .await;
-        }
-
-        Ok(AgentOutput::Finish(AgentFinish::new(
-            result.content.clone(),
-            String::new(),
-        )))
+    async fn plan_measured(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        self.plan_with_usage(intermediate_steps, inputs, config)
+            .await
     }
 
     /// Streaming plan (S2 + 0.20.0 S3.2): goes through `stream_chat`, forwarding
@@ -572,85 +762,20 @@ impl BaseAgent for FunctionCallingAgent {
         on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
         config: Option<&RunnableConfig>,
     ) -> Result<AgentOutput, AgentError> {
-        // JSON mode buffers the protocol reply: only a final answer is emitted,
-        // so protocol JSON never reaches the caller's token stream.
-        if self.tool_mode == ToolCallingMode::Json {
-            let output = self.plan(intermediate_steps, inputs, config).await?;
-            if let AgentOutput::Finish(finish) = &output {
-                on_token(finish.output().unwrap_or("").to_string()).await;
-            }
-            return Ok(output);
-        }
+        self.plan_stream_with_usage(intermediate_steps, inputs, on_token, config)
+            .await
+            .0
+    }
 
-        let messages = self.build_messages(inputs, intermediate_steps)?;
-
-        // A18: stream planning carries the same config as non-streaming plan.
-        let mut stream = match self.llm.stream_chat(messages, config.cloned()).await {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!(
-                    "stream_chat unavailable ({}), falling back to non-streaming plan",
-                    e
-                );
-                let output = self.plan(intermediate_steps, inputs, config).await?;
-                if let AgentOutput::Finish(finish) = &output {
-                    on_token(finish.output().unwrap_or("").to_string()).await;
-                }
-                return Ok(output);
-            }
-        };
-
-        // Token by token: forward non-empty text, accumulate the full text + the
-        // last non-None usage, and the last non-empty set of complete tool calls
-        // (providers attach them to the terminal chunk).
-        let mut full = String::new();
-        let mut usage: Option<TokenUsage> = None;
-        let mut tool_calls: Option<Vec<ToolCall>> = None;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| AgentError::Other(format!("LLM stream error: {}", e)))?;
-            if !chunk.text.is_empty() {
-                on_token(chunk.text.clone()).await;
-            }
-            full.push_str(&chunk.text);
-            if chunk.token_usage.is_some() {
-                usage = chunk.token_usage;
-            }
-            // 0.20.0 S3.2: take the last non-empty tool_calls set so a tool-call
-            // step is returned natively below instead of falling back.
-            if let Some(tc) = &chunk.tool_calls {
-                if !tc.is_empty() {
-                    tool_calls = Some(tc.clone());
-                }
-            }
-        }
-        if let Ok(mut guard) = self.last_token_usage.write() {
-            *guard = usage;
-        }
-
-        // 0.20.0 S3.2: tool-call steps stream natively — return the accumulated
-        // tool_calls as Action/Actions. Mixed steps keep both: the text already
-        // streamed via on_token, the tool calls preserved here.
-        if let Some(tc) = &tool_calls {
-            return Ok(Self::output_from_tool_calls(tc));
-        }
-
-        // Neither text nor tool_calls on the stream (a provider without streaming
-        // tool-call support on a tool-call step, or an empty reply): fall back to
-        // non-streaming plan() so the agent loop does not end early on an empty
-        // Finish.
-        if full.trim().is_empty() {
-            log::debug!(
-                "streamed plan produced neither text nor tool_calls, \
-                 falling back to non-streaming plan"
-            );
-            let output = self.plan(intermediate_steps, inputs, config).await?;
-            if let AgentOutput::Finish(finish) = &output {
-                on_token(finish.output().unwrap_or("").to_string()).await;
-            }
-            return Ok(output);
-        }
-
-        Ok(AgentOutput::Finish(AgentFinish::new(full, String::new())))
+    async fn plan_stream_measured(
+        &self,
+        intermediate_steps: &[AgentStep],
+        inputs: &HashMap<String, String>,
+        on_token: &mut (dyn FnMut(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send),
+        config: Option<&RunnableConfig>,
+    ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
+        self.plan_stream_with_usage(intermediate_steps, inputs, on_token, config)
+            .await
     }
 
     fn get_allowed_tools(&self) -> Option<Vec<&str>> {
@@ -1133,19 +1258,20 @@ mod tests {
             Box::pin(async move {}) as Pin<Box<dyn Future<Output = ()> + Send>>
         };
 
-        let output = agent
-            .plan_stream(&[], &inputs, &mut on_token, None)
-            .await
-            .expect("plan_stream should succeed");
+        let (output, usage) = agent
+            .plan_stream_measured(&[], &inputs, &mut on_token, None)
+            .await;
+        let output = output.expect("plan_stream should succeed");
 
         assert!(
             matches!(&output, AgentOutput::Action(a) if a.tool == "calculator"),
             "tool-call step must return Action"
         );
         assert!(emitted.is_empty(), "tool-call step emits no free text");
-        // The fallback path's usage comes from non-streaming plan() (the budget gate still gets real usage).
-        let usage = agent.last_token_usage().expect("usage via fallback plan");
-        assert_eq!(usage.total_tokens, 15);
+        // The stream reported 5 tokens and the fallback chat reported 15; both
+        // calls were billed, so the returned usage must be their sum.
+        let usage = usage.expect("usage must include stream and fallback");
+        assert_eq!(usage.total_tokens, 20);
         // Tool-call step: start the stream (empty text) first, then fall back to non-streaming chat for native tool_calls.
         assert_eq!(llm.calls(), vec!["stream_chat", "chat"]);
     }
@@ -1596,19 +1722,34 @@ mod tests {
             .any(|message| message.content.contains("Observation: 5")));
     }
 
+    fn json_reply_with_usage(content: &str, prompt: usize, completion: usize) -> LLMResult {
+        let mut reply = json_reply(content);
+        reply.token_usage = Some(TokenUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            ..TokenUsage::default()
+        });
+        reply
+    }
+
     #[tokio::test]
     async fn json_mode_invalid_json_gets_one_repair_round() {
         let llm = ScriptedLLM::new(vec![
-            json_reply("not json"),
-            json_reply(r#"{"final":"ok"}"#),
+            json_reply_with_usage("not json", 100, 0),
+            json_reply_with_usage(r#"{"final":"ok"}"#, 200, 0),
         ]);
         let agent = json_agent(llm.clone(), vec![Arc::new(Calculator::new())]);
 
         let mut inputs = HashMap::new();
         inputs.insert("input".to_string(), "hi".to_string());
 
-        let output = agent.plan(&[], &inputs, None).await.unwrap();
+        let (output, usage) = agent.plan_measured(&[], &inputs, None).await;
+        let output = output.unwrap();
         assert!(matches!(output, AgentOutput::Finish(f) if f.output() == Some("ok")));
+        let usage = usage.expect("repair usage must be reported");
+        assert_eq!(usage.prompt_tokens, 300, "both calls must be counted");
+        assert_eq!(usage.total_tokens, 300);
 
         let seen = llm.seen();
         assert_eq!(seen.len(), 2, "one repair round");

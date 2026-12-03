@@ -137,6 +137,12 @@ pub struct AgentExecutor {
     /// Logical conversation thread key for [`run_checkpointer`](Self::run_checkpointer).
     pub(crate) thread_id: Option<String>,
 
+    /// Maximum messages accepted by `invoke_messages` / `stream_messages`.
+    pub(crate) max_chat_messages: usize,
+
+    /// Cost of the most recent run, read from the shared tracker by run scope.
+    pub(crate) last_cost_usd: Arc<std::sync::Mutex<Option<f64>>>,
+
     /// Cross-process resume (§4.2): checkpoint store. When `Some`, `execute_tool`
     /// persists the pending approval before awaiting approval and clears it once the
     /// decision lands; a new process can inspect it via `pending_approval()` and
@@ -194,6 +200,65 @@ pub enum MaxIterationsPolicy {
     Placeholder,
 }
 
+/// Truncates a request history to `cap` messages, keeping the newest ones and
+/// dropping any leading non-user message so the prompt starts with a user turn.
+pub(crate) fn truncate_chat_messages(
+    mut messages: Vec<lc_schema::Message>,
+    cap: usize,
+) -> Vec<lc_schema::Message> {
+    if messages.len() <= cap {
+        return messages;
+    }
+
+    // System instructions are part of every request and are never truncated;
+    // only conversation turns count against the cap.
+    let system_prefix = messages
+        .iter()
+        .take_while(|message| message.message_type == lc_schema::MessageType::System)
+        .count();
+    let mut turns = messages.split_off(system_prefix);
+
+    // A turn starts at a Human message. Drop a leading partial turn (assistant
+    // or tool output whose prompt is gone) rather than starting mid-turn.
+    if let Some(first_human) = turns
+        .iter()
+        .position(|message| message.message_type == lc_schema::MessageType::Human)
+    {
+        turns.drain(0..first_human);
+    } else {
+        turns.clear();
+    }
+
+    // Drop the oldest complete turn until the rest fits. If a single turn is
+    // itself larger than the cap, keep it whole: cutting inside a turn would
+    // leave the model with an orphaned tool result or assistant message.
+    let max_turns = cap.saturating_sub(system_prefix);
+    while turns.len() > max_turns {
+        let next_human = turns
+            .iter()
+            .skip(1)
+            .position(|message| message.message_type == lc_schema::MessageType::Human)
+            .map(|index| index + 1);
+        match next_human {
+            Some(start) => turns.drain(0..start),
+            None => break,
+        };
+    }
+
+    messages.extend(turns);
+    messages
+}
+
+/// Result of one measured executor call.
+pub(crate) struct MeasuredInvocation {
+    /// The run's output, or the run's error after usage was already recorded.
+    pub(crate) output: Result<String, AgentError>,
+    /// Exact token usage of this call, when the agent reports tokens.
+    pub(crate) total_tokens: Option<usize>,
+    /// Exact USD cost of this call, when a `CostTracker` is attached.
+    pub(crate) cost_usd: Option<f64>,
+}
+
 impl AgentExecutor {
     /// Creates a new AgentExecutor.
     pub fn new(agent: Arc<dyn BaseAgent>, tools: Vec<Arc<dyn BaseTool>>) -> Self {
@@ -229,12 +294,29 @@ impl AgentExecutor {
             metrics_sink: None,
             cost_tracker: None,
             semantic_memory: None,
+            max_chat_messages: 200,
+            last_cost_usd: Arc::new(std::sync::Mutex::new(None)),
             on_max_iterations: MaxIterationsPolicy::default(),
             rule_of_two: false,
             // T7-2 (0.26.0): tool-output isolation is the default — indirect injection
             // arrives via tool output, so delimit it as data before the model reads it.
             spotlight_tool_output: true,
         }
+    }
+
+    /// Cost of the most recent run, when a shared `CostTracker` is attached.
+    pub fn last_cost_usd(&self) -> Option<f64> {
+        self.last_cost_usd.lock().ok().and_then(|guard| *guard)
+    }
+
+    /// Sets the maximum request-history messages accepted by
+    /// `invoke_messages` / `stream_messages` (clamped to at least 1).
+    ///
+    /// Longer histories are truncated from the front, then any leading
+    /// non-user messages are dropped so the prompt starts with a user turn.
+    pub fn with_max_chat_messages(mut self, max_messages: usize) -> Self {
+        self.max_chat_messages = max_messages.max(1);
+        self
     }
 
     /// Sets max iterations, clamped to `[1, 100]`.
@@ -915,11 +997,16 @@ impl AgentExecutor {
         metrics.llm_calls += 1;
         // P2-9: rate-limit / quota check before the LLM call (Reject → abort this round).
         run_before_completion_hooks(&self.hooks, inputs)?;
-        let output = self.agent.plan(intermediate_steps, inputs, config).await?;
-        let usage = self.agent.last_token_usage();
+        let (plan_result, usage) = self
+            .agent
+            .plan_measured(intermediate_steps, inputs, config)
+            .await;
+        // Record usage before propagating an error: the model may have consumed
+        // tokens and then failed in JSON repair/parsing.
         if let Some(usage) = &usage {
             metrics.add_token_usage(usage);
         }
+        let output = plan_result?;
         // P2-9: accumulate the real token usage after the LLM call (for the rate-limit
         // hook's accounting).
         run_after_completion_hooks(&self.hooks, &output, usage.as_ref());
@@ -944,7 +1031,7 @@ impl AgentExecutor {
 
     /// Executes the agent.
     pub async fn invoke(&self, input: String) -> Result<String, AgentError> {
-        self.invoke_inner(input, None, None).await
+        self.invoke_inner(input, None, None).await?.output
     }
 
     /// Executes a request with structured conversation history, without storing it across requests.
@@ -952,6 +1039,7 @@ impl AgentExecutor {
         &self,
         messages: Vec<lc_schema::Message>,
     ) -> Result<String, AgentError> {
+        let messages = truncate_chat_messages(messages, self.max_chat_messages);
         self.validate_messages(&messages)?;
         let input = messages
             .iter()
@@ -961,7 +1049,20 @@ impl AgentExecutor {
             .unwrap_or_default();
         let history =
             serde_json::to_string(&messages).map_err(|e| AgentError::Other(e.to_string()))?;
-        self.invoke_inner(input, None, Some(history)).await
+        self.invoke_inner(input, None, Some(history)).await?.output
+    }
+
+    /// Executes one request and returns the exact usage of **this** call.
+    ///
+    /// Unlike [`last_metrics`](Self::last_metrics), the usage is not stored on
+    /// the executor, so concurrent callers cannot overwrite each other's
+    /// numbers. The returned `MeasuredInvocation::output` may itself be an
+    /// error: tokens spent before the failure are still reported.
+    pub(crate) async fn invoke_measured(
+        &self,
+        input: String,
+    ) -> Result<MeasuredInvocation, AgentError> {
+        self.invoke_inner(input, None, None).await
     }
 
     /// Validates whether this executor can consume the supplied request history.
@@ -992,7 +1093,7 @@ impl AgentExecutor {
         input: String,
         trace_id: Option<String>,
         chat_messages: Option<String>,
-    ) -> Result<String, AgentError> {
+    ) -> Result<MeasuredInvocation, AgentError> {
         // P2-2: startup fail-fast — error out on unregistered tools before any LLM call.
         self.validate_tool_registration()?;
         self.validate_budget_pricing()?;
@@ -1143,6 +1244,16 @@ impl AgentExecutor {
             }
         }
 
+        let cost_usd = if let Some(tracker) = &self.cost_tracker {
+            let cost = tracker.run_cost_usd(&root_run.id.to_string()).await;
+            if let Ok(mut guard) = self.last_cost_usd.lock() {
+                *guard = Some(cost);
+            }
+            Some(cost)
+        } else {
+            None
+        };
+
         match &result {
             Ok(output) => {
                 root_run.end(json!({"output": output}));
@@ -1187,7 +1298,11 @@ impl AgentExecutor {
         }
         self.export_metrics(&metrics).await;
 
-        result
+        Ok(MeasuredInvocation {
+            output: result,
+            total_tokens: metrics.total_tokens,
+            cost_usd,
+        })
     }
 
     /// Execute the agent with a RunnableConfig, merging config callbacks
@@ -1242,12 +1357,17 @@ impl AgentExecutor {
             metrics_sink: self.metrics_sink.clone(),
             cost_tracker: self.cost_tracker.clone(),
             semantic_memory: self.semantic_memory.clone(),
+            max_chat_messages: self.max_chat_messages,
+            last_cost_usd: self.last_cost_usd.clone(),
             on_max_iterations: self.on_max_iterations,
             rule_of_two: self.rule_of_two,
             spotlight_tool_output: self.spotlight_tool_output,
         };
 
-        merged_executor.invoke_inner(input, trace_id, None).await
+        merged_executor
+            .invoke_inner(input, trace_id, None)
+            .await?
+            .output
     }
 }
 
@@ -1313,5 +1433,18 @@ mod tests {
         let key_changed = AgentExecutor::cache_key("ns", &changed, &[]);
 
         assert_ne!(key_base, key_changed);
+    }
+
+    #[test]
+    fn truncates_history_and_drops_leading_non_user_messages() {
+        let messages = vec![
+            lc_schema::Message::ai("a1"),
+            lc_schema::Message::human("u2"),
+            lc_schema::Message::ai("a2"),
+            lc_schema::Message::human("u3"),
+        ];
+        let truncated = truncate_chat_messages(messages, 2);
+        assert_eq!(truncated.len(), 1);
+        assert_eq!(truncated[0].content, "u3");
     }
 }

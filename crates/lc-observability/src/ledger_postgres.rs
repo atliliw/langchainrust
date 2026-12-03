@@ -33,6 +33,10 @@ impl PostgresLedger {
                     seq BIGINT NOT NULL,
                     payload TEXT NOT NULL,
                     PRIMARY KEY (run_id, seq)
+                );
+                CREATE TABLE IF NOT EXISTS decision_sequences (
+                    run_id TEXT PRIMARY KEY,
+                    next_seq BIGINT NOT NULL
                 )",
             )
             .await
@@ -46,6 +50,26 @@ impl PostgresLedger {
 
 #[async_trait]
 impl RunLedger for PostgresLedger {
+    async fn next_sequence(&self, run_id: &str, floor: u64) -> Result<u64, LedgerError> {
+        let floor = i64::try_from(floor).map_err(|_| {
+            LedgerError::Backend(format!("postgres sequence exceeds BIGINT range: {floor}"))
+        })?;
+        let row = self
+            .client
+            .query_one(
+                "INSERT INTO decision_sequences (run_id, next_seq) VALUES ($1, $2 + 1)
+                 ON CONFLICT (run_id) DO UPDATE
+                     SET next_seq = GREATEST(decision_sequences.next_seq, $2) + 1
+                 RETURNING next_seq",
+                &[&run_id, &floor],
+            )
+            .await
+            .map_err(|error| LedgerError::Backend(format!("postgres sequence: {error}")))?;
+        let next: i64 = row.get(0);
+        u64::try_from(next)
+            .map_err(|_| LedgerError::Backend(format!("postgres sequence is negative: {next}")))
+    }
+
     async fn append(&self, event: &DecisionEvent) -> Result<(), LedgerError> {
         let payload = serde_json::to_string(event)
             .map_err(|error| LedgerError::Serialization(error.to_string()))?;

@@ -76,3 +76,26 @@ fn native_openai_defaults_to_openai_slug() {
     let config = lc_providers::OpenAIConfig::new("key");
     assert_eq!(config.provider_slug, "openai");
 }
+
+#[test]
+fn registry_defaults_fill_capabilities_when_not_declared() {
+    use lc_core::model_registry::{ModelCapabilities, ModelRegistry};
+
+    let registry = ModelRegistry::new().with_provider_default(
+        "deepseek",
+        ModelCapabilities {
+            tools: true,
+            ..ModelCapabilities::default()
+        },
+    );
+
+    let config = DeepSeekConfig::new("key").with_registry_capabilities(&registry);
+    let openai = config.into_openai_config();
+    assert_eq!(
+        openai.capabilities,
+        Some(ModelCapabilities {
+            tools: true,
+            ..ModelCapabilities::default()
+        })
+    );
+}

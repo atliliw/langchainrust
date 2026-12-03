@@ -36,8 +36,31 @@
 //! # }
 //! ```
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Allocates the next decision sequence for a run, process-wide.
+///
+/// Independent run contexts and graph executors writing the same `run_id` would
+/// otherwise each start from the ledger's max sequence and hand out identical
+/// numbers; the ledger then drops the later event as a duplicate. Both
+/// `lc-agents::RunContext` and `lc-langgraph` allocate through this registry so
+/// their events interleave without collisions.
+///
+/// `floor` is the highest sequence already persisted for the run; it keeps the
+/// allocator ahead of events written by an earlier process or a resumed run.
+pub fn allocate_sequence(run_id: &str, floor: u64) -> u64 {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut registry = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let slot = registry.entry(run_id.to_string()).or_insert(floor);
+    let next = (*slot).max(floor).saturating_add(1);
+    *slot = next;
+    next
+}
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -353,6 +376,17 @@ pub trait RunLedger: Send + Sync {
 
     /// Loads every event of `run_id`, ordered by `seq`.
     async fn load(&self, run_id: &str) -> Result<Vec<DecisionEvent>, LedgerError>;
+
+    /// Allocates the next sequence for `run_id`.
+    ///
+    /// `floor` is the highest sequence already persisted. The default is the
+    /// process-wide allocator; backends shared by several processes (SQLite,
+    /// Postgres, files) **must override** this with an atomic backend-side
+    /// allocation, otherwise two processes starting from the same floor hand
+    /// out identical numbers and the second event is dropped as a duplicate.
+    async fn next_sequence(&self, run_id: &str, floor: u64) -> Result<u64, LedgerError> {
+        Ok(allocate_sequence(run_id, floor))
+    }
 }
 
 /// In-process ledger for tests and local debugging.
@@ -452,6 +486,16 @@ mod tests {
 
         let events = ledger.load("r1").await.unwrap();
         assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn allocate_sequence_is_monotonic_per_run_and_respects_the_floor() {
+        let run = "allocator-concurrency-test";
+        assert_eq!(allocate_sequence(run, 5), 6);
+        // A later caller without a floor still gets a fresh number.
+        assert_eq!(allocate_sequence(run, 0), 7);
+        // A resumed run whose ledger is ahead jumps past the persisted max.
+        assert_eq!(allocate_sequence(run, 100), 101);
     }
 
     #[test]

@@ -41,4 +41,4 @@ pub mod session;
 pub use backend::ModelBackend;
 pub use config::RuntimeConfig;
 pub use server::{router, run, RuntimeState};
-pub use session::{MemorySessionStore, SessionError, SessionStore};
+pub use session::{MemorySessionStore, SessionError, SessionLocks, SessionStore};

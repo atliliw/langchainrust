@@ -160,6 +160,14 @@ impl DocumentStore for InMemoryChunkedDocumentStore {
             mapping.get(id).cloned().unwrap_or_default()
         };
 
+        // Lock order is parents → chunks → mapping everywhere, matching the
+        // write paths. Holding chunks first and waiting for the mapping while a
+        // reader holds the mapping and waits for chunks deadlocks.
+        {
+            let mut parents = lock_error(self.parent_docs.write())?;
+            parents.remove(id);
+        }
+
         {
             let mut chunks = lock_error(self.chunks.write())?;
             for chunk_id in &chunk_ids {
@@ -170,11 +178,6 @@ impl DocumentStore for InMemoryChunkedDocumentStore {
         {
             let mut mapping = lock_error(self.parent_to_chunks.write())?;
             mapping.remove(id);
-        }
-
-        {
-            let mut parents = lock_error(self.parent_docs.write())?;
-            parents.remove(id);
         }
 
         Ok(())

@@ -86,6 +86,15 @@ pub struct GeminiConfig {
     pub tools: Option<Vec<ToolDefinition>>,
     /// Tool choice mode: "auto" (AUTO), "none" (NONE), or "any" (ANY).
     pub tool_choice: Option<String>,
+    /// Native structured-output constraint (`responseMimeType` + `responseSchema`).
+    pub json_schema: Option<lc_core::JsonSchemaOutput>,
+    /// Explicit cached-content resource name (`cachedContents/...`), created
+    /// through the Gemini API by the caller.
+    pub cached_content: Option<String>,
+    /// Presence penalty (`presencePenalty`).
+    pub presence_penalty: Option<f32>,
+    /// Frequency penalty (`frequencyPenalty`).
+    pub frequency_penalty: Option<f32>,
     /// Declared model capabilities.
     pub capabilities: Option<ModelCapabilities>,
     /// Fallback policy for unsupported declared capabilities.
@@ -109,6 +118,10 @@ impl std::fmt::Debug for GeminiConfig {
             .field("top_k", &self.top_k)
             .field("tools", &self.tools)
             .field("tool_choice", &self.tool_choice)
+            .field("json_schema", &self.json_schema)
+            .field("cached_content", &self.cached_content)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("frequency_penalty", &self.frequency_penalty)
             .field("capabilities", &self.capabilities)
             .field("capability_policy", &self.capability_policy)
             .field("capability_enforcement", &self.capability_enforcement)
@@ -132,6 +145,10 @@ impl Default for GeminiConfig {
             top_k: None,
             tools: None,
             tool_choice: None,
+            json_schema: None,
+            cached_content: None,
+            presence_penalty: None,
+            frequency_penalty: None,
             capabilities: None,
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
@@ -182,6 +199,16 @@ impl GeminiConfig {
         self
     }
 
+    /// Fills `capabilities` from a model registry (exact entry, then provider default).
+    pub fn with_registry_capabilities(mut self, registry: &lc_core::ModelRegistry) -> Self {
+        if let Some(capabilities) =
+            crate::capability::registry_capabilities(registry, "gemini", &self.model)
+        {
+            self.capabilities = Some(capabilities);
+        }
+        self
+    }
+
     /// Sets the fallback policy for unsupported declared capabilities.
     pub fn with_capability_policy(mut self, policy: CapabilityPolicy) -> Self {
         self.capability_policy = policy;
@@ -197,6 +224,30 @@ impl GeminiConfig {
     /// Attaches an observer for capability decisions.
     pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
         self.capability_observer = Some(observer);
+        self
+    }
+
+    /// Reuses a cached-content resource created through the Gemini API.
+    pub fn with_cached_content(mut self, name: impl Into<String>) -> Self {
+        self.cached_content = Some(name.into());
+        self
+    }
+
+    /// Sets `presencePenalty`.
+    pub fn with_presence_penalty(mut self, penalty: f32) -> Self {
+        self.presence_penalty = Some(penalty);
+        self
+    }
+
+    /// Sets `frequencyPenalty`.
+    pub fn with_frequency_penalty(mut self, penalty: f32) -> Self {
+        self.frequency_penalty = Some(penalty);
+        self
+    }
+
+    /// Sets a native structured-output constraint from a JSON Schema.
+    pub fn with_json_schema(mut self, output: lc_core::JsonSchemaOutput) -> Self {
+        self.json_schema = Some(output);
         self
     }
 
@@ -699,6 +750,50 @@ impl GeminiChat {
             .unwrap_or_else(|| Self::text_part(crate::media::content_part_text_fallback(part)))
     }
 
+    /// Creates a Gemini `cachedContents` resource and returns its name.
+    ///
+    /// Pass the returned name to [`GeminiConfig::with_cached_content`] to reuse
+    /// the cache on later requests. Gemini expires the resource after `ttl_seconds`.
+    pub async fn create_cache(
+        &self,
+        messages: Vec<Message>,
+        ttl_seconds: u64,
+    ) -> Result<String, GeminiError> {
+        crate::provider_http::ensure_provider_api_key(
+            self.config.api_key.expose_secret(),
+            "GEMINI_API_KEY",
+        )
+        .map_err(GeminiError::from)?;
+
+        let (contents, system_text) = self.build_contents(messages);
+        let mut body = json!({
+            "model": format!("models/{}", self.config.model),
+            "contents": contents,
+            "ttl": format!("{ttl_seconds}s"),
+        });
+        if let Some(text) = system_text {
+            body["systemInstruction"] = json!({"parts": [{"text": text}]});
+        }
+
+        let url = format!("{}/cachedContents", self.config.base_url);
+        let response = self
+            .http_api
+            .post_json_with(&url, &body, self.request_options()?)
+            .await
+            .map_err(Self::map_http_error)?;
+
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|e| {
+            GeminiError::ParseError(format!("invalid cachedContents response: {e}"))
+        })?;
+        value
+            .get("name")
+            .and_then(|name| name.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                GeminiError::ParseError("cachedContents response is missing `name`".to_string())
+            })
+    }
+
     /// Capabilities this request needs.
     fn requested_capabilities(&self, messages: &[Message], stream: bool) -> Vec<Capability> {
         let mut requested = Vec::new();
@@ -713,6 +808,12 @@ impl GeminiChat {
         }
         if messages.iter().any(crate::capability::message_has_audio) {
             requested.push(Capability::Audio);
+        }
+        if self.config.json_schema.is_some() {
+            requested.push(Capability::StructuredOutput);
+        }
+        if self.config.cached_content.is_some() {
+            requested.push(Capability::PromptCache);
         }
         requested
     }
@@ -732,7 +833,12 @@ impl GeminiChat {
             policy: &self.config.capability_policy,
             observer: self.config.capability_observer.as_ref(),
         };
-        crate::capability::prepare(&gate, messages, requested, None).map_err(GeminiError::Config)
+        let schema = self
+            .config
+            .json_schema
+            .as_ref()
+            .map(|output| output.schema());
+        crate::capability::prepare(&gate, messages, requested, schema).map_err(GeminiError::Config)
     }
 
     /// Builds the API request body
@@ -760,10 +866,22 @@ impl GeminiChat {
         });
 
         let generation_config = {
+            let structured = decision.is_none_or(|decision| decision.structured_output);
+            let response_schema = structured
+                .then(|| {
+                    self.config
+                        .json_schema
+                        .as_ref()
+                        .map(|output| output.schema().clone())
+                })
+                .flatten();
             let has_config = self.config.temperature.is_some()
                 || self.config.max_output_tokens.is_some()
                 || self.config.top_p.is_some()
-                || self.config.top_k.is_some();
+                || self.config.top_k.is_some()
+                || self.config.presence_penalty.is_some()
+                || self.config.frequency_penalty.is_some()
+                || response_schema.is_some();
 
             if has_config {
                 Some(GeminiGenerationConfig {
@@ -771,6 +889,12 @@ impl GeminiChat {
                     max_output_tokens: self.config.max_output_tokens,
                     top_p: self.config.top_p,
                     top_k: self.config.top_k,
+                    response_mime_type: response_schema
+                        .as_ref()
+                        .map(|_| "application/json".to_string()),
+                    response_schema,
+                    presence_penalty: self.config.presence_penalty,
+                    frequency_penalty: self.config.frequency_penalty,
                 })
             } else {
                 None
@@ -799,6 +923,11 @@ impl GeminiChat {
                 None
             },
             // H7: Convert tool_choice to Gemini function_calling_config
+            cached_content: if decision.is_none_or(|decision| decision.prompt_cache) {
+                self.config.cached_content.clone()
+            } else {
+                None
+            },
             tool_config: if decision.is_none_or(|decision| decision.native_tools) {
                 self.config.tool_choice.as_ref().map(|choice| {
                     let mode = match choice.as_str() {
