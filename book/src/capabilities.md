@@ -53,8 +53,9 @@ let registry = ModelRegistry::new()
     .with_provider_default("llama.cpp", ModelCapabilities::default());
 ```
 
-`lc-providers::capabilities` ships the provider defaults and generates
-`docs/providers-matrix.md`; a unit test keeps the document and the code in sync.
+`lc-providers::capabilities` ships the provider defaults and renders them with
+`capability_matrix_markdown()`; `cargo run -p lc-providers --example
+capability_matrix` prints the full table.
 
 ## Declaring capabilities on a client
 
@@ -158,8 +159,8 @@ Rejected}`), so dashboards can count how often each degradation fires.
 
 ## Provider matrix
 
-The generated matrix lives at `docs/providers-matrix.md` in the repository and
-is reproduced below for convenience:
+The generated matrix is reproduced below for convenience (print the current one
+with `cargo run -p lc-providers --example capability_matrix`):
 
 | Provider | stream | tools | structured | vision | cache | logprobs | reasoning | audio |
 |---|---|---|---|---|---|---|---|---|

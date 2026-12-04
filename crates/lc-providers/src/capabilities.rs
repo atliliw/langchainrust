@@ -2,8 +2,8 @@
 //!
 //! `lc-core::ModelRegistry::check` resolves an exact catalog entry first, then
 //! these provider defaults, then reports the model as unknown. The table here
-//! is the single source of truth for the defaults; `docs/providers-matrix.md` is
-//! generated from [`capability_matrix_markdown`] and checked by a test.
+//! is the single source of truth for the defaults;
+//! [`capability_matrix_markdown`] renders them as Markdown on demand.
 
 use lc_core::model_registry::{ModelCapabilities, ModelRegistry};
 
@@ -161,7 +161,7 @@ pub fn apply_provider_defaults(registry: ModelRegistry) -> ModelRegistry {
     )
 }
 
-/// Renders `docs/providers-matrix.md`; the repository file must match exactly.
+/// Renders the provider capability matrix as Markdown.
 pub fn capability_matrix_markdown() -> String {
     let mut out = String::from(
         "# Provider capability matrix\n\n\
@@ -222,15 +222,5 @@ mod tests {
         let check = registry.check("llama-cpp", "local", &[Capability::Tools]);
         assert!(check.declared);
         assert!(!check.is_supported());
-    }
-
-    #[test]
-    fn matrix_document_matches_the_generator() {
-        let committed = include_str!("../../../docs/providers-matrix.md");
-        assert_eq!(
-            committed.trim_end(),
-            capability_matrix_markdown().trim_end(),
-            "docs/providers-matrix.md is stale; regenerate it from capability_matrix_markdown()"
-        );
     }
 }

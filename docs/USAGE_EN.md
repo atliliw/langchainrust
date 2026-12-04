@@ -671,7 +671,7 @@ let config = OpenAIConfig::new(api_key)
 - fallbacks: tools → JSON, structured → prompt+parse, streaming → non-streaming, vision → drop images; unsupported cache/logprobs/reasoning are disabled and recorded;
 - attach a `CapabilityObserver` for metrics/tracing; each checked request emits one structured event (`Native` / `Degraded*` / `DroppedImages` / `Disabled` / `Rejected`).
 
-Provider defaults and the full matrix live in [`docs/providers-matrix.md`](providers-matrix.md).
+Provider defaults and the full matrix are rendered by `lc_providers::capability_matrix_markdown()` (`cargo run -p lc-providers --example capability_matrix`).
 
 #### 2.1.2 Google Gemini
 

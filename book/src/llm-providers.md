@@ -181,7 +181,8 @@ prompt+parse, streaming → non-streaming, vision → drop images. Optional
 features (prompt cache, logprobs, reasoning, audio) are disabled and recorded
 rather than fatal. `CapabilityObserver` receives one structured event per
 checked request for metrics or tracing. Provider defaults and the full matrix
-live in `docs/providers-matrix.md`.
+are rendered by `lc_providers::capability_matrix_markdown()`; see the
+[capability negotiation](capabilities.md) chapter.
 
 Enforcement is wired into every provider request path: OpenAI,
 OpenAI-compatible presets, DeepSeek / Moonshot / Qwen / Zhipu / Mistral,

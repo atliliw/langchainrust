@@ -69,8 +69,8 @@ source compatibility and operational limits.
   strips unsupported image/audio parts, gates provider-native tool/schema
   fields, and returns one chunk when streaming degrades.
 - **Provider capability matrix**: `lc-providers::capability_matrix_markdown()`
-  generates `docs/providers-matrix.md`, checked against the committed file by a
-  unit test.
+  renders the full provider defaults table (also printed by the
+  `capability_matrix` example).
 - **JSON tool mode (`lc-agents`)**: `ToolCallingMode::Json` embeds tool schemas
   in the prompt and parses `{"tool":...}` / `{"final":...}`, with one repair
   round and buffered streaming, for models without native tool calling.

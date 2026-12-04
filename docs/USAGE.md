@@ -666,7 +666,7 @@ let config = OpenAIConfig::new(api_key)
 - 四种降级：tools → JSON、structured → prompt+parse、streaming → 非流式、vision → 丢图；cache/logprobs/reasoning 不支持时关闭并记录；
 - 需要指标/追踪时挂 `CapabilityObserver`，每个已检查请求收到一次结构化事件（`Native` / `Degraded*` / `DroppedImages` / `Disabled` / `Rejected`）。
 
-Provider 默认能力和完整矩阵见 [`docs/providers-matrix.md`](providers-matrix.md)。
+Provider 默认能力和完整矩阵由 `lc_providers::capability_matrix_markdown()` 生成（`cargo run -p lc-providers --example capability_matrix`）。
 
 #### 2.1.2 Google Gemini
 
