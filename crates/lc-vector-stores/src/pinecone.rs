@@ -8,7 +8,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    Document, Embeddings, FilterOp, MetadataFilter, SearchResult, VectorStore, VectorStoreError,
+    encode_path_segment, Document, Embeddings, FilterOp, MetadataFilter, SearchResult, VectorStore,
+    VectorStoreError,
 };
 
 /// Upper bound on each vector's serialized metadata, per the Pinecone REST API
@@ -186,6 +187,36 @@ impl PineconeStore {
             .await
             .map_err(|e| Self::map_http_error("Pinecone upsert error", e))?;
         Ok(())
+    }
+
+    /// Fetches one vector by id through Pinecone's data-plane `fetch` endpoint.
+    ///
+    /// The REST operation is `GET /vectors/fetch?ids=...&namespace=...`
+    /// (form-style repeated `ids` parameters), not a POST with a JSON body.
+    ///
+    /// Backs [`VectorStore::get_document`]/[`VectorStore::get_embedding`], which
+    /// the late-chunking ingest pre-check uses to refuse overwriting an id that
+    /// belongs to an unrelated document. An empty `vectors` map means the id
+    /// does not exist; a malformed response is an error, never "not found".
+    async fn fetch_vector(&self, id: &str) -> Result<Option<FetchedVector>, VectorStoreError> {
+        let mut url = format!(
+            "{}/vectors/fetch?ids={}",
+            self.host,
+            encode_path_segment(id)
+        );
+        if let Some(namespace) = &self.namespace {
+            url.push_str("&namespace=");
+            url.push_str(&encode_path_segment(namespace));
+        }
+        let response = self
+            .http
+            .get_with(&url, self.request_options())
+            .await
+            .map_err(|e| Self::map_http_error("Pinecone fetch error", e))?;
+        let mut parsed: FetchResponse = serde_json::from_str(&response.body).map_err(|e| {
+            VectorStoreError::StorageError(format!("failed to parse Pinecone fetch response: {e}"))
+        })?;
+        Ok(parsed.vectors.remove(id))
     }
 
     /// Query similar documents.
@@ -370,6 +401,16 @@ impl VectorStore for PineconeStore {
         self.query_impl(body).await
     }
 
+    async fn upsert_documents(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        // Pinecone's write endpoint is already an upsert; skip the trait
+        // default's delete-then-add round trip.
+        self.add_documents(documents, embeddings).await
+    }
+
     /// S3: similarity search with metadata filtering — filtering is delegated to the server (native Pinecone filter syntax).
     async fn similarity_search_with_filter(
         &self,
@@ -384,18 +425,27 @@ impl VectorStore for PineconeStore {
         self.query_impl(body).await
     }
 
-    async fn get_document(&self, _id: &str) -> Result<Option<Document>, VectorStoreError> {
-        // Pinecone HTTP API doesn't support direct fetch by ID in the basic plan.
-        // Use similarity_search with the ID as metadata filter instead.
-        Err(VectorStoreError::StorageError(
-            "Pinecone does not support direct document fetch by ID via HTTP API".to_string(),
-        ))
+    async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
+        let Some(vector) = self.fetch_vector(id).await? else {
+            return Ok(None);
+        };
+        let metadata = vector.metadata.unwrap_or_default();
+        // `build_upsert_body` stores the text under `metadata.content`; read it
+        // back the same way `query` does.
+        let content = metadata
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(Some(Document {
+            content,
+            metadata,
+            id: Some(id.to_string()),
+        }))
     }
 
-    async fn get_embedding(&self, _id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
-        Err(VectorStoreError::StorageError(
-            "Pinecone does not support direct embedding fetch by ID via HTTP API".to_string(),
-        ))
+    async fn get_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
+        Ok(self.fetch_vector(id).await?.map(|vector| vector.values))
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
@@ -424,6 +474,21 @@ impl VectorStore for PineconeStore {
 #[derive(Deserialize)]
 struct QueryResponse {
     matches: Vec<QueryMatch>,
+}
+
+/// Response of the data-plane `fetch` endpoint: `vectors` is required and keyed
+/// by id; an existing response for an absent id carries an explicit empty map.
+#[derive(Deserialize)]
+struct FetchResponse {
+    vectors: HashMap<String, FetchedVector>,
+}
+
+#[derive(Deserialize)]
+struct FetchedVector {
+    #[serde(default)]
+    values: Vec<f32>,
+    #[serde(default)]
+    metadata: Option<HashMap<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -676,6 +741,97 @@ mod tests {
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].content, "hello world");
         assert_eq!(docs[0].id.as_deref(), Some("abc"));
+    }
+
+    /// The ingest pre-check fetches by id to prove ownership; the data-plane
+    /// fetch response must restore both the text and the ownership metadata.
+    #[tokio::test]
+    async fn test_get_document_fetches_by_id() {
+        use std::sync::{Arc, Mutex};
+
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests_h = requests.clone();
+        let base = spawn_loopback(move |path, request| {
+            requests_h
+                .lock()
+                .unwrap()
+                .push(format!("{path}\n{request}"));
+            (
+                200,
+                serde_json::json!({
+                    "vectors": {
+                        "doc::0": {
+                            "id": "doc::0",
+                            "values": [1.0, 0.0],
+                            "metadata": {
+                                "content": "hello",
+                                "lc.late_chunk_parent": "doc"
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+        })
+        .await;
+
+        // A configured namespace must be sent on the same GET request.
+        let store = PineconeStore::new("key", &base).with_namespace("tenant a");
+        let document = store.get_document("doc::0").await.unwrap().unwrap();
+        assert_eq!(document.content, "hello");
+        assert_eq!(document.id.as_deref(), Some("doc::0"));
+        assert_eq!(
+            document
+                .metadata
+                .get("lc.late_chunk_parent")
+                .and_then(|value| value.as_str()),
+            Some("doc")
+        );
+        assert_eq!(
+            store.get_embedding("doc::0").await.unwrap(),
+            Some(vec![1.0, 0.0])
+        );
+
+        let requests = requests.lock().unwrap().join("\n");
+        // Protocol, not just path: fetch is a GET with query parameters.
+        assert!(
+            requests.contains("GET /vectors/fetch?"),
+            "expected GET /vectors/fetch, got {requests}"
+        );
+        assert!(
+            requests.contains("ids=doc%3A%3A0"),
+            "expected the percent-encoded id query parameter, got {requests}"
+        );
+        assert!(
+            requests.contains("namespace=tenant%20a"),
+            "expected the encoded namespace query parameter, got {requests}"
+        );
+    }
+
+    /// An id that does not exist comes back as an explicit empty `vectors` map.
+    #[tokio::test]
+    async fn test_get_document_returns_none_for_a_missing_id() {
+        let base = spawn_loopback(|_path, _request| {
+            (200, serde_json::json!({ "vectors": {} }).to_string())
+        })
+        .await;
+        let store = PineconeStore::new("key", &base);
+        assert!(store.get_document("missing").await.unwrap().is_none());
+        assert!(store.get_embedding("missing").await.unwrap().is_none());
+    }
+
+    /// A 200 response without the required `vectors` field is malformed, not
+    /// "not found": treating it as absent would let the ingest pre-check
+    /// overwrite an existing document.
+    #[tokio::test]
+    async fn test_get_document_rejects_a_response_without_vectors_field() {
+        let base = spawn_loopback(|_path, _request| (200, "{}".to_string())).await;
+        let store = PineconeStore::new("key", &base);
+        let err = store.get_document("doc::0").await.unwrap_err();
+        assert!(
+            matches!(err, VectorStoreError::StorageError(_)),
+            "expected StorageError, got {err:?}"
+        );
     }
 
     /// 0.25.0 B3: every call must carry the `Api-Key` header (not Bearer), else

@@ -363,7 +363,10 @@ pub use retrieval::{
 // MMR diversity selection and the token-level late-chunking entry points.
 #[cfg(feature = "graph-postgres")]
 pub use retrieval::PostgresGraphPersistence as PostgresGraphSnapshot;
-pub use retrieval::{late_chunk, late_index_in, LateChunk, LateChunkConfig};
+pub use retrieval::{
+    late_chunk, late_index_in, late_index_in_replacing, late_index_in_report, LateChunk,
+    LateChunkConfig, LateIndexReport, StaleCleanup, LATE_CHUNK_PARENT_KEY,
+};
 pub use retrieval::{mmr, SentenceWindowRetriever};
 pub use retrieval::{
     parse_neo4j_snapshot, FileGraphPersistence as FileGraphSnapshot,

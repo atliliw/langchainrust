@@ -31,6 +31,7 @@ use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::GroupMessage;
 use crate::orchestrator::GroupChatError;
@@ -58,6 +59,56 @@ pub trait GroupChatTranscriptStore: Send + Sync {
 
 fn store_error(action: &str, path: &Path, error: impl fmt::Display) -> GroupChatError {
     GroupChatError::TranscriptStore(format!("{action} {}: {error}", path.display()))
+}
+
+/// OS advisory lock on `<transcript>.lock`.
+///
+/// The struct's process-local mutex only serializes one store instance; several
+/// instances (or processes) pointing at one directory would all read "not
+/// present" and append the same message. The OS lock makes the read-check-write
+/// window atomic across them and is released automatically on crash.
+struct TranscriptFileLock {
+    file: std::fs::File,
+}
+
+impl Drop for TranscriptFileLock {
+    fn drop(&mut self) {
+        let _ = fs4::FileExt::unlock(&self.file);
+    }
+}
+
+const TRANSCRIPT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const TRANSCRIPT_LOCK_RETRY: Duration = Duration::from_millis(2);
+
+fn acquire_transcript_lock(path: &Path) -> Result<TranscriptFileLock, GroupChatError> {
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| store_error("open lock", &lock_path, error))?;
+    let deadline = Instant::now() + TRANSCRIPT_LOCK_TIMEOUT;
+    loop {
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => return Ok(TranscriptFileLock { file }),
+            Err(fs4::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(GroupChatError::TranscriptStore(format!(
+                        "timed out waiting for transcript lock {}",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(TRANSCRIPT_LOCK_RETRY);
+            }
+            Err(fs4::TryLockError::Error(error)) => {
+                return Err(store_error("lock", &lock_path, error))
+            }
+        }
+    }
 }
 
 /// Hex-encodes a run id into a filesystem-safe file name stem.
@@ -153,8 +204,9 @@ impl GroupChatTranscriptStore for FileGroupChatTranscriptStore {
     }
 
     fn append(&self, run_id: &str, message: &GroupMessage) -> Result<(), GroupChatError> {
-        let _guard = self.lock();
         let path = self.path(run_id);
+        let _file_guard = acquire_transcript_lock(&path)?;
+        let _guard = self.lock();
         let existing = read_content(&path)?;
 
         if let Some(text) = &existing {
@@ -192,8 +244,9 @@ impl GroupChatTranscriptStore for FileGroupChatTranscriptStore {
     }
 
     fn clear(&self, run_id: &str) -> Result<(), GroupChatError> {
-        let _guard = self.lock();
         let path = self.path(run_id);
+        let _file_guard = acquire_transcript_lock(&path)?;
+        let _guard = self.lock();
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -321,5 +374,37 @@ mod tests {
         store.clear("run/1").unwrap();
         assert!(store.load("run/1").unwrap().is_empty());
         store.clear("run/1").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_instances_append_the_same_message_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = GroupMessage {
+            round: 1,
+            speaker: "alice".to_string(),
+            content: "hello".to_string(),
+        };
+
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                let dir = dir.path().to_path_buf();
+                let message = message.clone();
+                std::thread::spawn(move || {
+                    let store = FileGroupChatTranscriptStore::new(dir).unwrap();
+                    store.append("run-1", &message).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let store = FileGroupChatTranscriptStore::new(dir.path()).unwrap();
+        assert_eq!(store.load("run-1").unwrap().len(), 1);
     }
 }

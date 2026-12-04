@@ -492,18 +492,68 @@ impl ShortTermMemory {
             .unwrap_or_default()
     }
 
-    /// D7/L-me1: atomically remove-and-return one entry. Differs from `forget`
-    /// in that `consolidate` uses it to promote the *current* entry rather than
-    /// a stale snapshot clone — eliminating the read-then-forget race where a
-    /// concurrent re-put of a promoted key would be silently deleted.
-    async fn take(&self, namespace: &str, key: &str) -> Result<Option<StoredMemory>, MemoryError> {
+    /// D7/L-me1: atomically remove-and-return one entry together with its FIFO
+    /// position. The key is also removed from the eviction queue, so stale keys
+    /// cannot consume eviction slots later. Differs from `forget` in that
+    /// `consolidate` uses it to promote the *current* entry rather than a stale
+    /// snapshot clone — eliminating the read-then-forget race where a concurrent
+    /// re-put of a promoted key would be silently deleted.
+    async fn take(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Option<(StoredMemory, usize)>, MemoryError> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|e| MemoryError::Other(format!("short-term lock poisoned: {e}")))?;
-        Ok(inner
-            .get_mut(namespace)
-            .and_then(|ns| ns.entries.remove(key)))
+        let Some(ns) = inner.get_mut(namespace) else {
+            return Ok(None);
+        };
+        let Some(stored) = ns.entries.remove(key) else {
+            return Ok(None);
+        };
+        let position = ns
+            .order
+            .iter()
+            .position(|queued| queued == key)
+            .unwrap_or(ns.order.len());
+        let _ = ns.order.remove(position);
+        Ok(Some((stored, position)))
+    }
+
+    /// Restores an entry removed by [`take`](Self::take), preserving its access
+    /// statistics (created/access time, access count) and FIFO position instead
+    /// of re-inserting it as a fresh entry. If a concurrent writer re-put the
+    /// key meanwhile, the newer record wins.
+    async fn restore(
+        &self,
+        namespace: &str,
+        stored: StoredMemory,
+        position: usize,
+    ) -> Result<(), MemoryError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|e| MemoryError::Other(format!("short-term lock poisoned: {e}")))?;
+        let ns = inner
+            .entry(namespace.to_string())
+            .or_insert_with(ShortNamespace::new);
+        let key = stored.item.key.clone();
+        if ns.entries.contains_key(&key) {
+            return Ok(());
+        }
+        let index = position.min(ns.order.len());
+        ns.order.insert(index, key.clone());
+        ns.entries.insert(key, stored);
+        // A concurrent `put` may have consumed the slot freed by `take`.
+        while ns.entries.len() > self.capacity {
+            let Some(oldest) = ns.order.pop_front() else {
+                break;
+            };
+            ns.entries.remove(&oldest);
+        }
+        Ok(())
     }
 }
 
@@ -704,6 +754,47 @@ impl LongTermMemory {
     /// Creates a store with default [`DecayWeights`] and [`LexicalScorer`].
     pub fn new() -> Self {
         Self::with_config(DecayWeights::default(), Arc::new(LexicalScorer::new()))
+    }
+
+    /// Whether `key` currently has a long-term entry. Non-touching: unlike
+    /// `get` this does not count as an access.
+    fn contains(&self, namespace: &str, key: &str) -> Result<bool, MemoryError> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|e| MemoryError::LoadError(format!("long-term lock poisoned: {e}")))?;
+        Ok(inner
+            .get(namespace)
+            .is_some_and(|map| map.contains_key(key)))
+    }
+
+    /// Replaces an existing entry's item (text, importance, metadata) with the
+    /// incoming one while keeping the entry's identity (earliest creation time)
+    /// and accumulating accesses. Used by write-through `put`: a fresh value
+    /// must *replace* the durable attributes, not merge with them (a merge would
+    /// resurrect the old importance/metadata after the short tier evicts the
+    /// fresh value). Promotion still uses [`upsert`](Self::upsert), where merging
+    /// evidence is the point.
+    fn overwrite(&self, namespace: &str, incoming: StoredMemory) -> Result<(), MemoryError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|e| MemoryError::SaveError(format!("long-term lock poisoned: {e}")))?;
+        let map = inner.entry(namespace.to_string()).or_default();
+        match map.get_mut(&incoming.item.key) {
+            None => {
+                map.insert(incoming.item.key.clone(), incoming);
+            }
+            Some(existing) => {
+                existing.created_at = existing.created_at.min(incoming.created_at);
+                existing.item = incoming.item;
+                existing.last_access_at = incoming.last_access_at;
+                existing.access_count = existing.access_count.saturating_add(1);
+            }
+        }
+        let now = (self.clock)();
+        self.enforce_bounds(map, now);
+        Ok(())
     }
 
     /// Creates a store with explicit weights and scorer.
@@ -1074,11 +1165,12 @@ impl TwoTierMemory {
         // D7/L-me1: key-driven promotion via atomic take-then-decide. We advance
         // by key (never a whole-namespace snapshot clone), taking the *current*
         // entry atomically so a concurrent re-put cannot be deleted by a stale
-        // forget. Non-qualifying entries are restored.
+        // forget. Non-qualifying entries are restored with their access
+        // statistics and FIFO position intact.
         let keys = self.short.keys(namespace);
         let mut promoted = Vec::new();
         for key in keys {
-            let Some(stored) = self.short.take(namespace, &key).await? else {
+            let Some((stored, position)) = self.short.take(namespace, &key).await? else {
                 // Already taken/removed concurrently — nothing to promote.
                 continue;
             };
@@ -1088,7 +1180,7 @@ impl TwoTierMemory {
             } else {
                 // Not qualified: put it back (it was only removed to make the
                 // promotion decision atomic against concurrent re-puts).
-                self.short.put(namespace, stored.item).await?;
+                self.short.restore(namespace, stored, position).await?;
             }
         }
         Ok(promoted)
@@ -1117,7 +1209,19 @@ impl TwoTierMemory {
 #[async_trait]
 impl MemoryStore for TwoTierMemory {
     async fn put(&self, namespace: &str, item: MemoryItem) -> Result<(), MemoryError> {
-        self.short.put(namespace, item).await
+        // Write through to the long tier when the key already has a durable
+        // value: the short tier is bounded, and evicting the fresh value used to
+        // resurrect the older long-term text on the next `get`. Keeping the long
+        // tier in sync means the newest value always survives eviction.
+        let in_long = self.long.contains(namespace, &item.key)?;
+        let for_long = in_long.then(|| item.clone());
+        self.short.put(namespace, item).await?;
+        if let Some(item) = for_long {
+            let now = (self.clock)();
+            self.long
+                .overwrite(namespace, StoredMemory::fresh(item, now))?;
+        }
+        Ok(())
     }
 
     async fn get(&self, namespace: &str, key: &str) -> Result<Option<MemoryItem>, MemoryError> {
@@ -1135,36 +1239,35 @@ impl MemoryStore for TwoTierMemory {
         }
         let now = (self.clock)();
 
-        // Snapshot both tiers, tag the tier, and score on one uniform scale.
-        let mut candidates: Vec<(StoredMemory, MemoryTier)> = self
-            .short
-            .snapshot(query.namespace)
-            .into_iter()
-            .map(|s| (s, MemoryTier::Short))
-            .collect();
-        candidates.extend(
-            self.long
-                .snapshot(query.namespace)
-                .into_iter()
-                .map(|s| (s, MemoryTier::Long)),
-        );
+        // Resolve the effective version per key BEFORE scoring. The short tier
+        // holds the freshest write, so an older long-term value with the same
+        // key must never surface — not even when the short value falls below
+        // `min_score`. Filtering first and de-duplicating afterwards used to let
+        // the stale long-term value through in exactly that case.
+        let mut effective: HashMap<String, (StoredMemory, MemoryTier)> = HashMap::new();
+        for stored in self.long.snapshot(query.namespace) {
+            effective.insert(stored.item.key.clone(), (stored, MemoryTier::Long));
+        }
+        for stored in self.short.snapshot(query.namespace) {
+            // Short wins unconditionally: it is the current value for this key.
+            effective.insert(stored.item.key.clone(), (stored, MemoryTier::Short));
+        }
 
-        let mut hits: Vec<MemoryHit> = Vec::with_capacity(candidates.len());
-        for (stored, tier) in &candidates {
+        let mut hits: Vec<MemoryHit> = Vec::with_capacity(effective.len());
+        for (stored, tier) in effective.values() {
             let score = self.rank_one(stored, query.text, now).await;
             if score >= query.min_score {
                 hits.push(MemoryHit::from_stored(stored, score, *tier));
             }
         }
 
-        // De-duplicate by key: short tier wins (it holds the freshest write).
-        let mut seen = std::collections::HashSet::new();
-        hits.retain(|h| seen.insert(h.key.clone()));
-
         hits.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                // Stable across runs even for equal scores (HashMap iteration
+                // order must not leak into the result).
+                .then_with(|| a.key.cmp(&b.key))
         });
         hits.truncate(query.k);
 
@@ -1414,8 +1517,132 @@ mod tests {
         assert_eq!(again, vec!["hot".to_string()]);
         let merged = mem.long_term().get("ns", "hot").await.unwrap().unwrap();
         assert_eq!(merged.text, "important fact refined");
-        assert_eq!(merged.importance, 0.95); // max kept
+        // Write-through already replaced the durable attributes with the newest
+        // write (importance 0.3); re-promotion merges equal values.
+        assert!((merged.importance - 0.3).abs() < f64::EPSILON);
         assert_eq!(mem.long_term().len_namespace("ns").await.unwrap(), 2);
+    }
+
+    /// Promoted entries must also leave the short tier's FIFO queue: stale queue
+    /// keys used to consume eviction slots and let the tier grow past capacity.
+    #[tokio::test]
+    async fn consolidation_removes_promoted_keys_from_the_eviction_queue() {
+        let mem = TwoTierMemory::new(2)
+            .with_policy(PromotionPolicy::default().with_min_importance(0.0))
+            .with_clock(clock_at(0));
+        mem.put("ns", item("a", "alpha fact", 0.5)).await.unwrap();
+        mem.put("ns", item("b", "beta fact", 0.5)).await.unwrap();
+        assert_eq!(mem.consolidate_namespace("ns").await.unwrap().len(), 2);
+        assert_eq!(mem.short_term().len_namespace("ns").await.unwrap(), 0);
+
+        mem.put("ns", item("c", "gamma fact", 0.5)).await.unwrap();
+        mem.put("ns", item("d", "delta fact", 0.5)).await.unwrap();
+        mem.put("ns", item("e", "epsilon fact", 0.5)).await.unwrap();
+        assert_eq!(
+            mem.short_term().len_namespace("ns").await.unwrap(),
+            2,
+            "stale queue entries must not let the short tier exceed capacity"
+        );
+        assert!(mem.short_term().get("ns", "c").await.unwrap().is_none());
+    }
+
+    /// A non-promoted entry keeps its access count across a consolidate pass:
+    /// restoring it via a fresh put used to reset the count and block promotion.
+    #[tokio::test]
+    async fn consolidation_preserves_access_counts_of_unpromoted_entries() {
+        let mem = TwoTierMemory::new(10)
+            .with_policy(
+                PromotionPolicy::default()
+                    .with_min_importance(1.0)
+                    .with_min_access_count(3),
+            )
+            .with_clock(clock_at(0));
+        mem.put("ns", item("kept", "useful fact", 0.2))
+            .await
+            .unwrap();
+        mem.get("ns", "kept").await.unwrap(); // access 2
+
+        assert!(mem.consolidate_namespace("ns").await.unwrap().is_empty());
+
+        mem.get("ns", "kept").await.unwrap(); // access 3
+        let promoted = mem.consolidate_namespace("ns").await.unwrap();
+        assert_eq!(promoted, vec!["kept".to_string()]);
+    }
+
+    /// A key rewritten in the short tier must never surface the older long-term
+    /// value — not even when the fresh short value falls below the score
+    /// threshold (filter-then-dedupe used to leak the stale one).
+    #[tokio::test]
+    async fn search_never_returns_a_stale_long_term_value_for_a_fresher_short_one() {
+        let mem = TwoTierMemory::new(10)
+            .with_policy(PromotionPolicy::default().with_min_importance(0.0))
+            .with_clock(clock_at(0));
+        mem.put("ns", item("contact", "apple", 0.5)).await.unwrap();
+        mem.consolidate_namespace("ns").await.unwrap(); // long: apple
+        mem.put("ns", item("contact", "banana", 0.5)).await.unwrap(); // short: banana
+
+        // "banana" scores well below 0.5 against "apple"; the stale long value
+        // would score ~0.9 and used to slip through the threshold.
+        let hits = mem
+            .search(&MemoryQuery::new("ns", "apple").min_score(0.5).k(5))
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().all(|hit| hit.text != "apple"),
+            "stale long-term value surfaced: {:?}",
+            hits.iter().map(|hit| hit.text.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// Writing a key that already has a long-term value must update the durable
+    /// tier too: evicting the fresh short-tier value must not resurrect the old
+    /// long-term text.
+    #[tokio::test]
+    async fn evicting_a_fresh_short_value_does_not_resurrect_the_old_long_value() {
+        let mem = TwoTierMemory::new(1)
+            .with_policy(PromotionPolicy::default().with_min_importance(0.0))
+            .with_clock(clock_at(0));
+        mem.put("ns", item("x", "old", 0.5)).await.unwrap();
+        mem.consolidate_namespace("ns").await.unwrap(); // long: x=old
+
+        mem.put("ns", item("x", "new", 0.5)).await.unwrap(); // short x=new, long updated
+                                                             // Capacity 1: writing another key evicts the short x entry.
+        mem.put("ns", item("other", "evicts x", 0.5)).await.unwrap();
+
+        let got = mem.get("ns", "x").await.unwrap().unwrap();
+        assert_eq!(
+            got.text, "new",
+            "the durable tier must hold the newest value"
+        );
+    }
+
+    /// Write-through replaces the durable item's attributes too: the old
+    /// importance and metadata must not merge back after the short value is
+    /// evicted.
+    #[tokio::test]
+    async fn write_through_replaces_importance_and_metadata_instead_of_merging() {
+        let mem = TwoTierMemory::new(1)
+            .with_policy(PromotionPolicy::default().with_min_importance(0.0))
+            .with_clock(clock_at(0));
+        let mut old = item("x", "old", 0.9);
+        old.metadata
+            .insert("source".to_string(), "old-doc".to_string());
+        mem.put("ns", old).await.unwrap();
+        mem.consolidate_namespace("ns").await.unwrap(); // long: x importance 0.9 + metadata
+
+        // Fresh value: lower importance, no metadata.
+        mem.put("ns", item("x", "new", 0.1)).await.unwrap();
+        // Evict the short entry.
+        mem.put("ns", item("other", "evicts x", 0.5)).await.unwrap();
+
+        let got = mem.get("ns", "x").await.unwrap().unwrap();
+        assert_eq!(got.text, "new");
+        assert!((got.importance - 0.1).abs() < f64::EPSILON);
+        assert!(
+            got.metadata.is_empty(),
+            "old metadata must not reappear: {:?}",
+            got.metadata
+        );
     }
 
     #[tokio::test]

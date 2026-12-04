@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use super::base::{BaseMemory, MemoryError};
 use super::semantic::LexicalScorer;
 use lc_embeddings::Embeddings;
-use lc_vector_stores::{Document, VectorStore};
+use lc_vector_stores::{
+    Document, FilterOp, MetadataFilter, SearchResult, VectorStore, VectorStoreError,
+};
 
 /// Hybrid (vector + full-text) retrieval settings (T2).
 ///
@@ -66,6 +68,15 @@ fn is_memory_document(document: &Document) -> bool {
         .map(|t| t == "memory")
         .unwrap_or(false)
 }
+
+/// Backend-side filter selecting only this memory's own documents.
+fn memory_filter() -> MetadataFilter {
+    MetadataFilter::field("type", FilterOp::Eq, "memory")
+}
+
+/// Hard cap on how many rows the fallback scan requests from a store that cannot
+/// filter by metadata.
+const MAX_MEMORY_FETCH: usize = 10_000;
 
 /// Vector retrieval memory
 ///
@@ -184,6 +195,69 @@ impl<V, E> VectorStoreRetrieverMemory<V, E> {
         let lexical = LexicalScorer::score(query, text);
         (lexical_weight * lexical + (1.0 - lexical_weight) * vector).clamp(0.0, 1.0)
     }
+
+    /// Fallback for backends that cannot filter by metadata: fetch the top
+    /// `fetch` rows and, when too few are memory rows, double the window. A
+    /// short page (fewer rows than requested) proves the store was exhausted, so
+    /// fewer than `k` memories is then the complete answer. If the window hits
+    /// the cap while the store still returns a full page, completeness cannot be
+    /// proven and the call fails explicitly instead of presenting an incomplete
+    /// result as complete.
+    async fn search_memory_rows(
+        &self,
+        q_emb: &[f32],
+        fetch: usize,
+    ) -> Result<Vec<SearchResult>, MemoryError>
+    where
+        V: VectorStore,
+    {
+        self.search_memory_rows_with_cap(q_emb, fetch, MAX_MEMORY_FETCH)
+            .await
+    }
+
+    async fn search_memory_rows_with_cap(
+        &self,
+        q_emb: &[f32],
+        mut fetch: usize,
+        max_fetch: usize,
+    ) -> Result<Vec<SearchResult>, MemoryError>
+    where
+        V: VectorStore,
+    {
+        loop {
+            let results = self
+                .store
+                .similarity_search(q_emb, fetch)
+                .await
+                .map_err(|e| MemoryError::LoadError(e.to_string()))?;
+            let memory_rows = results
+                .iter()
+                .filter(|r| is_memory_document(&r.document))
+                .count();
+            if memory_rows >= self.k {
+                return Ok(results);
+            }
+            if results.len() < fetch {
+                // The store returned a short page: the scan is exhaustive.
+                return Ok(results);
+            }
+            if fetch >= max_fetch {
+                return Err(MemoryError::LoadError(format!(
+                    "recall collected only {memory_rows} memory row(s) out of {fetch} candidates \
+                     and cannot confirm the store was fully scanned; use a backend that supports \
+                     metadata filtering (`type=memory`) or reduce unrelated documents in the store"
+                )));
+            }
+            let next = fetch.saturating_mul(2);
+            if next <= fetch {
+                return Err(MemoryError::LoadError(format!(
+                    "recall scan window overflowed at {fetch} candidates with only \
+                     {memory_rows} memory row(s) found"
+                )));
+            }
+            fetch = next;
+        }
+    }
 }
 
 #[async_trait]
@@ -221,15 +295,26 @@ where
             None => self.k,
         };
 
-        let results = self
+        // Prefer backend-side filtering: it ranks only memory rows, so business
+        // documents sharing the store cannot crowd the memory out of the top-k.
+        // Backends without metadata filtering fall back to widening the window
+        // (a fixed top-k used to return an empty history when a business
+        // document ranked first).
+        let results = match self
             .store
-            .similarity_search(&q_emb, fetch)
+            .similarity_search_with_filter(&q_emb, fetch, Some(&memory_filter()))
             .await
-            .map_err(|e| MemoryError::LoadError(e.to_string()))?;
+        {
+            Ok(results) => results,
+            Err(VectorStoreError::UnsupportedFilter(_)) => {
+                self.search_memory_rows(&q_emb, fetch).await?
+            }
+            Err(e) => return Err(MemoryError::LoadError(e.to_string())),
+        };
 
         // P1-5: `type` 元数据真正消费——只召回本记忆写入的文档(type=memory),
-        // 共享向量库时避免把其他业务文档混进会话历史。
-        // `VectorStore` trait 暂不支持 metadata 过滤,采用召回后过滤(结果可能少于 k)。
+        // 共享向量库时避免把其他业务文档混进会话历史。后端过滤后这里仍保留
+        // 本地过滤作为兜底(过滤不会放宽)。
         let candidates: Vec<(f32, String)> = results
             .iter()
             .filter(|r| is_memory_document(&r.document))
@@ -239,6 +324,7 @@ where
         let history = match self.hybrid {
             None => candidates
                 .into_iter()
+                .take(self.k)
                 .map(|(_, text)| text)
                 .collect::<Vec<_>>()
                 .join("\n\n"),
@@ -326,25 +412,23 @@ where
     /// P1-5 进程内语义:删除只覆盖本进程累积的 `owned_ids`;重启后 `owned_ids`
     /// 为空,`clear()` 为空操作,需直接操作向量库清理孤儿文档。
     async fn clear(&mut self) -> Result<(), MemoryError> {
-        // M-28: don't `take(&mut self.owned_ids)` up front and drop the whole vec on the first
-        // failure — a mid-clear delete error would then orphan the remaining documents *and*
-        // lose their ids from bookkeeping, so a retry (after fixing the backing store) could no
-        // longer find them. Retire an id only once its delete succeeds; on the first failure push
-        // the failed id and every not-yet-attempted id back so `clear()` stays retriable.
-        let ids = std::mem::take(&mut self.owned_ids);
-        let mut iter = ids.into_iter();
-        while let Some(id) = iter.next() {
-            if let Err(e) = self.store.delete_document(&id).await {
-                // clone the failed id into the restore set so the original is still alive for the
-                // error message below; everything not-yet-attempted rides along after it.
-                let mut restore = Vec::with_capacity(iter.len() + 1);
-                restore.push(id.clone());
-                restore.extend(iter);
-                self.owned_ids = restore;
-                return Err(MemoryError::ClearError(format!(
-                    "Failed to delete document '{}': {}",
-                    id, e
-                )));
+        // M-28 + cancellation safety: retire an id from `owned_ids` only after
+        // its delete succeeds, and mutate the vec in place rather than taking it
+        // up front. If this future is dropped (cancelled) mid-delete, the id is
+        // still bookkept, so a retry can finish the cleanup; a delete that did
+        // land before the cancellation returns `DocumentNotFound` on retry and is
+        // retired then.
+        while let Some(id) = self.owned_ids.last().cloned() {
+            match self.store.delete_document(&id).await {
+                Ok(()) | Err(VectorStoreError::DocumentNotFound(_)) => {
+                    self.owned_ids.pop();
+                }
+                Err(e) => {
+                    return Err(MemoryError::ClearError(format!(
+                        "Failed to delete document '{}': {}",
+                        id, e
+                    )));
+                }
             }
         }
         Ok(())
@@ -357,6 +441,7 @@ mod tests {
     use lc_embeddings::MockEmbeddings;
     use lc_vector_stores::{Document, InMemoryVectorStore, SearchResult, VectorStoreError};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     fn make_memory(k: usize) -> VectorStoreRetrieverMemory<InMemoryVectorStore, MockEmbeddings> {
         VectorStoreRetrieverMemory::new(InMemoryVectorStore::new(), MockEmbeddings::new(32), k)
@@ -492,6 +577,34 @@ mod tests {
             "recall should filter non-memory documents, got: {}",
             history
         );
+    }
+
+    #[tokio::test]
+    async fn widening_unfiltered_search_still_respects_k() {
+        let store = ScriptedStore(vec![
+            SearchResult {
+                document: Document::new("foreign").with_metadata("type", "kb"),
+                score: 1.0,
+            },
+            SearchResult {
+                document: Document::new("first").with_metadata("type", "memory"),
+                score: 0.9,
+            },
+            SearchResult {
+                document: Document::new("second").with_metadata("type", "memory"),
+                score: 0.8,
+            },
+            SearchResult {
+                document: Document::new("third").with_metadata("type", "memory"),
+                score: 0.7,
+            },
+        ]);
+        let memory = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 2);
+        let vars = memory
+            .load_memory_variables(&inputs("query"))
+            .await
+            .unwrap();
+        assert_eq!(vars["history"].as_str().unwrap(), "first\n\nsecond");
     }
 
     #[tokio::test]
@@ -776,5 +889,184 @@ mod tests {
 
         let vars = mem.load_memory_variables(&inputs("apple")).await.unwrap();
         assert!(vars.get("history").unwrap().as_str().unwrap().is_empty());
+    }
+
+    /// A business document ranked above a memory must not crowd the memory out:
+    /// the backend-side `type=memory` filter ranks only memory rows.
+    #[tokio::test]
+    async fn backend_filter_prevents_business_documents_from_crowding_out_memories() {
+        let mut mem = make_memory(1);
+        mem.save_context(&inputs("apple"), &outputs("fruit"))
+            .await
+            .unwrap();
+        // Same vector as the query, so it ranks first without filtering.
+        let query_vec = mem.embeddings.embed_query("apple").await.unwrap();
+        mem.store
+            .add_documents(
+                vec![Document::new("business apple doc").with_metadata("type", "kb")],
+                vec![query_vec],
+            )
+            .await
+            .unwrap();
+
+        let vars = mem.load_memory_variables(&inputs("apple")).await.unwrap();
+        let history = vars.get("history").unwrap().as_str().unwrap();
+        assert!(
+            history.contains("Human: apple"),
+            "memory was crowded out: {history:?}"
+        );
+    }
+
+    /// Backends without metadata filtering must widen the fetch window until
+    /// enough memory rows are collected instead of returning an empty history.
+    #[tokio::test]
+    async fn fallback_widens_past_business_documents_when_backend_cannot_filter() {
+        let store = ScriptedStore(vec![
+            SearchResult {
+                document: Document::new("business first").with_metadata("type", "kb"),
+                score: 0.99,
+            },
+            SearchResult {
+                document: Document::new("memory second").with_metadata("type", "memory"),
+                score: 0.9,
+            },
+        ]);
+        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(32), 1);
+        let vars = mem
+            .load_memory_variables(&inputs("anything"))
+            .await
+            .unwrap();
+        assert_eq!(segments(&vars), vec!["memory second".to_string()]);
+    }
+
+    /// When the cap is hit while the store still returns full pages, fewer than
+    /// `k` memories cannot be proven complete — the call must fail loudly.
+    #[tokio::test]
+    async fn recall_errors_when_the_scan_cap_cannot_confirm_completeness() {
+        let store = ScriptedStore(vec![
+            SearchResult {
+                document: Document::new("foreign").with_metadata("type", "kb"),
+                score: 1.0,
+            },
+            SearchResult {
+                document: Document::new("only memory").with_metadata("type", "memory"),
+                score: 0.9,
+            },
+        ]);
+        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 2);
+        let error = mem
+            .search_memory_rows_with_cap(&[0.1, 0.2, 0.3, 0.4], 2, 2)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot confirm"),
+            "expected an explicit completeness error, got {error}"
+        );
+    }
+
+    /// A short page proves the store was exhausted: returning fewer than `k`
+    /// memories is then the complete, correct answer.
+    #[tokio::test]
+    async fn recall_accepts_fewer_than_k_when_the_store_is_exhausted() {
+        let store = ScriptedStore(vec![
+            SearchResult {
+                document: Document::new("foreign").with_metadata("type", "kb"),
+                score: 1.0,
+            },
+            SearchResult {
+                document: Document::new("only memory").with_metadata("type", "memory"),
+                score: 0.9,
+            },
+        ]);
+        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 5);
+        let results = mem
+            .search_memory_rows_with_cap(&[0.1, 0.2, 0.3, 0.4], 5, 5)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    /// Store that can block the first delete, creating a cancellation window.
+    #[derive(Clone)]
+    struct BlockingDeleteStore {
+        inner: Arc<InMemoryVectorStore>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        block_next: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl VectorStore for BlockingDeleteStore {
+        async fn add_documents(
+            &self,
+            documents: Vec<Document>,
+            embeddings: Vec<Vec<f32>>,
+        ) -> Result<Vec<String>, VectorStoreError> {
+            self.inner.add_documents(documents, embeddings).await
+        }
+
+        async fn similarity_search(
+            &self,
+            query_embedding: &[f32],
+            k: usize,
+        ) -> Result<Vec<SearchResult>, VectorStoreError> {
+            self.inner.similarity_search(query_embedding, k).await
+        }
+
+        async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
+            self.inner.get_document(id).await
+        }
+
+        async fn get_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
+            self.inner.get_embedding(id).await
+        }
+
+        async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
+            if self.block_next.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.delete_document(id).await
+        }
+
+        async fn count(&self) -> usize {
+            self.inner.count().await
+        }
+
+        async fn clear(&self) -> Result<(), VectorStoreError> {
+            self.inner.clear().await
+        }
+    }
+
+    /// Cancelling `clear()` mid-delete must leave the id bookkept, so a retry
+    /// still removes the document.
+    #[tokio::test]
+    async fn clear_remains_retriable_after_cancellation() {
+        let store = BlockingDeleteStore {
+            inner: Arc::new(InMemoryVectorStore::new()),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            block_next: Arc::new(AtomicBool::new(true)),
+        };
+        let mut mem = VectorStoreRetrieverMemory::new(store.clone(), MockEmbeddings::new(4), 1);
+        mem.save_context(&inputs("apple"), &outputs("a"))
+            .await
+            .unwrap();
+        let mem = Arc::new(tokio::sync::Mutex::new(mem));
+
+        let clearing = {
+            let mem = mem.clone();
+            tokio::spawn(async move { mem.lock().await.clear().await })
+        };
+        store.entered.notified().await;
+        clearing.abort();
+        let _ = clearing.await;
+
+        // The blocked delete never ran; the retry must still know about the id.
+        mem.lock().await.clear().await.unwrap();
+        assert!(
+            store.inner.get_all_documents().await.unwrap().is_empty(),
+            "the retry must remove the document"
+        );
     }
 }

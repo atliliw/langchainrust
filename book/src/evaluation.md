@@ -43,6 +43,37 @@ pub struct ExampleReport {
 pub struct ScoreSummary { pub mean: f64, pub std: f64, pub count: usize }
 ```
 
+## Agent trajectory evaluation
+
+Trajectory evaluation scores the recorded tool calls as well as an optional
+final answer. The caller supplies the steps and expectations; this evaluator
+does not collect them from an agent or decision ledger automatically.
+
+```rust
+use langchainrust::evaluation::{
+    ToolExpectation, Trajectory, TrajectoryEvaluator, TrajectoryStep,
+};
+use serde_json::json;
+
+let trajectory = Trajectory {
+    steps: vec![TrajectoryStep::new("search", json!({"query": "Rust"}))],
+    expected: vec![ToolExpectation::new("search").with_argument("query", json!("Rust"))],
+    final_answer: "Found it".into(),
+    reference_answer: Some("Found it".into()),
+};
+let score = TrajectoryEvaluator::new().evaluate(&trajectory);
+assert!(score.passed);
+```
+
+The result reports tool precision, recall and F1, required-argument accuracy,
+step efficiency, optional answer match, weighted `score` and `passed`. Default
+weights are `0.4 / 0.3 / 0.2 / 0.1` for tool F1, arguments, efficiency and
+answer; when no reference answer is supplied, the other weights are
+renormalized. The default pass threshold is `0.8`, and passing also requires
+all expected tools and required arguments to match. Expected and actual calls
+are matched by tool and arguments rather than requiring the same order. This
+metric does not itself measure token cost, latency or factual correctness.
+
 ## Batch Evaluation
 
 ```rust
@@ -115,7 +146,7 @@ let report = runner.run(&dataset, &predictor).await?;
 
 Offline datasets go stale; the companion `lc-testkit` crate closes the loop from
 **production traces** to a checked-in golden set to a CI regression gate. It is a
-direct/dev dependency (`lc-testkit = "0.24"`) rather than part of the facade.
+direct/dev dependency (`lc-testkit = "0.33"`) rather than part of the facade.
 
 The mapping from a recorded model exchange to one `Example` is fixed:
 
@@ -242,12 +273,16 @@ This also powers `RAGPipeline::query_with_confidence`:
 
 ```rust
 let result = pipeline.query_with_confidence("What changed?").await?;
-println!("mean_prob={:.3}", result.confidence.mean_prob);
-println!("perplexity={:.3}", result.confidence.perplexity);
+if let Some(confidence) = &result.confidence {
+    println!("mean_prob={:.3}", confidence.mean_prob);
+    println!("perplexity={:.3}", confidence.perplexity);
+}
 ```
 
-If the provider returns no logprobs, the pipeline falls back to a plain answer
-and reports `NoLogprobs` rather than declaring low confidence.
+Configure a logprob-capable model with `RAGPipelineBuilder::logprob_llm`.
+Without one, the regular model generates an answer and confidence is `None`.
+If the configured model returns no logprobs, the pipeline returns an error
+instead of fabricating a verdict. See [Answer Confidence](./rag.md#answer-confidence).
 
 ## Cost and token accounting
 

@@ -39,8 +39,8 @@ use uuid::Uuid;
 
 use crate::batch::VectorStoreBatch;
 use crate::{
-    namespaced_storage_key, validate_namespace, Document, FilterOp, MetadataFilter, SearchResult,
-    VectorStore, VectorStoreError,
+    namespaced_storage_key, validate_document_id, validate_namespace, Document, FilterOp,
+    MetadataFilter, SearchResult, VectorStore, VectorStoreError,
 };
 
 /// Strips a namespace prefix from a raw storage id.
@@ -535,24 +535,22 @@ impl PGVectorStore {
         let mut sql =
             String::from("SELECT id, content, metadata, (1 - (embedding <=> $1)) AS score FROM ");
         sql.push_str(&self.table);
-        let mut has_where = false;
-        let mut next = 2usize;
-        let mut binds: Vec<FilterBinding> = Vec::new();
+        let mut next = 3usize;
+        let mut binds: Vec<FilterBinding> =
+            vec![FilterBinding::Text(crate::NAMESPACE_SEPARATOR.to_string())];
+        // Plain retrieval is scoped to the default namespace (rows without a
+        // separator in the storage key); use `search_in_namespace` for tenants.
+        sql.push_str(" WHERE strpos(id, $2) = 0");
 
         if let Some(f) = filter {
             let fs = build_filter_sql(f, next)?;
-            sql.push_str(" WHERE ");
+            sql.push_str(" AND ");
             sql.push_str(&fs.clause);
-            has_where = true;
             next += fs.bindings.len();
-            binds = fs.bindings;
+            binds.extend(fs.bindings);
         }
         if let Some(t) = min_score {
-            if has_where {
-                sql.push_str(" AND ");
-            } else {
-                sql.push_str(" WHERE ");
-            }
+            sql.push_str(" AND ");
             sql.push_str(&format!("(1 - (embedding <=> $1)) >= ${}", next));
             binds.push(FilterBinding::Number(t as f64));
             next += 1;
@@ -605,6 +603,7 @@ impl PGVectorStore {
         );
         for (doc, emb) in documents.into_iter().zip(embeddings) {
             let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+            validate_document_id(&id)?;
             let storage_id = namespaced_storage_key(namespace, &id);
             query(&sql)
                 .bind(&storage_id)
@@ -695,9 +694,11 @@ impl VectorStore for PGVectorStore {
     }
 
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
+        validate_document_id(id)?;
+        let storage_id = namespaced_storage_key("", id);
         let sql = format!("SELECT content, metadata FROM {} WHERE id = $1", self.table);
         let row = query(&sql)
-            .bind(id)
+            .bind(&storage_id)
             .fetch_optional(&self.pool)
             .await
             .map_err(map_sqlx)?;
@@ -716,9 +717,11 @@ impl VectorStore for PGVectorStore {
     }
 
     async fn get_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
+        validate_document_id(id)?;
+        let storage_id = namespaced_storage_key("", id);
         let sql = format!("SELECT embedding FROM {} WHERE id = $1", self.table);
         let row = query(&sql)
-            .bind(id)
+            .bind(&storage_id)
             .fetch_optional(&self.pool)
             .await
             .map_err(map_sqlx)?;
@@ -730,9 +733,11 @@ impl VectorStore for PGVectorStore {
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
+        validate_document_id(id)?;
+        let storage_id = namespaced_storage_key("", id);
         let sql = format!("DELETE FROM {} WHERE id = $1", self.table);
         query(&sql)
-            .bind(id)
+            .bind(&storage_id)
             .execute(&self.pool)
             .await
             .map_err(map_sqlx)?;
@@ -767,6 +772,17 @@ impl VectorStore for PGVectorStore {
             .await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(ids)
+    }
+
+    async fn upsert_documents(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        // INSERT … ON CONFLICT (id) in one transaction: native upsert, so the
+        // trait default's delete-then-add window is unnecessary here.
+        self.upsert_documents_in_namespace(documents, embeddings, "")
+            .await
     }
 
     async fn upsert_documents_in_namespace(
@@ -834,6 +850,7 @@ impl VectorStore for PGVectorStore {
 
     async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
         validate_namespace(namespace)?;
+        validate_document_id(id)?;
         let storage_id = namespaced_storage_key(namespace, id);
         let sql = format!("DELETE FROM {} WHERE id = $1", self.table);
         let result = query(&sql)

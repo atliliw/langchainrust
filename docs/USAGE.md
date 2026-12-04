@@ -2,9 +2,12 @@
 
 本文档提供详细的使用说明。如需快速概览，请参阅 [README.md](../README.md)。
 
+0.33.0 的能力、运行时边界、决策账本、评测和升级注意事项见
+[0.33.0 版本使用与迁移说明](0.33.0.md)。
+
 ---
 
-**架构与代码地图** —— 23 个 crate 一句定责,落到本手册章节;读代码前先看这张表,再顺着对应章节往下钻。
+**架构与代码地图** —— 主要 crate 一句定责，落到本手册章节；完整 workspace 以根 `Cargo.toml` 为准。
 
 | Crate | 职责 | 手册章节 |
 |-------|------|----------|
@@ -364,6 +367,8 @@ let r2: String = chat.invoke("我叫什么名字?".to_string(), None).await?;
 要点:
 - 输入直接是 `String`,记忆的读写被封装在 Runnable 内部;
 - 四种记忆各有取舍(全量 / 滑动窗口 / 摘要 / 摘要+原文),见 [记忆](#31-记忆);
+- 多会话场景用 `with_session_history(llm, factory)` + `configurable.session_id`;缓存上限由 `with_max_sessions` 控制。它是**软上限**:正在执行的会话不会被淘汰(否则同一会话会分叉出两份历史),忙峰时可短暂超出,之后任意一次访问会把空闲的溢出会话裁掉;
+- 加载记忆时会把当前输入按配置的 `input_key` 传给 `load_memory_variables`,向量/检索型记忆据此按当前问题召回历史;
 - 跨进程持久化用 `MongoPersistentMemory`,见 [MongoPersistentMemory](#316-mongopersistentmemory跨进程持久化--v0150)。
 
 ### 1.6 接上检索:RAG
@@ -1432,8 +1437,12 @@ let mut memory = VectorStoreRetrieverMemory::new(
 );
 
 memory.save_context(&inputs, &outputs).await?;
-let vars = memory.load_memory_variables(&HashMap::new()).await?;
+// 召回必须带上当前问题:向量记忆用它做检索词(空查询返回空历史)
+let query = HashMap::from([("input".to_string(), "刚才聊了什么".to_string())]);
+let vars = memory.load_memory_variables(&query).await?;
 ```
+
+**共享向量库**:召回只返回本记忆写入的文档(元数据 `type=memory`)。支持元数据过滤的后端会把过滤下推给存储端,业务文档不会挤掉记忆;不支持过滤的后端会自动扩大候选窗口,直到凑够 k 条记忆或检索结果耗尽,不会因为排名第一的是业务文档就返回空历史。若扩窗到达上限仍凑不够 k 条、且无法确认已扫完整个库,会返回明确错误,提示改用支持过滤的后端或减少库中的无关文档——不会把不完整结果当成完整结果。
 
 **权衡**：语义召回在长对话中保留关键信息；但依赖向量存储 + 嵌入模型（额外成本）。
 
@@ -1589,11 +1598,14 @@ mem.put("user-42", MemoryItem::new("lang_pref", "用户偏好 Rust 而非 Python
 // 手动触发晋升(按命名空间或全部):达标的短期条目移入长期层并从短期删除
 let promoted = mem.consolidate_namespace("user-42").await?;
 
-// get:先查短期,没有再查长期;search:两层一起用同一把"长期公式"打分、按 key 去重(短期优先),统一排序
+// get:先查短期,没有再查长期;search:先按 key 确定当前有效版本(短期层优先),
+// 再用同一把"长期公式"评分、按阈值过滤——长期层里的旧值不会因为短期新值分数低而冒出来
 let hits = mem.search(&MemoryQuery::new("user-42", "他喜欢什么语言").k(5)).await?;
 ```
 
 晋升是 **OR 条件**:重要度达标(写入时就被认定的高价值事实)**或**反复被访问(用出来的高价值事实),任一满足即晋升。重复晋升不会产生重复条目——长期层按 key 合并:保留最早创建时间、累加访问次数、重要度取最大、文本更新为最新、metadata 合并。
+
+写入一个**已存在于长期层**的 key 会同时更新长期层：这样短期层因容量淘汰该 key 后，`get` 仍返回最新值，不会退回过期内容。文本、重要度、metadata 都以这次写入的新值为准，不与旧值合并。
 
 ##### 3.1.9.5 与 AgentExecutor 接线:回忆在前、抽取在后
 
@@ -3402,8 +3414,8 @@ JSONL 后端为每个 run 写入一个 `<run_id>.jsonl` 文件。门面 crate �
 并通过 `DecisionPolicy { record_payloads: true }` 保留它们。CLI 可用
 `lc ledger show <run_id>` 和
 `lc ledger explain <run_id>` 查看 JSONL 账本。嵌套任务应传递同一个
-`RunContext`；独立 context 应使用不同的 run id。多个 JSONL 实例会在同一
-进程内协调写入，但不要让多个进程同时写同一个账本目录。
+`RunContext`；独立运行应使用不同的 run id。JSONL 通过文件锁协调跨进程写入，
+但序号分配是进程内的，不同进程不要同时为同一个 run id 独立分配序号。
 
 ### 5.3 Plan-Execute Agent
 
@@ -4227,6 +4239,19 @@ for c in &chunks {
 
 **注意**:late chunking 不是银弹——块内自洽的短文档收益为零;需要模型支持 token 级输出,否则用不了。
 
+**一次落库(后端无关)**:v0.23.0 起 `late_index_in(&store, &embedder, parent_key, text, &config)` 把"token 级嵌入 → 池化 → 入库"合成一步,分块 id 固定为 `{parent_key}::{n}`(复用 `CHUNK_ID_SEPARATOR`)。写入走 `VectorStore::upsert_documents`,重索引时复用 id 的分块会被新内容替换;空文本在调用嵌入模型前直接短路,因此"把文档更新为空"也能清掉旧分块。
+
+**归属与替换语义**(由元数据标记 `LATE_CHUNK_PARENT_KEY = "lc.late_chunk_parent"` 决定,不再只看 id 形状):
+
+- 清理只删除"id 形如 `{parent}::{n}` **且**元数据声明属于当前父"的分块;同名的独立文档(例如用户自己建的 `doc::5`)不会被误删,只在报告里计入 `unverified`。
+- 写入前若目标 id 已被**不属于当前父**的文档占用,返回 `VectorStoreError::DocumentConflict`,一条都不写,不会覆盖无关文档。
+- 清理前会按**默认命名空间**重新读取候选 id,其他命名空间里的同名记录不会导致默认库文档被误删。
+- `late_index_in` 的返回值只有 id;需要观测清理状态时用 `late_index_in_report`,得到 `LateIndexReport { chunk_ids, cleanup }`,其中 `StaleCleanup::{Enumerated { removed, unverified }, Skipped { reason }, Explicit { removed }}`。
+- 不可枚举的后端(Chroma / Qdrant / Pinecone 等)自动清理会标为 `Skipped`;重索引时改用 `late_index_in_replacing(..., stale_ids: &[String])` 传入上一次返回的分块 id。显式传入的 id 视为调用方的归属声明(只校验 `{parent}::{n}` 形状),这也是迁移"无归属标记的旧索引"的入口。
+- 同一进程内,同一 `(存储实例, parent_key)` 的并发重索引会串行化;跨进程仍需调用方自行协调。后端没有跨调用事务:依赖默认 upsert 的后端若写入失败,共享 id 可能缺失,错误会返回,重跑即可修复。
+
+> 旧版本写出的分块没有归属标记,枚举清理不会动它们;用 `late_index_in_replacing` 传旧 id 清一次即可。
+
 #### 6.2.13 视觉嵌入(图文同一向量空间)✨ v0.22.4
 
 普通 `Embeddings` 只把文本映射成向量;**多模态嵌入**把**图片和文本映射进同一个向量空间**——这才让"以文搜图/以图搜文"成为可能:把商品照片入库建索引,直接用一句"红色运动鞋"检索。0.22.4 新增(均**无 feature 门控**):
@@ -4446,11 +4471,12 @@ store.delete(&["id1".to_string()]).await?;
 
 #### 6.3.8 统一 VectorStore trait ✨ v0.15.0
 
-所有后端统一实现 10 方法的 `VectorStore` trait，接口一致、可即插即用：
+所有后端统一实现 `VectorStore` trait，接口一致、可即插即用：
 
 | 方法 | 说明 |
 |------|------|
 | `add_documents` | 批量写入（文档 + 向量） |
+| `upsert_documents` | 幂等写入：同 id 替换，整批校验后才写 |
 | `similarity_search` | 向量相似检索（降序） |
 | `embed_query` / `similarity_search_text` | 自带嵌入器的后端可直接传文本 |
 | `similarity_search_with_min_score` | 带最低分数阈值 |
@@ -4466,7 +4492,13 @@ let store = VectorStoreBuilder::file_backed("kb.bin", 384).build().await?;
 let store = VectorStoreBuilder::qdrant("http://localhost:6334", "kb").build().await?;
 ```
 
-**错误类型** `VectorStoreError` 四种变体：`DocumentNotFound` / `EmbeddingError` / `StorageError` / `ConnectionError`。
+**错误类型** `VectorStoreError`（`#[non_exhaustive]`）：`DocumentNotFound` / `EmbeddingError` / `StorageError` / `ConnectionError` / `ConfigError` / `UnsupportedFilter` / `InvalidCursor` / `DocumentConflict`。
+
+**upsert 语义**：`upsert_documents` 对带 id 的文档做幂等替换。内存、文件、PGVector、Chroma、Qdrant、Pinecone 走原生 upsert 或"先整批校验、后写"的实现；trait 默认实现是"先按 id 删除、再批量 add"，**非原子**——批量 add 失败会让被删的 id 缺失。需要"失败时保留旧版本"时应选择有安全实现的后端，或自行恢复。目标 id 已属于别的文档时返回 `DocumentConflict`（例如 `ChunkedVectorStore` 的分块 id 与独立文档同名），不会静默覆盖。
+
+**ChunkedVectorStore 的一致性**：同一 id 的分块写入、普通文档覆盖和删除共享一把父文档级异步锁，进程内不会相互交错。普通文档覆盖已有分块父文档时，会先快照旧的父文档、分块行和向量；新写入失败时恢复快照（故障注入测试覆盖）。跨进程或外部存储如果需要严格原子性，仍应依赖后端事务，或由调用方保证同一父文档串行更新。
+
+**游标分页（文档型后端）**：`NamespacedDocumentStore::scan_after(cursor, limit)` 返回的是不透明、带版本前缀的游标，内部携带**存储键**而不是逻辑 id：两页之间把游标指向的记录删掉也能从正确位置继续，同一逻辑 id 跨租户也不会串。旧版无前缀游标只在来源可证明时接受（含 U+001F 命名空间分隔符的裸键，且该键仍存在）；无法确认来源时返回 `InvalidCursor`，要求用 `cursor=None` 重扫，不会猜位置导致漏页。
 
 **后端清单**：`InMemoryVectorStore`、`ChromaDBVectorStore`、`PGVectorStore`、`PineconeStore`、`LanceDBVectorStore`、`Neo4jVectorStore`、`QdrantVectorStore`、`FileVectorStore`、`ChunkedVectorStore`，以及 `DocumentStore` 家族（`InMemoryDocumentStore` / `MongoChunkedDocumentStore` / `RedisDocumentStore` / `SQLiteDocumentStore`）。
 
@@ -4754,7 +4786,7 @@ let chunks = late_chunk(&token_embedder, &document.content, &config).await?;
 let parent_id = index.add_late_chunked_document(document, &chunks).await?;
 ```
 
-只需要纯向量单腿时,可用 v0.23.0 起的自由函数 `late_index_in(&vector_store, &embedder, parent_key, text, &config)` 一次完成"token 级嵌入 → 池化 → 入库"(后端无关,id 形如 `{parent_key}:{i}`)。
+只需要纯向量单腿时,可用 v0.23.0 起的自由函数 `late_index_in(&vector_store, &embedder, parent_key, text, &config)` 一次完成"token 级嵌入 → 池化 → 入库"(后端无关,id 形如 `{parent_key}::{i}`)。归属校验、增量替换与可观测清理见 [6.2.12](#6212-late-chunking后分块-v0210)。
 
 #### 6.5.5 检索模式对比
 
@@ -5938,14 +5970,15 @@ LC_RUNTIME_BIND=0.0.0.0:8080 LC_RUNTIME_API_KEYS=secret cargo run -p lc-runtime
 
 | 端点 | 行为 |
 |---|---|
-| `POST /v1/chat/completions` | JSON + SSE；最后一个 chunk 带 `usage` |
+| `POST /v1/chat/completions` | JSON + SSE；后端报告用量时输出 `usage` chunk |
 | `GET /v1/models` | 返回配置的模型 |
 | `GET /healthz` / `/readyz` | 探针（不鉴权；`/readyz` 会调用 backend 检查） |
 | `GET /metrics` | Prometheus 文本 |
 
 配置走 TOML（`LC_RUNTIME_CONFIG`）+ 环境变量覆盖：`LC_RUNTIME_BIND`、
 `LC_RUNTIME_API_KEYS`、`LC_RUNTIME_MODEL`、`LC_RUNTIME_MAX_MESSAGES`、
-`LC_RUNTIME_MAX_SESSIONS`、`LC_RUNTIME_REQUEST_TIMEOUT_SECS`。
+`LC_RUNTIME_MAX_SESSIONS`、`LC_RUNTIME_SESSION_SCOPE_BY_KEY`、
+`LC_RUNTIME_REQUEST_TIMEOUT_SECS`。
 
 安全校验：非回环地址 + 空 `api_keys` 会在启动时直接失败，不会以无鉴权状态
 暴露到公网。
@@ -5954,6 +5987,8 @@ LC_RUNTIME_BIND=0.0.0.0:8080 LC_RUNTIME_API_KEYS=secret cargo run -p lc-runtime
 最后一条 user 消息；成功完成后写回本轮。历史按**偶数** `max_messages` 裁剪
 （整轮保留），内存存储默认最多 1024 个会话（最旧淘汰），可用
 `max_sessions` / `LC_RUNTIME_MAX_SESSIONS` 调整。
+多个 API key 需要隔离同名会话时，设置 `LC_RUNTIME_SESSION_SCOPE_BY_KEY=true`；
+默认是 `false`。流式超时覆盖流创建和等待下一项的空闲间隔，不是整条流的总时限。
 
 接受的请求字段：`messages`、`stream`、`session_id` / `conversation_id`、
 `model`。其余 OpenAI 字段（`tools`、`tool_choice`、`response_format`、

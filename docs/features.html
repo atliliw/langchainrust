@@ -3141,15 +3141,15 @@ index.add_document(Document::new(<span class="str">"Document content"</span>)).a
                     <h2>7.4 生产运行时（<code>lc-runtime</code>） <span class="badge new">v0.33.0</span></h2>
                 </div>
                 <div class="card">
-                    <p><strong>可部署的服务，不是 demo。</strong><code>lc-runtime</code> 是独立 crate：有状态会话、带真实 usage 的 OpenAI 兼容 SSE、常量时间 Bearer 鉴权、Prometheus 指标；绑定地址完全由配置决定。</p>
+                    <p><strong>可配置的聊天服务。</strong><code>lc-runtime</code> 是独立 crate：内存会话、OpenAI 兼容 SSE、Bearer 鉴权和 Prometheus 指标；<a href="0.33.0.md">查看 0.33.0 使用、迁移与当前边界</a>。</p>
                 </div>
                 <div class="card-grid">
                     <div class="feature-card"><h3>有状态会话</h3><p><code>session_id</code> / <code>conversation_id</code> 加载已存历史并写回本轮；历史按整轮裁剪，存储有上限（默认 1024 个会话）</p></div>
-                    <div class="feature-card"><h3>OpenAI 兼容 chat</h3><p><code>POST /v1/chat/completions</code>（JSON 与 SSE）；流式最后一块带 <code>usage</code>，随后 <code>[DONE]</code></p></div>
+                    <div class="feature-card"><h3>OpenAI 兼容 chat</h3><p><code>POST /v1/chat/completions</code>（JSON 与 SSE）；后端报告用量时输出 <code>usage</code>，成功结束后发送 <code>[DONE]</code></p></div>
                     <div class="feature-card"><h3>显式请求校验</h3><p>不支持的字段（<code>tools</code>、<code>temperature</code>、<code>max_tokens</code>、<code>n</code>、<code>logprobs</code> 等）返回 <code>400</code>，不静默丢弃</p></div>
                     <div class="feature-card"><h3>运维端点</h3><p><code>/healthz</code>、<code>/readyz</code>、<code>/metrics</code>（请求、流式、错误、token、活跃会话）</p></div>
                     <div class="feature-card"><h3>鉴权</h3><p>多 Bearer key 使用 <code>constant_time_eq</code> 比较；探针端点不鉴权；默认绑定 loopback</p></div>
-                    <div class="feature-card"><h3>配置</h3><p><code>LC_RUNTIME_CONFIG</code> 指向 TOML，环境变量覆盖；SIGINT/SIGTERM 优雅退出</p></div>
+                    <div class="feature-card"><h3>配置</h3><p><code>LC_RUNTIME_CONFIG</code> 指向 TOML，环境变量覆盖；多 key 场景可启用 <code>LC_RUNTIME_SESSION_SCOPE_BY_KEY=true</code>（默认关闭）</p></div>
                 </div>
                 <table class="data-table"><thead><tr><th>端点</th><th>行为</th></tr></thead><tbody>
                     <tr><td><code>POST /v1/chat/completions</code></td><td>JSON 或 SSE；流式 usage；会话持久化</td></tr>

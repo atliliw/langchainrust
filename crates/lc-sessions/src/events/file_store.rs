@@ -90,6 +90,9 @@ pub struct FileEventStore {
     /// from the internal IO locks so a manager holding one can still call
     /// `append` without deadlocking.
     session_locks: SessionLocks,
+    /// Whole-session locks (branch-independent): delete/fork exclude in-flight
+    /// turns on every branch.
+    session_wide_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     /// In-process fast-path locks around each mutating store operation. These
     /// avoid making two local tasks in the same process contend on the OS
     /// file lock; cross-process correctness comes from the lock file itself.
@@ -102,6 +105,7 @@ impl FileEventStore {
         Self {
             root: root.into(),
             session_locks: StdMutex::new(HashMap::new()),
+            session_wide_locks: StdMutex::new(HashMap::new()),
             io_locks: StdMutex::new(HashMap::new()),
         }
     }
@@ -618,6 +622,17 @@ impl EventStore for FileEventStore {
 
     fn session_lock(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
         self.session_lock_for(session_id, branch)
+    }
+
+    fn session_wide_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .session_wide_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 }
 

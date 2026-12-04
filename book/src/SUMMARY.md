@@ -56,4 +56,5 @@
 # Reference
 
 - [Multimodal](./multimodal.md)
+- [0.33.0 Upgrade & Operations](./migration/v0.32-to-v0.33.md)
 - [Migration Guide](./migration/v0.7-to-v0.8.md)

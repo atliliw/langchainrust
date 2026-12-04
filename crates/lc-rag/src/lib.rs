@@ -126,7 +126,10 @@ pub use indexes::{
     HierarchicalNode, HierarchicalNodeIndex, HierarchicalNodeRetriever, KeywordTableConfig,
     KeywordTableIndex, KeywordTableRetriever, SummaryIndex, SummaryIndexConfig, SummaryRetriever,
 };
-pub use late_chunking::{late_chunk, late_index_in, pool_tokens, LateChunk, LateChunkConfig};
+pub use late_chunking::{
+    late_chunk, late_index_in, late_index_in_replacing, late_index_in_report, pool_tokens,
+    LateChunk, LateChunkConfig, LateIndexReport, StaleCleanup, LATE_CHUNK_PARENT_KEY,
+};
 
 pub use colbert::{score as colbert_score, ColbertRerank};
 pub use colbert_finetune::{

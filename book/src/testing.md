@@ -2,7 +2,8 @@
 
 The framework is designed to be testable without an API key. `lc-testkit` gives
 you record/replay, golden datasets, and a loopback HTTP mock; the rest of the
-workspace uses ordinary `cargo test`.
+workspace uses ordinary `cargo test`. A compilation check is not evidence that
+tests ran, and loopback tests do not verify a live provider's API behavior.
 
 ```toml
 [dev-dependencies]

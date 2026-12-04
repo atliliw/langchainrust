@@ -109,7 +109,7 @@ pub struct EventSessionManager {
     /// memory save — otherwise the failed attempt plus the retry would register
     /// the same sentence twice in memory. Cleared on the retry once the log
     /// append succeeds.
-    pending_memory_turns: Arc<Mutex<HashMap<String, (String, String)>>>,
+    pending_memory_turns: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
 }
 
 /// Default auto-compaction threshold for [`EventSessionManager`] (0.25.0
@@ -138,7 +138,7 @@ impl EventSessionManager {
                 max_age: None,
             }),
             checkpoint: None,
-            pending_memory_turns: Arc::new(Mutex::new(HashMap::new())),
+            pending_memory_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -222,6 +222,13 @@ impl EventSessionManager {
         self.store.session_lock(session_id, &self.branch)
     }
 
+    /// Whole-session lock: every mutating path takes it before its branch lock;
+    /// `delete_session`/`fork_session` take it alone because they rewrite all
+    /// branches.
+    fn session_wide_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        self.store.session_wide_lock(session_id)
+    }
+
     async fn next_id(&self, session_id: &str) -> Result<u64, SessionError> {
         Ok(self.store.latest_id(session_id, &self.branch).await? + 1)
     }
@@ -296,6 +303,11 @@ impl EventSessionManager {
     /// lifecycle loop that `create_session` opens — deleted sessions don't
     /// leave a stale log or orphaned per-session state behind.
     pub async fn delete_session(&self, session_id: &str) -> Result<(), SessionError> {
+        // Serialize with `chat()`/`record_tool_use()`: a turn paused in the LLM
+        // call holds the same per-session lock, so it cannot append its events
+        // after the deletion and resurrect the session.
+        let wide_lock = self.session_wide_lock(session_id);
+        let _guard = wide_lock.lock().await;
         let history_exists = !self
             .store
             .read(session_id, &self.branch, None)
@@ -311,7 +323,10 @@ impl EventSessionManager {
         // Reap lazily-created per-session state (best-effort; the entries may
         // never have been created if the session was only created, not chatted).
         self.session_memories.lock().await.remove(session_id);
-        self.pending_memory_turns.lock().await.remove(session_id);
+        self.pending_memory_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
         if history_exists {
             Ok(())
         } else {
@@ -334,7 +349,10 @@ impl EventSessionManager {
     /// sessions that never accumulated cache entries.
     pub async fn release_session_cache(&self, session_id: &str) {
         self.session_memories.lock().await.remove(session_id);
-        self.pending_memory_turns.lock().await.remove(session_id);
+        self.pending_memory_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
     }
 
     /// Full history of a session (compat view: projected messages).
@@ -366,6 +384,10 @@ impl EventSessionManager {
         dst_branch: &str,
         until_id: Option<u64>,
     ) -> Result<EventSessionManager, SessionError> {
+        // Exclude in-flight turns on every branch while the fork copies the log;
+        // all mutators take this lock before their branch lock.
+        let wide_lock = self.session_wide_lock(session_id);
+        let _wide_guard = wide_lock.lock().await;
         self.store
             .fork(session_id, &self.branch, dst_branch, until_id)
             .await?;
@@ -407,6 +429,8 @@ impl EventSessionManager {
         // C7 fix: serialize the whole turn against concurrent chat()/record_tool_use()
         // on the same session — without the lock, two requests compute the same
         // next id and the idempotent append silently drops one user message.
+        let wide_lock = self.session_wide_lock(session_id);
+        let _wide_guard = wide_lock.lock().await;
         let session_lock = self.session_lock(session_id).await;
         let _session_guard = session_lock.lock().await;
 
@@ -482,7 +506,10 @@ impl EventSessionManager {
             // its log append failed, re-saving would register the sentence twice.
             // Detect that replay (same turn identity) and skip the redundant save.
             let is_retry_after_failed_append = {
-                let pending = self.pending_memory_turns.lock().await;
+                let pending = self
+                    .pending_memory_turns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 pending.get(session_id) == Some(&replay_key)
             };
             if !is_retry_after_failed_append {
@@ -493,6 +520,15 @@ impl EventSessionManager {
                     .await
                     .map_err(|e| SessionError::Memory(format!("failed to save memory: {e}")))?;
             }
+            // Memory is committed for this turn. Record the pending marker
+            // synchronously, before any further await: if `next_id` fails or the
+            // task is cancelled before the log append, a retry must still skip
+            // the memory save (the log turn will be appended then). The append
+            // path clears it on success.
+            self.pending_memory_turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session_id.to_string(), replay_key.clone());
         }
 
         // 3. Persist the turn now that both the LLM and memory succeeded. The
@@ -525,18 +561,20 @@ impl EventSessionManager {
         ];
         if let Err(e) = self.store.append_batch(&pair).await {
             // F-10: memory already committed this turn but the durable log did
-            // not. Remember it so the immediate retry (reproducing the same
-            // turn) dedups the memory save instead of registering the sentence
-            // twice. Cleared once a retry's append succeeds.
+            // not. The marker was recorded when memory committed; re-insert is
+            // idempotent and keeps the retry dedup correct.
             self.pending_memory_turns
                 .lock()
-                .await
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(session_id.to_string(), replay_key);
             return Err(e);
         }
         // The log append succeeded — memory and log are reconciled for this
         // turn; drop any pending-memory marker (no-op on a normal first attempt).
-        self.pending_memory_turns.lock().await.remove(session_id);
+        self.pending_memory_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
 
         // 4. Auto-compaction (deterministic snapshot, no LLM), shared with the
         // idle-session `gc()` path.
@@ -595,6 +633,8 @@ impl EventSessionManager {
     /// to do (no policy attached, or the session is already within budget).
     /// Errors with [`SessionError::NotFound`] for a session with no events.
     pub async fn gc(&self, session_id: &str) -> Result<bool, SessionError> {
+        let wide_lock = self.session_wide_lock(session_id);
+        let _wide_guard = wide_lock.lock().await;
         let session_lock = self.session_lock(session_id).await;
         let _session_guard = session_lock.lock().await;
 
@@ -707,6 +747,8 @@ impl EventSessionManager {
     ) -> Result<(), SessionError> {
         // C7 fix: same serialization as chat() — the Call/Result pair must
         // not interleave with another turn's events under concurrency.
+        let wide_lock = self.session_wide_lock(session_id);
+        let _wide_guard = wide_lock.lock().await;
         let session_lock = self.session_lock(session_id).await;
         let _session_guard = session_lock.lock().await;
 
@@ -1881,6 +1923,10 @@ mod tests {
         fn session_lock(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
             self.inner.session_lock(session_id, branch)
         }
+
+        fn session_wide_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+            self.inner.session_wide_lock(session_id)
+        }
     }
 
     /// M-s2 regression: chat() must persist the {user, assistant} turn as ONE
@@ -2081,6 +2127,10 @@ mod tests {
         fn session_lock(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
             self.inner.session_lock(session_id, branch)
         }
+
+        fn session_wide_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+            self.inner.session_wide_lock(session_id)
+        }
     }
 
     /// F-10 regression: when the durable log append fails after memory has
@@ -2207,5 +2257,161 @@ mod tests {
             2,
             "no turn may be lost under concurrency, got {users:?}"
         );
+    }
+
+    /// LLM that blocks the first chat, creating an in-flight-turn window.
+    struct BlockingLlm {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        block_next: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for BlockingLlm {
+        type Error = MockError;
+
+        async fn invoke(
+            &self,
+            _input: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            if self
+                .block_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(LLMResult {
+                content: "reply".to_string(),
+                model: "blocking".to_string(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: None,
+            })
+        }
+    }
+
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for BlockingLlm {
+        fn model_name(&self) -> &str {
+            "blocking"
+        }
+        fn get_num_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+        fn with_temperature(self, _t: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _m: usize) -> Self {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl BaseChatModel for BlockingLlm {
+        async fn chat(
+            &self,
+            messages: Vec<Message>,
+            config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            self.invoke(messages, config).await
+        }
+
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
+        {
+            unimplemented!("stream not exercised here")
+        }
+    }
+
+    /// Deleting a session must wait for an in-flight chat; otherwise the chat
+    /// appends its turn after the deletion and resurrects the session.
+    #[tokio::test]
+    async fn delete_session_waits_for_an_inflight_chat() {
+        let mgr = Arc::new(manager());
+        let id = mgr.create_session().await.unwrap();
+        let llm = Arc::new(BlockingLlm {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            block_next: std::sync::atomic::AtomicBool::new(true),
+        });
+
+        let chatting = {
+            let mgr = mgr.clone();
+            let llm = llm.clone();
+            let id = id.clone();
+            tokio::spawn(async move { mgr.chat(&id, llm.as_ref(), "hi".to_string()).await })
+        };
+        llm.entered.notified().await;
+
+        let deleting = {
+            let mgr = mgr.clone();
+            let id = id.clone();
+            tokio::spawn(async move { mgr.delete_session(&id).await })
+        };
+        // Give the deletion a chance to reach the session lock while the chat
+        // is still paused inside the LLM call.
+        tokio::task::yield_now().await;
+
+        llm.release.notify_one();
+        chatting.await.unwrap().unwrap();
+        deleting.await.unwrap().unwrap();
+
+        assert!(
+            mgr.history(&id).await.is_err(),
+            "a deleted session must not be resurrected by the in-flight chat"
+        );
+    }
+
+    /// Deletion clears every branch, so it must also wait for turns in flight on
+    /// a forked branch (whose lock key differs from the main branch).
+    #[tokio::test]
+    async fn delete_session_waits_for_inflight_chats_on_other_branches() {
+        let store = Arc::new(MemoryEventStore::new());
+        let mgr = Arc::new(EventSessionManager::new(store.clone()));
+        let id = mgr.create_session().await.unwrap();
+        let forked = Arc::new(mgr.fork_session(&id, "experiment", None).await.unwrap());
+
+        let llm = Arc::new(BlockingLlm {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            block_next: std::sync::atomic::AtomicBool::new(true),
+        });
+        let chatting = {
+            let forked = forked.clone();
+            let llm = llm.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                forked
+                    .chat(&id, llm.as_ref(), "forked hi".to_string())
+                    .await
+            })
+        };
+        llm.entered.notified().await;
+
+        let deleting = {
+            let mgr = mgr.clone();
+            let id = id.clone();
+            tokio::spawn(async move { mgr.delete_session(&id).await })
+        };
+        tokio::task::yield_now().await;
+
+        llm.release.notify_one();
+        chatting.await.unwrap().unwrap();
+        deleting.await.unwrap().unwrap();
+
+        assert!(
+            store
+                .read(&id, "experiment", None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the forked branch must not be resurrected by the in-flight turn"
+        );
+        assert!(store.read(&id, "main", None).await.unwrap().is_empty());
     }
 }

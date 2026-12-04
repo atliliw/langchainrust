@@ -47,6 +47,20 @@ pub fn validate_namespace(namespace: &str) -> Result<(), VectorStoreError> {
     Ok(())
 }
 
+/// Rejects a document id that could forge a namespaced storage key.
+///
+/// The default namespace stores ids verbatim and namespaced keys are
+/// `{namespace}{U+001F}{id}`. An id containing U+001F in the default namespace
+/// would make `("", "a␟secret")` collide with `("a", "secret")`.
+pub(crate) fn validate_document_id(id: &str) -> Result<(), VectorStoreError> {
+    if id.contains(NAMESPACE_SEPARATOR) || id.contains('\0') {
+        return Err(VectorStoreError::ConfigError(
+            "document id must not contain control characters (including U+001F)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Builds the backend storage key for `(namespace, id)`.
 ///
 /// The empty namespace returns `id` unchanged, which keeps data written before
@@ -72,12 +86,12 @@ pub fn strip_namespace_prefix<'a>(namespace: &str, key: &'a str) -> &'a str {
         .unwrap_or(key)
 }
 
-/// Percent-encodes a single URL path segment (RFC 3986 unreserved characters
-/// pass through; everything else becomes `%XX`).
+/// Percent-encodes a single URL path segment or query-string value (RFC 3986
+/// unreserved characters pass through; everything else becomes `%XX`).
 ///
 /// Shared by the HTTP backends so document ids such as `a/b c` become
-/// `a%2Fb%20c` instead of silently changing the request path.
-#[cfg(any(feature = "elasticsearch", feature = "weaviate"))]
+/// `a%2Fb%20c` instead of silently changing the request path, and Pinecone's
+/// `fetch?ids=` query parameter survives ids like `doc::0`.
 pub(crate) fn encode_path_segment(segment: &str) -> String {
     use std::fmt::Write as _;
 
@@ -218,6 +232,18 @@ pub enum VectorStoreError {
     /// Metadata filtering is not supported (the backend does not override filtered retrieval).
     #[error("Metadata filter not supported: {0}")]
     UnsupportedFilter(String),
+
+    /// A pagination cursor cannot be resumed without risking skipped records
+    /// (e.g. the cursor's record was deleted or the cursor is malformed).
+    /// Restart the scan from `None` instead of guessing a position.
+    #[error("Invalid cursor: {0}")]
+    InvalidCursor(String),
+
+    /// A write would overwrite a document the caller does not own (for example
+    /// a deterministic chunk id colliding with an unrelated document). Nothing
+    /// was written.
+    #[error("Document conflict: {0}")]
+    DocumentConflict(String),
 }
 
 /// Vector store trait.
@@ -247,8 +273,12 @@ pub trait VectorStore: Send + Sync {
     ///
     /// The default implementation is backend-agnostic: delete-by-id (ignoring
     /// "not found", which is the normal first-write case) then one
-    /// [`add_documents`](Self::add_documents) batch. Backends with a native
-    /// upsert may override this for a single round trip.
+    /// [`add_documents`](Self::add_documents) batch. **It is not atomic**: the
+    /// deletes run first, so if the add fails the deleted ids are left missing.
+    /// Backends that can pre-validate or upsert natively (in-memory, file,
+    /// PGVector, Chroma, Qdrant, Pinecone, ...) override this; a caller that
+    /// must keep the previous version of an id when the write fails should
+    /// target such a backend or restore the documents itself.
     ///
     /// Returns the stored document ids, in input order.
     async fn upsert_documents(
@@ -658,5 +688,35 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("mismatch"));
         assert_eq!(store.count().await, 0);
+    }
+
+    /// A batch rejected for a predictable reason (wrong dimension) must leave
+    /// the previous version intact: backends override the delete-then-add
+    /// default so validation happens before anything is removed.
+    #[tokio::test]
+    async fn rejected_upsert_keeps_the_previous_document() {
+        let store = InMemoryVectorStore::new();
+        store
+            .add_documents(
+                vec![Document::new("version one").with_id("doc-1")],
+                vec![vec![1.0, 0.0]],
+            )
+            .await
+            .unwrap();
+
+        let err = store
+            .upsert_documents(
+                vec![Document::new("version two").with_id("doc-1")],
+                vec![vec![1.0]],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("dimension"), "{err}");
+
+        assert_eq!(store.count().await, 1, "the old version must survive");
+        assert_eq!(
+            store.get_document("doc-1").await.unwrap().unwrap().content,
+            "version one"
+        );
     }
 }

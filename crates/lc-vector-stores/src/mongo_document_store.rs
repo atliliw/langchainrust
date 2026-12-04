@@ -519,7 +519,9 @@ impl NamespacedDocumentStore for MongoChunkedDocumentStore {
         Ok(())
     }
 
-    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+    async fn get_all_documents_with_keys(
+        &self,
+    ) -> Result<Vec<(String, Document)>, VectorStoreError> {
         let options = mongodb::options::FindOptions::builder()
             .sort(doc! { "_id": 1 })
             .build();
@@ -537,13 +539,25 @@ impl NamespacedDocumentStore for MongoChunkedDocumentStore {
             let mongo = cursor
                 .deserialize_current()
                 .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
-            documents.push(Document {
-                id: Some(logical_storage_id(&mongo.id).to_string()),
-                content: mongo.content,
-                metadata: mongo.metadata,
-            });
+            documents.push((
+                mongo.id.clone(),
+                Document {
+                    id: Some(logical_storage_id(&mongo.id).to_string()),
+                    content: mongo.content,
+                    metadata: mongo.metadata,
+                },
+            ));
         }
         Ok(documents)
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        Ok(self
+            .get_all_documents_with_keys()
+            .await?
+            .into_iter()
+            .map(|(_, document)| document)
+            .collect())
     }
 }
 

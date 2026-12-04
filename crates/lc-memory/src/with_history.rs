@@ -41,6 +41,7 @@ use lc_core::language_models::{BaseChatModel, LLMResult};
 use lc_core::runnables::{LcelError, Runnable, RunnableConfig};
 use lc_schema::Message;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -69,7 +70,8 @@ enum HistoryMode {
         factory: Arc<dyn Fn(&str) -> SharedMemory + Send + Sync>,
         /// Slot cache: the same session reuses the same memory (its lock also serializes concurrent invokes on the same slot).
         cache: Mutex<SessionCache>,
-        /// Cache cap: evicts the oldest session when exceeded, preventing a memory DoS from unbounded session_id growth (M2a).
+        /// Cache cap: evicts the oldest idle session when exceeded, preventing a memory DoS from
+        /// unbounded session_id growth (M2a). Sessions with in-flight invokes are never evicted.
         max_sessions: usize,
         /// Placeholder memory used only by the `memory()` accessor (in Sessions mode the real slot is not unique).
         default: SharedMemory,
@@ -78,8 +80,62 @@ enum HistoryMode {
 
 /// Session slot cache: `slots` looks up by session_id, `order` records insertion order for cap-based eviction.
 struct SessionCache {
-    slots: HashMap<String, SharedMemory>,
+    slots: HashMap<String, SessionSlot>,
     order: VecDeque<String>,
+}
+
+/// One cached session slot plus the number of invokes currently using it.
+struct SessionSlot {
+    memory: SharedMemory,
+    /// In-flight invokes holding this slot (including calls waiting on its
+    /// memory lock). Eviction must never pick a non-zero slot: removing it
+    /// lets a later request for the same session build a second memory object,
+    /// and the two requests then run concurrently against different locks and
+    /// histories.
+    in_flight: Arc<AtomicUsize>,
+}
+
+/// Slot handle returned by `select_memory`.
+///
+/// Keeps the slot's in-flight count raised until the invoke finishes (including
+/// on error or cancellation), so the eviction path's idle check stays exact.
+struct MemoryLease {
+    memory: SharedMemory,
+    in_flight: Option<Arc<AtomicUsize>>,
+}
+
+impl MemoryLease {
+    fn memory(&self) -> SharedMemory {
+        self.memory.clone()
+    }
+}
+
+impl Drop for MemoryLease {
+    fn drop(&mut self) {
+        if let Some(in_flight) = &self.in_flight {
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Evicts the oldest idle slots until the cache is back within `max_sessions`.
+///
+/// Slots with in-flight invokes are never evicted (a later request for the same
+/// session would otherwise get a second memory object), so the cap stays soft
+/// while every slot is busy; the next access after the peak trims the overflow.
+fn trim_idle_slots(cache: &mut SessionCache, max_sessions: usize) {
+    while cache.slots.len() > max_sessions {
+        let victim = cache.order.iter().position(|id| {
+            cache
+                .slots
+                .get(id)
+                .is_some_and(|slot| slot.in_flight.load(Ordering::SeqCst) == 0)
+        });
+        let Some(index) = victim else { break };
+        if let Some(id) = cache.order.remove(index) {
+            cache.slots.remove(&id);
+        }
+    }
 }
 
 impl<L> RunnableWithMessageHistory<L> {
@@ -145,7 +201,10 @@ impl<L> RunnableWithMessageHistory<L> {
     }
 
     /// Sets the session-cache cap (Sessions mode). When exceeded, a new session evicts the
-    /// oldest slot, preventing a memory DoS from unbounded session_id growth (M2a).
+    /// oldest idle slot, preventing a memory DoS from unbounded session_id growth (M2a).
+    /// The cap is soft under concurrency: slots with in-flight invokes are never evicted, so
+    /// the cache may briefly hold more than `max` sessions (bounded by concurrent live
+    /// sessions).
     /// Defaults to `DEFAULT_MAX_SESSIONS`.
     pub fn with_max_sessions(mut self, max: usize) -> Self {
         if let HistoryMode::Sessions { max_sessions, .. } = &mut self.mode {
@@ -171,9 +230,12 @@ impl<L> RunnableWithMessageHistory<L> {
     async fn select_memory(
         &self,
         config: &Option<RunnableConfig>,
-    ) -> Result<SharedMemory, LcelError> {
+    ) -> Result<MemoryLease, LcelError> {
         match &self.mode {
-            HistoryMode::Shared(m) => Ok(m.clone()),
+            HistoryMode::Shared(m) => Ok(MemoryLease {
+                memory: m.clone(),
+                in_flight: None,
+            }),
             HistoryMode::Sessions {
                 factory,
                 cache,
@@ -191,24 +253,41 @@ impl<L> RunnableWithMessageHistory<L> {
                         )
                     })?;
                 let mut cache = cache.lock().await;
-                if let Some(memory) = cache.slots.get(session_id) {
-                    return Ok(memory.clone());
+                if let Some(slot) = cache.slots.get_mut(session_id) {
+                    slot.in_flight.fetch_add(1, Ordering::SeqCst);
+                    let lease = MemoryLease {
+                        memory: slot.memory.clone(),
+                        in_flight: Some(Arc::clone(&slot.in_flight)),
+                    };
+                    // Shrink overflow left by an earlier busy peak.
+                    trim_idle_slots(&mut cache, *max_sessions);
+                    return Ok(lease);
                 }
-                // M2a: the cache has a cap — evict the oldest session first, then build the new slot.
+                // M2a: the cache has a cap. Eviction must skip slots with in-flight invokes:
+                // removing one lets a later request for the same session_id build a new memory
+                // object, and the two requests then run concurrently against different locks,
+                // each writing half of the history. If every slot is busy the cache temporarily
+                // exceeds the cap; correctness beats the soft bound (bounded by concurrent live
+                // sessions), and `trim_idle_slots` shrinks it again on the next access.
                 // D9/L-me4 (design choice, behavior unchanged): eviction is FIFO by the
-                // `order` insertion queue (`pop_front` = least-recently-created slot),
-                // not LRU on last access. A session is re-created on eviction and its
-                // history is lost — callers wanting persistence should use a session-backed
-                // memory rather than rely on the in-memory slot cache.
-                if cache.slots.len() >= *max_sessions {
-                    if let Some(oldest) = cache.order.pop_front() {
-                        cache.slots.remove(&oldest);
-                    }
-                }
+                // `order` insertion queue, not LRU on last access. A session is re-created on
+                // eviction and its history is lost — callers wanting persistence should use a
+                // session-backed memory rather than rely on the in-memory slot cache.
                 let memory = factory(session_id);
-                cache.slots.insert(session_id.to_string(), memory.clone());
+                let in_flight = Arc::new(AtomicUsize::new(1));
+                cache.slots.insert(
+                    session_id.to_string(),
+                    SessionSlot {
+                        memory: memory.clone(),
+                        in_flight: Arc::clone(&in_flight),
+                    },
+                );
                 cache.order.push_back(session_id.to_string());
-                Ok(memory)
+                trim_idle_slots(&mut cache, *max_sessions);
+                Ok(MemoryLease {
+                    memory,
+                    in_flight: Some(in_flight),
+                })
             }
         }
     }
@@ -227,8 +306,11 @@ where
         input: String,
         config: Option<RunnableConfig>,
     ) -> Result<LLMResult, LcelError> {
-        // 0. select the memory slot (Sessions mode reads configurable.session_id)
-        let memory = self.select_memory(&config).await?;
+        // 0. select the memory slot (Sessions mode reads configurable.session_id).
+        //    The lease keeps the slot marked in-flight until write-back completes,
+        //    so cache eviction cannot fork a session mid-turn.
+        let lease = self.select_memory(&config).await?;
+        let memory = lease.memory();
 
         // M2b: hold the lock across the whole "read memory → call LLM → write back", serializing
         // concurrent invokes on the same memory slot. The old implementation released the lock
@@ -237,10 +319,14 @@ where
         // but memory-backed conversation should be serial anyway.
         let mut memory = memory.lock().await;
 
-        // 1. read memory → convert to messages
+        // 1. read memory → convert to messages. Retriever-backed memories use the
+        //    current input as their recall query, so pass it under the configured
+        //    input key instead of an empty map (otherwise history is never
+        //    retrieved for the current question).
         let mut messages = {
+            let load_inputs = HashMap::from([(self.input_key.clone(), input.clone())]);
             let vars = memory
-                .load_memory_variables(&HashMap::new())
+                .load_memory_variables(&load_inputs)
                 .await
                 .map_err(|e| LcelError::Chain(format!("load memory: {e}")))?;
             memory_variables_to_messages(&vars)
@@ -641,6 +727,64 @@ mod tests {
         );
     }
 
+    /// Eviction must skip a session that still has an invoke in flight: evicting it would let a
+    /// later request build a second memory object, so two requests for the same session_id run
+    /// against different locks/histories and one turn's write-back is lost.
+    #[tokio::test]
+    async fn eviction_skips_sessions_with_inflight_invokes() {
+        // Arrange: cap = 1, and the first s1 call blocks inside the model.
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let blocked = Arc::new(StdMutex::new(false));
+        let llm = BlockingChatModel {
+            seen: seen.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+            blocked,
+        };
+        let pipe = Arc::new(
+            RunnableWithMessageHistory::with_session_history(llm, session_factory)
+                .with_max_sessions(1),
+        );
+        let cfg_s1 = RunnableConfig::new().with_configurable("session_id", json!("s1"));
+        let cfg_s2 = RunnableConfig::new().with_configurable("session_id", json!("s2"));
+
+        // s1 owns the only slot and is parked inside the model call.
+        let p1 = pipe.clone();
+        let cfg_first = cfg_s1.clone();
+        let h1 =
+            tokio::spawn(async move { p1.invoke("s1-first".to_string(), Some(cfg_first)).await });
+        entered.notified().await;
+
+        // Filling the cache with s2 must not evict the in-flight s1.
+        pipe.invoke("s2-first".to_string(), Some(cfg_s2))
+            .await
+            .unwrap();
+
+        // A second s1 request must reuse the same slot and wait for the first turn's write-back.
+        let p2 = pipe.clone();
+        let h2 =
+            tokio::spawn(async move { p2.invoke("s1-second".to_string(), Some(cfg_s1)).await });
+
+        release.notify_one();
+        h1.await.unwrap().unwrap();
+        let second = h2.await.unwrap().unwrap();
+        assert_eq!(second.content, "reply to: s1-second");
+
+        // Assert: call order is s1-first (blocked), s2-first, s1-second; the last must see the
+        // first turn's history (user + ai + user), which is impossible on a forked slot.
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[2].len(),
+            3,
+            "second s1 turn must see the first turn's history, not a fresh slot"
+        );
+        assert_eq!(calls[2][0].content, "s1-first");
+        assert_eq!(calls[2][2].content, "s1-second");
+    }
+
     /// Concurrent invokes on the same memory slot must serialize: hold the lock across the whole
     /// read→LLM→write, so concurrent calls cannot both read stale history and overwrite each
     /// other's write-back, losing context (M2b).
@@ -688,5 +832,128 @@ mod tests {
         );
         assert_eq!(calls[1][0].content, "第一轮");
         assert_eq!(calls[1][2].content, "第二轮");
+    }
+
+    /// Memory that only returns history when the current input is passed as the
+    /// recall query — the `VectorStoreRetrieverMemory` contract.
+    struct QueryAwareMemory {
+        reply: Option<String>,
+    }
+
+    #[async_trait]
+    impl BaseMemory for QueryAwareMemory {
+        fn memory_variables(&self) -> Vec<&str> {
+            vec!["history"]
+        }
+
+        async fn load_memory_variables(
+            &self,
+            inputs: &HashMap<String, String>,
+        ) -> Result<HashMap<String, serde_json::Value>, crate::base::MemoryError> {
+            let mut vars = HashMap::new();
+            let has_query = inputs.get("input").is_some_and(|q| !q.trim().is_empty());
+            if has_query {
+                if let Some(reply) = &self.reply {
+                    vars.insert(
+                        "history".to_string(),
+                        serde_json::Value::Array(vec![serde_json::to_value(Message::ai(
+                            reply.clone(),
+                        ))
+                        .expect("serialize message")]),
+                    );
+                }
+            }
+            Ok(vars)
+        }
+
+        async fn save_context(
+            &mut self,
+            _inputs: &HashMap<String, String>,
+            outputs: &HashMap<String, String>,
+        ) -> Result<(), crate::base::MemoryError> {
+            self.reply = outputs.get("output").cloned();
+            Ok(())
+        }
+
+        async fn clear(&mut self) -> Result<(), crate::base::MemoryError> {
+            self.reply = None;
+            Ok(())
+        }
+    }
+
+    /// The current input must be handed to `load_memory_variables`: a
+    /// retriever-backed memory uses it as the recall query, so loading with an
+    /// empty map silently drops the conversation history.
+    #[tokio::test]
+    async fn load_memory_variables_receives_the_current_input() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let llm = TestChatModel { seen: seen.clone() };
+        let pipe = RunnableWithMessageHistory::new(llm, QueryAwareMemory { reply: None });
+
+        pipe.invoke("first question".to_string(), None)
+            .await
+            .unwrap();
+        pipe.invoke("second question".to_string(), None)
+            .await
+            .unwrap();
+
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].len(),
+            2,
+            "second turn must retrieve the first answer with the current question"
+        );
+        assert_eq!(calls[1][0].content, "reply to: first question");
+        assert_eq!(calls[1][1].content, "second question");
+    }
+
+    async fn session_cache_len<L>(pipe: &RunnableWithMessageHistory<L>) -> usize {
+        match &pipe.mode {
+            HistoryMode::Sessions { cache, .. } => cache.lock().await.slots.len(),
+            HistoryMode::Shared(_) => 0,
+        }
+    }
+
+    /// A busy peak may push the cache over the soft cap; the next access after
+    /// the peak must trim the now-idle overflow back to the cap.
+    #[tokio::test]
+    async fn cache_shrinks_back_to_the_cap_after_a_busy_peak() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let blocked = Arc::new(StdMutex::new(false));
+        let llm = BlockingChatModel {
+            seen,
+            entered: entered.clone(),
+            release: release.clone(),
+            blocked,
+        };
+        let pipe = Arc::new(
+            RunnableWithMessageHistory::with_session_history(llm, session_factory)
+                .with_max_sessions(1),
+        );
+        let cfg_s1 = RunnableConfig::new().with_configurable("session_id", json!("s1"));
+        let cfg_s2 = RunnableConfig::new().with_configurable("session_id", json!("s2"));
+
+        // s1 is in-flight, so s2 cannot evict it and the cache overflows to 2.
+        let p1 = pipe.clone();
+        let cfg_first = cfg_s1.clone();
+        let h1 =
+            tokio::spawn(async move { p1.invoke("s1-first".to_string(), Some(cfg_first)).await });
+        entered.notified().await;
+        pipe.invoke("s2-first".to_string(), Some(cfg_s2.clone()))
+            .await
+            .unwrap();
+        assert_eq!(session_cache_len(&pipe).await, 2);
+
+        release.notify_one();
+        h1.await.unwrap().unwrap();
+
+        // With s1 now idle, the next access trims the overflow.
+        pipe.invoke("s2-second".to_string(), Some(cfg_s2))
+            .await
+            .unwrap();
+        assert_eq!(session_cache_len(&pipe).await, 1);
     }
 }

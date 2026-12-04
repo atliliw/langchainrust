@@ -5,10 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — v0.33.0 kernel capabilities
+## [0.33.0]
+
+This release includes the 0.32 development work after the `v0.31.0` tag,
+alongside the 0.33 capability, deployment, decision-recording, and evaluation
+changes. See the [upgrade guide](https://github.com/atliliw/langchainrust/blob/v0.33.0/book/src/migration/v0.32-to-v0.33.md) for
+source compatibility and operational limits.
 
 ### Changed
 
+- **Migration:** Rust `ModelCapabilities` and provider configuration struct
+  literals need the new fields or a default spread; construct `RunContext`
+  using `RunContext::new` and builders. With `hallucination-spans`, account for
+  the optional `CRAGResult.confidence` field. Public error enums are
+  non-exhaustive; custom `EventStore` implementations should provide shared
+  session-wide locking for cross-branch deletion and concurrent turns.
+- **Storage and session behavior:** document-store scan cursors are opaque and
+  versioned; invalid or ambiguous legacy cursors require restarting the scan.
+  Late chunking exposes cleanup status and accepts explicit previous chunk ids
+  for stores that cannot enumerate. The generic vector-store upsert fallback
+  is not transactional. The deprecated `SessionManager::clear` rejects a
+  manager-level shared memory; use per-session memory or clear it explicitly.
+- **CLI package:** the package providing the `lc` executable is now named
+  `langchainrust-cli` (previously `lc-cli`).
 - USD-budgeted agents now require a shared cost tracker and a configured price
   before model calls. Check pricing for custom model aliases and configure an
   explicit zero price for free models. Unpriced usage is identified in cost
@@ -69,6 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Memory, vector-store and session updates preserve newer values and guard
+  retry, cancellation, replacement and per-session concurrency paths. Chunked
+  stores reject conflicting document and generated chunk ids in sequential
+  writes; concurrent writers still require coordination.
+- Recursive and ensemble retrieval distinguish explicit document ids from
+  content-derived keys, enforce the requested result limit, and avoid counting
+  a duplicate document twice from the same ensemble member.
 - `HallucinationSpanEvaluator` now errors when every token logprob is unknown,
   instead of reporting a false pass.
 - `lc-runtime` session history trims whole turns (an odd message cap can no
@@ -79,9 +105,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responses preserve the model's `finish_reason`.
 - Anthropic structured output gets the same one-round JSON repair as OpenAI.
 
-## [Unreleased] — Capability roadmap
-
-### Added
+### Additional capabilities
 
 - **ReflexionAgent (`lc-agents`)**: act → evaluate → self-reflect → retry loop.
   Keeps every attempt (answer, verdict, score, feedback, reflection) and feeds
@@ -205,9 +229,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `langgraph_hitl_command`, `langgraph_graph_as_tool` — all runnable offline with
   mocks.
 
-## [Unreleased] — v0.32.0 GroupChat
-
-### Added
+### GroupChat
 
 - **GroupChat (`lc-agents`)**: multi-round roundtable orchestration with a shared
   transcript that every participant sees. Speaker selection via
@@ -220,7 +242,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`agent_group_chat` example**: a runnable offline roundtable using mock agents,
   wired through the `langchainrust` facade.
 
-## [Unreleased] — v0.31.0 facade main-path convergence
+## [0.31.0]
 
 ### Changed (breaking)
 
@@ -248,7 +270,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The tool handles are `Arc`-shared, so the agent and the executor no longer
   need two separate tool constructions.
 
-- **`lc` CLI (new crate `langchainrust-cli`)**: one entry point for the main path —
+- **`lc` CLI (new crate `lc-cli`)**: one entry point for the main path —
   `lc init` (chat/agent/rag templates), `lc run` (cargo passthrough),
   `lc serve` (OpenAI-compatible endpoint), `lc eval` (JSONL datasets).
 - **`lc serve` backends & sidecars**: `--backend model | agent | chain`;

@@ -40,6 +40,7 @@ api_keys = ["secret-a", "secret-b"]
 [sessions]
 max_messages = 200
 max_sessions = 1024
+scope_by_key = true
 
 [model]
 name = "agent-default"
@@ -52,6 +53,7 @@ name = "agent-default"
 | `LC_RUNTIME_MODEL` | Model id advertised by `/v1/models` |
 | `LC_RUNTIME_MAX_MESSAGES` | Session history cap |
 | `LC_RUNTIME_MAX_SESSIONS` | Session count cap (oldest evicted first) |
+| `LC_RUNTIME_SESSION_SCOPE_BY_KEY` | Scope session ids by the authenticated key (`true` / `false`; default `false`) |
 | `LC_RUNTIME_REQUEST_TIMEOUT_SECS` | Per-request timeout |
 
 Defaults are loopback-only and unauthenticated. Binding a non-loopback address
@@ -62,7 +64,7 @@ exposed publicly without authentication by accident.
 
 | Endpoint | Notes |
 |---|---|
-| `POST /v1/chat/completions` | JSON and SSE; final stream chunk carries `usage` |
+| `POST /v1/chat/completions` | JSON and SSE; a usage chunk is emitted when the backend reports usage |
 | `GET /v1/models` | Single configured model |
 | `GET /healthz` | Process liveness |
 | `GET /readyz` | Backend readiness (503 when the backend reports not ready) |
@@ -94,6 +96,12 @@ oldest evicted first) and `max_messages` messages per session. `max_messages` is
 rounded **down to an even number**, so trimming always removes whole turns and a
 history never starts with an assistant message.
 
+When multiple API keys are configured, enable `scope_by_key` (or set
+`LC_RUNTIME_SESSION_SCOPE_BY_KEY=true`) to isolate identical session ids by
+authenticated key. The default is `false`; authentication alone does not
+enable this isolation. It is session scoping, not a quota or tenant management
+system.
+
 Batch 1 stores sessions in memory only; the store is behind a trait so a
 file/Postgres backend can be added without changing the HTTP layer.
 
@@ -122,7 +130,8 @@ The runtime accepts `messages`, `stream`, `session_id` / `conversation_id`, and
 
 - In-memory sessions only (batch 1); session state is lost on restart.
 - `messages[].content` must be a string; multimodal parts are rejected.
-- The streaming request timeout covers stream creation, not the full stream.
+- The timeout covers stream creation and each subsequent idle interval; it is
+  not a deadline for the entire stream.
 - `/readyz` calls `ChatBackend::ready()` and returns 503 when it fails; it does
   not probe downstream provider reachability.
 - No tenancy, quotas, rate limiting, TLS, Docker/Helm, embeddings, or responses

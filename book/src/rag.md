@@ -576,19 +576,42 @@ langchainrust = { version = "0.33", features = ["hallucination-spans"] }
 
 ```rust
 let result = pipeline.query_with_confidence("What changed in 0.33?").await?;
-println!("mean_prob={}", result.confidence.mean_prob);
-println!("perplexity={}", result.confidence.perplexity);
-for span in &result.confidence.spans {
-    println!("low confidence: {:?}", span);
+if let Some(confidence) = &result.confidence {
+    println!("mean_prob={}", confidence.mean_prob);
+    println!("perplexity={}", confidence.perplexity);
+    for span in &confidence.spans {
+        println!("low confidence: {:?}", span);
+    }
 }
 ```
 
+- Configure a logprob-capable model with `RAGPipelineBuilder::logprob_llm`.
+  Without one the regular model generates the answer and `confidence` is
+  `None`. Enabling the feature alone does not configure a model.
 - Confidence comes from the answer's own logprobs; it is a signal, **not a fact
   check**. A model can be confidently wrong.
-- `NoLogprobs` means the provider ignored `logprobs: true`; fall back to a judge
-  model rather than treating it as low confidence.
+- If a configured logprob model returns no token logprobs, the pipeline
+  surfaces confidence assessment failure as `RetrieverError::LlmError`.
+  Do not interpret a missing verdict as a low-confidence verdict.
 - `HallucinationSpanEvaluator` merges consecutive low-probability tokens into
   spans.
+
+## Late chunking and replacement
+
+`late_index_in_report` returns chunk ids and a `StaleCleanup` status.
+Enumerable stores discover old chunks by their `lc.late_chunk_parent` metadata;
+unmarked legacy chunks are left in place and reported as `unverified`. For a
+backend that cannot enumerate, use `late_index_in_replacing` with the previous
+`chunk_ids` to clean up a shorter replacement. `late_index_in` returns only ids,
+so use the report form when cleanup status matters.
+
+Replacement is not a transaction: a write or a later deletion can fail after
+partial changes. Same-instance, same-parent calls are serialized in-process;
+separate store instances and processes need caller coordination. Explicit stale
+ids are trusted, so pass only ids belonging to the parent. ID ownership checks
+are best effort where a backend cannot fetch documents by id. See the
+[0.33.0 upgrade guide](./migration/v0.32-to-v0.33.md#retrieval-and-vector-stores)
+for remaining edge cases.
 
 ## Choosing a retrieval stack
 

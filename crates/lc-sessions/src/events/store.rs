@@ -90,6 +90,20 @@ pub trait EventStore: Send + Sync {
     fn session_lock(&self, _session_id: &str, _branch: &str) -> Arc<tokio::sync::Mutex<()>> {
         Arc::new(tokio::sync::Mutex::new(()))
     }
+
+    /// Lock that serializes **every branch** of a session.
+    ///
+    /// `chat()`, `record_tool_use()` and `gc()` take it first and then their
+    /// branch lock (this order everywhere). `delete_session()` and
+    /// `fork_session()` take it alone while rewriting the whole session —
+    /// deleting clears *all* branches, so locking only the current branch would
+    /// let an in-flight turn on another branch append after the deletion.
+    /// Store-backed implementations share one lock per session across every
+    /// manager over that store; the default returns a fresh lock per call (no
+    /// cross-caller exclusion).
+    fn session_wide_lock(&self, _session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::new(tokio::sync::Mutex::new(()))
+    }
 }
 
 /// In-memory [`EventStore`] — tests and single-process scenarios.
@@ -106,6 +120,9 @@ pub struct MemoryEventStore {
     #[allow(clippy::type_complexity)]
     // `(String,String)` key → lock handle; read-only by clippy
     session_locks: std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>,
+    /// Whole-session locks (branch-independent): delete/fork exclude in-flight
+    /// turns on every branch, while chats hold their branch lock.
+    session_wide_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl MemoryEventStore {
@@ -114,6 +131,7 @@ impl MemoryEventStore {
         Self {
             events: tokio::sync::Mutex::new(BTreeMap::new()),
             session_locks: std::sync::Mutex::new(HashMap::new()),
+            session_wide_locks: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -297,6 +315,16 @@ impl EventStore for MemoryEventStore {
     fn session_lock(&self, session_id: &str, branch: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry((session_id.to_string(), branch.to_string()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn session_wide_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .session_wide_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(session_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }

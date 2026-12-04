@@ -13,7 +13,8 @@ use crate::batch::DocumentStoreBatch;
 use crate::document_store::{ChunkDocument, ChunkedDocumentStoreTrait, DocumentStore};
 use crate::namespaced_document_store::NamespacedDocumentStore;
 use crate::{
-    namespaced_storage_key, validate_namespace, Document, VectorStoreError, NAMESPACE_SEPARATOR,
+    namespaced_storage_key, validate_document_id, validate_namespace, Document, VectorStoreError,
+    NAMESPACE_SEPARATOR,
 };
 
 /// Strips a namespace prefix from a raw SQLite storage id.
@@ -755,6 +756,13 @@ impl NamespacedDocumentStore for SQLiteDocumentStore {
         namespace: &str,
     ) -> Result<Vec<String>, VectorStoreError> {
         validate_namespace(namespace)?;
+        // Validate the whole batch before opening the transaction: a later
+        // crafted id must not leave earlier inserts committed.
+        for doc in &documents {
+            if let Some(id) = &doc.id {
+                validate_document_id(id)?;
+            }
+        }
         let mut conn = self.pooled()?;
         let tx = conn
             .transaction()
@@ -762,6 +770,7 @@ impl NamespacedDocumentStore for SQLiteDocumentStore {
         let mut ids = Vec::with_capacity(documents.len());
         for doc in documents {
             let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+            validate_document_id(&id)?;
             let storage_id = namespaced_storage_key(namespace, &id);
             let meta = serde_json::to_string(&doc.metadata).unwrap_or_else(|_| "{}".to_string());
             tx.execute(
@@ -782,6 +791,7 @@ impl NamespacedDocumentStore for SQLiteDocumentStore {
         namespace: &str,
     ) -> Result<Option<Document>, VectorStoreError> {
         validate_namespace(namespace)?;
+        validate_document_id(id)?;
         let storage_id = namespaced_storage_key(namespace, id);
         let conn = self.pooled()?;
         let mut stmt = conn
@@ -803,6 +813,7 @@ impl NamespacedDocumentStore for SQLiteDocumentStore {
 
     async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
         validate_namespace(namespace)?;
+        validate_document_id(id)?;
         let storage_id = namespaced_storage_key(namespace, id);
         let conn = self.pooled()?;
         conn.execute(
@@ -824,7 +835,9 @@ impl NamespacedDocumentStore for SQLiteDocumentStore {
         Ok(())
     }
 
-    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+    async fn get_all_documents_with_keys(
+        &self,
+    ) -> Result<Vec<(String, Document)>, VectorStoreError> {
         let conn = self.pooled()?;
         let mut stmt = conn
             .prepare("SELECT id, content, metadata FROM documents ORDER BY id")
@@ -832,11 +845,14 @@ impl NamespacedDocumentStore for SQLiteDocumentStore {
         let docs = stmt
             .query_map([], |row| {
                 let raw_id: String = row.get(0)?;
-                Ok(Document {
-                    id: Some(logical_storage_id(&raw_id).to_string()),
-                    content: row.get(1)?,
-                    metadata: parse_metadata_or_default(&row.get::<_, String>(2)?),
-                })
+                Ok((
+                    raw_id.clone(),
+                    Document {
+                        id: Some(logical_storage_id(&raw_id).to_string()),
+                        content: row.get(1)?,
+                        metadata: parse_metadata_or_default(&row.get::<_, String>(2)?),
+                    },
+                ))
             })
             .map_err(|e| VectorStoreError::StorageError(e.to_string()))?
             .filter_map(|r| match r {
@@ -851,5 +867,14 @@ impl NamespacedDocumentStore for SQLiteDocumentStore {
             })
             .collect();
         Ok(docs)
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        Ok(self
+            .get_all_documents_with_keys()
+            .await?
+            .into_iter()
+            .map(|(_, document)| document)
+            .collect())
     }
 }

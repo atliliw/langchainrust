@@ -16,8 +16,8 @@
 //! ```
 
 use crate::{
-    cosine_similarity, namespaced_storage_key, validate_namespace, Document, MetadataFilter,
-    SearchResult, VectorDocument, VectorStore, VectorStoreError,
+    cosine_similarity, namespaced_storage_key, validate_document_id, validate_namespace, Document,
+    MetadataFilter, SearchResult, VectorDocument, VectorStore, VectorStoreError,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -55,9 +55,17 @@ fn insert_batch(
         }
     }
 
+    // Reject ids that could forge a namespaced key before mutating anything.
+    for document in &documents {
+        if let Some(id) = &document.id {
+            validate_document_id(id)?;
+        }
+    }
+
     let mut ids = Vec::new();
     for (doc, embedding) in documents.into_iter().zip(embeddings) {
         let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+        validate_document_id(&id)?;
         data.documents.insert(
             namespaced_storage_key(namespace, &id),
             VectorDocument {
@@ -361,6 +369,18 @@ impl VectorStore for FileVectorStore {
         Ok(ids)
     }
 
+    async fn upsert_documents(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        // Validate on a clone and only persist/swap after the whole batch is
+        // known-good; the trait default deletes first and can lose the previous
+        // versions when the new batch is rejected.
+        self.upsert_documents_in_namespace(documents, embeddings, "")
+            .await
+    }
+
     async fn upsert_documents_in_namespace(
         &self,
         documents: Vec<Document>,
@@ -391,6 +411,13 @@ impl VectorStore for FileVectorStore {
                 )));
             }
         }
+        // Validate every id before the first deletion: a later invalid id must
+        // not leave the earlier old versions removed.
+        for document in &documents {
+            if let Some(id) = &document.id {
+                validate_document_id(id)?;
+            }
+        }
         for document in &documents {
             if let Some(id) = &document.id {
                 updated
@@ -414,8 +441,9 @@ impl VectorStore for FileVectorStore {
 
         let mut results: Vec<SearchResult> = data
             .documents
-            .values()
-            .map(|vd| {
+            .iter()
+            .filter(|(key, _)| !key.contains(crate::NAMESPACE_SEPARATOR))
+            .map(|(_, vd)| {
                 let score = cosine_similarity(query_embedding, &vd.embedding).unwrap_or(0.0);
                 SearchResult {
                     document: vd.document.clone(),
@@ -445,9 +473,10 @@ impl VectorStore for FileVectorStore {
 
         let mut results: Vec<SearchResult> = data
             .documents
-            .values()
-            .filter(|vd| filter.is_none_or(|f| f.matches(&vd.document.metadata)))
-            .map(|vd| {
+            .iter()
+            .filter(|(key, _)| !key.contains(crate::NAMESPACE_SEPARATOR))
+            .filter(|(_, vd)| filter.is_none_or(|f| f.matches(&vd.document.metadata)))
+            .map(|(_, vd)| {
                 let score = cosine_similarity(query_embedding, &vd.embedding).unwrap_or(0.0);
                 SearchResult {
                     document: vd.document.clone(),
@@ -504,6 +533,7 @@ impl VectorStore for FileVectorStore {
 
     async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
         validate_namespace(namespace)?;
+        validate_document_id(id)?;
         let mut data = self.data.write().await;
         let mut updated = data.clone();
         let key = namespaced_storage_key(namespace, id);
@@ -557,21 +587,30 @@ impl VectorStore for FileVectorStore {
     }
 
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
+        validate_document_id(id)?;
         let data = self.data.read().await;
-        Ok(data.documents.get(id).map(|vd| vd.document.clone()))
+        Ok(data
+            .documents
+            .get(&namespaced_storage_key("", id))
+            .map(|vd| vd.document.clone()))
     }
 
     async fn get_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
+        validate_document_id(id)?;
         let data = self.data.read().await;
-        Ok(data.documents.get(id).map(|vd| vd.embedding.clone()))
+        Ok(data
+            .documents
+            .get(&namespaced_storage_key("", id))
+            .map(|vd| vd.embedding.clone()))
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
+        validate_document_id(id)?;
         let mut data = self.data.write().await;
         let mut updated = data.clone();
         updated
             .documents
-            .remove(id)
+            .remove(&namespaced_storage_key("", id))
             .ok_or_else(|| VectorStoreError::DocumentNotFound(id.to_string()))?;
         self.persist(&updated).await?;
         *data = updated;
@@ -905,5 +944,78 @@ mod upsert_rollback_tests {
         let reopened = FileVectorStore::new(path, 3).await.unwrap();
         assert_eq!(reopened.count().await, 2);
         assert!(reopened.get_document("doc-1").await.unwrap().is_some());
+    }
+
+    /// The plain (default-namespace) upsert must be just as safe: a batch
+    /// rejected for an empty vector leaves the original row untouched.
+    #[tokio::test]
+    async fn a_failed_plain_upsert_keeps_the_original_document() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rollback-plain.json");
+        let store = FileVectorStore::new(path, 3).await.unwrap();
+        store
+            .add_documents(
+                vec![Document::new("original").with_id("doc-1")],
+                vec![vec![0.1, 0.2, 0.3]],
+            )
+            .await
+            .unwrap();
+
+        let error = store
+            .upsert_documents(
+                vec![Document::new("updated").with_id("doc-1")],
+                vec![Vec::new()],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("empty"), "{error}");
+
+        assert_eq!(store.count().await, 1);
+        assert_eq!(
+            store.get_document("doc-1").await.unwrap().unwrap().content,
+            "original"
+        );
+    }
+}
+
+#[cfg(test)]
+mod namespace_isolation_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn plain_search_stays_in_the_default_namespace() {
+        let dir = TempDir::new().unwrap();
+        let store = FileVectorStore::new(dir.path().join("ns.json"), 3)
+            .await
+            .unwrap();
+        store
+            .add_documents_in_namespace(
+                vec![Document::new("tenant")],
+                vec![vec![1.0, 0.0, 0.0]],
+                "tenant-a",
+            )
+            .await
+            .unwrap();
+
+        let results = store.similarity_search(&[1.0, 0.0, 0.0], 10).await.unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_separator_in_the_id_cannot_forge_a_namespaced_key() {
+        let dir = TempDir::new().unwrap();
+        let store = FileVectorStore::new(dir.path().join("ns.json"), 3)
+            .await
+            .unwrap();
+        let crafted = format!("a{}secret", crate::NAMESPACE_SEPARATOR);
+        let error = store
+            .add_documents(
+                vec![Document::new("overwrite").with_id(crafted)],
+                vec![vec![1.0, 0.0, 0.0]],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("control"), "{error}");
     }
 }

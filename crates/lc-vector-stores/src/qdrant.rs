@@ -209,9 +209,17 @@ impl QdrantVectorStore {
             .limit(k as u64)
             .with_payload(true);
 
-        if let Some(f) = filter {
-            builder = builder.filter(filter_to_qdrant(f)?);
-        }
+        // Plain and filtered retrieval both stay inside the default namespace;
+        // a caller that wants another tenant must use `search_in_namespace`.
+        let namespace = namespace_filter("");
+        let combined = match filter {
+            Some(filter) => Filter::must([
+                Condition::from(namespace),
+                Condition::from(filter_to_qdrant(filter)?),
+            ]),
+            None => namespace,
+        };
+        builder = builder.filter(combined);
 
         Ok(builder)
     }
@@ -507,6 +515,17 @@ impl VectorStore for QdrantVectorStore {
         validate_namespace(namespace)?;
         self.add_documents_with_namespace(documents, embeddings, namespace)
             .await
+    }
+
+    async fn upsert_documents(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        // Qdrant point ids are deterministic and the write already uses
+        // `upsert_points`, so this is the same operation without the trait
+        // default's delete-then-add round trip.
+        self.add_documents(documents, embeddings).await
     }
 
     async fn upsert_documents_in_namespace(

@@ -17,11 +17,14 @@ use lc_vector_stores::{Document, SearchResult};
 
 const RRF_K: f32 = 60.0;
 
+/// Dedup key for a document. The tag distinguishes an explicit id from the
+/// content fallback, so a document with id `abc` and an id-less document whose
+/// *content* is `abc` are not treated as the same document.
 fn document_key(document: &Document) -> String {
-    document
-        .id
-        .clone()
-        .unwrap_or_else(|| document.content.clone())
+    match &document.id {
+        Some(id) => format!("id:{id}"),
+        None => format!("content:{}", document.content),
+    }
 }
 
 // ── Recursive retriever ────────────────────────────────────────────────────
@@ -123,6 +126,9 @@ impl RetrieverTrait for RecursiveRetriever {
             frontier = next;
         }
 
+        // Expansion can add children on top of the k roots; the retriever
+        // contract is "at most k results", so cap the combined list.
+        results.truncate(k);
         Ok(results)
     }
 
@@ -188,8 +194,12 @@ impl RetrieverTrait for EnsembleRetriever {
         let mut fused: HashMap<String, (Document, f32)> = HashMap::new();
         for ranking in rankings {
             let (results, weight) = ranking?;
+            let mut seen = std::collections::HashSet::new();
             for (rank, result) in results.into_iter().enumerate() {
                 let key = document_key(&result.document);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
                 let contribution = weight / (RRF_K + rank as f32 + 1.0);
                 fused
                     .entry(key)
@@ -305,11 +315,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ensemble_counts_each_document_once_per_retriever() {
+        let repeated = StaticRetriever::new(&[("a", 1.0), ("a", 0.9), ("b", 0.8)]);
+        let other = StaticRetriever::new(&[("b", 1.0)]);
+        let ensemble = EnsembleRetriever::new(vec![(repeated, 1.0), (other, 1.0)]);
+        let results = ensemble.retrieve_with_scores("q", 2).await.unwrap();
+        assert_eq!(results[0].document.id.as_deref(), Some("b"));
+    }
+
+    #[tokio::test]
     async fn ensemble_rejects_ingest() {
         let ensemble = EnsembleRetriever::new(vec![(StaticRetriever::new(&[("a", 1.0)]), 1.0)]);
         assert!(matches!(
             ensemble.add_documents(vec![Document::new("x")]).await,
             Err(RetrieverError::OperationNotSupported(_))
         ));
+    }
+
+    /// Raw-result retriever used to control document ids/content precisely.
+    struct RawRetriever(Vec<SearchResult>);
+
+    #[async_trait]
+    impl RetrieverTrait for RawRetriever {
+        async fn retrieve(&self, _query: &str, _k: usize) -> Result<Vec<Document>, RetrieverError> {
+            Ok(self.0.iter().map(|r| r.document.clone()).collect())
+        }
+
+        async fn retrieve_with_scores(
+            &self,
+            _query: &str,
+            _k: usize,
+        ) -> Result<Vec<SearchResult>, RetrieverError> {
+            Ok(self.0.clone())
+        }
+
+        async fn add_documents(&self, _documents: Vec<Document>) -> Result<(), RetrieverError> {
+            Ok(())
+        }
+    }
+
+    /// An explicit id and an id-less document whose *content* equals that id are
+    /// different documents; the dedup key must not merge them.
+    #[tokio::test]
+    async fn ensemble_distinguishes_an_id_from_identical_content() {
+        let by_id = Arc::new(RawRetriever(vec![SearchResult {
+            document: Document::new("body one").with_id("abc"),
+            score: 1.0,
+        }]));
+        let by_content = Arc::new(RawRetriever(vec![SearchResult {
+            document: Document::new("abc"),
+            score: 1.0,
+        }]));
+        let ensemble = EnsembleRetriever::new(vec![(by_id, 1.0), (by_content, 1.0)]);
+        let docs = ensemble.retrieve("q", 10).await.unwrap();
+        assert_eq!(docs.len(), 2, "id key and content key must not collide");
+    }
+
+    /// Expansion can add children; the retriever must still return at most k.
+    #[tokio::test]
+    async fn recursive_retriever_respects_k_after_expansion() {
+        let root = StaticRetriever::new(&[("root", 1.0)]);
+        let retriever = RecursiveRetriever::new(root, Arc::new(Children), 1);
+        let docs = retriever.retrieve("q", 1).await.unwrap();
+        assert_eq!(docs.len(), 1, "expansion must not exceed k");
+        assert_eq!(docs[0].id.as_deref(), Some("root"));
     }
 }

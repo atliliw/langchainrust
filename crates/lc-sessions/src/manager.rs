@@ -273,6 +273,18 @@ impl SessionManager {
 
     /// Clears the session history (keeps the session)
     pub async fn clear(&self, id: &str) -> Result<(), SessionError> {
+        // A manager-level shared memory (`with_memory`) is attached to every
+        // session; clearing it here would wipe the others' context. Refuse
+        // *before* changing anything so the caller cannot mistake a successful
+        // result for a complete clear — use `with_memory_factory` for
+        // per-session memory, or clear the shared instance explicitly.
+        if self.memory_factory.is_none() && self.memory.is_some() {
+            return Err(SessionError::Memory(
+                "cannot clear a session's shared memory (`with_memory`): it is shared by every \
+                 session; use `with_memory_factory` or clear the memory instance explicitly"
+                    .to_string(),
+            ));
+        }
         // Q2: take the same striped lock as chat to avoid interleaving with concurrent chats.
         let lock = self.session_lock(id).await;
         let _guard = lock.lock().await;
@@ -282,7 +294,21 @@ impl SessionManager {
             .await?
             .ok_or_else(|| SessionError::NotFound(id.to_string()))?;
         session.clear();
-        self.store.update(&session).await
+        self.store.update(&session).await?;
+        // Clearing the history must also clear the session's memory, otherwise
+        // the next turn still feeds it the old context. Only the per-session
+        // factory instances belong to this manager; the legacy shared `memory`
+        // instance is manager-level (clearing it would wipe every other
+        // session), so it stays the owner's responsibility.
+        if self.memory_factory.is_some() {
+            let memory = self.session_memories.lock().await.get(id).cloned();
+            if let Some(memory) = memory {
+                memory.lock().await.clear().await.map_err(|e| {
+                    SessionError::Memory(format!("failed to clear session memory: {e}"))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Archives a session
@@ -444,6 +470,7 @@ mod tests {
     struct RecordingMemory {
         history: String,
         saved: Arc<Mutex<Vec<(String, String)>>>,
+        cleared: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl RecordingMemory {
@@ -451,6 +478,7 @@ mod tests {
             Self {
                 history: history.to_string(),
                 saved: Arc::new(Mutex::new(Vec::new())),
+                cleared: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
         }
     }
@@ -485,6 +513,8 @@ mod tests {
         }
 
         async fn clear(&mut self) -> Result<(), MemoryError> {
+            self.cleared
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
@@ -599,6 +629,59 @@ mod tests {
         let saved = rec.lock().await.saved.lock().await.clone();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0], ("你好".to_string(), "你好,我是 AI".to_string()));
+    }
+
+    /// Clearing the session history must also clear its per-session memory,
+    /// otherwise the next turn still feeds old context. The legacy shared
+    /// memory instance is manager-level and stays untouched.
+    #[tokio::test]
+    async fn clear_also_clears_the_per_session_memory() {
+        let rec = Arc::new(Mutex::new(RecordingMemory::new("Human: 在吗\nAI: 在")));
+        let factory_mem = rec.clone();
+        let mgr = SessionManager::new(Arc::new(MemorySessionStore::new()))
+            .with_memory_factory(move || factory_mem.clone());
+        let id = mgr.create_session().await.unwrap();
+        let llm = MockSessionLlm::new("回复");
+        mgr.chat(&id, &llm, "你好".to_string()).await.unwrap();
+        assert!(!rec
+            .lock()
+            .await
+            .cleared
+            .load(std::sync::atomic::Ordering::SeqCst));
+
+        mgr.clear(&id).await.unwrap();
+        assert!(
+            rec.lock()
+                .await
+                .cleared
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "clear() must also clear the session's memory"
+        );
+    }
+
+    /// With a manager-level shared memory, `clear()` must fail explicitly
+    /// instead of returning success while the old context is still in use.
+    #[tokio::test]
+    async fn clear_errors_with_shared_memory_instead_of_claiming_success() {
+        let rec = Arc::new(Mutex::new(RecordingMemory::new("Human: 在吗\nAI: 在")));
+        let mgr = SessionManager::new(Arc::new(MemorySessionStore::new())).with_memory(rec.clone());
+        let id = mgr.create_session().await.unwrap();
+        let llm = MockSessionLlm::new("回复");
+        mgr.chat(&id, &llm, "你好".to_string()).await.unwrap();
+        let before = mgr.history(&id).await.unwrap().len();
+
+        let error = mgr.clear(&id).await.unwrap_err();
+        assert!(matches!(error, SessionError::Memory(_)), "{error:?}");
+        assert!(!rec
+            .lock()
+            .await
+            .cleared
+            .load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            mgr.history(&id).await.unwrap().len(),
+            before,
+            "the refusal must happen before the history is touched"
+        );
     }
 
     /// P2-1: without memory the original logic runs — the LLM receives the full session history (including the current user message).

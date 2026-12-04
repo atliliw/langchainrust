@@ -687,9 +687,9 @@ The ledger is wired into these orchestration patterns:
 - **Tree-shaped.** Nested calls receive `parent_step_id`, so a Supervisor →
   worker → subagent run can be reconstructed as a tree.
 - **Idempotent.** `(run_id, seq)` is the key; duplicate appends are no-ops.
-- **Sequence ownership.** Clone and pass the same `RunContext` through nested
-  work. Independent contexts that write concurrently must use distinct run ids;
-  they do not share an allocator.
+- **Sequence ownership.** Contexts and graph executors in one process share a
+  per-run allocator. Use a distinct run id for independent concurrent runs;
+  sequence allocation is not coordinated across processes.
 
 ### Persistent ledger
 
@@ -706,9 +706,10 @@ let ledger = Arc::new(JsonLinesLedger::new("./runs").await?);
 ```
 
 One file per run (`<run_id>.jsonl`), one event per line. Loading skips a
-half-written trailing line instead of failing the run. Multiple instances in
-one process coordinate writes; do not write the same ledger directory from
-separate processes concurrently.
+half-written trailing line instead of failing the run. Appends use a per-run
+advisory file lock across instances and processes. The sequence allocator is
+process-local: concurrent processes must not independently allocate decisions
+for the same run id, even though the file writes themselves are synchronized.
 
 Database backends use the same `RunLedger` contract:
 
@@ -757,7 +758,7 @@ patterns (`TreeOfThoughts`, `LATS`) record one summary event — nodes explored,
 best path, iterations — rather than every internal state, because a single run
 can explore hundreds of nodes. `AdaptiveRAG` / `CorrectiveRAGAgent` record only
 their final decision summary; internal retrieval and grading stages are not
-recorded. See `docs/internal/v0.33.0/DECISION_LEDGER_PLAN.md`.
+recorded.
 
 Print a run's chain:
 

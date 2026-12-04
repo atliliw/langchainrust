@@ -460,6 +460,12 @@ impl VectorStore for LanceDBVectorStore {
             .map_err(|e| VectorStoreError::ConnectionError(e.to_string()))?;
 
         let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            // Deleting an absent id is "already deleted", not a failure: the
+            // trait's default upsert deletes before inserting, so a first write
+            // must not be aborted here.
+            return Err(VectorStoreError::DocumentNotFound(id.to_string()));
+        }
         if !status.is_success() {
             let error_text = response.text().await.unwrap_or_default();
             return Err(VectorStoreError::StorageError(format!(

@@ -74,8 +74,9 @@ The Agent backend uses the message history supplied with each request, including
 
 With Agent streaming, public model text is emitted incrementally; tool events and separate thinking fields are not sent. A model can emit public text before requesting a tool, and such text is also streamed. If a stream fails, the endpoint emits an error event without a `[DONE]` marker. JSON tool mode buffers its protocol response.
 
-> `lc serve` is a development surface. For sessions, multi-tenancy, quotas,
-> metrics, and deployment, use [`lc-runtime`](./runtime.md).
+> `lc serve` is a development surface. [`lc-runtime`](./runtime.md) adds
+> in-memory sessions, authentication and metrics; it does not yet provide
+> tenant quotas, rate limiting or deployment manifests.
 
 ## `lc eval`
 
@@ -119,7 +120,7 @@ reason, error):
 ```
 run run-123
 [   1] Supervisor     route   Supervisor -> Researcher  (needs facts)
-[   2] Supervisor     stage   Researcher -> -            (out=fnv1a64:ab12…)
+[   2] Supervisor     stage   Researcher -> -
 [   3] Supervisor     route   Supervisor -> Writer      (facts are enough)
 [   4] Supervisor     finish  - -> -
 ```

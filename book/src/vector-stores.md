@@ -117,10 +117,11 @@ let store = PineconeStore::new("api-key", "https://index-xxxx.svc.pinecone.io")
     .with_namespace("tenant-a");
 ```
 
-`with_namespace` scopes upsert / query / delete / stats to one Pinecone
-namespace. Pinecone intentionally lacks fetch-by-id: `get_document`,
-`get_embedding`, and `clear` return explicit `StorageError`s; `count` uses
-`describe_index_stats`.
+`with_namespace` scopes upsert, query, fetch, delete, and stats to one Pinecone
+namespace. `get_document` and `get_embedding` fetch by id; `count` uses
+`describe_index_stats`. `clear` is unsupported. The fetch HTTP protocol is
+covered by loopback tests; validate connectivity and API compatibility against
+your own Pinecone index before deployment.
 
 ## LanceDB
 

@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -329,6 +330,9 @@ pub struct CostTracker {
     scope: Option<String>,
     sink: Option<Arc<dyn MetricsSink>>,
     inner: Mutex<Inner>,
+    /// Per-stream notification locks. A global lock let one stalled sink block
+    /// finalization of unrelated streams; keying by stream id isolates them.
+    notify_locks: StdMutex<HashMap<u64, Arc<Mutex<()>>>>,
     /// Cap on the per-call `records` buffer (F-30). Beyond this, the oldest
     /// entries are evicted FIFO so a shared, long-lived tracker cannot grow
     /// `records` without bound. Aggregates (`total_cost_usd`, `by_model`,
@@ -340,6 +344,27 @@ pub struct CostTracker {
 /// enough to bound a runaway shared-lifetime tracker.
 pub(crate) const DEFAULT_MAX_RECORDS: usize = 100_000;
 
+/// Holds one stream's notification gate; removes the registry entry once no
+/// other invoke holds or waits on it — including when the task is cancelled
+/// while the event export is in flight, which previously leaked the entry.
+struct NotifyLockGuard<'a> {
+    registry: &'a StdMutex<HashMap<u64, Arc<Mutex<()>>>>,
+    key: u64,
+    gate: Arc<Mutex<()>>,
+}
+
+impl Drop for NotifyLockGuard<'_> {
+    fn drop(&mut self) {
+        let mut locks = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::strong_count(&self.gate) == 2 {
+            locks.remove(&self.key);
+        }
+    }
+}
+
 impl CostTracker {
     /// Tracker over the given pricing table.
     pub fn new(table: impl Into<Arc<PricingTable>>) -> Self {
@@ -348,6 +373,7 @@ impl CostTracker {
             scope: None,
             sink: None,
             inner: Mutex::new(Inner::default()),
+            notify_locks: StdMutex::new(HashMap::new()),
             max_records: DEFAULT_MAX_RECORDS,
         }
     }
@@ -700,18 +726,37 @@ impl CostTracker {
             cost_usd: cost,
             priced,
         };
-        let (accounted, notified) = {
+        let accounted = {
             let mut inner = self.inner.lock().await;
             let accounted = claim_stream(&mut inner, stream_id);
             if accounted {
                 self.push_record(&mut inner, record);
             }
-            (accounted, inner.notified_streams.contains(&stream_id))
+            accounted
         };
-        // The accounting is idempotent, but the event is retried if a previous
-        // attempt was cancelled mid-export: losing a monitoring event is worse
-        // than re-sending it in that narrow window.
-        if !notified {
+        // Serialize notification so two concurrent finalizers for the same
+        // stream do not both export; re-check after taking the lock.
+        let notify_gate = NotifyLockGuard {
+            registry: &self.notify_locks,
+            key: stream_id,
+            gate: {
+                let mut locks = self
+                    .notify_locks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Arc::clone(
+                    locks
+                        .entry(stream_id)
+                        .or_insert_with(|| Arc::new(Mutex::new(()))),
+                )
+            },
+        };
+        let _notify = Arc::clone(&notify_gate.gate).lock_owned().await;
+        let already_notified = {
+            let inner = self.inner.lock().await;
+            inner.notified_streams.contains(&stream_id)
+        };
+        if !already_notified {
             if let Some(sink) = &self.sink {
                 let evt = ObsEvent::Cost(crate::observability::CostEvent {
                     trace_id: trace_id.map(str::to_string),
@@ -729,6 +774,7 @@ impl CostTracker {
             let mut inner = self.inner.lock().await;
             inner.notified_streams.insert(stream_id);
         }
+        drop(_notify);
         accounted.then_some(cost)
     }
 
@@ -767,7 +813,7 @@ impl CostTracker {
             cost_usd: cost,
             priced,
         };
-        let (accounted, notified) = {
+        let accounted = {
             let mut inner = self.inner.lock().await;
             let accounted = claim_stream(&mut inner, stream_id);
             if accounted {
@@ -787,9 +833,31 @@ impl CostTracker {
                 scoped.unpriced_calls += usize::from(!priced);
                 self.push_record(&mut inner, record);
             }
-            (accounted, inner.notified_streams.contains(&stream_id))
+            accounted
         };
-        if !notified {
+        // Concurrent finalizers serialize here and re-check the notification
+        // flag: only one of them exports the event.
+        let notify_gate = NotifyLockGuard {
+            registry: &self.notify_locks,
+            key: stream_id,
+            gate: {
+                let mut locks = self
+                    .notify_locks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Arc::clone(
+                    locks
+                        .entry(stream_id)
+                        .or_insert_with(|| Arc::new(Mutex::new(()))),
+                )
+            },
+        };
+        let _notify = Arc::clone(&notify_gate.gate).lock_owned().await;
+        let already_notified = {
+            let inner = self.inner.lock().await;
+            inner.notified_streams.contains(&stream_id)
+        };
+        if !already_notified {
             if let Some(sink) = &self.sink {
                 let evt = ObsEvent::Cost(crate::observability::CostEvent {
                     trace_id: trace_id.map(str::to_string),
@@ -807,6 +875,7 @@ impl CostTracker {
             let mut inner = self.inner.lock().await;
             inner.notified_streams.insert(stream_id);
         }
+        drop(_notify);
         accounted.then_some(cost)
     }
 
@@ -1402,5 +1471,51 @@ mod scope_event_tests {
         let total = tracker.total_cost_usd().await;
         assert!(total.is_finite(), "NaN must not poison the accumulator");
         assert!(tracker.run_cost_usd("run").await.is_finite());
+    }
+
+    /// Sink that blocks inside `export`, creating a cancellation window.
+    struct BlockingSink {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl MetricsSink for BlockingSink {
+        async fn export(&self, _event: &ObsEvent) -> Result<(), crate::observability::ObsError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+
+    /// Cancelling a stream finalizer while its event export is in flight must
+    /// not leave the per-stream notification lock in the registry.
+    #[tokio::test]
+    async fn cancelled_export_does_not_leak_the_notify_lock() {
+        let sink = Arc::new(BlockingSink {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let tracker =
+            Arc::new(CostTracker::new(PricingTable::new()).with_metrics_sink(sink.clone()));
+
+        let recording = tracker.clone();
+        let handle = tokio::spawn(async move {
+            recording
+                .record_stream_estimate_once(7, None, None, Some("p"), "m", 10, 10)
+                .await
+        });
+        sink.entered.notified().await;
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            tracker
+                .notify_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the cancelled export must remove its notification lock"
+        );
     }
 }

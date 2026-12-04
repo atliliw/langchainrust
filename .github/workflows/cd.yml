@@ -68,6 +68,9 @@ jobs:
           fi
           echo "Tag version consistency check passed"
 
+      - name: Verify release notes exist
+        run: python3 scripts/release-notes.py "${GITHUB_REF#refs/tags/v}" > /dev/null
+
       - name: Install cargo-semver-checks
         run: cargo install cargo-semver-checks --locked
 
@@ -146,30 +149,17 @@ jobs:
 
       - name: Get version
         id: get_version
-        run: echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+        run: |
+          echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
 
       - name: Generate changelog
         id: changelog
         run: |
-          # Get the previous tag
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-
-          if [ -n "$PREV_TAG" ]; then
-            echo "Generating changelog from $PREV_TAG to ${{ steps.get_version.outputs.version }}"
-            CHANGELOG=$(git log $PREV_TAG..HEAD --pretty=format:"- %s (%h)" --no-merges)
-          else
-            echo "Generating changelog for initial release"
-            CHANGELOG=$(git log --pretty=format:"- %s (%h)" --no-merges -20)
-          fi
-
-          # Save to a file (multi-line content)
-          echo "$CHANGELOG" > CHANGELOG.txt
-
-          # Build the release body
-          cat << EOF > release_body.md
-          ## What's Changed
-
-          $CHANGELOG
+          # Use the reviewed, version-specific changelog, independent of Git
+          # checkout depth. The pre-publish job checks this section exists.
+          python3 scripts/release-notes.py "${{ steps.get_version.outputs.version }}" > release_body.md
+          cat << EOF >> release_body.md
 
           ## Installation
 
@@ -259,7 +249,9 @@ jobs:
     steps:
       - name: Get version
         id: get_version
-        run: echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+        run: |
+          echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
 
       - name: Create success summary
         run: |
@@ -270,4 +262,4 @@ jobs:
           echo "### Links" >> $GITHUB_STEP_SUMMARY
           echo "- [crates.io](https://crates.io/crates/langchainrust)" >> $GITHUB_STEP_SUMMARY
           echo "- [docs.rs](https://docs.rs/langchainrust/${{ steps.get_version.outputs.version }})" >> $GITHUB_STEP_SUMMARY
-          echo "- [GitHub Release](https://github.com/atliliw/langchainrust/releases/tag/${{ steps.get_version.outputs.version }})" >> $GITHUB_STEP_SUMMARY
+          echo "- [GitHub Release](https://github.com/atliliw/langchainrust/releases/tag/${{ steps.get_version.outputs.tag }})" >> $GITHUB_STEP_SUMMARY

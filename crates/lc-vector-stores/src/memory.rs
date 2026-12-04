@@ -4,8 +4,8 @@
 //! Stores documents and vectors in memory, suitable for small-scale data and tests.
 
 use crate::{
-    cosine_similarity, namespaced_storage_key, validate_namespace, Document, MetadataFilter,
-    SearchResult, VectorDocument, VectorStore, VectorStoreError,
+    cosine_similarity, namespaced_storage_key, validate_document_id, validate_namespace, Document,
+    MetadataFilter, SearchResult, VectorDocument, VectorStore, VectorStoreError,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -37,6 +37,16 @@ fn validate_batch_dimensions(embeddings: &[Vec<f32>]) -> Result<(), VectorStoreE
     Ok(())
 }
 
+/// Rejects every caller-supplied id before a batch mutates or fixes anything.
+fn validate_document_ids(documents: &[Document]) -> Result<(), VectorStoreError> {
+    for document in documents {
+        if let Some(id) = &document.id {
+            validate_document_id(id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Validates and inserts one batch into the storage map under `namespace`.
 fn insert_batch(
     store: &mut HashMap<String, VectorDocument>,
@@ -51,9 +61,18 @@ fn insert_batch(
     }
     validate_batch_dimensions(&embeddings)?;
 
+    // Reject ids that could forge a namespaced storage key before inserting
+    // anything, so the batch stays all-or-nothing.
+    for document in &documents {
+        if let Some(id) = &document.id {
+            validate_document_id(id)?;
+        }
+    }
+
     let mut ids = Vec::new();
     for (doc, embedding) in documents.into_iter().zip(embeddings) {
         let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+        validate_document_id(&id)?;
         let storage_key = namespaced_storage_key(namespace, &id);
         store.insert(
             storage_key,
@@ -165,6 +184,7 @@ impl VectorStore for InMemoryVectorStore {
                 "document count and embedding count mismatch".to_string(),
             ));
         }
+        validate_document_ids(&documents)?;
         let mut dimension = self.dimension.write().await;
         let mut store = self.documents.write().await;
         enforce_store_dimension(&mut dimension, &embeddings)?;
@@ -183,10 +203,25 @@ impl VectorStore for InMemoryVectorStore {
                 "document count and embedding count mismatch".to_string(),
             ));
         }
+        validate_document_ids(&documents)?;
         let mut dimension = self.dimension.write().await;
         let mut store = self.documents.write().await;
         enforce_store_dimension(&mut dimension, &embeddings)?;
         insert_batch(&mut store, documents, embeddings, namespace)
+    }
+
+    async fn upsert_documents(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        // The trait default deletes the previous versions before calling
+        // `add_documents`, so a batch rejected for a predictable reason (wrong
+        // dimension, invalid id) would already have destroyed them. This
+        // override validates everything before the first deletion, under the
+        // same write locks.
+        self.upsert_documents_in_namespace(documents, embeddings, "")
+            .await
     }
 
     async fn upsert_documents_in_namespace(
@@ -203,6 +238,7 @@ impl VectorStore for InMemoryVectorStore {
         }
         // Validate before deleting anything so a bad batch cannot erase the
         // previous versions and then fail.
+        validate_document_ids(&documents)?;
         let mut dimension = self.dimension.write().await;
         enforce_store_dimension(&mut dimension, &embeddings)?;
         let mut store = self.documents.write().await;
@@ -238,8 +274,9 @@ impl VectorStore for InMemoryVectorStore {
 
         // compute similarity for all documents, filter by threshold first, then take top-k (Q2)
         let mut results: Vec<SearchResult> = store
-            .values()
-            .filter_map(|vd| {
+            .iter()
+            .filter(|(key, _)| !key.contains(crate::NAMESPACE_SEPARATOR))
+            .filter_map(|(_, vd)| {
                 let score = cosine_similarity(query_embedding, &vd.embedding).unwrap_or(0.0);
                 if min_score.is_none_or(|t| score >= t) {
                     Some(SearchResult {
@@ -275,9 +312,10 @@ impl VectorStore for InMemoryVectorStore {
 
         // S3: in-memory metadata filtering — filter documents by the condition first, then compute similarity and take top-k.
         let mut results: Vec<SearchResult> = store
-            .values()
-            .filter(|vd| filter.is_none_or(|f| f.matches(&vd.document.metadata)))
-            .map(|vd| {
+            .iter()
+            .filter(|(key, _)| !key.contains(crate::NAMESPACE_SEPARATOR))
+            .filter(|(_, vd)| filter.is_none_or(|f| f.matches(&vd.document.metadata)))
+            .map(|(_, vd)| {
                 let score = cosine_similarity(query_embedding, &vd.embedding).unwrap_or(0.0);
                 SearchResult {
                     document: vd.document.clone(),
@@ -340,6 +378,7 @@ impl VectorStore for InMemoryVectorStore {
 
     async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
         validate_namespace(namespace)?;
+        validate_document_id(id)?;
         let mut store = self.documents.write().await;
         let key = namespaced_storage_key(namespace, id);
         if store.remove(&key).is_none() {
@@ -392,18 +431,25 @@ impl VectorStore for InMemoryVectorStore {
     }
 
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
+        validate_document_id(id)?;
         let store = self.documents.read().await;
-        Ok(store.get(id).map(|vd| vd.document.clone()))
+        Ok(store
+            .get(&namespaced_storage_key("", id))
+            .map(|vd| vd.document.clone()))
     }
 
     async fn get_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
+        validate_document_id(id)?;
         let store = self.documents.read().await;
-        Ok(store.get(id).map(|vd| vd.embedding.clone()))
+        Ok(store
+            .get(&namespaced_storage_key("", id))
+            .map(|vd| vd.embedding.clone()))
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
+        validate_document_id(id)?;
         let mut store = self.documents.write().await;
-        store.remove(id);
+        store.remove(&namespaced_storage_key("", id));
         Ok(())
     }
 
@@ -739,5 +785,96 @@ mod empty_embedding_tests {
 
         let error = store.similarity_search(&[], 1).await.unwrap_err();
         assert!(error.to_string().contains("empty"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod namespace_isolation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plain_search_stays_in_the_default_namespace() {
+        let store = InMemoryVectorStore::new();
+        store
+            .add_documents_in_namespace(
+                vec![Document::new("tenant")],
+                vec![vec![1.0, 0.0, 0.0]],
+                "tenant-a",
+            )
+            .await
+            .unwrap();
+
+        let results = store.similarity_search(&[1.0, 0.0, 0.0], 10).await.unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_separator_in_the_id_cannot_forge_a_namespaced_key() {
+        let store = InMemoryVectorStore::new();
+        let crafted = format!("a{}secret", crate::NAMESPACE_SEPARATOR);
+        let error = store
+            .add_documents(
+                vec![Document::new("overwrite").with_id(crafted)],
+                vec![vec![1.0, 0.0, 0.0]],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("control"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod batch_atomicity_tests {
+    use super::*;
+
+    fn crafted_id() -> String {
+        format!("x{}y", crate::NAMESPACE_SEPARATOR)
+    }
+
+    #[tokio::test]
+    async fn a_later_invalid_id_does_not_delete_the_earlier_old_version() {
+        let store = InMemoryVectorStore::new();
+        store
+            .add_documents(
+                vec![Document::new("original").with_id("doc")],
+                vec![vec![1.0, 0.0, 0.0]],
+            )
+            .await
+            .unwrap();
+
+        let error = store
+            .upsert_documents_in_namespace(
+                vec![
+                    Document::new("updated").with_id("doc"),
+                    Document::new("bad").with_id(crafted_id()),
+                ],
+                vec![vec![0.9, 0.1, 0.0], vec![0.9, 0.1, 0.0]],
+                "",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("control"), "{error}");
+
+        let kept = store.get_document("doc").await.unwrap().unwrap();
+        assert_eq!(kept.content, "original");
+        assert_eq!(store.count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_id_does_not_fix_the_store_dimension() {
+        let store = InMemoryVectorStore::new();
+        let error = store
+            .add_documents(
+                vec![Document::new("bad").with_id(crafted_id())],
+                vec![vec![1.0, 0.0]],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("control"), "{error}");
+
+        store
+            .add_documents(vec![Document::new("ok")], vec![vec![1.0, 0.0, 0.0]])
+            .await
+            .unwrap();
     }
 }

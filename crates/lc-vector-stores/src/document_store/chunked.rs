@@ -38,6 +38,11 @@ pub struct InMemoryChunkedDocumentStore {
     pub(crate) parent_docs: Arc<std::sync::RwLock<HashMap<String, Document>>>,
     pub(crate) chunks: Arc<std::sync::RwLock<HashMap<String, ChunkDocument>>>,
     pub(crate) parent_to_chunks: Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>,
+    /// Test-only fault injection: the next `add_parent_document` fails after the
+    /// parent row is written but before its chunks are stored, reproducing a
+    /// partial write for rollback tests.
+    #[cfg(test)]
+    pub(crate) fail_next_add_parent: std::sync::atomic::AtomicBool,
 }
 
 impl InMemoryChunkedDocumentStore {
@@ -47,7 +52,61 @@ impl InMemoryChunkedDocumentStore {
             parent_docs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             chunks: Arc::new(std::sync::RwLock::new(HashMap::new())),
             parent_to_chunks: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            #[cfg(test)]
+            fail_next_add_parent: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Replaces one parent's state (parent row, chunk rows and mapping) with a
+    /// previously captured snapshot. Used by `ChunkedVectorStore` to roll back a
+    /// failed plain-document write. The mapping read is released before the
+    /// write locks are taken, preserving the parents → chunks → mapping order.
+    pub(crate) async fn restore_parent_state(
+        &self,
+        parent_id: &str,
+        parent: Option<Document>,
+        chunks: Vec<ChunkDocument>,
+    ) -> Result<(), VectorStoreError> {
+        let current_ids = {
+            let mapping = lock_error(self.parent_to_chunks.read())?;
+            mapping.get(parent_id).cloned().unwrap_or_default()
+        };
+
+        {
+            let mut parents = lock_error(self.parent_docs.write())?;
+            match parent {
+                Some(document) => {
+                    parents.insert(parent_id.to_string(), document);
+                }
+                None => {
+                    parents.remove(parent_id);
+                }
+            }
+        }
+
+        {
+            let mut chunk_store = lock_error(self.chunks.write())?;
+            for chunk_id in &current_ids {
+                chunk_store.remove(chunk_id);
+            }
+            for chunk in &chunks {
+                chunk_store.insert(chunk.chunk_id.clone(), chunk.clone());
+            }
+        }
+
+        {
+            let mut mapping = lock_error(self.parent_to_chunks.write())?;
+            if chunks.is_empty() {
+                mapping.remove(parent_id);
+            } else {
+                mapping.insert(
+                    parent_id.to_string(),
+                    chunks.iter().map(|chunk| chunk.chunk_id.clone()).collect(),
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// Synchronously gets the document for the given chunk
@@ -57,6 +116,22 @@ impl InMemoryChunkedDocumentStore {
     ) -> Result<Option<Document>, VectorStoreError> {
         let chunks = lock_error(self.chunks.read())?;
         Ok(chunks.get(chunk_id).map(|c| c.to_document()))
+    }
+
+    /// Removes one chunk and drops it from its parent's mapping.
+    ///
+    /// Returns whether the chunk existed. Lock order is `chunks` → mapping, the
+    /// same order used by the write and read paths.
+    pub async fn delete_chunk(&self, chunk_id: &str) -> Result<bool, VectorStoreError> {
+        let mut chunks = lock_error(self.chunks.write())?;
+        let removed = chunks.remove(chunk_id).is_some();
+        if removed {
+            let mut mapping = lock_error(self.parent_to_chunks.write())?;
+            for ids in mapping.values_mut() {
+                ids.retain(|id| id != chunk_id);
+            }
+        }
+        Ok(removed)
     }
 
     fn split_and_store_chunks_blocking(
@@ -244,6 +319,17 @@ impl ChunkedDocumentStoreTrait for InMemoryChunkedDocumentStore {
         {
             let mut parents = lock_error(self.parent_docs.write())?;
             parents.insert(parent_id.clone(), document.clone());
+        }
+
+        #[cfg(test)]
+        if self
+            .fail_next_add_parent
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Parent row written, chunks not: a real partial write.
+            return Err(VectorStoreError::StorageError(
+                "injected partial parent write".to_string(),
+            ));
         }
 
         let chunk_ids = self
@@ -467,6 +553,8 @@ impl InMemoryChunkedDocumentStore {
             parent_docs: Arc::new(std::sync::RwLock::new(data.parent_docs)),
             chunks: Arc::new(std::sync::RwLock::new(data.chunks)),
             parent_to_chunks: Arc::new(std::sync::RwLock::new(data.parent_to_chunks)),
+            #[cfg(test)]
+            fail_next_add_parent: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }

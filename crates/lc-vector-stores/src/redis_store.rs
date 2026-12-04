@@ -120,21 +120,56 @@ impl RedisDocumentStore {
         format!("{}:all_chunks", self.config.key_prefix)
     }
 
-    /// Document key for a namespace. The empty namespace keeps the legacy key
-    /// shape so un-namespaced data written by older versions stays addressable.
+    /// Percent-escapes the `:` delimiter and `%` itself so namespace and id
+    /// cannot forge one another's key (`a` + `b:doc:c` vs `a:doc:b` + `c`).
+    fn encode_component(value: &str) -> String {
+        value.replace('%', "%25").replace(':', "%3A")
+    }
+
+    /// Legacy fallback is safe only when neither component contains the `:`
+    /// delimiter; otherwise the old key could belong to another namespace/id
+    /// pair and the lookup would cross tenant boundaries.
+    fn legacy_fallback_is_unambiguous(namespace: &str, id: &str) -> bool {
+        !namespace.contains(':') && !id.contains(':')
+    }
+
+    /// Document key for a namespace.
+    ///
+    /// New data uses a `v2` segment so it can never collide with the legacy
+    /// `:ns:{raw}:doc:{raw}` shape: encoding maps `a:b` to `a%3Ab`, which is a
+    /// literal legacy namespace and would otherwise share the key.
     fn ns_doc_key(&self, namespace: &str, id: &str) -> String {
         if namespace.is_empty() {
             self.doc_key(id)
         } else {
-            format!("{}:ns:{}:doc:{}", self.config.key_prefix, namespace, id)
+            format!(
+                "{}:v2:ns:{}:doc:{}",
+                self.config.key_prefix,
+                Self::encode_component(namespace),
+                Self::encode_component(id)
+            )
         }
+    }
+
+    /// Pre-encoding key used by older versions; read/delete fall back to it.
+    fn legacy_ns_doc_key(&self, namespace: &str, id: &str) -> String {
+        format!("{}:ns:{}:doc:{}", self.config.key_prefix, namespace, id)
+    }
+
+    /// Id-set key used by older versions (only for cleanup during fallback).
+    fn legacy_ns_doc_ids_key(&self, namespace: &str) -> String {
+        format!("{}:ns:{}:doc_ids", self.config.key_prefix, namespace)
     }
 
     fn ns_doc_ids_key(&self, namespace: &str) -> String {
         if namespace.is_empty() {
             self.doc_ids_key()
         } else {
-            format!("{}:ns:{}:doc_ids", self.config.key_prefix, namespace)
+            format!(
+                "{}:v2:ns:{}:doc_ids",
+                self.config.key_prefix,
+                Self::encode_component(namespace)
+            )
         }
     }
 }
@@ -653,13 +688,22 @@ impl NamespacedDocumentStore for RedisDocumentStore {
             let ids_key = if namespace.is_empty() {
                 format!("{}:doc_ids", config.key_prefix)
             } else {
-                format!("{}:ns:{}:doc_ids", config.key_prefix, namespace)
+                format!(
+                    "{}:v2:ns:{}:doc_ids",
+                    config.key_prefix,
+                    RedisDocumentStore::encode_component(&namespace)
+                )
             };
             for (id, json) in ids_for_write.iter().zip(payloads) {
                 let key = if namespace.is_empty() {
                     format!("{}:doc:{}", config.key_prefix, id)
                 } else {
-                    format!("{}:ns:{}:doc:{}", config.key_prefix, namespace, id)
+                    format!(
+                        "{}:v2:ns:{}:doc:{}",
+                        config.key_prefix,
+                        RedisDocumentStore::encode_component(&namespace),
+                        RedisDocumentStore::encode_component(id)
+                    )
                 };
                 redis::cmd("SET")
                     .arg(&key)
@@ -687,91 +731,227 @@ impl NamespacedDocumentStore for RedisDocumentStore {
         namespace: &str,
     ) -> Result<Option<Document>, VectorStoreError> {
         validate_namespace(namespace)?;
-        match self.get_str(&self.ns_doc_key(namespace, id)).await? {
-            Some(json) => match serde_json::from_str(&json) {
-                Ok(doc) => Ok(Some(doc)),
-                Err(e) => {
-                    log::error!(
-                        "failed to parse stored payload for document `{}` in namespace `{}`: {}",
-                        id,
-                        namespace,
-                        e
+        let key = self.ns_doc_key(namespace, id);
+        let json = match self.get_str(&key).await? {
+            Some(json) => json,
+            None => {
+                // Legacy namespaced data used the raw id; read it so an upgrade
+                // does not make existing rows disappear. Ambiguous legacy keys
+                // are refused rather than risking another tenant's row.
+                if !Self::legacy_fallback_is_unambiguous(namespace, id) {
+                    log::warn!(
+                        "Redis legacy key for namespace `{namespace}` id `{id}` is ambiguous; \
+                         refusing the fallback lookup"
                     );
-                    Ok(None)
+                    return Ok(None);
                 }
-            },
-            None => Ok(None),
+                let legacy = self.legacy_ns_doc_key(namespace, id);
+                if legacy == key {
+                    return Ok(None);
+                }
+                match self.get_str(&legacy).await? {
+                    Some(json) => json,
+                    None => return Ok(None),
+                }
+            }
+        };
+        match serde_json::from_str(&json) {
+            Ok(doc) => Ok(Some(doc)),
+            Err(e) => {
+                log::error!(
+                    "failed to parse stored payload for document `{}` in namespace `{}`: {}",
+                    id,
+                    namespace,
+                    e
+                );
+                Ok(None)
+            }
         }
     }
 
     async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
         validate_namespace(namespace)?;
         let key = self.ns_doc_key(namespace, id);
-        if self.get_str(&key).await?.is_none() {
+        let legacy = (!namespace.is_empty() && Self::legacy_fallback_is_unambiguous(namespace, id))
+            .then(|| self.legacy_ns_doc_key(namespace, id));
+        let ids_key = self.ns_doc_ids_key(namespace);
+        let legacy_ids = legacy
+            .as_ref()
+            .map(|_| self.legacy_ns_doc_ids_key(namespace));
+        let client = self.client.clone();
+        let pool = self.pool.clone();
+        let id_owned = id.to_string();
+        let removed = tokio::task::spawn_blocking(move || -> Result<i64, VectorStoreError> {
+            let mut conn = redis_checkout(&client, &pool)?;
+            // Delete both generations and their indexes in one Redis operation, so
+            // deleting the v2 row cannot make an older row visible again.
+            let script = redis::Script::new(
+                "local n = redis.call('DEL', KEYS[1]); \
+                 redis.call('SREM', KEYS[2], ARGV[1]); \
+                 if #KEYS == 4 then \
+                   n = n + redis.call('DEL', KEYS[3]); \
+                   redis.call('SREM', KEYS[4], ARGV[1]); \
+                 end; return n",
+            );
+            let mut invocation = script.prepare_invoke();
+            invocation.key(key).key(ids_key);
+            if let (Some(legacy), Some(legacy_ids)) = (legacy, legacy_ids) {
+                invocation.key(legacy).key(legacy_ids);
+            }
+            let result = invocation
+                .arg(id_owned)
+                .invoke(&mut conn)
+                .map_err(|e| VectorStoreError::StorageError(e.to_string()));
+            redis_release(&pool, conn);
+            result
+        })
+        .await
+        .map_err(|e| VectorStoreError::StorageError(e.to_string()))??;
+        if removed == 0 {
             return Err(VectorStoreError::DocumentNotFound(format!(
                 "{id} (namespace '{namespace}')"
             )));
         }
-        self.del(&key).await?;
-        self.srem(&self.ns_doc_ids_key(namespace), id).await
+        Ok(())
     }
 
-    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+    async fn get_all_documents_with_keys(
+        &self,
+    ) -> Result<Vec<(String, Document)>, VectorStoreError> {
         let config = self.config.clone();
         let client = self.client.clone();
         let pool = self.pool.clone();
-        tokio::task::spawn_blocking(move || -> Result<Vec<Document>, VectorStoreError> {
-            let mut conn = redis_checkout(&client, &pool)?;
-            let mut keys = Vec::new();
-            // Legacy/default keys plus every namespace's document keys.
-            for pattern in [
-                format!("{}:doc:*", config.key_prefix),
-                format!("{}:ns:*:doc:*", config.key_prefix),
-            ] {
-                let mut cursor: u64 = 0;
-                loop {
-                    let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
-                        .arg(cursor)
-                        .arg("MATCH")
-                        .arg(&pattern)
-                        .arg("COUNT")
-                        .arg(100)
+        tokio::task::spawn_blocking(
+            move || -> Result<Vec<(String, Document)>, VectorStoreError> {
+                let mut conn = redis_checkout(&client, &pool)?;
+                let mut keys = Vec::new();
+                // Legacy/default keys plus every namespace's document keys.
+                for pattern in [
+                    format!("{}:doc:*", config.key_prefix),
+                    format!("{}:ns:*:doc:*", config.key_prefix),
+                    format!("{}:v2:ns:*:doc:*", config.key_prefix),
+                ] {
+                    let mut cursor: u64 = 0;
+                    loop {
+                        let (next, found): (u64, Vec<String>) = redis::cmd("SCAN")
+                            .arg(cursor)
+                            .arg("MATCH")
+                            .arg(&pattern)
+                            .arg("COUNT")
+                            .arg(100)
+                            .query(&mut conn)
+                            .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
+                        keys.extend(found);
+                        cursor = next;
+                        if cursor == 0 {
+                            break;
+                        }
+                    }
+                }
+
+                // SCAN may return a key more than once. Prefer a v2 row over the
+                // unambiguous legacy row for the same namespace and logical id.
+                keys.sort();
+                keys.dedup();
+                let key_set: std::collections::HashSet<_> = keys.iter().cloned().collect();
+                let legacy_prefix = format!("{}:ns:", config.key_prefix);
+                let mut docs = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if let Some(rest) = key.strip_prefix(&legacy_prefix) {
+                        if let Some((namespace, id)) = rest.split_once(":doc:") {
+                            if !namespace.is_empty()
+                                && RedisDocumentStore::legacy_fallback_is_unambiguous(namespace, id)
+                            {
+                                let v2 = format!(
+                                    "{}:v2:ns:{}:doc:{}",
+                                    config.key_prefix,
+                                    RedisDocumentStore::encode_component(namespace),
+                                    RedisDocumentStore::encode_component(id)
+                                );
+                                if key_set.contains(&v2) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    let json: Option<String> = redis::cmd("GET")
+                        .arg(&key)
                         .query(&mut conn)
                         .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
-                    keys.extend(found);
-                    cursor = next;
-                    if cursor == 0 {
-                        break;
+                    if let Some(json) = json {
+                        match serde_json::from_str::<Document>(&json) {
+                            Ok(doc) => docs.push((key, doc)),
+                            Err(e) => log::error!(
+                                "Redis scan: skipping unparseable document at `{}`: {}",
+                                key,
+                                e
+                            ),
+                        }
                     }
                 }
-            }
-
-            let mut docs = Vec::with_capacity(keys.len());
-            for key in keys {
-                let json: Option<String> = redis::cmd("GET")
-                    .arg(&key)
-                    .query(&mut conn)
-                    .map_err(|e| VectorStoreError::StorageError(e.to_string()))?;
-                if let Some(json) = json {
-                    match serde_json::from_str::<Document>(&json) {
-                        Ok(doc) => docs.push(doc),
-                        Err(e) => log::error!(
-                            "Redis scan: skipping unparseable document at `{}`: {}",
-                            key,
-                            e
-                        ),
-                    }
-                }
-            }
-            redis_release(&pool, conn);
-            docs.sort_by(|a, b| {
-                a.id.as_deref()
-                    .unwrap_or("")
-                    .cmp(b.id.as_deref().unwrap_or(""))
-            });
-            Ok(docs)
-        })
+                redis_release(&pool, conn);
+                // The storage key is the unique pagination identity (two namespaces
+                // can share a logical document id).
+                docs.sort_by(|(left, _), (right, _)| left.cmp(right));
+                Ok(docs)
+            },
+        )
         .await
         .map_err(|e| VectorStoreError::StorageError(e.to_string()))?
+    }
+
+    async fn get_all_documents(&self) -> Result<Vec<Document>, VectorStoreError> {
+        Ok(self
+            .get_all_documents_with_keys()
+            .await?
+            .into_iter()
+            .map(|(_, document)| document)
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod key_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn namespace_and_id_cannot_forge_each_other() {
+        let first = RedisDocumentStore::encode_component("a");
+        let second = RedisDocumentStore::encode_component("b:doc:c");
+        assert_ne!(
+            format!("{first}:doc:{second}"),
+            format!(
+                "{}:doc:{}",
+                RedisDocumentStore::encode_component("a:doc:b"),
+                RedisDocumentStore::encode_component("c")
+            )
+        );
+    }
+
+    #[test]
+    fn v2_prefix_cannot_collide_with_a_literal_legacy_namespace() {
+        // New format: namespace `a:b` encodes as `a%3Ab`.
+        let new_key = format!(
+            "p:v2:ns:{}:doc:x",
+            RedisDocumentStore::encode_component("a:b")
+        );
+        // Legacy format: literal namespace `a%3Ab` produces the same component
+        // but must live under the old (non-v2) prefix.
+        let legacy_key = "p:ns:a%3Ab:doc:x".to_string();
+        assert_ne!(new_key, legacy_key);
+    }
+
+    #[test]
+    fn legacy_fallback_is_refused_for_ambiguous_keys() {
+        assert!(RedisDocumentStore::legacy_fallback_is_unambiguous(
+            "tenant", "doc"
+        ));
+        assert!(!RedisDocumentStore::legacy_fallback_is_unambiguous(
+            "tenant", "doc:part"
+        ));
+        assert!(!RedisDocumentStore::legacy_fallback_is_unambiguous(
+            "tenant:doc",
+            "part"
+        ));
     }
 }

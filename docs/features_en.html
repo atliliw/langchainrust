@@ -3160,15 +3160,15 @@ assert!(store.supports_native_hybrid());
                     <h2>7.4 Production runtime (<code>lc-runtime</code>) <span class="badge new">v0.33.0</span></h2>
                 </div>
                 <div class="card">
-                    <p><strong>A deployable service, not a demo.</strong><code>lc-runtime</code> is a separate crate: stateful sessions, OpenAI-compatible chat with real SSE usage, constant-time Bearer auth, and Prometheus metrics. It never binds a hard-coded address.</p>
+                    <p><strong>A configurable chat service.</strong> <code>lc-runtime</code> is a separate crate with in-memory sessions, OpenAI-compatible SSE, Bearer auth and Prometheus metrics. See the <a href="../book/src/migration/v0.32-to-v0.33.md">0.33.0 upgrade guide</a> for the current scope.</p>
                 </div>
                 <div class="card-grid">
                     <div class="feature-card"><h3>Stateful sessions</h3><p><code>session_id</code> / <code>conversation_id</code> loads stored history and persists the turn; history is trimmed to whole turns and the store is bounded (default 1024 sessions)</p></div>
-                    <div class="feature-card"><h3>OpenAI-compatible chat</h3><p><code>POST /v1/chat/completions</code> (JSON and SSE); the final stream chunk carries <code>usage</code>, then <code>[DONE]</code></p></div>
+                    <div class="feature-card"><h3>OpenAI-compatible chat</h3><p><code>POST /v1/chat/completions</code> (JSON and SSE); a <code>usage</code> chunk is emitted when reported by the backend, followed by <code>[DONE]</code> on success</p></div>
                     <div class="feature-card"><h3>Explicit request validation</h3><p>Unsupported fields (<code>tools</code>, <code>temperature</code>, <code>max_tokens</code>, <code>n</code>, <code>logprobs</code>, …) return <code>400</code> instead of being silently dropped</p></div>
                     <div class="feature-card"><h3>Ops endpoints</h3><p><code>/healthz</code>, <code>/readyz</code>, <code>/metrics</code> (requests, streams, errors, tokens, active sessions)</p></div>
                     <div class="feature-card"><h3>Auth</h3><p>Multiple Bearer keys compared with <code>constant_time_eq</code>; probe endpoints stay unauthenticated; loopback default bind</p></div>
-                    <div class="feature-card"><h3>Config</h3><p>TOML via <code>LC_RUNTIME_CONFIG</code> + env overrides; graceful shutdown on SIGINT/SIGTERM</p></div>
+                    <div class="feature-card"><h3>Config</h3><p>TOML via <code>LC_RUNTIME_CONFIG</code> plus env overrides; <code>LC_RUNTIME_SESSION_SCOPE_BY_KEY=true</code> scopes sessions per key (off by default)</p></div>
                 </div>
                 <table class="data-table"><thead><tr><th>Endpoint</th><th>Behavior</th></tr></thead><tbody>
                     <tr><td><code>POST /v1/chat/completions</code></td><td>JSON or SSE; streaming usage chunk; session persistence</td></tr>

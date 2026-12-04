@@ -2,9 +2,13 @@
 
 This document provides detailed usage instructions. For a quick overview, see [README.md](../README.md).
 
+For 0.33.0 capabilities, runtime boundaries, decision records, evaluation and
+source migration, see the [0.33.0 upgrade guide](../book/src/migration/v0.32-to-v0.33.md).
+
 ---
 
-**Architecture & Code Map** — 23 crates in one line each, mapped to the chapters of this manual; read this table before diving into code, then drill down via the matching chapter.
+**Architecture & Code Map** — major crates mapped to chapters of this manual;
+the root `Cargo.toml` is the complete workspace membership list.
 
 | Crate | Responsibility | Manual chapter |
 |-------|------------|----------|
@@ -368,6 +372,8 @@ let r2: String = chat.invoke("What's my name?".to_string(), None).await?;
 Key points:
 - Input is a plain `String` — memory reads/writes are encapsulated inside the Runnable;
 - The four memories trade off differently (full / sliding window / summary / summary+raw), see [Memory](#31-memory);
+- Multi-session use `with_session_history(llm, factory)` + `configurable.session_id`; the cache cap comes from `with_max_sessions`. It is a **soft cap**: a session with an in-flight invoke is never evicted (otherwise one session would fork into two histories); a busy peak may briefly exceed it, and the next access trims the idle overflow;
+- Memory loading passes the current input under the configured `input_key`, so vector/retriever-backed memories recall history for the current question;
 - Cross-process persistence via `MongoPersistentMemory`, see [MongoPersistentMemory](#316-mongopersistentmemory-cross-process-persistence--v0150).
 
 ### 1.6 Hook up retrieval: RAG
@@ -1428,8 +1434,13 @@ let mut memory = VectorStoreRetrieverMemory::new(
 );
 
 memory.save_context(&inputs, &outputs).await?;
-let vars = memory.load_memory_variables(&HashMap::new()).await?;
+// Recall must carry the current question: the vector memory uses it as the query
+// (an empty query returns an empty history).
+let query = HashMap::from([("input".to_string(), "what did we just discuss".to_string())]);
+let vars = memory.load_memory_variables(&query).await?;
 ```
+
+**Shared vector stores**: recall returns only documents written by this memory (metadata `type=memory`). Backends that support metadata filtering push the filter down to the store, so business documents cannot crowd memories out; backends without filtering automatically widen the candidate window until `k` memory rows are collected or the store is exhausted — a business document ranked first no longer yields an empty history. If the window reaches its cap while completeness cannot be proven and fewer than `k` memories were found, the call returns an explicit error telling you to use a filtering-capable backend or reduce unrelated documents — an incomplete result is never presented as complete.
 
 **Trade-off**: semantic recall keeps key info in long chats; depends on a vector store + embedding model (extra cost).
 
@@ -1561,12 +1572,16 @@ mem.put("user-42", MemoryItem::new("lang_pref", "User prefers Rust over Python")
 // qualifying short entries move to the long tier and are deleted from short
 let promoted = mem.consolidate_namespace("user-42").await?;
 
-// get: short tier first, then long; search: both tiers scored with the same
-// "long-term formula", de-duplicated by key (short wins), ranked together
+// get: short tier first, then long; search: resolve the effective version per key
+// first (short tier wins), then score with the same "long-term formula" and apply
+// the threshold — a stale long-term value never surfaces just because the fresh
+// short value scored below the threshold
 let hits = mem.search(&MemoryQuery::new("user-42", "which languages does he like").k(5)).await?;
 ```
 
 Promotion is an **OR condition**: importance qualifies (high-value facts recognized at write time) **or** repeated access does (high-value facts earned through use). Re-promotion never creates duplicates — the long tier merges by key: earliest creation time kept, access counts accumulated, importance maxed, text updated to the newest, metadata merged.
+
+Writing a key that **already exists in the long tier** updates the long tier as well: when the short tier later evicts that key under capacity pressure, `get` still returns the newest value instead of falling back to stale content. Text, importance and metadata all take the new write's values — they are replaced, not merged with the old entry.
 
 ##### 3.1.9.5 Wiring it to `AgentExecutor`: recall before, extraction after
 
@@ -3367,10 +3382,9 @@ The JSONL backend writes one `<run_id>.jsonl` file per run. The optional
 Built-in events store content hashes and omit full prompt or response payloads.
 Custom events may attach payloads; `DecisionPolicy { record_payloads: true }`
 preserves those payloads. Run the CLI with `lc ledger show <run_id>` and
-`lc ledger explain <run_id>`. Pass the same `RunContext` through nested work;
-independent contexts must use distinct run ids. Multiple JSONL instances in one
-process coordinate writes, but separate processes must not concurrently write
-the same ledger directory.
+`lc ledger explain <run_id>`. Pass the same `RunContext` through nested work.
+JSONL file locks coordinate writes across processes, but sequence allocation is
+process-local: independent processes must use distinct run ids.
 
 ### 5.3 Plan-Execute Agent
 
@@ -4237,7 +4251,7 @@ println!("dim = {}", embedder.dimension()); // 384 (config.hidden_size)
 
 An optional capability trait: implementors return `(byte-offset span, L2-normalized vector)` per token. It is deliberately **not** part of the main `Embeddings` trait — the capability is opt-in (detected by whether it is implemented), so providers without token-level output are never forced into the contract.
 
-**How is this different from regular embeddings, and what's it for?** A regular embedding maps "a piece of text → one vector" (the whole sentence collapsed into a single point), and every provider has it. Token-level embeddings map "a piece of text → one vector per token, plus its byte position inside the original text" — only a few long-context models that support token output can do this (Qwen3-Embedding / BGE-M3 / Jina v3); pooling-based models can't, which is exactly why it lives outside the main trait. It is a prerequisite for [6.2.12 Late Chunking](#6212-late-chunking-v0210): token-level embedding first gives each token's vector and position, so late chunking can pool them into chunk vectors along chunk boundaries; without it, post-chunking is impossible.
+**How is this different from regular embeddings, and what's it for?** A regular embedding maps "a piece of text → one vector" (the whole sentence collapsed into a single point), and every provider has it. Token-level embeddings map "a piece of text → one vector per token, plus its byte position inside the original text" — only a few long-context models that support token output can do this (Qwen3-Embedding / BGE-M3 / Jina v3); pooling-based models can't, which is exactly why it lives outside the main trait. It is a prerequisite for [6.2.12 Late Chunking](#6212-late-chunking--v0210): token-level embedding first gives each token's vector and position, so late chunking can pool them into chunk vectors along chunk boundaries; without it, post-chunking is impossible.
 
 ```rust
 use langchainrust::embeddings::token_level::{TokenEmbedding, TokenLevelEmbeddings, TokenSpan};
@@ -4274,6 +4288,19 @@ for c in &chunks {
 ```
 
 **Caveat**: late chunking is not a silver bullet — self-contained short documents gain nothing; the model must support token-level output.
+
+**One-step ingest (backend-agnostic)**: since v0.23.0, `late_index_in(&store, &embedder, parent_key, text, &config)` combines "token-level embed → pool → ingest". Chunk ids are deterministic (`{parent_key}::{n}`, the shared `CHUNK_ID_SEPARATOR`). Writes go through `VectorStore::upsert_documents`, so re-indexing replaces the content behind reused ids; empty text short-circuits before the embedder call, so re-indexing a document that became empty still clears its old chunks.
+
+**Ownership and replacement semantics** (decided by the `LATE_CHUNK_PARENT_KEY = "lc.late_chunk_parent"` metadata marker, not by the id shape alone):
+
+- Cleanup deletes only chunks whose id looks like `{parent}::{n}` **and** whose metadata claims the current parent. An unrelated document with the same name (say a user document called `doc::5`) is never deleted — it is counted as `unverified` in the report.
+- If a target id is already occupied by a document **not owned by this parent**, the ingest fails with `VectorStoreError::DocumentConflict` before writing anything; unrelated data is never overwritten.
+- Cleanup re-reads each candidate through the **default-namespace** lookup, so a same-named record in another namespace cannot cause a default-namespace document to be deleted.
+- `late_index_in` returns only the ids; use `late_index_in_report` for the cleanup state — `LateIndexReport { chunk_ids, cleanup }` with `StaleCleanup::{Enumerated { removed, unverified }, Skipped { reason }, Explicit { removed }}`.
+- Backends that cannot enumerate (Chroma / Qdrant / Pinecone, ...) report `Skipped`. For replacement there, use `late_index_in_replacing(..., stale_ids: &[String])` with the ids returned by the previous call. Explicit ids are the caller's ownership claim (shape-checked as `{parent}::{n}`) and are also the migration path for a pre-marker index.
+- Concurrent re-indexes of the same `(store instance, parent_key)` are serialized inside one process; writers in other processes must coordinate themselves. There is no cross-call transaction: on a backend that relies on the default upsert, a failed write can leave shared ids missing — the error is returned and re-running repairs the set.
+
+> Chunks written before the marker existed carry no marker and are left untouched by enumeration-based cleanup; pass their ids to `late_index_in_replacing` once to migrate.
 
 #### 6.2.13 Vision Embeddings (One Shared Image-Text Vector Space) ✨ v0.22.4
 
@@ -4494,11 +4521,12 @@ store.delete(&["id1".to_string()]).await?;
 
 #### 6.3.8 Unified `VectorStore` Trait ✨ v0.15.0
 
-All backends implement the same 10-method `VectorStore` trait — consistent interface, plug-and-play:
+All backends implement the same `VectorStore` trait — consistent interface, plug-and-play:
 
 | Method | Description |
 |--------|-------------|
 | `add_documents` | Batch write (document + vector) |
+| `upsert_documents` | Idempotent write: replace by id, after whole-batch validation |
 | `similarity_search` | Vector similarity retrieval (descending) |
 | `embed_query` / `similarity_search_text` | Backends with a built-in embedder can take text directly |
 | `similarity_search_with_min_score` | With a minimum-score threshold |
@@ -4514,7 +4542,13 @@ let store = VectorStoreBuilder::file_backed("kb.bin", 384).build().await?;
 let store = VectorStoreBuilder::qdrant("http://localhost:6334", "kb").build().await?;
 ```
 
-**Error type** `VectorStoreError` has four variants: `DocumentNotFound` / `EmbeddingError` / `StorageError` / `ConnectionError`.
+**Error type** `VectorStoreError` (`#[non_exhaustive]`): `DocumentNotFound` / `EmbeddingError` / `StorageError` / `ConnectionError` / `ConfigError` / `UnsupportedFilter` / `InvalidCursor` / `DocumentConflict`.
+
+**Upsert semantics**: `upsert_documents` idempotently replaces documents that carry an id. In-memory, file, PGVector, Chroma, Qdrant and Pinecone use a native upsert or validate the whole batch before writing; the trait default is "delete by id, then batch-add" and is **not atomic** — a failed add leaves the deleted ids missing. Prefer a backend with a safe implementation when the previous version must survive a failed write, or restore it yourself. A target id already owned by another document returns `DocumentConflict` (for example a `ChunkedVectorStore` chunk id colliding with a standalone document); it is never silently overwritten.
+
+**ChunkedVectorStore consistency**: chunked writes, plain-document overwrites and deletes for the same id share one parent-level async gate, so they cannot interleave inside a process. Converting an existing chunked parent to a plain document snapshots the old parent row, chunk rows and vectors first and restores them if the new write fails (covered by a fault-injection test). Cross-process writers, or external stores that need strict atomicity, still require backend transactions or caller-side serialization per parent.
+
+**Cursor pagination (document-only backends)**: `NamespacedDocumentStore::scan_after(cursor, limit)` returns an opaque, versioned cursor that carries the **storage key**, not the logical id: deleting the cursor's record between pages still resumes at the right position, and one logical id shared by two tenants never crosses over. Legacy unversioned cursors are accepted only when their origin is provable (a raw key containing the U+001F namespace separator, and the key still exists); otherwise the call returns `InvalidCursor` and asks you to restart from `cursor=None` instead of guessing a position and skipping records.
 
 **Backend list**: `InMemoryVectorStore`, `ChromaDBVectorStore`, `PGVectorStore`, `PineconeStore`, `LanceDBVectorStore`, `Neo4jVectorStore`, `QdrantVectorStore`, `FileVectorStore`, `ChunkedVectorStore`, plus the `DocumentStore` family (`InMemoryDocumentStore` / `MongoChunkedDocumentStore` / `RedisDocumentStore` / `SQLiteDocumentStore`).
 
@@ -4805,7 +4839,7 @@ let chunks = late_chunk(&token_embedder, &document.content, &config).await?;
 let parent_id = index.add_late_chunked_document(document, &chunks).await?;
 ```
 
-If you only need the vector leg, the free function (available since v0.23.0) `late_index_in(&vector_store, &embedder, parent_key, text, &config)` does "token-level embed → pool → ingest" in one backend-agnostic step (ids look like `{parent_key}:{i}`).
+If you only need the vector leg, the free function (available since v0.23.0) `late_index_in(&vector_store, &embedder, parent_key, text, &config)` does "token-level embed → pool → ingest" in one backend-agnostic step (ids look like `{parent_key}::{i}`). Ownership checks, incremental replacement and observable cleanup are covered in [6.2.12](#6212-late-chunking--v0210).
 
 #### 6.5.5 Retrieval Mode Comparison
 
@@ -6013,14 +6047,14 @@ LC_RUNTIME_BIND=0.0.0.0:8080 LC_RUNTIME_API_KEYS=secret cargo run -p lc-runtime
 
 | Endpoint | Behavior |
 |---|---|
-| `POST /v1/chat/completions` | JSON + SSE; final chunk carries `usage` |
+| `POST /v1/chat/completions` | JSON + SSE; emits a `usage` chunk when reported by the backend |
 | `GET /v1/models` | Configured model |
 | `GET /healthz` / `/readyz` | Probes (unauthenticated; `/readyz` calls the backend) |
 | `GET /metrics` | Prometheus text |
 
 Configuration is TOML (`LC_RUNTIME_CONFIG`) with env overrides:
 `LC_RUNTIME_BIND`, `LC_RUNTIME_API_KEYS`, `LC_RUNTIME_MODEL`,
-`LC_RUNTIME_MAX_MESSAGES`, `LC_RUNTIME_MAX_SESSIONS`,
+`LC_RUNTIME_MAX_MESSAGES`, `LC_RUNTIME_MAX_SESSIONS`, `LC_RUNTIME_SESSION_SCOPE_BY_KEY`,
 `LC_RUNTIME_REQUEST_TIMEOUT_SECS`.
 
 Safety check: a non-loopback bind with empty `api_keys` fails at startup instead
@@ -6031,6 +6065,9 @@ stored history plus the last user message; the turn is persisted after a
 successful completion. History is trimmed to an **even** `max_messages` (whole
 turns), and the in-memory store keeps at most 1024 sessions by default (oldest
 evicted); configure it with `max_sessions` / `LC_RUNTIME_MAX_SESSIONS`.
+Set `LC_RUNTIME_SESSION_SCOPE_BY_KEY=true` to isolate identical session ids by
+authenticated key; the default is `false`. The stream timeout covers stream
+creation and each idle interval, not a total stream deadline.
 
 Request fields accepted: `messages`, `stream`, `session_id` / `conversation_id`,
 `model`. Other OpenAI fields (`tools`, `tool_choice`, `response_format`,

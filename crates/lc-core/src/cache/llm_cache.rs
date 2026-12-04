@@ -196,9 +196,12 @@ impl LLMCache {
         }
 
         let mut store = self.store.write().await;
+        let key = key.into();
 
-        // check whether eviction is needed
-        if self.config.max_entries > 0 && store.len() >= self.config.max_entries {
+        // Updating an existing key must not evict a different entry: the cache
+        // size does not grow in that case.
+        let is_update = store.contains_key(&key);
+        if !is_update && self.config.max_entries > 0 && store.len() >= self.config.max_entries {
             // F-14: evict the least-recently-*accessed* entry (LRU), not the
             // oldest-written one. `cached_at` now never slides so it no longer
             // doubles as the LRU key.
@@ -212,7 +215,7 @@ impl LLMCache {
         }
 
         store.insert(
-            key.into(),
+            key,
             CachedLLMResult {
                 result,
                 cached_at: Instant::now(),
@@ -516,5 +519,41 @@ mod tests {
         assert_eq!(cache.hits(), 0);
         assert_eq!(cache.misses(), 0);
         assert_eq!(cache.hit_rate(), None);
+    }
+}
+
+#[cfg(test)]
+mod update_capacity_tests {
+    use super::*;
+    use crate::language_models::TokenUsage;
+
+    fn make_result(content: &str) -> LLMResult {
+        LLMResult {
+            content: content.to_string(),
+            model: "test-model".to_string(),
+            token_usage: Some(TokenUsage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                ..TokenUsage::default()
+            }),
+            tool_calls: None,
+            thinking_content: None,
+            finish_reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn updating_an_existing_key_does_not_evict_another() {
+        let config = CacheConfig::new().with_max_entries(2).no_ttl();
+        let cache = LLMCache::with_config(config);
+
+        cache.put("a".to_string(), make_result("1")).await;
+        cache.put("b".to_string(), make_result("2")).await;
+        // Updating `b` keeps the size at two; `a` must survive.
+        cache.put("b".to_string(), make_result("updated")).await;
+
+        assert!(cache.get("a").await.is_some());
+        assert_eq!(cache.get("b").await.unwrap().result.content, "updated");
     }
 }

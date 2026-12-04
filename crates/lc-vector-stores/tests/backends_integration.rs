@@ -478,6 +478,46 @@ async fn redis_end_to_end() {
         .await
         .expect("connect to Redis");
 
+    // Simulate an old-version row, then update and delete it after upgrading.
+    let client = redis::Client::open(std::env::var("REDIS_URL").unwrap()).unwrap();
+    let mut conn = client.get_connection().unwrap();
+    let old_key = format!("{prefix}:ns:tenant-a:doc:old");
+    let old_index = format!("{prefix}:ns:tenant-a:doc_ids");
+    let old_doc = serde_json::to_string(&Document::new("old content").with_id("old")).unwrap();
+    redis::cmd("SET")
+        .arg(&old_key)
+        .arg(old_doc)
+        .query::<()>(&mut conn)
+        .unwrap();
+    redis::cmd("SADD")
+        .arg(&old_index)
+        .arg("old")
+        .query::<()>(&mut conn)
+        .unwrap();
+    store
+        .add_documents_in_namespace(
+            vec![Document::new("new content").with_id("old")],
+            "tenant-a",
+        )
+        .await
+        .unwrap();
+    let matches: Vec<_> = store
+        .get_all_documents()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|doc| doc.id.as_deref() == Some("old"))
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].content, "new content");
+    store.delete_in_namespace("old", "tenant-a").await.unwrap();
+    assert!(store
+        .get_document_in_namespace("old", "tenant-a")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store.get_all_documents().await.unwrap().is_empty());
+
     store
         .add_document(Document::new("hello").with_id("d1"))
         .await
