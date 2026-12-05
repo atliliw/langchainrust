@@ -246,9 +246,9 @@ impl ToolGate {
     /// tool's completion left the store empty and the step the model was about to
     /// execute lost (at-most-once degenerated to zero-times). The clear here runs
     /// only on the way out of every terminal of [`Self::execute_one`].
-    async fn clear_resume(resume: Option<&ResumeCtx<'_>>) {
-        if let Some(ctx) = resume {
-            if let Err(e) = ctx.store.clear_pending().await {
+    async fn clear_resume(resume: Option<&ResumeCtx<'_>>, token: Option<&Option<String>>) {
+        if let (Some(ctx), Some(token)) = (resume, token) {
+            if let Err(e) = ctx.store.finish_pending_owned(token.as_deref()).await {
                 log::warn!(
                     target: "lc_agents::resume",
                     "failed to clear pending approval: {}",
@@ -324,6 +324,7 @@ impl ToolGate {
 
         // 2. Approval gate (§4.2) + cross-process resume. Deny is the only path that
         //    yields `ToolOutcome::Denied`.
+        let mut resume_token = None;
         let deny_reason = if let Some(pre) = pre_decided {
             apply_approval_decision(pre, &mut tool_ctx)
         } else if let Some(handler) = &self.approval {
@@ -332,10 +333,12 @@ impl ToolGate {
                 pending.tool_name = tool_ctx.name.clone();
                 pending.arguments = tool_ctx.arguments.clone();
                 pending.tool_id = tool_ctx.tool_id.clone();
-                ctx.store
-                    .save_pending(&pending)
-                    .await
-                    .map_err(|e| AgentError::Resume(e.to_string()))?;
+                resume_token = Some(
+                    ctx.store
+                        .save_pending_owned(&pending)
+                        .await
+                        .map_err(|e| AgentError::Resume(e.to_string()))?,
+                );
             }
             let approval = async {
                 match self.approval_timeout {
@@ -375,7 +378,7 @@ impl ToolGate {
         // store so resume can re-attempt the step (stage-G G2 fixes the old
         // clear-before-execute that dropped it entirely in a crash).
         if let Some(reason) = deny_reason {
-            Self::clear_resume(resume).await;
+            Self::clear_resume(resume, resume_token.as_ref()).await;
             return Ok(ToolOutcome::Denied { reason });
         }
 
@@ -384,7 +387,7 @@ impl ToolGate {
         let tool = match self.tools.get(&tool_name) {
             Some(t) => t,
             None => {
-                Self::clear_resume(resume).await;
+                Self::clear_resume(resume, resume_token.as_ref()).await;
                 return Err(AgentError::ToolNotFound(tool_name.clone()));
             }
         };
@@ -392,14 +395,14 @@ impl ToolGate {
         // 4. Tool permission policy (P2-9) — on the final name.
         if let Some(policy) = &self.policy {
             if let Err(e) = policy.check(&tool_name) {
-                Self::clear_resume(resume).await;
+                Self::clear_resume(resume, resume_token.as_ref()).await;
                 return Err(e);
             }
         }
 
         // 5. A2 Rule of Two — on the final tool.
         if self.rule_of_two && tool.risk().count_armed() >= 3 {
-            Self::clear_resume(resume).await;
+            Self::clear_resume(resume, resume_token.as_ref()).await;
             log::warn!(
                 target: "lc_agents::rule_of_two",
                 "blocked high-risk tool '{}' (risk={}/3)",
@@ -461,7 +464,7 @@ impl ToolGate {
         }
         // The tool has now run (or its timeout fired): the checkpoint's job is done,
         // this step's fate is fixed regardless of success or error, so clear it.
-        Self::clear_resume(resume).await;
+        Self::clear_resume(resume, resume_token.as_ref()).await;
         let tool_duration_ms = started.elapsed().as_millis();
         let trace = root_run
             .trace_id

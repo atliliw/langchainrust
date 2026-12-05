@@ -812,8 +812,8 @@ impl AgentExecutor {
         // approval. A stale claim (older than the store's `claim_ttl`) may be
         // reclaimed by a later process. Stores without an atomic implementation
         // fall back to load-then-clear.
-        let Some(pending) = store
-            .claim_pending()
+        let Some((pending, claim_token)) = store
+            .claim_pending_owned()
             .await
             .map_err(|e| AgentError::Resume(e.to_string()))?
         else {
@@ -912,7 +912,10 @@ impl AgentExecutor {
             (observation, executed)
         };
         // A completed-journal resume skips execution entirely; clear its claim too.
-        let _ = store.clear_pending().await;
+        store
+            .finish_pending_owned(claim_token.as_deref())
+            .await
+            .map_err(|e| AgentError::Resume(e.to_string()))?;
 
         // Align the resumed tool against actual execution, mirroring the loop's
         // `is_non_execution_observation` check (agent_loop.rs): a request that was

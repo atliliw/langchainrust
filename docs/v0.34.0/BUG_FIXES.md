@@ -86,7 +86,8 @@ perform a mutating operation to refresh it from the shared ledger.
 
 ## Approval recovery and cache fixes
 
-23. **Open:** isolate pending approvals and claims so one run cannot clear another run.
+23. Isolate file-backed pending approvals and claims with ownership tokens so
+    completing one run cannot clear another run.
 24. Publish pending checkpoints without shared temporary files or silent overwrite.
 25. Keep a claimed checkpoint when resumed tool execution fails (file claims
     become retryable after the lease expires; in-memory claims are released).
@@ -94,8 +95,10 @@ perform a mutating operation to refresh it from the shared ledger.
 27. Preserve the executed-tool budget when recovering a completed observation.
 28. Encode cache input keys and values as structured data.
 
-The file resume store still has a global clear operation. Until item 23 is
-resolved, use a separate resume directory per concurrently active run. The
-completion journal requires a nonempty trace ID and tool ID; legacy checkpoints
+The explicit legacy `clear_pending` operation still clears all approvals in its
+directory and should only be used for administrative cleanup. Custom resume
+stores should override the ownership methods to isolate concurrent approvals;
+their default implementations retain legacy behavior. The completion journal
+requires a nonempty trace ID and tool ID; legacy checkpoints
 without both remain at-least-once. Completion journal keys now include the trace,
 so entries written by earlier versions are not automatically reused.

@@ -189,6 +189,29 @@ pub trait ResumeStore: Send + Sync {
         Ok(pending)
     }
 
+    /// Saves an approval and returns an opaque token for its eventual cleanup.
+    async fn save_pending_owned(
+        &self,
+        pending: &PendingApproval,
+    ) -> Result<Option<String>, ResumeError> {
+        self.save_pending(pending).await?;
+        Ok(None)
+    }
+
+    /// Claims an approval and returns an opaque token identifying the claim.
+    async fn claim_pending_owned(
+        &self,
+    ) -> Result<Option<(PendingApproval, Option<String>)>, ResumeError> {
+        Ok(self.claim_pending().await?.map(|pending| (pending, None)))
+    }
+
+    /// Completes the approval identified by the token returned by this store.
+    /// The default preserves legacy global-clear behavior; stores supporting
+    /// concurrent approvals must override all three ownership methods.
+    async fn finish_pending_owned(&self, _token: Option<&str>) -> Result<(), ResumeError> {
+        self.clear_pending().await
+    }
+
     /// Releases an in-process claim after an execution failure. Persistent stores
     /// may retain the claim for later recovery according to their lease policy.
     async fn release_claim(&self) -> Result<(), ResumeError> {
@@ -218,8 +241,8 @@ pub trait ResumeStore: Send + Sync {
 /// Disk checkpoint storage: JSON persistence + atomic write, safe for
 /// concurrent cross-process resume.
 ///
-/// Atomic write: write `pending.json.tmp` first, then `rename`, so a crash never
-/// leaves a partial checkpoint.
+/// Publishes each complete checkpoint from a unique temporary file without
+/// replacing an existing pending approval.
 ///
 /// Claims are exclusive: a claim renames `pending.json` to a unique
 /// `claimed.<uuid>.json`; rename gives exactly one winner. If the claiming
@@ -456,9 +479,33 @@ impl FileResumeStore {
     }
 }
 
+impl FileResumeStore {
+    async fn ownership_lock(&self) -> Result<std::fs::File, ResumeError> {
+        use fs4::{FileExt, TryLockError};
+        let path = self.dir.join(".ownership.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| ResumeError::Io(format!("open {}: {e}", path.display())))?;
+        loop {
+            match FileExt::try_lock(&file) {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(TryLockError::Error(e)) => {
+                    return Err(ResumeError::Io(format!("lock {}: {e}", path.display())))
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl ResumeStore for FileResumeStore {
     async fn save_pending(&self, pending: &PendingApproval) -> Result<(), ResumeError> {
+        let _guard = self.ownership_lock().await?;
         self.gc_journal_best_effort().await;
         let bytes = serde_json::to_vec_pretty(pending)
             .map_err(|e| ResumeError::Serialize(e.to_string()))?;
@@ -490,6 +537,7 @@ impl ResumeStore for FileResumeStore {
     }
 
     async fn clear_pending(&self) -> Result<(), ResumeError> {
+        let _guard = self.ownership_lock().await?;
         // Remove the pending checkpoint, any half-written temp, and every claim
         // regardless of which process created it.
         let mut paths = vec![self.pending_path(), self.pending_tmp_path()];
@@ -513,85 +561,78 @@ impl ResumeStore for FileResumeStore {
     }
 
     async fn claim_pending(&self) -> Result<Option<PendingApproval>, ResumeError> {
-        self.gc_journal_best_effort().await;
+        let _guard = self.ownership_lock().await?;
+        Ok(self.claim_with_path().await?.map(|(pending, _)| pending))
+    }
 
-        // Fast path: atomically move `pending.json` to a unique claim name.
-        // Rename has exactly one winner, and a unique destination avoids
-        // rename-over-existing failures on Windows when two processes race.
-        let claimed_path = self.new_claimed_path();
-        match tokio::fs::rename(self.pending_path(), &claimed_path).await {
-            Ok(()) => {
-                match refresh_claim_mtime(&claimed_path) {
-                    Ok(()) => {}
-                    // The claim was stale before we refreshed its mtime and
-                    // another process reclaimed it first: we lost the race.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(None);
-                    }
-                    Err(error) => {
-                        return Err(ResumeError::Io(format!(
-                            "touch claim {}: {error}",
-                            claimed_path.display()
-                        )));
-                    }
-                }
-                return self.read_pending_file(&claimed_path).await;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(ResumeError::Io(format!(
-                    "claim {}: {}",
-                    self.pending_path().display(),
-                    e
-                )));
-            }
-        }
+    async fn save_pending_owned(
+        &self,
+        pending: &PendingApproval,
+    ) -> Result<Option<String>, ResumeError> {
+        let _guard = self.ownership_lock().await?;
+        let owner = uuid::Uuid::new_v4().to_string();
+        let mut value =
+            serde_json::to_value(pending).map_err(|e| ResumeError::Serialize(e.to_string()))?;
+        value
+            .as_object_mut()
+            .expect("pending approval is an object")
+            .insert("_lc_owner".into(), owner.clone().into());
+        let bytes =
+            serde_json::to_vec(&value).map_err(|e| ResumeError::Serialize(e.to_string()))?;
+        let tmp = self
+            .dir
+            .join(format!("pending.{}.tmp", uuid::Uuid::new_v4().simple()));
+        tokio::fs::write(&tmp, bytes)
+            .await
+            .map_err(|e| ResumeError::Io(e.to_string()))?;
+        let result = tokio::fs::hard_link(&tmp, self.pending_path()).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        result.map_err(|e| ResumeError::Io(format!("publish pending approval: {e}")))?;
+        Ok(Some(format!("pending:{owner}")))
+    }
 
-        // No pending checkpoint. A claim is either fresh (owned by a live
-        // process) or stale (its process died before finalizing). If any fresh
-        // claim exists, another process owns the checkpoint -> Ok(None). Only
-        // when every claim is stale do we reclaim, and we deterministically pick
-        // a single source so that even with several stale files at most one
-        // reclaimer can win the rename.
-        let claims = self.list_claimed_files().await?;
-        if claims.is_empty() {
-            return Ok(None);
-        }
-        let now = SystemTime::now();
-        let is_stale = |modified: SystemTime| {
-            now.duration_since(modified)
-                .map(|age| age > self.claim_ttl)
-                // A future mtime (clock skew) is treated as fresh.
-                .unwrap_or(false)
+    async fn claim_pending_owned(
+        &self,
+    ) -> Result<Option<(PendingApproval, Option<String>)>, ResumeError> {
+        let _guard = self.ownership_lock().await?;
+        Ok(self.claim_with_path().await?.map(|(pending, path)| {
+            let filename = path
+                .file_name()
+                .expect("claim has a filename")
+                .to_string_lossy();
+            (pending, Some(format!("claim:{filename}")))
+        }))
+    }
+
+    async fn finish_pending_owned(&self, token: Option<&str>) -> Result<(), ResumeError> {
+        let _guard = self.ownership_lock().await?;
+        let token =
+            token.ok_or_else(|| ResumeError::Io("missing approval ownership token".into()))?;
+        let path = if let Some(owner) = token.strip_prefix("pending:") {
+            let path = self.pending_path();
+            let bytes = match tokio::fs::read(&path).await {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(ResumeError::Io(e.to_string())),
+            };
+            let value: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| ResumeError::Serialize(e.to_string()))?;
+            if value.get("_lc_owner").and_then(|v| v.as_str()) != Some(owner) {
+                return Ok(());
+            }
+            path
+        } else if let Some(name) = token.strip_prefix("claim:") {
+            if !Self::is_claimed_name(name) || name.contains(['/', '\\']) {
+                return Err(ResumeError::Io("invalid claim token".into()));
+            }
+            self.dir.join(name)
+        } else {
+            return Err(ResumeError::Io("invalid approval ownership token".into()));
         };
-        if claims.iter().any(|(_, modified)| !is_stale(*modified)) {
-            return Ok(None);
-        }
-
-        let mut stale: Vec<&(PathBuf, SystemTime)> = claims.iter().collect();
-        stale.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        let source = stale[0].0.clone();
-        let reclaimed_path = self.new_claimed_path();
-        match tokio::fs::rename(&source, &reclaimed_path).await {
-            Ok(()) => {
-                match refresh_claim_mtime(&reclaimed_path) {
-                    Ok(()) => self.read_pending_file(&reclaimed_path).await,
-                    // Another reclaimer moved the file between our rename and
-                    // touch; at most one process must win.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Err(error) => Err(ResumeError::Io(format!(
-                        "touch claim {}: {error}",
-                        reclaimed_path.display()
-                    ))),
-                }
-            }
-            // Another process reclaimed the same source first.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(ResumeError::Io(format!(
-                "reclaim {}: {}",
-                source.display(),
-                e
-            ))),
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ResumeError::Io(format!("remove {}: {e}", path.display()))),
         }
     }
 
@@ -657,6 +698,97 @@ impl ResumeStore for FileResumeStore {
             Ok(observation) => Ok(Some(observation)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(ResumeError::Io(format!("read {}: {}", path.display(), e))),
+        }
+    }
+}
+
+impl FileResumeStore {
+    async fn claim_with_path(&self) -> Result<Option<(PendingApproval, PathBuf)>, ResumeError> {
+        self.gc_journal_best_effort().await;
+
+        // Fast path: atomically move `pending.json` to a unique claim name.
+        // Rename has exactly one winner, and a unique destination avoids
+        // rename-over-existing failures on Windows when two processes race.
+        let claimed_path = self.new_claimed_path();
+        match tokio::fs::rename(self.pending_path(), &claimed_path).await {
+            Ok(()) => {
+                match refresh_claim_mtime(&claimed_path) {
+                    Ok(()) => {}
+                    // The claim was stale before we refreshed its mtime and
+                    // another process reclaimed it first: we lost the race.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(error) => {
+                        return Err(ResumeError::Io(format!(
+                            "touch claim {}: {error}",
+                            claimed_path.display()
+                        )));
+                    }
+                }
+                return Ok(self
+                    .read_pending_file(&claimed_path)
+                    .await?
+                    .map(|p| (p, claimed_path)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ResumeError::Io(format!(
+                    "claim {}: {}",
+                    self.pending_path().display(),
+                    e
+                )));
+            }
+        }
+
+        // No pending checkpoint. A claim is either fresh (owned by a live
+        // process) or stale (its process died before finalizing). If any fresh
+        // claim exists, another process owns the checkpoint -> Ok(None). Only
+        // when every claim is stale do we reclaim, and we deterministically pick
+        // a single source so that even with several stale files at most one
+        // reclaimer can win the rename.
+        let claims = self.list_claimed_files().await?;
+        if claims.is_empty() {
+            return Ok(None);
+        }
+        let now = SystemTime::now();
+        let is_stale = |modified: SystemTime| {
+            now.duration_since(modified)
+                .map(|age| age > self.claim_ttl)
+                // A future mtime (clock skew) is treated as fresh.
+                .unwrap_or(false)
+        };
+        if claims.iter().any(|(_, modified)| !is_stale(*modified)) {
+            return Ok(None);
+        }
+
+        let mut stale: Vec<&(PathBuf, SystemTime)> = claims.iter().collect();
+        stale.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let source = stale[0].0.clone();
+        let reclaimed_path = self.new_claimed_path();
+        match tokio::fs::rename(&source, &reclaimed_path).await {
+            Ok(()) => {
+                match refresh_claim_mtime(&reclaimed_path) {
+                    Ok(()) => Ok(self
+                        .read_pending_file(&reclaimed_path)
+                        .await?
+                        .map(|p| (p, reclaimed_path))),
+                    // Another reclaimer moved the file between our rename and
+                    // touch; at most one process must win.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(ResumeError::Io(format!(
+                        "touch claim {}: {error}",
+                        reclaimed_path.display()
+                    ))),
+                }
+            }
+            // Another process reclaimed the same source first.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ResumeError::Io(format!(
+                "reclaim {}: {}",
+                source.display(),
+                e
+            ))),
         }
     }
 }
@@ -783,6 +915,92 @@ mod tests {
             saved.tool_name,
             if a_result.is_ok() { "first" } else { "second" }
         );
+    }
+
+    #[tokio::test]
+    async fn finishing_a_claim_does_not_remove_another_pending_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = FileResumeStore::new(dir.path()).unwrap();
+        let second = FileResumeStore::new(dir.path()).unwrap();
+        let mut a = sample_pending();
+        let mut b = sample_pending();
+        a.tool_name = "first".into();
+        b.tool_name = "second".into();
+        let saved_token = first.save_pending_owned(&a).await.unwrap();
+        let (_, claim_token) = second.claim_pending_owned().await.unwrap().unwrap();
+        first.save_pending_owned(&b).await.unwrap();
+        first
+            .finish_pending_owned(saved_token.as_deref())
+            .await
+            .unwrap();
+        second
+            .finish_pending_owned(claim_token.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(
+            first.load_pending().await.unwrap().unwrap().tool_name,
+            "second"
+        );
+    }
+
+    #[tokio::test]
+    async fn finishing_one_claim_preserves_another_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = FileResumeStore::new(dir.path()).unwrap();
+        let second = FileResumeStore::new(dir.path()).unwrap();
+        let mut a = sample_pending();
+        let mut b = sample_pending();
+        a.tool_name = "first".into();
+        b.tool_name = "second".into();
+        first.save_pending_owned(&a).await.unwrap();
+        let (_, a_token) = first.claim_pending_owned().await.unwrap().unwrap();
+        second.save_pending_owned(&b).await.unwrap();
+        let (_, b_token) = second.claim_pending_owned().await.unwrap().unwrap();
+        first
+            .finish_pending_owned(a_token.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(
+            second.load_pending().await.unwrap().unwrap().tool_name,
+            "second"
+        );
+        second
+            .finish_pending_owned(b_token.as_deref())
+            .await
+            .unwrap();
+        assert!(first.load_pending().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn old_claim_token_cannot_remove_a_reclaimed_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_claim_ttl(Duration::from_secs(1));
+        store.save_pending_owned(&sample_pending()).await.unwrap();
+        let (_, old_token) = store.claim_pending_owned().await.unwrap().unwrap();
+        let name = old_token
+            .as_deref()
+            .unwrap()
+            .strip_prefix("claim:")
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(name))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        let (_, new_token) = store.claim_pending_owned().await.unwrap().unwrap();
+        store
+            .finish_pending_owned(old_token.as_deref())
+            .await
+            .unwrap();
+        assert!(store.load_pending().await.unwrap().is_some());
+        store
+            .finish_pending_owned(new_token.as_deref())
+            .await
+            .unwrap();
+        assert!(store.load_pending().await.unwrap().is_none());
     }
 
     #[tokio::test]
