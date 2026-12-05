@@ -102,6 +102,7 @@ pub struct SemanticCacheCore {
 
 #[derive(Debug, Default)]
 struct CacheInner {
+    generation: u64,
     map: Vec<CacheEntry>,
     /// FIFO recency queue. Keyed by `(query, k)` — the map stores one entry per
     /// `(query, k)`, so recency must be tracked per pair. Tracking the bare
@@ -180,7 +181,29 @@ impl SemanticCacheCore {
         results: Vec<SearchResult>,
         now: Instant,
     ) {
+        self.insert_if_current(query, query_vector, k, results, now, None);
+    }
+
+    fn generation(&self) -> u64 {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    fn insert_if_current(
+        &self,
+        query: &str,
+        query_vector: Vec<f32>,
+        k: usize,
+        results: Vec<SearchResult>,
+        now: Instant,
+        generation: Option<u64>,
+    ) {
         let mut inner = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if generation.is_some_and(|generation| generation != inner.generation) {
+            return;
+        }
         // Replace existing entry for the same (query, k).
         if let Some(pos) = inner.map.iter().position(|e| e.query == query && e.k == k) {
             inner.map.remove(pos);
@@ -231,6 +254,7 @@ impl SemanticCacheCore {
     /// Clears all entries (corpus update invalidation).
     pub fn invalidate(&self) {
         let mut inner = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
         inner.map.clear();
         inner.order.clear();
     }
@@ -290,6 +314,7 @@ impl CachedRetriever {
         k: usize,
     ) -> Result<(Vec<SearchResult>, Option<CacheHitKind>), RetrieverError> {
         let _guard = self.corpus_lock.read().await;
+        let generation = self.cache.generation();
         let now = Instant::now();
         // Lexical hits need no embedding at all.
         if let Some((results, kind)) = self.cache.lookup(query, None, k, now) {
@@ -304,8 +329,14 @@ impl CachedRetriever {
             return Ok((results, Some(kind)));
         }
         let results = self.inner.retrieve_with_scores(query, k).await?;
-        self.cache
-            .insert(query, qvec, k, results.clone(), Instant::now());
+        self.cache.insert_if_current(
+            query,
+            qvec,
+            k,
+            results.clone(),
+            Instant::now(),
+            Some(generation),
+        );
         Ok((results, None))
     }
 }
@@ -345,6 +376,22 @@ mod tests {
             document: Document::new(content),
             score,
         }
+    }
+
+    #[test]
+    fn invalidation_prevents_in_flight_cache_fill() {
+        let cache = SemanticCacheCore::new(SemanticCacheConfig::default());
+        let generation = cache.generation();
+        cache.invalidate();
+        cache.insert_if_current(
+            "q",
+            vec![1.0],
+            1,
+            vec![result("old", 1.0)],
+            Instant::now(),
+            Some(generation),
+        );
+        assert!(cache.is_empty());
     }
 
     /// Inner retriever counting calls and returning fixed results.

@@ -12,7 +12,7 @@
 //!   even before the full TTL — they are not earning their keep.
 //! - **Explicit consolidation**: decay never happens on a hot read path. The caller runs
 //!   [`ForgettingMemory::consolidate`] (e.g. between turns or on a schedule), which
-//!   atomically drops expired/weak memories and persists the ledger.
+//!   drops expired/weak memories and persists the ledger.
 //! - **Spaced repetition** (T2): an optional [`ForgettingCurve`] replaces the TTL cliff
 //!   with smooth Ebbinghaus decay — retention `0.5 ^ (idle / half_life)` — where every
 //!   recall multiplies the half-life, so frequently retrieved memories become durable.
@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::file_memory::{FileMemoryError, FileMemoryStore};
+use super::file_memory::{shared_root_lock, FileMemoryError, FileMemoryStore};
 
 /// Ledger file name, kept inside the store root.
 const LEDGER: &str = ".memory.json";
@@ -248,6 +248,7 @@ fn from_epoch_ms(ms: u64) -> SystemTime {
 /// A decaying, file-backed memory store.
 pub struct ForgettingMemory {
     files: FileMemoryStore,
+    ledger_lock: std::sync::Arc<std::sync::Mutex<()>>,
     config: ForgetConfig,
     meta: HashMap<String, MemoryMeta>,
 }
@@ -265,9 +266,14 @@ impl std::fmt::Debug for ForgettingMemory {
 impl ForgettingMemory {
     /// Opens the store root and loads any existing decay ledger.
     pub fn new(files: FileMemoryStore, config: ForgetConfig) -> Result<Self, FileMemoryError> {
-        let meta = Self::load_ledger(files.root())?;
+        let ledger_lock = shared_root_lock(files.root(), true);
+        let meta = {
+            let _guard = ledger_lock.lock().unwrap_or_else(|e| e.into_inner());
+            Self::load_ledger(files.root())?
+        };
         Ok(Self {
             files,
+            ledger_lock,
             config,
             meta,
         })
@@ -314,6 +320,9 @@ impl ForgettingMemory {
         importance: f64,
         now: SystemTime,
     ) -> Result<(), FileMemoryError> {
+        let ledger_lock = self.ledger_lock.clone();
+        let _guard = ledger_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.meta = Self::load_ledger(self.files.root())?;
         if !(0.0..=1.0).contains(&importance) {
             return Err(FileMemoryError::UnsafeName {
                 name: name.to_string(),
@@ -341,6 +350,9 @@ impl ForgettingMemory {
     /// step: the memory's half-life is multiplied by the curve's reinforcement
     /// factor, so repeatedly recalled memories decay more slowly (spacing effect).
     pub fn recall(&mut self, name: &str, now: SystemTime) -> Result<String, FileMemoryError> {
+        let ledger_lock = self.ledger_lock.clone();
+        let _guard = ledger_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.meta = Self::load_ledger(self.files.root())?;
         let content = self.files.view(name)?;
         let curve = self.config.curve;
         if let Some(meta) = self.meta.get_mut(name) {
@@ -387,6 +399,9 @@ impl ForgettingMemory {
 
     /// Explicitly forgets one memory and its ledger entry.
     pub fn forget(&mut self, name: &str) -> Result<(), FileMemoryError> {
+        let ledger_lock = self.ledger_lock.clone();
+        let _guard = ledger_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.meta = Self::load_ledger(self.files.root())?;
         self.files.delete(name)?;
         self.meta.remove(name);
         self.persist_ledger()?;
@@ -436,6 +451,9 @@ impl ForgettingMemory {
     ///
     /// Pure with respect to time (uses the injected `now`); the caller decides when to run it.
     pub fn consolidate(&mut self, now: SystemTime) -> Result<usize, FileMemoryError> {
+        let ledger_lock = self.ledger_lock.clone();
+        let _guard = ledger_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.meta = Self::load_ledger(self.files.root())?;
         let doomed: Vec<String> = self
             .meta
             .keys()
@@ -444,11 +462,13 @@ impl ForgettingMemory {
             .collect();
         let count = doomed.len();
         for name in doomed {
-            let _ = self.files.delete(&name); // best-effort file removal
-            self.meta.remove(&name);
-        }
-        if count > 0 {
-            self.persist_ledger()?;
+            match self.files.delete(&name) {
+                Ok(()) | Err(FileMemoryError::NotFound(_)) => {
+                    self.meta.remove(&name);
+                    self.persist_ledger()?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(count)
     }
@@ -484,6 +504,31 @@ mod tests {
             .with_min_importance(min_imp)
             .with_weak_grace(Duration::from_secs(grace_secs));
         (dir, files, config)
+    }
+
+    #[test]
+    fn independently_opened_instances_preserve_ledger_entries() {
+        let (dir, files, cfg) = store_and_config(100, 0.4, 100);
+        let mut first = ForgettingMemory::new(files, cfg).unwrap();
+        let mut second =
+            ForgettingMemory::new(FileMemoryStore::new(dir.path()).unwrap(), cfg).unwrap();
+        first.remember("a", "one", 0.9, T0).unwrap();
+        second.remember("b", "two", 0.8, T0).unwrap();
+        let reopened =
+            ForgettingMemory::new(FileMemoryStore::new(dir.path()).unwrap(), cfg).unwrap();
+        assert_eq!(reopened.importance("a"), Some(0.9));
+        assert_eq!(reopened.importance("b"), Some(0.8));
+    }
+
+    #[test]
+    fn failed_consolidation_keeps_ledger_entry() {
+        let (dir, files, cfg) = store_and_config(1, 0.4, 1);
+        let mut memory = ForgettingMemory::new(files, cfg).unwrap();
+        memory.remember("a", "one", 0.9, T0).unwrap();
+        std::fs::remove_file(dir.path().join("a.md")).unwrap();
+        std::fs::create_dir(dir.path().join("a.md")).unwrap();
+        assert!(memory.consolidate(T0 + Duration::from_secs(2)).is_err());
+        assert_eq!(memory.importance("a"), Some(0.9));
     }
 
     #[test]

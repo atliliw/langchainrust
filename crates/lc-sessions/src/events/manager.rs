@@ -71,6 +71,8 @@ pub(crate) type MemoryFactory = Arc<dyn Fn() -> Arc<Mutex<dyn BaseMemory>> + Sen
 /// Lazily-created per-session event memory instances, keyed by session id.
 pub(crate) type SessionMemories = Arc<Mutex<HashMap<String, Arc<Mutex<dyn BaseMemory>>>>>;
 
+type PendingMemoryTurns = Arc<std::sync::Mutex<HashMap<String, (String, String, String)>>>;
+
 /// Event-sourced session manager.
 pub struct EventSessionManager {
     store: Arc<dyn EventStore>,
@@ -109,7 +111,7 @@ pub struct EventSessionManager {
     /// memory save — otherwise the failed attempt plus the retry would register
     /// the same sentence twice in memory. Cleared on the retry once the log
     /// append succeeds.
-    pending_memory_turns: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    pending_memory_turns: PendingMemoryTurns,
 }
 
 /// Default auto-compaction threshold for [`EventSessionManager`] (0.25.0
@@ -340,11 +342,18 @@ impl EventSessionManager {
     /// in-memory context, per the ordinary per-session-memory semantics). Idempotent — no-op for
     /// sessions that never accumulated cache entries.
     pub async fn release_session_cache(&self, session_id: &str) {
-        self.session_memories.lock().await.remove(session_id);
-        self.pending_memory_turns
+        let Ok(_guard) = self.store.lock_session_operation(session_id).await else {
+            return;
+        };
+        if self
+            .pending_memory_turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(session_id);
+            .contains_key(session_id)
+        {
+            return;
+        }
+        self.session_memories.lock().await.remove(session_id);
     }
 
     /// Full history of a session (compat view: projected messages).
@@ -447,14 +456,15 @@ impl EventSessionManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
             .cloned();
-        if let Some((pending_input, _)) = &pending_response {
-            if pending_input != &user_message {
+        if let Some((pending_branch, pending_input, _)) = &pending_response {
+            if pending_branch != &self.branch || pending_input != &user_message {
                 return Err(SessionError::Memory(
-                    "a previous turn is pending; retry the same input first".into(),
+                    "a previous turn is pending; retry the same input on its original branch first"
+                        .into(),
                 ));
             }
         }
-        let content = if let Some((_, content)) = pending_response {
+        let content = if let Some((_, _, content)) = pending_response {
             content
         } else if let Some(memory) = &session_memory {
             let history_messages = {
@@ -488,7 +498,7 @@ impl EventSessionManager {
 
         // Retain the response with the pending memory write until its event batch
         // commits, so a retry cannot generate and save a different answer.
-        let replay_key = (user_message.clone(), content.clone());
+        let replay_key = (self.branch.clone(), user_message.clone(), content.clone());
 
         // 2. Commit memory *before* the event-log appends (§3.2): memory save
         // is gated on the LLM succeeding, and the log turn is appended only
@@ -556,16 +566,8 @@ impl EventSessionManager {
                 },
             ),
         ];
-        if let Err(e) = self.store.append_batch(&pair).await {
-            // F-10: memory already committed this turn but the durable log did
-            // not. The marker was recorded when memory committed; re-insert is
-            // idempotent and keeps the retry dedup correct.
-            self.pending_memory_turns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session_id.to_string(), replay_key);
-            return Err(e);
-        }
+        // Keep the marker recorded after the memory commit if the append fails.
+        self.store.append_batch(&pair).await?;
         // The log append succeeded — memory and log are reconciled for this
         // turn; drop any pending-memory marker (no-op on a normal first attempt).
         self.pending_memory_turns
@@ -2136,29 +2138,32 @@ mod tests {
     /// memory (and the log) exactly once — the sentence must not land twice.
     #[tokio::test]
     async fn failed_append_then_retry_does_not_duplicate_the_memory_turn() {
-        let llm = MockLlm::new("回复");
+        let llm = MockLlm::new("answer");
         let store = Arc::new(FlakyStore::default());
         let rec = Arc::new(Mutex::new(RecordingMemory::new("")));
         let mgr = EventSessionManager::new(store.clone()).with_memory(rec.clone());
         let id = mgr.create_session().await.unwrap();
 
+        let fork = mgr.fork_session(&id, "other", None).await.unwrap();
         // First attempt: memory commits, but the log append fails.
         store.fail_next_append_batch();
-        let err = mgr.chat(&id, &llm, "同一句".to_string()).await;
+        let err = mgr.chat(&id, &llm, "question".to_string()).await;
         assert!(
             matches!(err, Err(SessionError::StoreError(_))),
             "the injected append failure must surface"
         );
 
+        mgr.release_session_cache(&id).await;
+        assert!(fork.chat(&id, &llm, "question".to_string()).await.is_err());
         // Retry the same turn: the memory save is deduped, the log append lands.
-        mgr.chat(&id, &llm, "同一句".to_string())
+        mgr.chat(&id, &llm, "question".to_string())
             .await
             .expect("the retry succeeds");
 
         // The sentence landed in memory exactly once (not twice)...
         let saved = rec.lock().await.saved.lock().await.clone();
         assert_eq!(saved.len(), 1, "retry must not duplicate the memory turn");
-        assert_eq!(saved[0], ("同一句".into(), "回复".into()));
+        assert_eq!(saved[0], ("question".into(), "answer".into()));
 
         // ...and in the durable log exactly once too.
         let events = store.inner.read(&id, "main", None).await.unwrap();
@@ -2167,7 +2172,7 @@ mod tests {
                 .iter()
                 .filter(|e| matches!(
                     &e.payload,
-                    EventPayload::UserMessage { content } if content == "同一句"
+                    EventPayload::UserMessage { content } if content == "question"
                 ))
                 .count(),
             1,

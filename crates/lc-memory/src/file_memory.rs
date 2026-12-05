@@ -18,8 +18,28 @@
 //!
 //! Decay / forgetting (TTL + importance) is layered on top in [`super::decay`].
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+type RootLockMap = HashMap<(PathBuf, bool), Weak<Mutex<()>>>;
+
+pub(crate) fn shared_root_lock(root: &Path, ledger: bool) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<RootLockMap>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let key = (root.to_path_buf(), ledger);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// Windows reserved device names that cannot be used as file names (case-insensitive,
 /// with or without an extension).
@@ -128,7 +148,7 @@ pub struct FileMemoryStore {
     // L7: serializes read-modify-write (create/write/append/str_replace/rename/delete) so
     // concurrent writers to the same memory cannot lose each other's update. All methods here
     // are synchronous (`std::fs::*`), so the guard never crosses an `await`.
-    guard: std::sync::Mutex<()>,
+    guard: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for FileMemoryStore {
@@ -149,10 +169,8 @@ impl FileMemoryStore {
             path: root.display().to_string(),
             source,
         })?;
-        Ok(Self {
-            root,
-            guard: std::sync::Mutex::new(()),
-        })
+        let guard = shared_root_lock(&root, false);
+        Ok(Self { root, guard })
     }
 
     /// Locks the store for a read-modify-write operation, recovering from a poisoned

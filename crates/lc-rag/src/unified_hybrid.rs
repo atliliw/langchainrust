@@ -157,6 +157,7 @@ pub struct HybridSearchResult {
 
 /// Unified hybrid index: manages BM25 + vector indexes together
 pub struct UnifiedHybridIndex {
+    write_lock: Mutex<()>,
     document_store: Arc<ChunkedDocumentStore>,
     bm25_retriever: Arc<Mutex<ChunkedBM25Retriever>>,
     embeddings: Arc<dyn Embeddings>,
@@ -209,6 +210,7 @@ impl UnifiedHybridIndex {
         let bm25_retriever = ChunkedBM25Retriever::with_config(document_store.clone(), bm25_config);
 
         Self {
+            write_lock: Mutex::new(()),
             document_store,
             bm25_retriever: Arc::new(Mutex::new(bm25_retriever)),
             embeddings,
@@ -225,6 +227,7 @@ impl UnifiedHybridIndex {
     /// overwrites by chunk id). Previously a duplicate ingest left parallel
     /// stale vectors that crowded out top-k.
     pub async fn add_document(&self, document: Document) -> Result<String, VectorStoreError> {
+        let _guard = self.write_lock.lock().await;
         let parent_id = document
             .id
             .clone()
@@ -360,6 +363,7 @@ impl UnifiedHybridIndex {
         document: Document,
         chunks: &[LateChunk],
     ) -> Result<String, VectorStoreError> {
+        let _guard = self.write_lock.lock().await;
         // P0-1: allocate the parent id upfront and attach it (mirrors
         // `add_document`); otherwise `add_parent_with_chunks` generates a new
         // uuid internally, and the stale-chunk lookup below keys off a
@@ -778,6 +782,7 @@ impl UnifiedHybridIndex {
 
     /// Clears the BM25 index, vector index, and document store
     pub async fn clear(&self) -> Result<(), VectorStoreError> {
+        let _guard = self.write_lock.lock().await;
         ChunkedDocumentStoreTrait::clear(&*self.document_store).await?;
 
         {

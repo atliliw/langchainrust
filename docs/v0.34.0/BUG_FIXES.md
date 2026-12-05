@@ -67,3 +67,19 @@ held by the manager in process; it does not survive process restart and is not
 shared by independently constructed managers. Automatic compaction is
 best-effort after a turn commits: failures are logged and retried on later
 compaction attempts, so the event log may temporarily grow.
+
+## Follow-up consistency fixes
+
+18. Preserve pending session turns when releasing cached session state, and
+    prevent a pending turn from being replayed on a different branch.
+19. Prevent manual cache invalidation from being undone by an in-flight query.
+20. Serialize hybrid index writes and clear operations within an index instance.
+21. Coordinate same-directory file memory instances and reload the decay ledger
+    while holding a shared process-local lock before mutations.
+22. Surface file deletion failures during decay consolidation and retain the
+    affected ledger entries.
+
+The file memory and hybrid index locks do not coordinate separate processes.
+
+Read-only decay metadata on an already-open instance is a snapshot; reopen it or
+perform a mutating operation to refresh it from the shared ledger.
