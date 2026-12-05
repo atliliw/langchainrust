@@ -160,12 +160,23 @@ pub fn pool_tokens(
     range_start: usize,
     range_end: usize,
 ) -> Result<Vec<f32>, EmbeddingError> {
-    let dim = tokens.first().map(|t| t.vector.len()).unwrap_or(0);
-    let mut pooled = vec![0.0f32; dim];
+    let mut pooled: Vec<f32> = Vec::new();
     let mut count = 0usize;
     for token in tokens {
         if token.span.intersects(range_start, range_end) {
-            for (p, v) in pooled.iter_mut().zip(token.vector.iter()) {
+            if token.vector.is_empty() || token.vector.iter().any(|v| !v.is_finite()) {
+                return Err(EmbeddingError::Config(
+                    "token embedding must be non-empty and finite".into(),
+                ));
+            }
+            if count == 0 {
+                pooled.resize(token.vector.len(), 0.0);
+            } else if token.vector.len() != pooled.len() {
+                return Err(EmbeddingError::Config(
+                    "inconsistent token embedding dimensions".into(),
+                ));
+            }
+            for (p, v) in pooled.iter_mut().zip(&token.vector) {
                 *p += v;
             }
             count += 1;
@@ -762,6 +773,20 @@ mod tests {
     }
 
     /// Pooling averages intersecting tokens and L2-normalizes the result.
+    #[test]
+    fn pool_rejects_invalid_intersecting_vectors() {
+        let make = |start, end, vector| TokenEmbedding {
+            span: TokenSpan::new(start, end),
+            vector,
+        };
+        let tokens = vec![make(0, 1, vec![1.0, 2.0]), make(1, 2, vec![1.0])];
+        assert!(pool_tokens(&tokens, 0, 2).is_err());
+        assert!(pool_tokens(&[make(0, 1, vec![f32::NAN])], 0, 1).is_err());
+        assert!(pool_tokens(&[make(0, 1, vec![])], 0, 1).is_err());
+        let tokens = vec![make(0, 1, vec![1.0, 2.0]), make(1, 2, vec![1.0])];
+        assert_eq!(pool_tokens(&tokens, 1, 2).unwrap(), vec![1.0]);
+    }
+
     #[test]
     fn pool_tokens_averages_and_normalizes() {
         let tokens = token_embeddings("alpha beta");

@@ -253,6 +253,7 @@ pub struct CachedRetriever {
     inner: Arc<dyn RetrieverTrait>,
     embeddings: Arc<dyn Embeddings>,
     cache: Arc<SemanticCacheCore>,
+    corpus_lock: tokio::sync::RwLock<()>,
 }
 
 impl std::fmt::Debug for CachedRetriever {
@@ -274,6 +275,7 @@ impl CachedRetriever {
             inner,
             embeddings,
             cache: Arc::new(SemanticCacheCore::new(config)),
+            corpus_lock: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -287,6 +289,7 @@ impl CachedRetriever {
         query: &str,
         k: usize,
     ) -> Result<(Vec<SearchResult>, Option<CacheHitKind>), RetrieverError> {
+        let _guard = self.corpus_lock.read().await;
         let now = Instant::now();
         // Lexical hits need no embedding at all.
         if let Some((results, kind)) = self.cache.lookup(query, None, k, now) {
@@ -324,7 +327,8 @@ impl RetrieverTrait for CachedRetriever {
     }
 
     async fn add_documents(&self, documents: Vec<Document>) -> Result<(), RetrieverError> {
-        // Corpus changed: previously cached results are potentially stale.
+        let _guard = self.corpus_lock.write().await;
+        // Invalidate before writing, including when the write fails or is cancelled.
         self.cache.invalidate();
         self.inner.add_documents(documents).await
     }

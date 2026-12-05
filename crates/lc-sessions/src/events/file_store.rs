@@ -24,6 +24,10 @@
 //! `latest_id`) stay lock-free: they observe either the old file or a
 //! prefix-complete append, and a torn trailing line is ignored.
 //!
+//! Session manager operations additionally hold a session-wide advisory lock
+//! across model calls, commits, forks and deletion. Direct `EventStore` mutation
+//! calls do not acquire this manager-level guard automatically.
+//!
 //! Bounded waits: lock acquisition retries with a deadline
 //! (`LOCK_TIMEOUT`) instead of blocking forever; a timeout surfaces as
 //! [`SessionError::StoreError`]. The blocking lock + file IO run inside
@@ -61,12 +65,35 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 type SessionBranch = (String, String);
 type SessionLocks = StdMutex<HashMap<SessionBranch, Arc<Mutex<()>>>>;
+
+type SharedLocks = StdMutex<HashMap<(PathBuf, String, Option<String>), Weak<Mutex<()>>>>;
+static SHARED_SESSION_LOCKS: OnceLock<SharedLocks> = OnceLock::new();
+
+fn shared_session_lock(root: &Path, session_id: &str, branch: Option<&str>) -> Arc<Mutex<()>> {
+    let root = std::fs::canonicalize(root)
+        .or_else(|_| std::path::absolute(root))
+        .unwrap_or_else(|_| root.to_path_buf());
+    let mut locks = SHARED_SESSION_LOCKS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if locks.len() > 2048 {
+        locks.retain(|_, lock| lock.strong_count() > 0);
+    }
+    let key = (root, session_id.to_string(), branch.map(str::to_string));
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// Maximum time to wait for another process to release a branch lock.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -89,10 +116,8 @@ pub struct FileEventStore {
     /// `chat()`/`record_tool_use()` sequence in-process; they are *separate*
     /// from the internal IO locks so a manager holding one can still call
     /// `append` without deadlocking.
-    session_locks: SessionLocks,
     /// Whole-session locks (branch-independent): delete/fork exclude in-flight
     /// turns on every branch.
-    session_wide_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     /// In-process fast-path locks around each mutating store operation. These
     /// avoid making two local tasks in the same process contend on the OS
     /// file lock; cross-process correctness comes from the lock file itself.
@@ -104,8 +129,6 @@ impl FileEventStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            session_locks: StdMutex::new(HashMap::new()),
-            session_wide_locks: StdMutex::new(HashMap::new()),
             io_locks: StdMutex::new(HashMap::new()),
         }
     }
@@ -136,11 +159,7 @@ impl FileEventStore {
     }
 
     fn session_lock_for(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
-        locks
-            .entry((session_id.to_string(), branch.to_string()))
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        shared_session_lock(&self.root, session_id, Some(branch))
     }
 
     fn io_lock_for(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
@@ -496,6 +515,31 @@ fn fork_blocking(
 
 #[async_trait]
 impl EventStore for FileEventStore {
+    async fn lock_session_operation(
+        &self,
+        session_id: &str,
+    ) -> Result<Box<dyn Send>, SessionError> {
+        let local = self.session_wide_lock(session_id).lock_owned().await;
+        // This lock is outside the removable session directory and is never
+        // unlinked, so all processes continue locking the same file.
+        let path = self
+            .root
+            .join(".session-locks")
+            .join(format!("{}.lock", Self::component(session_id)));
+        let file = tokio::task::spawn_blocking(move || open_lock_file(&path))
+            .await
+            .map_err(|e| SessionError::StoreError(format!("session lock task: {e}")))??;
+        loop {
+            match FileExt::try_lock(&file) {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => tokio::time::sleep(LOCK_RETRY).await,
+                Err(TryLockError::Error(e)) => {
+                    return Err(SessionError::StoreError(format!("session lock: {e}")))
+                }
+            }
+        }
+        Ok(Box::new((local, file)))
+    }
     async fn append(&self, event: &SessionEvent) -> Result<(), SessionError> {
         let key = (event.session_id.clone(), event.branch.clone());
         self.append_group(&key, vec![event.clone()]).await
@@ -625,14 +669,7 @@ impl EventStore for FileEventStore {
     }
 
     fn session_wide_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self
-            .session_wide_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        locks
-            .entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        shared_session_lock(&self.root, session_id, None)
     }
 }
 

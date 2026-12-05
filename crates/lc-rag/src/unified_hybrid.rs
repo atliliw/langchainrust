@@ -230,8 +230,41 @@ impl UnifiedHybridIndex {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
+        // Prepare every embedding before mutating the previous document or its
+        // indexes. A provider failure must leave the existing version intact.
+        use lc_shared::splitter::{RecursiveCharacterSplitter, TextSplitter};
+        let splitter =
+            RecursiveCharacterSplitter::new(self.config.chunk_size, self.config.chunk_size / 10);
+        let texts = splitter.split_text(&document.content);
+        let mut chunk_embeddings = Vec::with_capacity(texts.len());
+        for text in &texts {
+            let mut vectors = self
+                .embeddings
+                .embed_documents(&[text.as_str()])
+                .await
+                .map_err(|e| VectorStoreError::EmbeddingError(e.to_string()))?;
+            if vectors.len() != 1 {
+                return Err(VectorStoreError::EmbeddingError(format!(
+                    "embed_documents returned {} vectors for one chunk",
+                    vectors.len()
+                )));
+            }
+            let vector = vectors.pop().expect("one vector was checked above");
+            let expected = self.embeddings.dimension();
+            if vector.is_empty()
+                || vector.len() != expected
+                || vector.iter().any(|v| !v.is_finite())
+            {
+                return Err(VectorStoreError::EmbeddingError(format!(
+                    "invalid embedding: expected {expected} finite dimensions, got {}",
+                    vector.len()
+                )));
+            }
+            chunk_embeddings.push(vector);
+        }
+
         // C5: capture the stale chunk ids BEFORE the store replaces the
-        // chunk set, then best-effort delete their vectors.
+        // chunk set, then delete their vectors before replacing the stored chunk list.
         let stale_chunk_ids = self
             .document_store
             .get_chunks_for_parent(&parent_id)
@@ -240,6 +273,14 @@ impl UnifiedHybridIndex {
             .into_iter()
             .map(|c| c.chunk_id)
             .collect::<Vec<_>>();
+
+        for chunk_id in &stale_chunk_ids {
+            if let Err(error) = self.vector_store.delete_document(chunk_id).await {
+                if !matches!(error, VectorStoreError::DocumentNotFound(_)) {
+                    return Err(error);
+                }
+            }
+        }
 
         // P0-1: For a document without an id, attach the pre-allocated parent_id before
         // storing; otherwise the store generates a new uuid internally, making
@@ -251,13 +292,6 @@ impl UnifiedHybridIndex {
             )
             .await?;
 
-        // C5: remove the stale vectors (chunk ids are deterministic, so the
-        // fresh upsert would otherwise leave the old duplicates in place on
-        // vector-store backends that append rather than overwrite by id).
-        for chunk_id in &stale_chunk_ids {
-            let _ = self.vector_store.delete_document(chunk_id).await;
-        }
-
         let chunks = self
             .document_store
             .get_chunks_for_parent(&parent_id)
@@ -267,7 +301,10 @@ impl UnifiedHybridIndex {
         // Chunks are stored by unique chunk_id (the InMemory backend overwrites by id,
         // avoiding id collisions among multiple chunks of the same parent).
         let mut chunk_docs = Vec::new();
-        let mut chunk_embeddings = Vec::new();
+        {
+            let mut bm25 = self.bm25_retriever.lock().await;
+            bm25.remove_parent_from_index(&parent_id);
+        }
         for chunk in &chunks {
             {
                 let mut bm25 = self.bm25_retriever.lock().await;
@@ -278,23 +315,7 @@ impl UnifiedHybridIndex {
                 );
             }
 
-            // Index documents with `embed_documents`, not `embed_query`: for
-            // dual-encoder backends the query vector space and the document
-            // vector space differ, so storing documents in the query space
-            // silently breaks retrieval. (A6)
-            let embedding = self
-                .embeddings
-                .embed_documents(&[chunk.content.as_str()])
-                .await
-                .map_err(|e| VectorStoreError::EmbeddingError(e.to_string()))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    VectorStoreError::EmbeddingError("embed_documents returned no vector".into())
-                })?;
-
             chunk_docs.push(Document::new(chunk.content.clone()).with_id(chunk.chunk_id.clone()));
-            chunk_embeddings.push(embedding);
         }
 
         if !chunk_docs.is_empty() {
@@ -361,6 +382,14 @@ impl UnifiedHybridIndex {
             .map(|c| c.chunk_id)
             .collect::<Vec<_>>();
 
+        for chunk_id in &stale_chunk_ids {
+            if let Err(error) = self.vector_store.delete_document(chunk_id).await {
+                if !matches!(error, VectorStoreError::DocumentNotFound(_)) {
+                    return Err(error);
+                }
+            }
+        }
+
         let parent_id = self
             .document_store
             .add_parent_with_chunks(
@@ -369,11 +398,6 @@ impl UnifiedHybridIndex {
             )
             .await?
             .0;
-
-        // C2: best-effort delete the stale segment vectors before writing the fresh ones.
-        for chunk_id in &stale_chunk_ids {
-            let _ = self.vector_store.delete_document(chunk_id).await;
-        }
 
         // F-08: mirror chunked.rs's own `add_document`/`add_document_async`
         // entries — drop this parent's previous BM25 slots BEFORE re-indexing.
@@ -413,6 +437,18 @@ impl UnifiedHybridIndex {
         query: &str,
         k: usize,
     ) -> Result<Vec<RetrievedDocument>, VectorStoreError> {
+        if !matches!(self.config.fusion, FusionMode::Rrf) {
+            return Ok(self
+                .retrieve_with_details(query, k)
+                .await?
+                .into_iter()
+                .map(|r| RetrievedDocument {
+                    document: r.document,
+                    score: r.rrf_score,
+                    source: crate::hybrid::RetrievalSource::Hybrid,
+                })
+                .collect());
+        }
         // H50: use config.bm25_k instead of hardcoded 10
         let bm25_k = self.config.bm25_k;
         let bm25_docs = {
@@ -428,7 +464,6 @@ impl UnifiedHybridIndex {
         let vector_docs = self.vector_search(query).await?;
 
         let fused = reciprocal_rank_fusion(bm25_docs, vector_docs, self.config.rrf_k);
-
         Ok(fused.into_iter().take(k).collect())
     }
 
@@ -439,9 +474,9 @@ impl UnifiedHybridIndex {
         k: usize,
     ) -> Result<Vec<HybridSearchResult>, VectorStoreError> {
         let bm25_k = self.config.bm25_k;
-        let bm25_results = {
+        let (bm25_results, mut matched_chunks) = {
             let mut bm25 = self.bm25_retriever.lock().await;
-            bm25.search(query, bm25_k)
+            bm25.search_with_matched_chunks(query, bm25_k)
         };
 
         let bm25_results: Vec<(Document, f32)> = bm25_results
@@ -449,29 +484,61 @@ impl UnifiedHybridIndex {
             .map(|r| (Document::new(r.content()).with_id(r.parent_id), r.score))
             .collect();
 
-        let vector_results = self.vector_search_with_scores(query).await?;
+        let vector_results = self
+            .vector_search_with_scores(query)
+            .await?
+            .into_iter()
+            .map(|(doc, score, chunk_id)| {
+                if let Some(parent_id) = &doc.id {
+                    let ids = matched_chunks.entry(parent_id.clone()).or_default();
+                    if !ids.contains(&chunk_id) {
+                        ids.push(chunk_id);
+                    }
+                }
+                (doc, score)
+            })
+            .collect::<Vec<_>>();
 
-        let bm25_ranks: HashMap<String, usize> = bm25_results
-            .iter()
-            .enumerate()
-            .map(|(rank, (doc, _))| (doc.id.clone().unwrap_or_default(), rank + 1))
-            .collect();
+        let bm25_ranks: HashMap<String, usize> =
+            bm25_results
+                .iter()
+                .enumerate()
+                .fold(HashMap::new(), |mut ranks, (rank, (doc, _))| {
+                    ranks
+                        .entry(doc.id.clone().unwrap_or_default())
+                        .or_insert(rank + 1);
+                    ranks
+                });
 
-        let vector_ranks: HashMap<String, usize> = vector_results
-            .iter()
-            .enumerate()
-            .map(|(rank, (doc, _))| (doc.id.clone().unwrap_or_default(), rank + 1))
-            .collect();
+        let vector_ranks: HashMap<String, usize> = vector_results.iter().enumerate().fold(
+            HashMap::new(),
+            |mut ranks, (rank, (doc, _))| {
+                ranks
+                    .entry(doc.id.clone().unwrap_or_default())
+                    .or_insert(rank + 1);
+                ranks
+            },
+        );
 
-        let bm25_scores: HashMap<String, f32> = bm25_results
-            .iter()
-            .map(|(doc, score)| (doc.id.clone().unwrap_or_default(), *score))
-            .collect();
+        let bm25_scores: HashMap<String, f32> =
+            bm25_results
+                .iter()
+                .fold(HashMap::new(), |mut scores, (doc, score)| {
+                    scores
+                        .entry(doc.id.clone().unwrap_or_default())
+                        .or_insert(*score);
+                    scores
+                });
 
-        let vector_scores: HashMap<String, f32> = vector_results
-            .iter()
-            .map(|(doc, score)| (doc.id.clone().unwrap_or_default(), *score))
-            .collect();
+        let vector_scores: HashMap<String, f32> =
+            vector_results
+                .iter()
+                .fold(HashMap::new(), |mut scores, (doc, score)| {
+                    scores
+                        .entry(doc.id.clone().unwrap_or_default())
+                        .or_insert(*score);
+                    scores
+                });
 
         // 融合分:按 config.fusion 选 RRF(默认,只排名)或加权线性(各腿分数
         // 各自 min-max 归一化后按权重相加)。
@@ -546,7 +613,7 @@ impl UnifiedHybridIndex {
                     bm25_rank: bm25_ranks.get(&doc_id).copied(),
                     vector_score: vector_scores.get(&doc_id).copied(),
                     vector_rank: vector_ranks.get(&doc_id).copied(),
-                    matched_chunks: vec![doc_id.clone()],
+                    matched_chunks: matched_chunks.get(&doc_id).cloned().unwrap_or_default(),
                     // A7: `doc_id` is already the authoritative parent_id — both
                     // bm25 results (`with_id(r.parent_id)`) and vector results
                     // (`with_id(chunk.parent_id)`) set it from `document_store`.
@@ -667,7 +734,7 @@ impl UnifiedHybridIndex {
     async fn vector_search_with_scores(
         &self,
         query: &str,
-    ) -> Result<Vec<(Document, f32)>, VectorStoreError> {
+    ) -> Result<Vec<(Document, f32, String)>, VectorStoreError> {
         let query_embedding = self
             .embeddings
             .embed_query(query)
@@ -691,6 +758,7 @@ impl UnifiedHybridIndex {
                 docs.push((
                     Document::new(chunk.content).with_id(chunk.parent_id),
                     r.score,
+                    chunk_id.to_string(),
                 ));
             }
         }

@@ -14,6 +14,7 @@
 //! [`EventSessionManager`](super::manager::EventSessionManager) does not change.
 
 use async_trait::async_trait;
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,13 @@ pub trait SessionCheckpoint: Send + Sync {
         let _ = (session_id, branch);
         Ok(())
     }
+
+    /// Deletes checkpoints for all branches of a session.
+    async fn remove_session(&self, _session_id: &str) -> Result<(), SessionError> {
+        Err(SessionError::StoreError(
+            "checkpoint store does not support removing all session branches".into(),
+        ))
+    }
 }
 
 /// No-op checkpoint: `latest()` always returns `None` (full replay), `save`
@@ -63,6 +71,9 @@ pub struct NoopCheckpoint;
 
 #[async_trait]
 impl SessionCheckpoint for NoopCheckpoint {
+    async fn remove_session(&self, _session_id: &str) -> Result<(), SessionError> {
+        Ok(())
+    }
     async fn save(
         &self,
         _session_id: &str,
@@ -109,8 +120,8 @@ struct CheckpointRecord {
 /// half-written snapshot and a crash mid-write leaves only a stale `.tmp` file
 /// behind (the previous snapshot stays valid).
 ///
-/// The directory is created on first `save`; `latest` on a directory that does
-/// not exist yet is simply `None`.
+/// The directory is created on the first write or removal; `latest` on a
+/// directory that does not exist yet is simply `None`.
 ///
 /// ```no_run
 /// # use lc_sessions::events::checkpoint::{FileCheckpoint, SessionCheckpoint};
@@ -144,6 +155,50 @@ impl FileCheckpoint {
             .join(format!("{}.json", file_stem(session_id, branch)))
     }
 
+    /// Coordinate saves and removal for the same session across instances and
+    /// processes. The lock file is deliberately retained after deletion.
+    async fn lock_session(&self, session_id: &str) -> Result<fs::File, SessionError> {
+        let name = format!(
+            "{}-{:016x}__.lock",
+            sanitize(session_id),
+            hash64(session_id)
+        );
+        let dir = self.dir.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&dir).map_err(|e| {
+                SessionError::StoreError(format!("create checkpoint directory: {e}"))
+            })?;
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.join(name))
+                .map_err(|e| SessionError::StoreError(format!("open checkpoint lock: {e}")))
+        })
+        .await
+        .map_err(|e| SessionError::StoreError(format!("checkpoint lock task: {e}")))??;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match FileExt::try_lock(&file) {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(SessionError::StoreError(
+                        "timed out acquiring checkpoint session lock".into(),
+                    ))
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(SessionError::StoreError(format!(
+                        "checkpoint session lock: {e}"
+                    )))
+                }
+            }
+        }
+    }
+
     /// A unique sibling temp path for `path`, so concurrent writers to the same
     /// key never share a scratch file (`rename` then decides the winner).
     fn tmp_path(path: &Path) -> PathBuf {
@@ -157,6 +212,43 @@ impl FileCheckpoint {
 
 #[async_trait]
 impl SessionCheckpoint for FileCheckpoint {
+    async fn remove_session(&self, session_id: &str) -> Result<(), SessionError> {
+        let _guard = self.lock_session(session_id).await?;
+        let prefix = format!("{}-{:016x}__", sanitize(session_id), hash64(session_id));
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(SessionError::StoreError(format!(
+                    "failed to read checkpoint directory: {e}"
+                )))
+            }
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                SessionError::StoreError(format!("failed to read checkpoint entry: {e}"))
+            })?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_temporary = name.rsplit_once(".json.tmp-").is_some_and(|(_, suffix)| {
+                suffix.split_once('-').is_some_and(|(pid, seq)| {
+                    pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()
+                })
+            });
+            if name.starts_with(&prefix) && (name.ends_with(".json") || is_temporary) {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => {
+                        return Err(SessionError::StoreError(format!(
+                            "failed to remove checkpoint: {e}"
+                        )))
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     async fn save(
         &self,
         session_id: &str,
@@ -164,6 +256,7 @@ impl SessionCheckpoint for FileCheckpoint {
         up_to_id: u64,
         projection: &ProjectedSession,
     ) -> Result<(), SessionError> {
+        let _guard = self.lock_session(session_id).await?;
         let path = self.path_for(session_id, branch);
         let record = CheckpointRecord {
             version: CHECKPOINT_FORMAT_VERSION,
@@ -227,6 +320,7 @@ impl SessionCheckpoint for FileCheckpoint {
     }
 
     async fn remove(&self, session_id: &str, branch: &str) -> Result<(), SessionError> {
+        let _guard = self.lock_session(session_id).await?;
         let path = self.path_for(session_id, branch);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -444,7 +538,7 @@ mod tests {
     }
 
     /// Overwriting is atomic and leaves no scratch files behind: the temp file
-    /// is renamed onto the target, so only one file per key exists.
+    /// is renamed onto the target; the session lock file remains reusable.
     #[tokio::test]
     async fn save_overwrites_in_place_and_leaves_no_temp_files() {
         let dir = scratch();
@@ -461,11 +555,13 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            files.len(),
-            1,
-            "one file per key, no .tmp leftovers: {files:?}"
+            files.iter().filter(|name| name.ends_with(".json")).count(),
+            1
         );
-        assert!(!files[0].contains(".tmp"));
+        assert!(
+            files.iter().all(|name| !name.contains(".tmp")),
+            "unexpected temporary files: {files:?}"
+        );
 
         // The second write won.
         let (up_to_id, p) = cp.latest("s1", "main").await.unwrap().unwrap();

@@ -681,13 +681,32 @@ impl<S: ChunkedDocumentStoreTrait> ChunkedBM25Retriever<S> {
 
     /// Runs BM25 retrieval synchronously, returning the top k AutoMerging results
     pub fn search(&mut self, query: &str, k: usize) -> Vec<ChunkedSearchResult> {
+        self.search_internal(query, k, false).0
+    }
+
+    /// Returns the same results together with the actual matching chunk IDs,
+    /// including when AutoMerging replaces the leaf documents with a parent.
+    pub(crate) fn search_with_matched_chunks(
+        &mut self,
+        query: &str,
+        k: usize,
+    ) -> (Vec<ChunkedSearchResult>, HashMap<String, Vec<String>>) {
+        self.search_internal(query, k, true)
+    }
+
+    fn search_internal(
+        &mut self,
+        query: &str,
+        k: usize,
+        include_chunks: bool,
+    ) -> (Vec<ChunkedSearchResult>, HashMap<String, Vec<String>>) {
         if self.index.n_docs == 0 {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
 
         let query_terms = self.index.tokenizer.tokenize(query);
         if query_terms.is_empty() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
 
         let idf_values: HashMap<String, f64> = query_terms
@@ -698,12 +717,28 @@ impl<S: ChunkedDocumentStoreTrait> ChunkedBM25Retriever<S> {
         let scored_chunks = self.score_chunks(&query_terms, &idf_values);
 
         if scored_chunks.is_empty() {
-            return Vec::new();
+            return (Vec::new(), HashMap::new());
         }
 
-        let top_chunks: Vec<(usize, f64)> = scored_chunks.into_iter().take(k * 2).collect();
-
-        self.auto_merge_sync(top_chunks, k)
+        let top_chunks: Vec<(usize, f64)> = scored_chunks
+            .into_iter()
+            .take(k.saturating_mul(2))
+            .collect();
+        let matched = if include_chunks {
+            self.collect_parent_stats(&top_chunks)
+                .into_iter()
+                .map(|(parent, slots)| {
+                    let ids = slots
+                        .into_iter()
+                        .filter_map(|(idx, _)| self.index.get_chunk_id(idx).cloned())
+                        .collect();
+                    (parent, ids)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        (self.auto_merge_sync(top_chunks, k), matched)
     }
 
     /// Runs BM25 retrieval asynchronously, returning the top k AutoMerging results

@@ -9,12 +9,13 @@ use std::collections::HashMap;
 /// The k parameter in the RRF fusion algorithm (default 60).
 pub const RRF_K: usize = 60;
 
-/// Generate a stable document ID from content hash to avoid collisions (H46).
+/// Generate a stable content hash for the legacy hash regression test.
 ///
 /// P2-3: Replaces `DefaultHasher` with FNV-1a 64-bit. `DefaultHasher`'s algorithm is an
 /// internal std implementation detail, not guaranteed stable across processes/versions;
 /// FNV-1a is a fully-specified deterministic hash, so when `doc.id` is missing, fusion
 /// dedup does not drift across processes/versions.
+#[cfg(test)]
 fn doc_content_hash(doc: &Document) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = fnv::FnvHasher::default();
@@ -78,18 +79,21 @@ pub fn reciprocal_rank_fusion(
     vector_results: Vec<Document>,
     k: usize,
 ) -> Vec<RetrievedDocument> {
-    let mut rrf_scores: HashMap<String, (f64, Document)> = HashMap::new();
+    let mut rrf_scores: HashMap<(bool, String), (f64, Document)> = HashMap::new();
 
     // F-07: fold each leg by document id before fusing. A parent surfaced by
     // several chunks (which all carry its parent id) must contribute only its
     // best (highest) rank once per leg — otherwise per-chunk 1/(k+rank)
     // accumulation makes a "chunk-heavy" parent systematically out-rank a
     // single genuinely relevant snippet.
-    let mut seen_bm25: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_bm25 = std::collections::HashSet::new();
 
     // Process BM25 results
     for (rank, doc) in bm25_results.iter().enumerate() {
-        let doc_id = doc.id.clone().unwrap_or_else(|| doc_content_hash(doc));
+        let doc_id = doc
+            .id
+            .as_ref()
+            .map_or_else(|| (false, doc.content.clone()), |id| (true, id.clone()));
         if !seen_bm25.insert(doc_id.clone()) {
             // Already counted this parent at a better (earlier) rank.
             continue;
@@ -105,9 +109,12 @@ pub fn reciprocal_rank_fusion(
     }
 
     // Process vector results
-    let mut seen_vector: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_vector = std::collections::HashSet::new();
     for (rank, doc) in vector_results.iter().enumerate() {
-        let doc_id = doc.id.clone().unwrap_or_else(|| doc_content_hash(doc));
+        let doc_id = doc
+            .id
+            .as_ref()
+            .map_or_else(|| (false, doc.content.clone()), |id| (true, id.clone()));
         if !seen_vector.insert(doc_id.clone()) {
             continue;
         }

@@ -15,6 +15,18 @@ use crate::store::SessionError;
 /// Append-only event storage. Keys are `(session_id, branch, id)`.
 #[async_trait]
 pub trait EventStore: Send + Sync {
+    /// Holds session-wide exclusion for one manager operation. File-backed
+    /// implementations can additionally coordinate with other processes. The
+    /// default uses `session_wide_lock` and therefore requires implementors to
+    /// return the same lock for callers that share a store.
+    async fn lock_session_operation(
+        &self,
+        session_id: &str,
+    ) -> Result<Box<dyn Send>, SessionError> {
+        Ok(Box::new(
+            self.session_wide_lock(session_id).lock_owned().await,
+        ))
+    }
     /// Appends one event. Idempotent on `(session_id, branch, id)`.
     async fn append(&self, event: &SessionEvent) -> Result<(), SessionError>;
 

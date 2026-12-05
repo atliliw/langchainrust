@@ -222,13 +222,6 @@ impl EventSessionManager {
         self.store.session_lock(session_id, &self.branch)
     }
 
-    /// Whole-session lock: every mutating path takes it before its branch lock;
-    /// `delete_session`/`fork_session` take it alone because they rewrite all
-    /// branches.
-    fn session_wide_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
-        self.store.session_wide_lock(session_id)
-    }
-
     async fn next_id(&self, session_id: &str) -> Result<u64, SessionError> {
         Ok(self.store.latest_id(session_id, &self.branch).await? + 1)
     }
@@ -306,20 +299,19 @@ impl EventSessionManager {
         // Serialize with `chat()`/`record_tool_use()`: a turn paused in the LLM
         // call holds the same per-session lock, so it cannot append its events
         // after the deletion and resurrect the session.
-        let wide_lock = self.session_wide_lock(session_id);
-        let _guard = wide_lock.lock().await;
+        let _guard = self.store.lock_session_operation(session_id).await?;
         let history_exists = !self
             .store
             .read(session_id, &self.branch, None)
             .await?
             .is_empty();
-        self.store.clear_session(session_id).await?;
         // T2: drop the durable snapshot too. The event log is gone, so a
         // surviving checkpoint would resurrect the deleted session's history
         // the next time `recover_session` ran.
         if let Some(cp) = &self.checkpoint {
-            cp.remove(session_id, &self.branch).await?;
+            cp.remove_session(session_id).await?;
         }
+        self.store.clear_session(session_id).await?;
         // Reap lazily-created per-session state (best-effort; the entries may
         // never have been created if the session was only created, not chatted).
         self.session_memories.lock().await.remove(session_id);
@@ -386,8 +378,7 @@ impl EventSessionManager {
     ) -> Result<EventSessionManager, SessionError> {
         // Exclude in-flight turns on every branch while the fork copies the log;
         // all mutators take this lock before their branch lock.
-        let wide_lock = self.session_wide_lock(session_id);
-        let _wide_guard = wide_lock.lock().await;
+        let _wide_guard = self.store.lock_session_operation(session_id).await?;
         self.store
             .fork(session_id, &self.branch, dst_branch, until_id)
             .await?;
@@ -429,8 +420,7 @@ impl EventSessionManager {
         // C7 fix: serialize the whole turn against concurrent chat()/record_tool_use()
         // on the same session — without the lock, two requests compute the same
         // next id and the idempotent append silently drops one user message.
-        let wide_lock = self.session_wide_lock(session_id);
-        let _wide_guard = wide_lock.lock().await;
+        let _wide_guard = self.store.lock_session_operation(session_id).await?;
         let session_lock = self.session_lock(session_id).await;
         let _session_guard = session_lock.lock().await;
 
@@ -451,7 +441,22 @@ impl EventSessionManager {
         // 1. Build the LLM context. H-M1: resolve this session's own memory
         // (per-session factory instance, or the legacy shared one).
         let session_memory = self.session_memory(session_id).await;
-        let response = if let Some(memory) = &session_memory {
+        let pending_response = self
+            .pending_memory_turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        if let Some((pending_input, _)) = &pending_response {
+            if pending_input != &user_message {
+                return Err(SessionError::Memory(
+                    "a previous turn is pending; retry the same input first".into(),
+                ));
+            }
+        }
+        let content = if let Some((_, content)) = pending_response {
+            content
+        } else if let Some(memory) = &session_memory {
             let history_messages = {
                 let mem = memory.lock().await;
                 let inputs = HashMap::from([(self.memory_input_key.clone(), user_message.clone())]);
@@ -466,6 +471,7 @@ impl EventSessionManager {
             llm.chat(messages, None)
                 .await
                 .map_err(|e| SessionError::Llm(e.to_string()))?
+                .content
         } else {
             let events = self.store.read(session_id, &self.branch, None).await?;
             let mut messages = project(&events)?.messages;
@@ -477,20 +483,11 @@ impl EventSessionManager {
             llm.chat(messages, None)
                 .await
                 .map_err(|e| SessionError::Llm(e.to_string()))?
+                .content
         };
 
-        // 2. Commit memory *before* the event-log appends (§3.2): memory save
-        // is gated on the LLM succeeding, and the log turn is appended only
-        // after memory persists. The old "log first, memory second" order meant
-        // a failed `save_context` left a committed, replayable log turn that a
-        // caller retried into a *duplicate* (each append is a fresh id; there is
-        // no content-level de-duplication). The residual risk — memory committed
-        // but a later append fails — is far rarer and self-heals: the next load
-        // simply feeds both from memory, and the log turn re-appends once.
-        let content = response.content.clone();
-        // F-10: identity of this turn (user input -> assistant output), used to
-        // dedup a memory save when a retry reproduces a turn whose log append
-        // failed (see below).
+        // Retain the response with the pending memory write until its event batch
+        // commits, so a retry cannot generate and save a different answer.
         let replay_key = (user_message.clone(), content.clone());
 
         // 2. Commit memory *before* the event-log appends (§3.2): memory save
@@ -579,7 +576,9 @@ impl EventSessionManager {
         // 4. Auto-compaction (deterministic snapshot, no LLM), shared with the
         // idle-session `gc()` path.
         if let Some(policy) = self.auto_compaction {
-            self.compact_and_prune(session_id, policy.max_turns).await?;
+            if let Err(error) = self.compact_and_prune(session_id, policy.max_turns).await {
+                log::warn!("automatic compaction failed for session {session_id}: {error}");
+            }
         }
 
         Ok(content)
@@ -633,8 +632,7 @@ impl EventSessionManager {
     /// to do (no policy attached, or the session is already within budget).
     /// Errors with [`SessionError::NotFound`] for a session with no events.
     pub async fn gc(&self, session_id: &str) -> Result<bool, SessionError> {
-        let wide_lock = self.session_wide_lock(session_id);
-        let _wide_guard = wide_lock.lock().await;
+        let _wide_guard = self.store.lock_session_operation(session_id).await?;
         let session_lock = self.session_lock(session_id).await;
         let _session_guard = session_lock.lock().await;
 
@@ -673,6 +671,7 @@ impl EventSessionManager {
         let Some(cp) = &self.checkpoint else {
             return Ok(false);
         };
+        let _guard = self.store.lock_session_operation(session_id).await?;
         let events = self.store.read(session_id, &self.branch, None).await?;
         if events.is_empty() {
             return Err(SessionError::NotFound(session_id.to_string()));
@@ -747,8 +746,7 @@ impl EventSessionManager {
     ) -> Result<(), SessionError> {
         // C7 fix: same serialization as chat() — the Call/Result pair must
         // not interleave with another turn's events under concurrency.
-        let wide_lock = self.session_wide_lock(session_id);
-        let _wide_guard = wide_lock.lock().await;
+        let _wide_guard = self.store.lock_session_operation(session_id).await?;
         let session_lock = self.session_lock(session_id).await;
         let _session_guard = session_lock.lock().await;
 

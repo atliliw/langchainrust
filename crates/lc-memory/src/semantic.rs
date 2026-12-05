@@ -1292,13 +1292,47 @@ impl MemoryStore for TwoTierMemory {
     }
 
     async fn clear_namespace(&self, namespace: &str) -> Result<usize, MemoryError> {
-        let s = self.short.clear_namespace(namespace).await?;
-        let l = self.long.clear_namespace(namespace).await?;
-        Ok(s + l)
+        let mut short = self
+            .short
+            .inner
+            .lock()
+            .map_err(|e| MemoryError::SaveError(format!("short-term lock poisoned: {e}")))?;
+        let mut long = self
+            .long
+            .inner
+            .lock()
+            .map_err(|e| MemoryError::SaveError(format!("long-term lock poisoned: {e}")))?;
+        let short_entries = short.remove(namespace);
+        let long_entries = long.remove(namespace);
+        let mut keys = std::collections::HashSet::new();
+        if let Some(ns) = short_entries {
+            keys.extend(ns.entries.into_keys());
+        }
+        if let Some(ns) = long_entries {
+            keys.extend(ns.into_keys());
+        }
+        Ok(keys.len())
     }
 
     async fn len_namespace(&self, namespace: &str) -> Result<usize, MemoryError> {
-        Ok(self.short.len_namespace(namespace).await? + self.long.len_namespace(namespace).await?)
+        let short = self
+            .short
+            .inner
+            .lock()
+            .map_err(|e| MemoryError::LoadError(format!("short-term lock poisoned: {e}")))?;
+        let long = self
+            .long
+            .inner
+            .lock()
+            .map_err(|e| MemoryError::LoadError(format!("long-term lock poisoned: {e}")))?;
+        let mut keys = std::collections::HashSet::new();
+        if let Some(ns) = short.get(namespace) {
+            keys.extend(ns.entries.keys());
+        }
+        if let Some(ns) = long.get(namespace) {
+            keys.extend(ns.keys());
+        }
+        Ok(keys.len())
     }
 }
 

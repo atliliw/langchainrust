@@ -37,6 +37,9 @@ pub trait DocumentResolver: Send + Sync {
 }
 
 /// Retrieves, then recursively expands results through a resolver.
+///
+/// When the combined roots and expansions exceed `k`, expanded documents are
+/// returned before roots so a full root result set cannot hide every child.
 pub struct RecursiveRetriever {
     root: Arc<dyn RetrieverTrait>,
     resolver: Arc<dyn DocumentResolver>,
@@ -95,6 +98,8 @@ impl RetrieverTrait for RecursiveRetriever {
             }
         }
 
+        let root_count = results.len();
+
         for _ in 0..self.depth {
             if frontier.is_empty() {
                 break;
@@ -128,6 +133,9 @@ impl RetrieverTrait for RecursiveRetriever {
 
         // Expansion can add children on top of the k roots; the retriever
         // contract is "at most k results", so cap the combined list.
+        if results.len() > k && results.len() > root_count {
+            results.rotate_left(root_count);
+        }
         results.truncate(k);
         Ok(results)
     }
@@ -378,6 +386,6 @@ mod tests {
         let retriever = RecursiveRetriever::new(root, Arc::new(Children), 1);
         let docs = retriever.retrieve("q", 1).await.unwrap();
         assert_eq!(docs.len(), 1, "expansion must not exceed k");
-        assert_eq!(docs[0].id.as_deref(), Some("root"));
+        assert_eq!(docs[0].id.as_deref(), Some("root-child"));
     }
 }
