@@ -1237,6 +1237,49 @@ async fn test_cross_process_resume_recovers_after_crash() {
     assert!(metrics.tool_calls >= 1, "{metrics:?}");
 }
 
+#[tokio::test]
+async fn resumed_completed_tool_still_consumes_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ResumeStore> = Arc::new(FileResumeStore::new(dir.path()).unwrap());
+    let counter = Arc::new(CountingTool {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let trace = uuid::Uuid::new_v4().to_string();
+    let pending = PendingApproval {
+        tool_name: "counter".into(),
+        arguments: serde_json::json!({}),
+        tool_id: "call".into(),
+        inputs: HashMap::from([("input".into(), "compute".into())]),
+        steps: Vec::new(),
+        iteration: 0,
+        tool_calls_consumed: 0,
+        tokens_consumed: None,
+        trace_id: Some(trace.clone()),
+    };
+    store.save_pending(&pending).await.unwrap();
+    let key = crate::resume::scoped_journal_key(Some(&trace), "call").unwrap();
+    let encoded = serde_json::to_string(&crate::resume::JournalObservation {
+        observation: "done".into(),
+        executed: true,
+    })
+    .unwrap();
+    store.mark_completed(&key, &encoded).await.unwrap();
+    let exec = AgentExecutor::new(Arc::new(RelentlessActionAgent), vec![counter.clone()])
+        .with_resume_store(store)
+        .with_budget(BudgetConfig {
+            max_tool_calls: Some(1),
+            ..Default::default()
+        });
+    assert!(matches!(
+        exec.resume(ApprovalDecision::Allow).await,
+        Err(AgentError::BudgetExceeded(BudgetExceeded::ToolCalls {
+            limit: 1,
+            actual: 1
+        }))
+    ));
+    assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
+}
+
 /// S6: the budget gate continues from the accumulated count after resume — the
 /// checkpoint records 0 tool calls consumed before the pending tool (executed-only
 /// semantics — §4.2: the pending tool is *not* pre-counted); with `max_tool_calls = 1`,

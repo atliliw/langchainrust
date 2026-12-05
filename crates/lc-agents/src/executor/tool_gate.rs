@@ -52,7 +52,7 @@ use crate::approval::{ApprovalDecision, ApprovalHandler};
 use crate::hooks::{AgentHook, ToolCallAction, ToolCallContext, ToolResultContext};
 use crate::metrics::AgentMetrics;
 use crate::policy::ToolPolicy;
-use crate::resume::{PendingApproval, ResumeStore};
+use crate::resume::{scoped_journal_key, JournalObservation, PendingApproval, ResumeStore};
 use crate::types::{AgentAction, ToolInput};
 use lc_callbacks::{
     semconv::{GEN_AI_TOOL_CALL_ID, GEN_AI_TOOL_DESCRIPTION},
@@ -332,13 +332,10 @@ impl ToolGate {
                 pending.tool_name = tool_ctx.name.clone();
                 pending.arguments = tool_ctx.arguments.clone();
                 pending.tool_id = tool_ctx.tool_id.clone();
-                if let Err(e) = ctx.store.save_pending(&pending).await {
-                    log::warn!(
-                        target: "lc_agents::resume",
-                        "failed to persist pending approval: {}",
-                        e
-                    );
-                }
+                ctx.store
+                    .save_pending(&pending)
+                    .await
+                    .map_err(|e| AgentError::Resume(e.to_string()))?;
             }
             let approval = async {
                 match self.approval_timeout {
@@ -441,16 +438,23 @@ impl ToolGate {
         // `clear_resume` is then recoverable — `resume()` sees `done` and reuses
         // the observation instead of executing the tool twice. Anonymous calls
         // (no tool id) cannot be de-duplicated safely, so they are not journaled.
-        let journaled = resume.filter(|_| !tool_ctx.tool_id.is_empty());
-        if let Some(ctx) = journaled {
-            if let Err(e) = ctx.store.mark_started(&tool_ctx.tool_id).await {
+        let journaled = resume.and_then(|ctx| {
+            scoped_journal_key(ctx.pending.trace_id.as_deref(), &tool_ctx.tool_id)
+                .map(|key| (ctx, key))
+        });
+        if let Some((ctx, key)) = &journaled {
+            if let Err(e) = ctx.store.mark_started(key).await {
                 log::warn!(target: "lc_agents::resume", "failed to journal tool start: {e}");
             }
         }
         let result = run_tool_with_timeout(tool, input_for_tool.clone(), self.timeout).await;
-        if let Some(ctx) = journaled {
-            if let Ok(ref output) = result {
-                if let Err(e) = ctx.store.mark_completed(&tool_ctx.tool_id, output).await {
+        if let (Some((ctx, key)), Ok(output)) = (&journaled, &result) {
+            let recorded = JournalObservation {
+                observation: output.clone(),
+                executed: true,
+            };
+            if let Ok(encoded) = serde_json::to_string(&recorded) {
+                if let Err(e) = ctx.store.mark_completed(key, &encoded).await {
                     log::warn!(target: "lc_agents::resume", "failed to journal tool completion: {e}");
                 }
             }

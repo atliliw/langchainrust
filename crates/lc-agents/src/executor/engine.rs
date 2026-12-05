@@ -15,7 +15,7 @@ use crate::cache::ResponseCache;
 use crate::hooks::{AgentHook, HookError};
 use crate::metrics::AgentMetrics;
 use crate::policy::ToolPolicy;
-use crate::resume::{PendingApproval, ResumeStore};
+use crate::resume::{scoped_journal_key, JournalObservation, PendingApproval, ResumeStore};
 use crate::types::{AgentAction, AgentOutput, AgentStep, ToolInput};
 use lc_callbacks::{semconv::GEN_AI_OPERATION_NAME, CallbackManager, RunTree, RunType};
 use lc_core::cost::{CostTracker, CostType};
@@ -864,31 +864,52 @@ impl AgentExecutor {
         // Execute the pending tool (inject the given decision; do not re-run the
         // approval handler). If the journal already recorded this tool id as
         // completed, reuse its observation instead of executing twice.
-        let (observation, executed) = if let Some(observation) = store
-            .completed_observation(&pending.tool_id)
-            .await
-            .map_err(|e| AgentError::Resume(e.to_string()))?
-        {
-            // Already executed before the crash: do not count it again.
-            (observation, false)
-        } else {
+        let journal_key = scoped_journal_key(pending.trace_id.as_deref(), &pending.tool_id);
+        let completed = if let Some(key) = &journal_key {
             store
-                .mark_started(&pending.tool_id)
+                .completed_observation(key)
                 .await
-                .map_err(|e| AgentError::Resume(e.to_string()))?;
-            let execution = self
-                .execute_tool_inner(&action, &root_run, None, Some(decision))
-                .await;
-            if let Ok((ref observation, _)) = execution {
+                .map_err(|e| AgentError::Resume(e.to_string()))?
+        } else {
+            None
+        };
+        let (observation, executed) = if let Some(encoded) = completed {
+            let recorded: JournalObservation = serde_json::from_str(&encoded)
+                .map_err(|e| AgentError::Resume(format!("invalid completion journal: {e}")))?;
+            (recorded.observation, recorded.executed)
+        } else {
+            if let Some(key) = &journal_key {
                 store
-                    .mark_completed(&pending.tool_id, observation)
+                    .mark_started(key)
                     .await
                     .map_err(|e| AgentError::Resume(e.to_string()))?;
             }
-            // The claimed checkpoint is finalized on success *and* error; the
-            // journal (started/done) is what makes a retry idempotent.
-            let _ = store.clear_pending().await;
-            execution?
+            let (observation, executed) = match self
+                .execute_tool_inner(&action, &root_run, None, Some(decision))
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    store
+                        .release_claim()
+                        .await
+                        .map_err(|e| AgentError::Resume(e.to_string()))?;
+                    return Err(error);
+                }
+            };
+            if let Some(key) = &journal_key {
+                let recorded = JournalObservation {
+                    observation: observation.clone(),
+                    executed,
+                };
+                let encoded = serde_json::to_string(&recorded)
+                    .map_err(|e| AgentError::Resume(e.to_string()))?;
+                store
+                    .mark_completed(key, &encoded)
+                    .await
+                    .map_err(|e| AgentError::Resume(e.to_string()))?;
+            }
+            (observation, executed)
         };
         // A completed-journal resume skips execution entirely; clear its claim too.
         let _ = store.clear_pending().await;
@@ -949,13 +970,9 @@ impl AgentExecutor {
 
         let mut input_keys: Vec<&String> = inputs.keys().collect();
         input_keys.sort_unstable();
-        let inputs_repr: Vec<String> = input_keys
+        let inputs_repr: Vec<(&str, &str)> = input_keys
             .iter()
-            .map(|k| {
-                // \x1f = unit separator, \x1e = record separator; both are
-                // forbidden in JSON keys, so they can't collide with content.
-                format!("{}\x1f{}\x1e", *k, inputs[*k])
-            })
+            .map(|key| (key.as_str(), inputs[*key].as_str()))
             .collect();
 
         let payload = json!({ "ns": namespace, "inputs": inputs_repr, "steps": steps });
@@ -1422,6 +1439,16 @@ mod tests {
         let key_b = AgentExecutor::cache_key("ns", &b, &[]);
 
         assert_eq!(key_a, key_b, "identical inputs must hash to the same key");
+    }
+
+    #[test]
+    fn cache_key_distinguishes_control_characters_in_keys_and_values() {
+        let first = HashMap::from([("a".to_string(), "b\u{1f}c".to_string())]);
+        let second = HashMap::from([("a\u{1f}b".to_string(), "c".to_string())]);
+        assert_ne!(
+            AgentExecutor::cache_key("ns", &first, &[]),
+            AgentExecutor::cache_key("ns", &second, &[])
+        );
     }
 
     #[test]

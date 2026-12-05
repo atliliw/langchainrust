@@ -140,6 +140,22 @@ pub struct PendingApproval {
     pub trace_id: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct JournalObservation {
+    pub observation: String,
+    pub executed: bool,
+}
+
+pub(crate) fn scoped_journal_key(trace_id: Option<&str>, tool_id: &str) -> Option<String> {
+    let trace_id = trace_id.filter(|id| !id.is_empty())?;
+    if tool_id.is_empty() {
+        return None;
+    }
+    Some(lc_shared::decision::content_hash(
+        &serde_json::json!([trace_id, tool_id]).to_string(),
+    ))
+}
+
 /// Checkpoint storage interface.
 ///
 /// The framework calls [`save_pending`](Self::save_pending) /
@@ -171,6 +187,12 @@ pub trait ResumeStore: Send + Sync {
             self.clear_pending().await?;
         }
         Ok(pending)
+    }
+
+    /// Releases an in-process claim after an execution failure. Persistent stores
+    /// may retain the claim for later recovery according to their lease policy.
+    async fn release_claim(&self) -> Result<(), ResumeError> {
+        Ok(())
     }
 
     /// Records that the claimed tool call is about to execute.
@@ -440,13 +462,17 @@ impl ResumeStore for FileResumeStore {
         self.gc_journal_best_effort().await;
         let bytes = serde_json::to_vec_pretty(pending)
             .map_err(|e| ResumeError::Serialize(e.to_string()))?;
-        let tmp = self.pending_tmp_path();
+        let tmp = self
+            .dir
+            .join(format!("pending.{}.tmp", uuid::Uuid::new_v4().simple()));
         tokio::fs::write(&tmp, &bytes)
             .await
             .map_err(|e| ResumeError::Io(format!("write {}: {}", tmp.display(), e)))?;
-        tokio::fs::rename(&tmp, self.pending_path())
-            .await
-            .map_err(|e| ResumeError::Io(format!("rename {}: {}", tmp.display(), e)))?;
+        // A hard link publishes a complete file only if the pending slot is empty.
+        // Never replace an unrelated approval already occupying that slot.
+        let published = tokio::fs::hard_link(&tmp, self.pending_path()).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        published.map_err(|e| ResumeError::Io(format!("publish pending approval: {e}")))?;
         Ok(())
     }
 
@@ -640,6 +666,7 @@ impl ResumeStore for FileResumeStore {
 pub struct MemoryResumeStore {
     pending: tokio::sync::Mutex<Option<PendingApproval>>,
     completed: tokio::sync::Mutex<HashMap<String, String>>,
+    claimed: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryResumeStore {
@@ -652,7 +679,11 @@ impl MemoryResumeStore {
 #[async_trait]
 impl ResumeStore for MemoryResumeStore {
     async fn save_pending(&self, pending: &PendingApproval) -> Result<(), ResumeError> {
-        *self.pending.lock().await = Some(pending.clone());
+        let mut current = self.pending.lock().await;
+        if current.is_some() {
+            return Err(ResumeError::Io("pending approval slot is occupied".into()));
+        }
+        *current = Some(pending.clone());
         Ok(())
     }
 
@@ -662,11 +693,23 @@ impl ResumeStore for MemoryResumeStore {
 
     async fn clear_pending(&self) -> Result<(), ResumeError> {
         *self.pending.lock().await = None;
+        self.claimed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
     async fn claim_pending(&self) -> Result<Option<PendingApproval>, ResumeError> {
-        Ok(self.pending.lock().await.take())
+        let pending = self.pending.lock().await;
+        if pending.is_none() || self.claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        Ok(pending.clone())
+    }
+
+    async fn release_claim(&self) -> Result<(), ResumeError> {
+        self.claimed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     async fn mark_completed(&self, tool_id: &str, observation: &str) -> Result<(), ResumeError> {
@@ -712,6 +755,34 @@ mod tests {
             tokens_consumed: Some(128),
             trace_id: Some("trace-1".to_string()),
         }
+    }
+
+    #[test]
+    fn journal_keys_are_scoped_by_trace_and_tool() {
+        assert_ne!(
+            scoped_journal_key(Some("run-a"), "call"),
+            scoped_journal_key(Some("run-b"), "call")
+        );
+        assert!(scoped_journal_key(None, "call").is_none());
+        assert!(scoped_journal_key(Some("run"), "").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_pending_saves_do_not_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = FileResumeStore::new(dir.path()).unwrap();
+        let second = FileResumeStore::new(dir.path()).unwrap();
+        let mut a = sample_pending();
+        let mut b = sample_pending();
+        a.tool_name = "first".into();
+        b.tool_name = "second".into();
+        let (a_result, b_result) = tokio::join!(first.save_pending(&a), second.save_pending(&b));
+        assert_ne!(a_result.is_ok(), b_result.is_ok());
+        let saved = first.load_pending().await.unwrap().unwrap();
+        assert_eq!(
+            saved.tool_name,
+            if a_result.is_ok() { "first" } else { "second" }
+        );
     }
 
     #[tokio::test]
@@ -763,6 +834,18 @@ mod tests {
             "tmp file should be renamed away, got {entries:?}"
         );
         assert!(entries.contains(&"pending.json".to_string()));
+    }
+
+    #[tokio::test]
+    async fn memory_claim_can_be_released_for_retry() {
+        let store = MemoryResumeStore::new();
+        store.save_pending(&sample_pending()).await.unwrap();
+        assert!(store.claim_pending().await.unwrap().is_some());
+        assert!(store.claim_pending().await.unwrap().is_none());
+        store.release_claim().await.unwrap();
+        assert!(store.claim_pending().await.unwrap().is_some());
+        store.clear_pending().await.unwrap();
+        assert!(store.claim_pending().await.unwrap().is_none());
     }
 
     #[tokio::test]

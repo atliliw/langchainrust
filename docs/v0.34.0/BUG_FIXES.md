@@ -83,3 +83,19 @@ The file memory and hybrid index locks do not coordinate separate processes.
 
 Read-only decay metadata on an already-open instance is a snapshot; reopen it or
 perform a mutating operation to refresh it from the shared ledger.
+
+## Approval recovery and cache fixes
+
+23. **Open:** isolate pending approvals and claims so one run cannot clear another run.
+24. Publish pending checkpoints without shared temporary files or silent overwrite.
+25. Keep a claimed checkpoint when resumed tool execution fails (file claims
+    become retryable after the lease expires; in-memory claims are released).
+26. Scope completion journal keys to the run and tool call.
+27. Preserve the executed-tool budget when recovering a completed observation.
+28. Encode cache input keys and values as structured data.
+
+The file resume store still has a global clear operation. Until item 23 is
+resolved, use a separate resume directory per concurrently active run. The
+completion journal requires a nonempty trace ID and tool ID; legacy checkpoints
+without both remain at-least-once. Completion journal keys now include the trace,
+so entries written by earlier versions are not automatically reused.
