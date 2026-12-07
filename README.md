@@ -11,7 +11,7 @@ A LangChain-inspired Rust framework for building LLM applications.
 
 **What it solves**: Build Agents, RAG, BM25 keyword search, Hybrid retrieval, LangGraph workflows, MCP tools, A2A agent-to-agent protocols, Guardrails, multi-agent Handoffs — all in pure Rust.
 
-**5-minute quickstart:** [Rust agent](QUICKSTART.md#rust-an-agent-with-a-tool) · [Python client over HTTP](QUICKSTART.md#python-call-the-runtime-over-http)
+**Get started:** [Examples](https://atliliw.github.io/langchainrust/examples.html)
 
 ---
 
@@ -25,7 +25,7 @@ A LangChain-inspired Rust framework for building LLM applications.
 | [中文使用指南](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE.md) | 所有组件的详细用法（中文） |
 | [Usage Guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md) | Detailed usage for all components |
 | [API Docs](https://docs.rs/langchainrust) | Rust API documentation |
-| [Changelog](https://github.com/atliliw/langchainrust/blob/main/CHANGELOG.md) | Release history and breaking changes |
+| [Releases](https://github.com/atliliw/langchainrust/releases) | Release history and changes |
 
 ---
 
@@ -545,7 +545,7 @@ cargo test
 
 ## Contributing
 
-Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions welcome via GitHub issues and pull requests.
 
 ---
 

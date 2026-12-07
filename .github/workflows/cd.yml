@@ -68,9 +68,6 @@ jobs:
           fi
           echo "Tag version consistency check passed"
 
-      - name: Verify release notes exist
-        run: python3 scripts/release-notes.py "${GITHUB_REF#refs/tags/v}" > /dev/null
-
       - name: Install cargo-semver-checks
         run: cargo install cargo-semver-checks --locked
 
@@ -156,10 +153,7 @@ jobs:
       - name: Generate changelog
         id: changelog
         run: |
-          # Use the reviewed, version-specific changelog, independent of Git
-          # checkout depth. The pre-publish job checks this section exists.
-          python3 scripts/release-notes.py "${{ steps.get_version.outputs.version }}" > release_body.md
-          cat << EOF >> release_body.md
+          cat << EOF > release_body.md
 
           ## Installation
 
@@ -183,7 +177,7 @@ jobs:
           body_path: release_body.md
           draft: false
           prerelease: ${{ contains(steps.get_version.outputs.version, '-') }}
-          generate_release_notes: false
+          generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

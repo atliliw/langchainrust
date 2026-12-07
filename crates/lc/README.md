@@ -161,7 +161,7 @@ cargo run -p lc-providers  --example capability_negotiation
 | [Book](https://atliliw.github.io/langchainrust/) | Quick start, agents, RAG, runtime, security, testing |
 | [Usage guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md) | Detailed usage for every module |
 | [API docs](https://docs.rs/langchainrust) | Rust API reference |
-| [Changelog](https://github.com/atliliw/langchainrust/blob/main/CHANGELOG.md) | Releases and breaking changes |
+| [Releases](https://github.com/atliliw/langchainrust/releases) | Release history and changes |
 
 ## Testing
 
@@ -174,7 +174,7 @@ Offline tests use `lc-testkit` record/replay; live provider tests are
 
 ## Contributing
 
-Contributions welcome! See [CONTRIBUTING.md](https://github.com/atliliw/langchainrust/blob/main/CONTRIBUTING.md).
+Contributions welcome via GitHub issues and pull requests.
 
 ## License
 

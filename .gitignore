@@ -44,6 +44,7 @@ crates/lc/tests/
 !/docs/internal/v0.33.0/DECISION_LEDGER_BUGFIXES.md
 
 # Temp
+*.stackdump
 *.tmp
 *.temp
 *.log
