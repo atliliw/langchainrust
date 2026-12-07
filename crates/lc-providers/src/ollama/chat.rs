@@ -679,10 +679,15 @@ impl OllamaChat {
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            log::error!(
-                                "Failed to parse streaming SSE chunk (skipping this token): {}",
-                                e
-                            );
+                            // Never skip an unparseable chunk: the terminal marker
+                            // could still arrive, reporting a truncated answer as
+                            // successful.
+                            let _ = tx
+                                .send(Err(OllamaError::StreamInterrupted(format!(
+                                    "unparseable streaming SSE chunk: {e}"
+                                ))))
+                                .await;
+                            return;
                         }
                     }
                 }

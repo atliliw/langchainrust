@@ -29,9 +29,6 @@ static SCRIPT_STYLE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"<\s*(?:script|style)\b[\s\S]*?</\s*(?:script|style)\s*>")
         .expect("static regex literal must compile")
 });
-static DOMAIN_PREFIX_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"https?://[^/]+").expect("static regex literal must compile")
-});
 
 /// Web page scraper loader
 ///
@@ -114,30 +111,17 @@ impl WebScraperLoader {
             .unwrap_or_default()
     }
 
-    /// Resolves a relative URL to an absolute URL
+    /// Resolves a relative URL to an absolute URL.
+    ///
+    /// FA-43: URL resolution is delegated to [`reqwest::Url::join`], which
+    /// handles protocol-relative links (`//host/path`), `..` segments and
+    /// query-only references. Manual concatenation turned a protocol-relative
+    /// link into `https://current-host//other-host/path`.
     fn resolve_url(base: &str, href: &str) -> Option<String> {
-        if href.starts_with("http://") || href.starts_with("https://") {
-            Some(href.to_string())
-        } else if href.starts_with('/') {
-            // Find the scheme://domain part
-            let domain = DOMAIN_PREFIX_RE.find(base)?.as_str();
-            Some(format!("{}{}", domain, href))
-        } else {
-            // Relative path. Resolve against the base's directory: keep everything up to and
-            // including the last `/` that lies *after* the `scheme://` prefix. When the base is a
-            // bare host with no path (e.g. "https://example.com"), `rfind('/')` returns the
-            // scheme's own "//" — treat that as resolving against "https://example.com/" instead of
-            // the broken "https:/" (L2).
-            let scheme_end = base.find("://").map_or(0, |i| i + 3);
-            let base_dir = match base.rfind('/') {
-                Some(i) if i > scheme_end => &base[..=i],
-                _ => {
-                    let bare = format!("{base}/");
-                    return Some(format!("{bare}{href}"));
-                }
-            };
-            Some(format!("{base_dir}{href}"))
-        }
+        let base_url = reqwest::Url::parse(base).ok()?;
+        let joined = base_url.join(href).ok()?;
+        // The crawler only follows HTTP(S) targets.
+        matches!(joined.scheme(), "http" | "https").then(|| joined.to_string())
     }
 
     /// Crawls a single page through the shared SSRF-hardened helper; returns the
@@ -259,6 +243,30 @@ mod tests {
     fn test_resolve_url_root_relative() {
         let result = WebScraperLoader::resolve_url("https://example.com/dir/page", "/root");
         assert_eq!(result, Some("https://example.com/root".to_string()));
+    }
+
+    /// FA-43: protocol-relative links resolve against the base's scheme, not by
+    /// appending the link to the current origin.
+    #[test]
+    fn test_resolve_url_protocol_relative() {
+        let result =
+            WebScraperLoader::resolve_url("https://example.com/dir/page", "//other.com/path");
+        assert_eq!(result, Some("https://other.com/path".to_string()));
+        let result = WebScraperLoader::resolve_url("http://example.com/", "//other.com/path");
+        assert_eq!(result, Some("http://other.com/path".to_string()));
+    }
+
+    /// FA-43: `..` segments and query-only references resolve via URL join.
+    #[test]
+    fn test_resolve_url_parent_and_query_only() {
+        assert_eq!(
+            WebScraperLoader::resolve_url("https://example.com/a/b/page", "../c"),
+            Some("https://example.com/a/c".to_string())
+        );
+        assert_eq!(
+            WebScraperLoader::resolve_url("https://example.com/dir/page", "?q=1"),
+            Some("https://example.com/dir/page?q=1".to_string())
+        );
     }
 
     #[test]

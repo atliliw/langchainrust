@@ -146,8 +146,12 @@ impl DateTimeTool {
                 // the target month's last day (Jan 31 + 1mo → Feb 28/29, the lethal "month
                 // out-of-range returns None" case from the triage).
                 let day = dt.day().min(last_day_of_month(year, month));
+                // Keep the original wall-clock time of day. The previous
+                // `and_hms_opt(0, 0, 0)` silently reset every month/year result to midnight,
+                // unlike the other units which preserve hours/minutes/seconds.
+                let time = dt.time();
                 NaiveDate::from_ymd_opt(year, month, day)
-                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .map(|d| d.and_time(time))
                     .and_then(|ndt| Local.from_local_datetime(&ndt).single())
                     .ok_or_else(|| ToolError::ExecutionFailed("month calculation failed".to_string()))?
             }
@@ -580,5 +584,39 @@ mod tests {
             "expected clamped Apr 30, got: {}",
             result.result
         );
+    }
+
+    #[tokio::test]
+    async fn test_datetime_add_months_preserves_time_of_day() {
+        // FA-123: month arithmetic used to rebuild the date at midnight, dropping the
+        // hours/minutes/seconds that every other unit preserves.
+        let tool = DateTimeTool::new();
+        let input = DateTimeInput {
+            operation: "add".to_string(),
+            datetime: Some("2024-01-15 12:34:56".to_string()),
+            unit: Some("months".to_string()),
+            value: Some(1),
+            target: None,
+        };
+        let result = tool.invoke(input).await.unwrap();
+        assert_eq!(
+            result.result, "2024-02-15 12:34:56",
+            "month add must keep the time of day"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_datetime_subtract_months_preserves_time_of_day() {
+        let tool = DateTimeTool::new();
+        let input = DateTimeInput {
+            operation: "subtract".to_string(),
+            datetime: Some("2024-03-31 23:59:01".to_string()),
+            unit: Some("months".to_string()),
+            value: Some(1),
+            target: None,
+        };
+        let result = tool.invoke(input).await.unwrap();
+        // Feb 31 does not exist, so the day clamps to Feb 29 while the time stays put.
+        assert_eq!(result.result, "2024-02-29 23:59:01");
     }
 }

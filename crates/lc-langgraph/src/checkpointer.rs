@@ -89,6 +89,28 @@ pub trait Checkpointer<S: StateSchema>: Send + Sync {
         )))
     }
 
+    /// Edit the checkpoint stored under `thread` (the threaded variant of
+    /// [`update_state`](Self::update_state)).
+    ///
+    /// FA-94: the plain `update_state` signature carries no thread, so a
+    /// file-backed edit used to hardcode [`DEFAULT_THREAD`] and fail for a
+    /// checkpoint saved in a named thread (or a territory namespace). This
+    /// variant lets a decorator (`TerritoryCheckpointer`) pass the exact
+    /// namespaced thread, and the file backend resolve the correct thread
+    /// directory. Backends whose edit is inherently thread-scoped can ignore
+    /// `thread`; the default delegates to [`update_state`](Self::update_state).
+    async fn update_state_threaded(
+        &self,
+        thread: &str,
+        checkpoint_id: &str,
+        state: &S,
+        expected_version: u64,
+    ) -> GraphResult<u64> {
+        let _ = thread;
+        self.update_state(checkpoint_id, state, expected_version)
+            .await
+    }
+
     // ------------------------------------------------------------------
     // Threaded API (B4): defaults delegate to the legacy global semantics.
     // ------------------------------------------------------------------
@@ -177,8 +199,10 @@ pub trait Checkpointer<S: StateSchema>: Send + Sync {
     /// Record that `node` is about to execute under `thread` for invocation
     /// `run_id`.
     ///
-    /// A backend has at most one pending slot per thread, so a later save for
-    /// the same thread replaces the previous record. The default is a no-op.
+    /// FA-96: records are keyed by `(thread, run_id)`, so two concurrent graph
+    /// runs sharing one thread keep independent pending slots instead of
+    /// overwriting each other. A later save for the same thread *and* run
+    /// replaces that run's previous record. The default is a no-op.
     async fn save_pending_task(
         &self,
         thread: &str,
@@ -190,22 +214,23 @@ pub trait Checkpointer<S: StateSchema>: Send + Sync {
         Ok(())
     }
 
-    /// Clear the pending-task record for `thread` after the checkpoint that
-    /// captures the node's effect has been persisted.
+    /// Clear the pending-task record for `thread` owned by `run_id` after the
+    /// checkpoint that captures the node's effect has been persisted.
     ///
-    /// `run_id` identifies the invocation for diagnostics; since a thread has
-    /// at most one pending slot, backends normally clear it unconditionally.
-    /// The default is a no-op.
+    /// Only the caller's own record is removed: a concurrent run's record on
+    /// the same thread must survive (FA-96). The default is a no-op.
     async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
         let _ = (thread, run_id);
         Ok(())
     }
 
-    /// The pending-task record for `thread`, when the backend persists them.
+    /// A pending-task record for `thread`, when the backend persists them.
     ///
-    /// The engine reads this on resume: a still-present record means a node
-    /// started but its checkpoint was never saved, so it will execute again
-    /// (at-least-once). The default reports none.
+    /// When several runs have records on the same thread, the most recent one
+    /// is returned (the caller only needs a diagnostic hint). The engine reads
+    /// this on resume: a still-present record means a node started but its
+    /// checkpoint was never saved, so it will execute again (at-least-once).
+    /// The default reports none.
     async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
         let _ = thread;
         Ok(None)
@@ -630,8 +655,10 @@ async fn mem_delete<S: StateSchema>(
     Ok(())
 }
 
-/// Per-thread pending-task slot shared by the in-memory checkpointers.
-type PendingMap = HashMap<String, PendingTask>;
+/// Pending-task records shared by the in-memory checkpointers, keyed by
+/// `(thread, run_id)` so concurrent runs on one thread do not overwrite each
+/// other (FA-96).
+type PendingMap = HashMap<(String, String), PendingTask>;
 
 async fn mem_save_pending(
     pending: &Mutex<PendingMap>,
@@ -642,7 +669,7 @@ async fn mem_save_pending(
 ) -> GraphResult<()> {
     let mut guard = pending.lock().await;
     guard.insert(
-        thread.to_string(),
+        (thread.to_string(), run_id.to_string()),
         PendingTask {
             thread: thread.to_string(),
             node: node.to_string(),
@@ -654,8 +681,17 @@ async fn mem_save_pending(
     Ok(())
 }
 
-async fn mem_clear_pending(pending: &Mutex<PendingMap>, thread: &str) -> GraphResult<()> {
-    pending.lock().await.remove(thread);
+async fn mem_clear_pending(
+    pending: &Mutex<PendingMap>,
+    thread: &str,
+    run_id: &str,
+) -> GraphResult<()> {
+    // Only the caller's own record: another run on the same thread may still be
+    // in flight (FA-96).
+    pending
+        .lock()
+        .await
+        .remove(&(thread.to_string(), run_id.to_string()));
     Ok(())
 }
 
@@ -663,7 +699,13 @@ async fn mem_pending(
     pending: &Mutex<PendingMap>,
     thread: &str,
 ) -> GraphResult<Option<PendingTask>> {
-    Ok(pending.lock().await.get(thread).cloned())
+    let guard = pending.lock().await;
+    Ok(guard
+        .iter()
+        .filter(|((record_thread, _), _)| record_thread.as_str() == thread)
+        .map(|(_, record)| record)
+        .max_by_key(|record| (record.created_at, record.seq))
+        .cloned())
 }
 
 /// Build a [`CheckpointInfo`] from stored [`CheckpointData`] (used by the
@@ -830,8 +872,7 @@ impl<S: StateSchema> Checkpointer<S> for MemoryCheckpointer<S> {
     }
 
     async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
-        let _ = run_id;
-        mem_clear_pending(&self.pending, thread).await
+        mem_clear_pending(&self.pending, thread, run_id).await
     }
 
     async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
@@ -960,8 +1001,7 @@ impl<S: StateSchema> Checkpointer<S> for ThreadSafeMemoryCheckpointer<S> {
     }
 
     async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
-        let _ = run_id;
-        mem_clear_pending(&self.pending, thread).await
+        mem_clear_pending(&self.pending, thread, run_id).await
     }
 
     async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
@@ -988,6 +1028,120 @@ fn validate_segment(seg: &str) -> GraphResult<()> {
         )));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// FA-104: portable thread directory names.
+//
+// Territory threads are namespaced as `"<namespace>::<thread>"` (and subgraph
+// territories embed the parent node name), so a file-backed checkpointer would
+// otherwise try to create a directory containing `:`, which Windows rejects.
+// The mapping below is deterministic and platform-independent: names that are
+// already valid Windows directory names are used verbatim (compatibility with
+// every checkpoint written so far), and only unsafe ones are encoded behind a
+// reserved prefix so an encoded name can never collide with a literal name.
+// ---------------------------------------------------------------------------
+
+/// Prefix that marks an encoded thread directory name. A literal thread name
+/// beginning with this prefix is itself encoded, so the mapping is injective.
+const THREAD_DIR_ENCODE_PREFIX: &str = "__lc_thread_";
+
+/// True when `name` can be used verbatim as a directory name on Windows (and
+/// therefore on every supported platform).
+fn is_portable_thread_dir_name(name: &str) -> bool {
+    if name.is_empty() || name.starts_with(THREAD_DIR_ENCODE_PREFIX) {
+        return false;
+    }
+    // Windows strips trailing dots/spaces, which would alias two threads.
+    if name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    if name.chars().any(|c| {
+        (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return false;
+    }
+    // Reserved DOS device names are invalid even with an extension.
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Percent-encode a path component with the injective rule `[A-Za-z0-9._-]`
+/// verbatim, everything else as `%XX` (`%` itself therefore never appears
+/// literal). Used both for encoded thread directory names and pending-record
+/// filenames.
+fn encode_path_component(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-') {
+            out.push(*byte as char);
+        } else {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Directory name for `thread`: the thread itself when portable, otherwise the
+/// reserved prefix plus a percent-encoded form.
+fn encode_thread_dir_name(thread: &str) -> String {
+    if is_portable_thread_dir_name(thread) {
+        thread.to_string()
+    } else {
+        format!(
+            "{THREAD_DIR_ENCODE_PREFIX}{}",
+            encode_path_component(thread)
+        )
+    }
+}
+
+/// Inverse of [`encode_thread_dir_name`]; `None` for a name that was not
+/// produced by the encoder (used when scanning an existing directory).
+fn decode_thread_dir_name(name: &str) -> Option<String> {
+    let rest = name.strip_prefix(THREAD_DIR_ENCODE_PREFIX)?;
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 3 > bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// H6: seed the `next_seq` counter from the highest `<seq>-` filename prefix found
@@ -1075,17 +1229,39 @@ impl<S: StateSchema> FileCheckpointer<S> {
         Ok(self.directory.join(format!("{id}.json")))
     }
 
-    /// Sanitize and resolve a thread's subdirectory `<base>/<thread>`.
+    /// Sanitize and resolve a thread's subdirectory `<base>/<encoded thread>`.
+    ///
+    /// FA-104: the on-disk name is encoded when the thread contains characters
+    /// Windows rejects (e.g. the `::` in a territory namespace), while already
+    /// portable names are kept verbatim.
     fn thread_dir(&self, thread: &str) -> GraphResult<PathBuf> {
         validate_segment(thread)?;
-        Ok(self.directory.join(thread))
+        Ok(self.directory.join(encode_thread_dir_name(thread)))
     }
 
-    /// Path of a thread's pending-task record. The file deliberately uses a
-    /// non-`.json` extension: the checkpoint scanners only read `*.json`, so a
-    /// pending record is never mistaken for a [`CheckpointData`] checkpoint.
-    fn pending_path(&self, thread: &str) -> GraphResult<PathBuf> {
+    /// Path of one run's pending-task record under `thread`.
+    ///
+    /// FA-96: records are per `(thread, run_id)`, so concurrent runs on a
+    /// shared thread cannot overwrite or clear each other's slot. The file
+    /// deliberately uses a non-`.json` extension: the checkpoint scanners only
+    /// read `*.json`, so a pending record is never mistaken for a
+    /// [`CheckpointData`] checkpoint.
+    fn pending_path(&self, thread: &str, run_id: &str) -> GraphResult<PathBuf> {
         validate_segment(thread)?;
+        if run_id.is_empty() {
+            return Err(GraphError::CheckpointError(
+                "pending-task run id must not be empty".to_string(),
+            ));
+        }
+        Ok(self.thread_dir(thread)?.join(format!(
+            "_pending-{}.pending",
+            encode_path_component(run_id)
+        )))
+    }
+
+    /// The historical single-slot pending file (`<base>/<thread>/_pending.pending`),
+    /// read and cleared only when it belongs to the caller's run.
+    fn legacy_pending_path(&self, thread: &str) -> GraphResult<PathBuf> {
         Ok(self.thread_dir(thread)?.join("_pending.pending"))
     }
 
@@ -1371,12 +1547,33 @@ impl<S: StateSchema> Checkpointer<S> for FileCheckpointer<S> {
         state: &S,
         expected_version: u64,
     ) -> GraphResult<u64> {
+        // FA-94: the plain edit carries no thread, so resolve the checkpoint's
+        // own thread from its lineage instead of assuming DEFAULT_THREAD.
+        let thread = self
+            .checkpoint_lineage(checkpoint_id)
+            .await?
+            .map(|(thread, _)| thread)
+            .unwrap_or_else(|| DEFAULT_THREAD.to_string());
+        self.update_state_threaded(&thread, checkpoint_id, state, expected_version)
+            .await
+    }
+
+    async fn update_state_threaded(
+        &self,
+        thread: &str,
+        checkpoint_id: &str,
+        state: &S,
+        expected_version: u64,
+    ) -> GraphResult<u64> {
+        validate_segment(thread)?;
         let _guard = self.update_lock.lock().await;
         let (resolved_path, mut data) = self
-            .resolve_data(DEFAULT_THREAD, checkpoint_id)
+            .resolve_data(thread, checkpoint_id)
             .await?
             .ok_or_else(|| {
-                GraphError::CheckpointError(format!("Checkpoint '{checkpoint_id}' not found"))
+                GraphError::CheckpointError(format!(
+                    "Checkpoint '{checkpoint_id}' not found in thread '{thread}'"
+                ))
             })?;
         if data.version != expected_version {
             return Err(GraphError::CheckpointVersionConflict {
@@ -1388,7 +1585,7 @@ impl<S: StateSchema> Checkpointer<S> for FileCheckpointer<S> {
         data.state = state.clone();
         data.version += 1;
 
-        let dir = self.thread_dir(DEFAULT_THREAD)?;
+        let dir = self.thread_dir(thread)?;
         let path = dir.join(format!("{}-{}.json", data.seq, checkpoint_id));
         let json = serde_json::to_string_pretty(&data)
             .map_err(|e| GraphError::CheckpointError(format!("Serialize error: {}", e)))?;
@@ -1399,7 +1596,7 @@ impl<S: StateSchema> Checkpointer<S> for FileCheckpointer<S> {
         // behind made the id appear twice in `sorted_ids` and — because
         // `resolve_data` prefers the legacy path — made this edit invisible to
         // `load`/`last`/`snapshots` (silent stale reads).
-        if resolved_path == self.legacy_flat_path(checkpoint_id)? {
+        if thread == DEFAULT_THREAD && resolved_path == self.legacy_flat_path(checkpoint_id)? {
             tokio::fs::remove_file(&resolved_path)
                 .await
                 .map_err(|e| GraphError::CheckpointError(format!("Delete legacy file: {}", e)))?;
@@ -1442,12 +1639,18 @@ impl<S: StateSchema> Checkpointer<S> for FileCheckpointer<S> {
             let mut entries = dirs;
             while let Ok(Some(entry)) = entries.next_entry().await {
                 if entry.path().is_dir() {
-                    candidates.push(entry.file_name().to_string_lossy().into_owned());
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    // FA-104: encoded directories store the thread in their name;
+                    // decode so lookups use the logical thread again.
+                    candidates.push(decode_thread_dir_name(&name).unwrap_or(name));
                 }
             }
         }
         for thread in candidates {
             if let Some((_path, data)) = self.resolve_data(&thread, checkpoint_id).await? {
+                // The file records its own logical thread; prefer it over the
+                // decoded directory name (they agree for all writes made here).
+                let thread = data.thread_id.clone().unwrap_or(thread);
                 return Ok(Some((thread, data.parent_id.clone())));
             }
         }
@@ -1461,7 +1664,7 @@ impl<S: StateSchema> Checkpointer<S> for FileCheckpointer<S> {
         run_id: &str,
         seq: usize,
     ) -> GraphResult<()> {
-        let path = self.pending_path(thread)?;
+        let path = self.pending_path(thread, run_id)?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -1480,29 +1683,68 @@ impl<S: StateSchema> Checkpointer<S> for FileCheckpointer<S> {
     }
 
     async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
-        // A thread has at most one pending slot, so the run id is diagnostic
-        // only; clearing is unconditional for that thread.
-        let _ = run_id;
-        let path = self.pending_path(thread)?;
+        // FA-96: remove only this run's record; a concurrent run sharing the
+        // thread keeps its own pending slot.
+        let path = self.pending_path(thread, run_id)?;
         match tokio::fs::remove_file(&path).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(GraphError::CheckpointError(format!("Delete error: {}", e))),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(GraphError::CheckpointError(format!("Delete error: {}", e)));
+            }
         }
+
+        // A record written by a pre-FA-96 version lives in the single legacy
+        // slot. Clear it only when it is this run's, so a concurrent run's
+        // record is never destroyed.
+        let legacy = self.legacy_pending_path(thread)?;
+        if let Ok(json) = tokio::fs::read_to_string(&legacy).await {
+            if let Ok(record) = serde_json::from_str::<PendingTask>(&json) {
+                if record.run_id == run_id {
+                    let _ = tokio::fs::remove_file(&legacy).await;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
-        let path = self.pending_path(thread)?;
-        let json = match tokio::fs::read_to_string(&path).await {
-            Ok(json) => json,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(GraphError::CheckpointError(format!("Read error: {}", e)));
+        validate_segment(thread)?;
+        let dir = self.thread_dir(thread)?;
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let mut best: Option<PendingTask> = None;
+        let mut entries = tokio::fs::read_dir(&dir)
+            .await
+            .map_err(|e| GraphError::CheckpointError(format!("Read dir error: {}", e)))?;
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| GraphError::CheckpointError(format!("Read dir entry error: {}", e)))?
+        {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let is_pending = name == "_pending.pending"
+                || (name.starts_with("_pending-") && name.ends_with(".pending"));
+            if !is_pending {
+                continue;
             }
-        };
-        let record: PendingTask = serde_json::from_str(&json)
-            .map_err(|e| GraphError::CheckpointError(format!("Deserialize error: {}", e)))?;
-        Ok(Some(record))
+            let json = tokio::fs::read_to_string(&path)
+                .await
+                .map_err(|e| GraphError::CheckpointError(format!("Read error: {}", e)))?;
+            let record: PendingTask = serde_json::from_str(&json)
+                .map_err(|e| GraphError::CheckpointError(format!("Deserialize error: {}", e)))?;
+            let newer = best.as_ref().is_none_or(|current| {
+                (record.created_at, record.seq) > (current.created_at, current.seq)
+            });
+            if newer {
+                best = Some(record);
+            }
+        }
+        Ok(best)
     }
 }
 
@@ -1648,6 +1890,37 @@ impl<S: StateSchema> Checkpointer<S> for RetainingCheckpointer<S> {
         self.inner.lock().await.snapshots().await
     }
 
+    /// FA-94: forward checkpoint edits to the wrapped backend. Without this
+    /// override the decorator would inherit the trait's "not supported" default
+    /// and break `update_state` for every graph that attaches a retention
+    /// policy (the graph wraps its checkpointer in this decorator).
+    async fn update_state(
+        &self,
+        checkpoint_id: &str,
+        state: &S,
+        expected_version: u64,
+    ) -> GraphResult<u64> {
+        self.inner
+            .lock()
+            .await
+            .update_state(checkpoint_id, state, expected_version)
+            .await
+    }
+
+    async fn update_state_threaded(
+        &self,
+        thread: &str,
+        checkpoint_id: &str,
+        state: &S,
+        expected_version: u64,
+    ) -> GraphResult<u64> {
+        self.inner
+            .lock()
+            .await
+            .update_state_threaded(thread, checkpoint_id, state, expected_version)
+            .await
+    }
+
     async fn snapshots_threaded(&self, thread: &str) -> GraphResult<Vec<CheckpointInfo<S>>> {
         self.inner.lock().await.snapshots_threaded(thread).await
     }
@@ -1779,8 +2052,22 @@ impl<S: StateSchema> TerritoryCheckpointer<S> {
 
     /// The thread an explicit `*_threaded(thread, ..)` call resolves to inside
     /// this territory.
+    ///
+    /// FA-93: idempotent for a thread that already carries this namespace.
+    /// `checkpoint_lineage` intentionally reports the underlying raw thread
+    /// (`"<namespace>::<thread>"`); feeding that value back into a threaded
+    /// lookup used to produce `"<namespace>::<namespace>::<thread>"`, so a
+    /// stamped-checkpoint resume searched the wrong directory and failed even
+    /// though the checkpoint existed.
     fn ns_thread(&self, thread: &str) -> String {
-        format!("{}::{thread}", self.namespace)
+        let already_namespaced = thread
+            .strip_prefix(self.namespace.as_str())
+            .is_some_and(|rest| rest.starts_with("::"));
+        if already_namespaced {
+            thread.to_string()
+        } else {
+            format!("{}::{thread}", self.namespace)
+        }
     }
 }
 
@@ -1829,12 +2116,56 @@ impl<S: StateSchema> Checkpointer<S> for TerritoryCheckpointer<S> {
         state: &S,
         expected_version: u64,
     ) -> GraphResult<u64> {
-        // Checkpoint ids are globally unique across all threads; a territory's
-        // edit resolves by id regardless of thread.
+        // FA-94: supply the checkpoint's territory-namespaced thread instead of
+        // letting the backend assume DEFAULT_THREAD. The lineage reports the
+        // raw underlying thread; only edit it when it belongs to this
+        // territory, otherwise resolve to the (missing) default thread and let
+        // the backend report "not found" rather than touching a sibling.
+        let raw_thread = self
+            .inner
+            .lock()
+            .await
+            .checkpoint_lineage(checkpoint_id)
+            .await?
+            .map(|(thread, _)| thread);
+        let thread = match raw_thread {
+            Some(thread)
+                if thread
+                    .strip_prefix(self.namespace.as_str())
+                    .is_some_and(|rest| rest.starts_with("::")) =>
+            {
+                thread
+            }
+            // A checkpoint that lineage places outside this territory belongs
+            // to a parent/sibling: never edit it through this decorator.
+            Some(_) => {
+                return Err(GraphError::CheckpointError(format!(
+                    "Checkpoint '{checkpoint_id}' not found in territory '{}'",
+                    self.namespace
+                )));
+            }
+            // Backends without lineage reporting keep the historical default.
+            None => self.ns_default(),
+        };
         self.inner
             .lock()
             .await
-            .update_state(checkpoint_id, state, expected_version)
+            .update_state_threaded(&thread, checkpoint_id, state, expected_version)
+            .await
+    }
+
+    async fn update_state_threaded(
+        &self,
+        thread: &str,
+        checkpoint_id: &str,
+        state: &S,
+        expected_version: u64,
+    ) -> GraphResult<u64> {
+        let thread = self.ns_thread(thread);
+        self.inner
+            .lock()
+            .await
+            .update_state_threaded(&thread, checkpoint_id, state, expected_version)
             .await
     }
 
@@ -2076,6 +2407,142 @@ mod tests {
         let (thread, parent) = cp.checkpoint_lineage(&fork).await.unwrap().unwrap();
         assert_eq!(thread, DEFAULT_THREAD);
         assert_eq!(parent.as_deref(), Some(root.as_str()));
+    }
+
+    // ---- FA-96: pending records are isolated per concurrent run ----
+
+    #[tokio::test]
+    async fn test_memory_pending_records_are_isolated_per_run() {
+        let cp = ThreadSafeMemoryCheckpointer::<AgentState>::new();
+        cp.save_pending_task("t", "first", "run-a", 1)
+            .await
+            .unwrap();
+        cp.save_pending_task("t", "second", "run-b", 2)
+            .await
+            .unwrap();
+
+        // Both runs have a record; diagnostics report the most recent one.
+        assert_eq!(cp.pending_task("t").await.unwrap().unwrap().run_id, "run-b");
+
+        // Clearing run-a must not clear run-b.
+        cp.clear_pending_task("t", "run-a").await.unwrap();
+        let remaining = cp.pending_task("t").await.unwrap().unwrap();
+        assert_eq!(remaining.run_id, "run-b");
+        assert_eq!(remaining.node, "second");
+
+        cp.clear_pending_task("t", "run-b").await.unwrap();
+        assert!(cp.pending_task("t").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_file_pending_records_are_isolated_per_run() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cp = FileCheckpointer::<AgentState>::new(temp_dir.path()).unwrap();
+        cp.save_pending_task("t", "first", "run-a", 1)
+            .await
+            .unwrap();
+        cp.save_pending_task("t", "second", "run-b", 2)
+            .await
+            .unwrap();
+
+        assert_eq!(cp.pending_task("t").await.unwrap().unwrap().run_id, "run-b");
+
+        cp.clear_pending_task("t", "run-a").await.unwrap();
+        let remaining = cp.pending_task("t").await.unwrap().unwrap();
+        assert_eq!(remaining.run_id, "run-b");
+        assert_eq!(remaining.node, "second");
+
+        cp.clear_pending_task("t", "run-b").await.unwrap();
+        assert!(cp.pending_task("t").await.unwrap().is_none());
+    }
+
+    // ---- FA-93: territory lookups are idempotent for a prefixed thread ----
+
+    #[tokio::test]
+    async fn test_territory_snapshots_accepts_lineage_prefixed_thread() {
+        let raw: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> =
+            Arc::new(Mutex::new(ThreadSafeMemoryCheckpointer::<AgentState>::new()));
+        let territory = TerritoryCheckpointer::new(raw, "cart");
+
+        let id = territory
+            .save(&AgentState::new("stamped"), 1)
+            .await
+            .unwrap();
+        let (lineage_thread, _) = territory.checkpoint_lineage(&id).await.unwrap().unwrap();
+        assert_eq!(lineage_thread, "cart::default");
+
+        // The lineage thread is already namespaced; feeding it back must not
+        // produce `cart::cart::default` and must find the checkpoint.
+        let snaps = territory.snapshots_threaded(&lineage_thread).await.unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].id, id);
+    }
+
+    // ---- FA-94: edits target the checkpoint's own named thread ----
+
+    #[tokio::test]
+    async fn test_file_update_state_edits_named_thread_checkpoint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cp = FileCheckpointer::<AgentState>::new(temp_dir.path()).unwrap();
+        let id = cp
+            .save_threaded("thread-x", &AgentState::new("v1"), 0)
+            .await
+            .unwrap();
+
+        let version = cp
+            .update_state(&id, &AgentState::new("v2"), 1)
+            .await
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(cp.load_threaded("thread-x", &id).await.unwrap().input, "v2");
+        // The edit did not create/alias a default-thread copy.
+        assert!(cp.load(&id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_territory_update_state_edits_namespaced_thread() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = FileCheckpointer::<AgentState>::new(temp_dir.path()).unwrap();
+        let raw: Arc<Mutex<dyn Checkpointer<AgentState> + Send>> = Arc::new(Mutex::new(file));
+        let territory = TerritoryCheckpointer::new(raw, "ns");
+
+        let id = territory.save(&AgentState::new("v1"), 0).await.unwrap();
+        let version = territory
+            .update_state(&id, &AgentState::new("v2"), 1)
+            .await
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(territory.load(&id).await.unwrap().input, "v2");
+    }
+
+    // ---- FA-104: file-backed territories use portable directory names ----
+
+    #[tokio::test]
+    async fn test_file_thread_directory_is_portable_for_namespaced_threads() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cp = FileCheckpointer::<AgentState>::new(temp_dir.path()).unwrap();
+        let thread = "lc-subgraph::node:one::default";
+        let id = cp
+            .save_threaded(thread, &AgentState::new("territory"), 2)
+            .await
+            .unwrap();
+
+        // The on-disk directory must not contain a character Windows rejects.
+        let expected_dir = encode_thread_dir_name(thread);
+        assert!(!expected_dir.contains(':'));
+        assert!(temp_dir.path().join(&expected_dir).is_dir());
+        assert!(!temp_dir.path().join(thread).exists());
+
+        // Every lookup decodes the directory name back to the logical thread.
+        assert_eq!(cp.list_threaded(thread).await.unwrap(), vec![id.clone()]);
+        assert_eq!(
+            cp.load_threaded(thread, &id).await.unwrap().input,
+            "territory"
+        );
+        assert_eq!(cp.checkpoint_lineage(&id).await.unwrap().unwrap().0, thread);
+        assert_eq!(cp.snapshots_threaded(thread).await.unwrap().len(), 1);
+        // The default thread does not see the territory's checkpoint.
+        assert!(cp.list().await.unwrap().is_empty());
     }
 
     // ------------------------------------------------------------------

@@ -38,25 +38,62 @@ impl AgentExecutor {
         config: Option<&RunnableConfig>,
     ) -> Result<String, AgentError> {
         // AGENT-02: resume a previously checkpointed run for this thread.
-        let (inputs, intermediate_steps, start_iteration) =
-            match (&self.run_checkpointer, &self.thread_id) {
-                (Some(checkpointer), Some(thread)) => match checkpointer.load(thread).await {
-                    Ok(Some(state)) => {
-                        metrics.tool_calls = state.tool_calls;
-                        metrics.total_tokens = state.tokens;
-                        (state.inputs, state.steps, state.iteration)
-                    }
-                    Ok(None) => (inputs, intermediate_steps, 0),
-                    Err(error) => {
+        let (inputs, intermediate_steps, start_iteration) = match (
+            &self.run_checkpointer,
+            &self.thread_id,
+        ) {
+            (Some(checkpointer), Some(thread)) => {
+                // Same-process fallback for the case where BOTH the persisted
+                // completion marker and the clear failed: this executor knows
+                // the thread's last run returned success, so it must not resume
+                // the stale checkpoint. One-shot: the marker is removed so a
+                // subsequent run can checkpoint normally.
+                let completed_in_memory = self
+                    .completed_threads
+                    .lock()
+                    .map(|mut threads| threads.remove(thread))
+                    .unwrap_or(false);
+                if completed_in_memory {
+                    if let Err(error) = checkpointer.clear(thread).await {
                         log::warn!(
-                            target: "lc_agents::run_checkpoint",
-                            "failed to load run checkpoint for thread '{thread}': {error}"
+                            target: "lc_agents::checkpoint",
+                            "failed to clear a completed run checkpoint for thread '{thread}': {error}"
                         );
-                        (inputs, intermediate_steps, 0)
                     }
-                },
-                _ => (inputs, intermediate_steps, 0),
-            };
+                    (inputs, intermediate_steps, 0)
+                } else {
+                    match checkpointer.load(thread).await {
+                        Ok(Some(state)) if state.completed => {
+                            // The previous run finished but its clear failed. Never
+                            // resume a finished run's inputs/steps; start fresh and
+                            // retire the marker.
+                            if let Err(error) = checkpointer.clear(thread).await {
+                                log::warn!(
+                                    target: "lc_agents::checkpoint",
+                                    "failed to clear completed run checkpoint for thread '{thread}': {error}"
+                                );
+                            }
+                            (inputs, intermediate_steps, 0)
+                        }
+                        Ok(Some(state)) => {
+                            metrics.tool_calls = state.tool_calls;
+                            metrics.total_tokens = state.tokens;
+                            (state.inputs, state.steps, state.iteration)
+                        }
+                        Ok(None) => (inputs, intermediate_steps, 0),
+                        // Do NOT restart from scratch: the checkpoint's completed steps
+                        // may contain tools with side effects, and replaying them can
+                        // duplicate those effects. A load failure is a resume failure.
+                        Err(error) => {
+                            return Err(AgentError::Resume(format!(
+                                "failed to load run checkpoint for thread '{thread}': {error}"
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => (inputs, intermediate_steps, 0),
+        };
 
         let result = self
             .run_agent_loop_from(
@@ -66,14 +103,40 @@ impl AgentExecutor {
                 root_run,
                 metrics,
                 config,
+                None,
             )
             .await;
 
         if result.is_ok() {
             if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
+                // In-process completion record: valid even when the two disk
+                // operations below both fail.
+                if let Ok(mut threads) = self.completed_threads.lock() {
+                    threads.insert(thread.clone());
+                }
+                // Publish a completion marker BEFORE clearing. If the clear
+                // fails (the reported bug), the next invocation would otherwise
+                // reload this run's old inputs/steps and replay it. With the
+                // marker, `load` treats it as finished and starts fresh.
+                let finished = super::run_checkpoint::AgentRunState {
+                    inputs: HashMap::new(),
+                    steps: Vec::new(),
+                    iteration: 0,
+                    tool_calls: metrics.tool_calls,
+                    tokens: metrics.total_tokens,
+                    completed: true,
+                };
+                if let Err(error) = checkpointer.save(thread, &finished).await {
+                    log::warn!(
+                        target: "lc_agents::checkpoint",
+                        "failed to mark run checkpoint completed for thread '{thread}': {error}"
+                    );
+                }
+                // A failed clear no longer risks replaying the run: the marker
+                // above is authoritative. Keep the answer.
                 if let Err(error) = checkpointer.clear(thread).await {
                     log::warn!(
-                        target: "lc_agents::run_checkpoint",
+                        target: "lc_agents::checkpoint",
                         "failed to clear run checkpoint for thread '{thread}': {error}"
                     );
                 }
@@ -87,6 +150,7 @@ impl AgentExecutor {
     /// Cross-process resume (§4.2) uses this to continue from a pending iteration: the
     /// iteration / tool-call budgets keep counting from the checkpoint's accumulated
     /// amounts, and already-completed intermediate steps are not replayed.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_agent_loop_from(
         &self,
         inputs: HashMap<String, String>,
@@ -96,6 +160,10 @@ impl AgentExecutor {
         metrics: &mut AgentMetrics,
         // A18: per-round planning config (callbacks + trace linkage).
         config: Option<&RunnableConfig>,
+        // Set by the approval-resume path: cancelled when the cross-process
+        // claim is reclaimed, so this run stops before starting more side
+        // effects instead of racing the new owner.
+        lease: Option<&lc_core::runnables::CancellationToken>,
     ) -> Result<String, AgentError> {
         // Budget gate (§4.2): start the loop timer, used by the max_duration /
         // max_iterations checks.
@@ -110,6 +178,15 @@ impl AgentExecutor {
         // run's bucket isolated.
 
         for iteration in start_iteration..self.max_iterations {
+            if let Some(lease) = lease {
+                if lease.is_cancelled() {
+                    return Err(AgentError::Resume(
+                        "approval claim was reclaimed by another process; stopped the resumed \
+                         run to avoid duplicate execution"
+                            .to_string(),
+                    ));
+                }
+            }
             // AGENT-02: persist the completed steps before the next planning
             // round. A crash during this round replays only the in-flight step.
             if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
@@ -119,6 +196,7 @@ impl AgentExecutor {
                     iteration,
                     tool_calls: metrics.tool_calls,
                     tokens: metrics.total_tokens,
+                    completed: false,
                 };
                 if let Err(error) = checkpointer.save(thread, &state).await {
                     log::warn!(
@@ -198,6 +276,15 @@ impl AgentExecutor {
                 }
 
                 AgentOutput::Action(action) => {
+                    // The lease can be lost while the planning LLM call is in
+                    // flight; do not start the planned tool after that.
+                    if lease.is_some_and(|token| token.is_cancelled()) {
+                        return Err(AgentError::Resume(
+                            "approval claim was reclaimed by another process; stopped before \
+                             executing a tool"
+                                .to_string(),
+                        ));
+                    }
                     // 0.22.0 audit fix (H-A5): the ReAct parse-repair pseudo-tool is
                     // not a real tool — never executed. Its input is fed back as the
                     // observation so the model can re-emit in the correct format;
@@ -247,6 +334,7 @@ impl AgentExecutor {
                         tool_calls_consumed: metrics.tool_calls,
                         tokens_consumed: metrics.total_tokens,
                         trace_id: root_run.trace_id.map(|id| id.to_string()),
+                        skip_tool: false,
                     };
                     let resume_ctx = self.resume_store.as_ref().map(|store| ResumeCtx {
                         pending: &pending,
@@ -268,7 +356,10 @@ impl AgentExecutor {
                     {
                         Ok(pair) => pair,
                         Err(e @ AgentError::ToolExecutionError(_)) => {
-                            (tool_error_observation(&e), false)
+                            // The tool actually ran and failed (possibly after a
+                            // side effect): it consumes a max_tool_calls slot,
+                            // exactly like the parallel path's F-21 handling.
+                            (tool_error_observation(&e), true)
                         }
                         Err(AgentError::ToolNotFound(name)) => {
                             (format!("[Tool not found: {name}]"), false)
@@ -290,6 +381,13 @@ impl AgentExecutor {
                 }
 
                 AgentOutput::Actions(actions) => {
+                    if lease.is_some_and(|token| token.is_cancelled()) {
+                        return Err(AgentError::Resume(
+                            "approval claim was reclaimed by another process; stopped before \
+                             executing a tool batch"
+                                .to_string(),
+                        ));
+                    }
                     if self.verbose {
                         log::info!("Parallel actions: {} count", actions.len());
                         for action in &actions {

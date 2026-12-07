@@ -291,6 +291,11 @@ impl Embeddings for FastEmbedEmbeddings {
 
         let embedding_result =
             tokio::task::spawn_blocking(move || -> Result<Vec<f32>, EmbeddingError> {
+                // FA-152: the owned permit moves into the blocking closure, so it
+                // stays held for as long as the worker is busy. If the async caller
+                // is cancelled, `spawn_blocking` keeps running; releasing the permit
+                // with the future would over-admit and make `take_worker` fail.
+                let _permit = permit;
                 // Claim an idle worker (permit held ⇒ available). Dropping `claim` at the end of
                 // the closure returns the worker to the pool even on the `?` error paths below.
                 let claim = pool.take_worker()?;
@@ -315,8 +320,6 @@ impl Embeddings for FastEmbedEmbeddings {
             .await
             .map_err(|e| EmbeddingError::ApiError(format!("Task execution failed: {}", e)))?;
 
-        // Return the permit once inference is done, releasing pool capacity.
-        drop(permit);
         embedding_result
     }
 
@@ -342,6 +345,9 @@ impl Embeddings for FastEmbedEmbeddings {
             .map_err(|e| EmbeddingError::ApiError(format!("FastEmbed pool closed: {}", e)))?;
 
         let batch_result = tokio::task::spawn_blocking(move || {
+            // FA-152: hold the owned permit until this blocking inference exits,
+            // even if the async caller (and its future) is cancelled meanwhile.
+            let _permit = permit;
             // Claim an idle worker; returning `claim` at the end rebuilds it into the pool on
             // every path (including `?`).
             let claim = pool.take_worker()?;
@@ -380,7 +386,6 @@ impl Embeddings for FastEmbedEmbeddings {
         .await
         .map_err(|e| EmbeddingError::ApiError(format!("Task execution failed: {}", e)))?;
 
-        drop(permit);
         batch_result
     }
 

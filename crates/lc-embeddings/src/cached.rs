@@ -24,6 +24,7 @@
 //! only successful results are cached, and `dimension` / `model_name` pass through.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -33,6 +34,26 @@ use crate::{EmbeddingError, Embeddings};
 /// Default cache capacity when none is given.
 const DEFAULT_CAPACITY: usize = 4096;
 
+/// Whether a text is being embedded as a query or as a document.
+///
+/// Providers that distinguish the two (Cohere input types, instruction-tuned
+/// embedding models, …) produce different vectors for the same text, so they
+/// must not share a cache entry.
+#[derive(Clone, Copy)]
+enum InputKind {
+    Query,
+    Document,
+}
+
+impl InputKind {
+    fn key_prefix(self) -> &'static str {
+        match self {
+            Self::Query => "q:",
+            Self::Document => "d:",
+        }
+    }
+}
+
 /// A caching, deduplicating wrapper around any [`Embeddings`].
 pub struct CachingEmbeddings<M> {
     inner: M,
@@ -41,7 +62,15 @@ pub struct CachingEmbeddings<M> {
     /// can materialize one copy per *output row* instead of one copy into the
     /// cache plus one copy per row. The inner `Vec` is never cloned into the
     /// cache — the delegate's vector is moved into the `Arc`.
+    ///
+    /// Keys are prefixed by [`InputKind`]: query and document embeddings for the
+    /// same text are distinct vectors on input-type-aware providers.
     cache: Mutex<HashMap<String, Arc<Vec<f32>>>>,
+    /// Incremented by [`CachingEmbeddings::clear_cache`]. A miss captures the
+    /// generation before calling the delegate and refuses to insert if a clear
+    /// happened meanwhile, so an in-flight request cannot repopulate stale
+    /// vectors after the cache was invalidated.
+    generation: AtomicU64,
     capacity: usize,
 }
 
@@ -54,6 +83,7 @@ impl<M: Embeddings> CachingEmbeddings<M> {
         Self {
             inner,
             cache: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
             capacity: if capacity == 0 {
                 DEFAULT_CAPACITY
             } else {
@@ -88,13 +118,22 @@ impl<M: Embeddings> CachingEmbeddings<M> {
     /// Evicts the whole cache. Useful when the underlying data may have changed
     /// (e.g. the delegate is a retriever DB whose embeddings were re-indexed).
     pub fn clear_cache(&self) {
+        // Bump first: a miss that captured the old generation will then skip
+        // its insert even if it completes after this clear.
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Inserts one result, evicting the whole cache once the capacity is reached.
     /// Kept as a short, non-awaiting critical section (no `await` while locked).
-    fn cache_insert(&self, key: String, vector: Arc<Vec<f32>>) {
+    ///
+    /// Skips the insert when the cache was cleared while the delegate call was
+    /// in flight (`generation` changed), so stale vectors cannot be resurrected.
+    fn cache_insert(&self, key: String, vector: Arc<Vec<f32>>, generation: u64) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
         if cache.len() >= self.capacity && !cache.contains_key(&key) {
             // Coarse bounded eviction: when full, drop everything. Documented
             // trade-off (see module docs) — cheap, and enough for a small hot set.
@@ -109,18 +148,41 @@ impl<M: Embeddings> CachingEmbeddings<M> {
     /// On a miss the delegate's `Vec<f32>` is **moved** into the cache entry —
     /// no copy of the payload — so the batch path below pays one copy per
     /// returned row instead of one per row plus one into the cache.
-    async fn cached_vector(&self, text: &str) -> Result<Arc<Vec<f32>>, EmbeddingError> {
-        // Lock held only for the lookup (no await while locked).
+    async fn cached_vector(
+        &self,
+        kind: InputKind,
+        text: &str,
+    ) -> Result<Arc<Vec<f32>>, EmbeddingError> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let key = format!("{}{text}", kind.key_prefix());
+        // Lock held only for the lookup (no await while locked). A hit is only
+        // valid if no clear happened since we captured the generation.
         if let Some(v) = self
             .cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(text)
+            .get(&key)
         {
-            return Ok(Arc::clone(v));
+            if self.generation.load(Ordering::Acquire) == generation {
+                return Ok(Arc::clone(v));
+            }
         }
-        let vector = Arc::new(self.inner.embed_query(text).await?);
-        self.cache_insert(text.to_string(), Arc::clone(&vector));
+        let vector = match kind {
+            InputKind::Query => self.inner.embed_query(text).await?,
+            InputKind::Document => self
+                .inner
+                .embed_documents(&[text])
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    EmbeddingError::ApiError(
+                        "delegate returned no embedding for a non-empty document".to_string(),
+                    )
+                })?,
+        };
+        let vector = Arc::new(vector);
+        self.cache_insert(key, Arc::clone(&vector), generation);
         Ok(vector)
     }
 }
@@ -130,7 +192,11 @@ impl<M: Embeddings> Embeddings for CachingEmbeddings<M> {
     async fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
         // A single caller needs an owned vector, so exactly one copy is made —
         // the same one copy the pre-Arc implementation made.
-        Ok(self.cached_vector(text).await?.as_ref().clone())
+        Ok(self
+            .cached_vector(InputKind::Query, text)
+            .await?
+            .as_ref()
+            .clone())
     }
 
     /// Override: embeds each distinct text exactly once and maps results back in
@@ -160,7 +226,7 @@ impl<M: Embeddings> Embeddings for CachingEmbeddings<M> {
 
         let mut vectors: Vec<Arc<Vec<f32>>> = Vec::with_capacity(unique.len());
         for t in &unique {
-            vectors.push(self.cached_vector(t).await?);
+            vectors.push(self.cached_vector(InputKind::Document, t).await?);
         }
 
         // Every position maps to a computed vector, so the reassembly cannot
@@ -247,17 +313,27 @@ mod tests {
         assert_eq!(cached.cached_len(), 3);
     }
 
-    /// The batch path populates the same cache `embed_query` reads, and a later
-    /// query is served from it without a second delegate call.
+    /// Query and document embeddings use separate cache entries: a document
+    /// vector must never be served as a query vector on input-type-aware
+    /// providers (Cohere etc.). A repeated query still hits its own entry.
     #[tokio::test]
-    async fn batch_populates_cache_for_later_queries() {
+    async fn batch_populates_document_cache_separately_from_queries() {
         let cached = CachingEmbeddings::wrap(CountingEmbeddings::new(4));
         let batch = cached.embed_documents(&["x", "y"]).await.unwrap();
         assert_eq!(cached.inner().calls(), 2);
 
+        // Same text, different input kind -> its own entry (one more call).
         let single = cached.embed_query("x").await.unwrap();
-        assert_eq!(single, batch[0], "cache hit returns the same vector");
-        assert_eq!(cached.inner().calls(), 2, "no extra delegate call");
+        assert_eq!(single, batch[0], "mock returns the same vector per text");
+        assert_eq!(
+            cached.inner().calls(),
+            3,
+            "query did not reuse the doc entry"
+        );
+
+        // The query entry now serves repeats without a delegate call.
+        assert_eq!(cached.embed_query("x").await.unwrap(), single);
+        assert_eq!(cached.inner().calls(), 3, "warm query hit its own entry");
     }
 
     /// A batch that is entirely cache hits costs no delegate calls at all.
@@ -324,6 +400,61 @@ mod tests {
         assert!(cached.cached_len() <= 2);
         cached.clear_cache();
         assert_eq!(cached.cached_len(), 0);
+    }
+
+    /// Delegate that blocks inside `embed_query` until the test releases it, so
+    /// a cache clear can be interleaved with an in-flight miss.
+    struct BlockingEmbeddings {
+        started: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait]
+    impl Embeddings for BlockingEmbeddings {
+        async fn embed_query(&self, _text: &str) -> Result<Vec<f32>, EmbeddingError> {
+            self.started.add_permits(1);
+            let permit = self.release.acquire().await.expect("semaphore open");
+            permit.forget();
+            Ok(vec![1.0; 4])
+        }
+
+        fn dimension(&self) -> usize {
+            4
+        }
+
+        fn model_name(&self) -> &str {
+            "blocking"
+        }
+    }
+
+    /// A miss that started before `clear_cache` must not write its stale vector
+    /// back after the clear (the generation check rejects it).
+    #[tokio::test]
+    async fn clear_during_inflight_miss_does_not_repopulate() {
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let cached = Arc::new(CachingEmbeddings::wrap(BlockingEmbeddings {
+            started: started.clone(),
+            release: release.clone(),
+        }));
+
+        let task = {
+            let cached = cached.clone();
+            tokio::spawn(async move { cached.embed_query("race").await })
+        };
+
+        // The delegate is now blocked inside the miss; invalidate the cache and
+        // only then let the request finish.
+        started.acquire().await.unwrap().forget();
+        cached.clear_cache();
+        release.add_permits(1);
+        task.await.unwrap().unwrap();
+
+        assert_eq!(
+            cached.cached_len(),
+            0,
+            "in-flight miss must not repopulate a cleared cache"
+        );
     }
 
     /// Delegates dimension and model name through to the underlying provider.

@@ -190,19 +190,12 @@ where
             .await
             .map_err(|e| EvalError::PredictorError(format!("verifier call failed: {e}")))?;
 
-        let score = result
-            .content
-            .trim()
-            .chars()
-            .find(|c| c.is_ascii_digit())
-            .and_then(|c| c.to_digit(10))
-            .filter(|s| *s <= self.max_score)
-            .ok_or_else(|| {
-                EvalError::ParseError(format!(
-                    "judge returned no integer in 0..={}: {:?}",
-                    self.max_score, result.content
-                ))
-            })?;
+        let score = parse_judge_score(&result.content, self.max_score).ok_or_else(|| {
+            EvalError::ParseError(format!(
+                "judge returned no non-negative integer in 0..={}: {:?}",
+                self.max_score, result.content
+            ))
+        })?;
 
         Ok(VerificationScore {
             score: f64::from(score),
@@ -328,6 +321,41 @@ fn parse_score_token(token: &str, max_score: u32) -> Option<u32> {
         .filter(|score| *score <= max_score)
 }
 
+/// Parses the first non-negative integer from a judge's text reply.
+///
+/// Unlike a single-digit scan, a multi-digit score (`10`, `100`) is parsed
+/// whole. A number immediately preceded by `-` is a negative verdict and is
+/// skipped (the reply is rejected when it contains no other number) instead of
+/// being read as its digit. Values above `max_score` are clamped.
+fn parse_judge_score(content: &str, max_score: u32) -> Option<u32> {
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i + 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        // A leading minus marks a negative value; reject the digit instead of
+        // silently returning its absolute value.
+        let negative = start > 0 && bytes[start - 1] == b'-';
+        if !negative {
+            let value = std::str::from_utf8(&bytes[start..end])
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok());
+            if let Some(value) = value {
+                return Some(value.min(u64::from(max_score)) as u32);
+            }
+        }
+        i = end;
+    }
+    None
+}
+
 const DEFAULT_TASK_PREFIX: &str = "\
 You are a strict verifier. Judge how well the candidate satisfies the task. \
 Be calibrated: partial credit is expected, and 9 means fully correct.";
@@ -406,6 +434,19 @@ mod tests {
     fn score_token_must_be_within_range() {
         let entries = vec![token("42", 0.0f64.ln(), &[])];
         assert!(score_from_logprobs(&entries, 9).is_none());
+    }
+
+    /// FA-10: the judge parser reads the whole integer, not just its first digit,
+    /// and rejects negative verdicts instead of returning their digit.
+    #[test]
+    fn judge_score_parses_multi_digit_and_rejects_negative() {
+        assert_eq!(parse_judge_score("10", 10), Some(10));
+        assert_eq!(parse_judge_score("100", 100), Some(100));
+        assert_eq!(parse_judge_score("Score: 10", 10), Some(10));
+        assert_eq!(parse_judge_score("42", 9), Some(9), "clamped to max_score");
+        assert_eq!(parse_judge_score("-1", 9), None);
+        assert_eq!(parse_judge_score("score: -10", 10), None);
+        assert_eq!(parse_judge_score("no number here", 9), None);
     }
 
     /// Deterministic verifier used to test `best_of_n` without a model.

@@ -270,15 +270,9 @@ impl StreamableMcpClient {
         self.send("ping", None).await.map(|_| ())
     }
 
-    /// `tools/list` (uncached).
+    /// `tools/list` (uncached), following `nextCursor` across every page.
     pub async fn list_tools(&self) -> Result<Vec<MCPToolDefinition>, MCPError> {
-        let result = self.send("tools/list", None).await?;
-        let tools_value = result
-            .get("tools")
-            .ok_or_else(|| MCPError::new(-1, "tools/list response missing 'tools' field"))?;
-        let tools: Vec<MCPToolDefinition> = serde_json::from_value(tools_value.clone())
-            .map_err(|e| MCPError::new(-1, format!("failed to parse tool list: {e}")))?;
-        Ok(tools)
+        crate::tool_client::collect_all_tools(self).await
     }
 
     /// `tools/list` with cursor pagination (#79).

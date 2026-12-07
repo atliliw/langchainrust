@@ -21,14 +21,19 @@ pub trait ExampleSelector: Send + Sync {
     /// The default implementation delegates to [`select_examples`](ExampleSelector::select_examples).
     /// Implementations that need precise length accounting (like [`LengthBasedExampleSelector`])
     /// override this method.
+    ///
+    /// `prefix`, `suffix` and `example_separator` are the pieces the caller will
+    /// join around the selected examples, so an implementation can keep the
+    /// whole rendered prompt within its configured limit.
     fn select_examples_by_length(
         &self,
         input: &HashMap<String, String>,
         example_prompt: &PromptTemplate,
         prefix: &str,
         suffix: &str,
+        example_separator: &str,
     ) -> Vec<&HashMap<String, String>> {
-        let _ = (example_prompt, prefix, suffix);
+        let _ = (example_prompt, prefix, suffix, example_separator);
         self.select_examples(input)
     }
 
@@ -79,7 +84,9 @@ impl ExampleSelector for LengthBasedExampleSelector {
         for example in &self.examples {
             // Estimate example length from its values
             let ex_len: usize = example.values().map(|v| v.chars().count()).sum();
-            if used + ex_len <= available || selected.is_empty() {
+            // Never force an example over budget: an oversized first example
+            // would make the rendered prompt exceed `max_length`.
+            if used + ex_len <= available {
                 selected.push(example);
                 used += ex_len;
             } else {
@@ -96,31 +103,69 @@ impl ExampleSelector for LengthBasedExampleSelector {
         example_prompt: &PromptTemplate,
         prefix: &str,
         suffix: &str,
+        example_separator: &str,
     ) -> Vec<&HashMap<String, String>> {
-        // compute the input length
-        let input_text: String = input.values().cloned().collect::<Vec<_>>().join("");
-        let input_len =
-            prefix.chars().count() + suffix.chars().count() + input_text.chars().count();
-        let available = self.max_length.saturating_sub(input_len);
+        // `FewShotPromptTemplate::format` joins non-empty parts with "\n\n".
+        const PART_GAP: usize = 2;
+
+        // Format the prefix/suffix with the caller's variables so the real
+        // rendered length is counted, rather than raw placeholders plus the
+        // input values (which double-counts a variable used in the suffix).
+        let borrowed: HashMap<&str, &str> = input
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let formatted_len = |text: &str| -> usize {
+            if text.is_empty() {
+                return 0;
+            }
+            PromptTemplate::new(text.to_string())
+                .format(&borrowed)
+                .map(|formatted| formatted.chars().count())
+                .unwrap_or_else(|_| text.chars().count())
+        };
+        let prefix_len = formatted_len(prefix);
+        let suffix_len = formatted_len(suffix);
+        let fixed_parts = usize::from(prefix_len > 0) + usize::from(suffix_len > 0);
+        let separator_len = example_separator.chars().count();
+        let gap_len = |parts: usize| -> usize {
+            if parts > 1 {
+                PART_GAP * (parts - 1)
+            } else {
+                0
+            }
+        };
+        // Examples are rendered into a single joined part; the gap belongs
+        // between that part and a non-empty prefix/suffix.
+        let structural = prefix_len + suffix_len + gap_len(fixed_parts + 1);
 
         let mut selected = Vec::new();
-        let mut used = 0usize;
+        let mut examples_len = 0usize;
 
         for example in &self.examples {
-            // estimate with the real formatted length (including separator slack), ensuring the cap is not exceeded
             let example_vars: HashMap<&str, &str> = example
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
 
-            if let Ok(formatted) = example_prompt.format(&example_vars) {
-                let ex_len = formatted.chars().count() + 10; // plus slack for the separator
-                if used + ex_len <= available || selected.is_empty() {
-                    selected.push(example);
-                    used += ex_len;
-                } else {
-                    break;
-                }
+            // An unrenderable example cannot contribute; keep scanning rather
+            // than letting it shrink the usable pool silently.
+            let Ok(formatted) = example_prompt.format(&example_vars) else {
+                continue;
+            };
+
+            let ex_len = formatted.chars().count();
+            let added = if selected.is_empty() {
+                ex_len
+            } else {
+                separator_len + ex_len
+            };
+            // The exact full-prompt length if this example were selected.
+            if structural + examples_len + added <= self.max_length {
+                selected.push(example);
+                examples_len += added;
+            } else {
+                break;
             }
         }
 
@@ -245,6 +290,7 @@ impl FewShotPromptTemplate {
                     &self.example_prompt,
                     &self.prefix,
                     &self.suffix,
+                    &self.example_separator,
                 )
             } else {
                 self.examples.iter().collect()
@@ -570,8 +616,89 @@ mod tests {
 
         let input_vars = HashMap::new();
         let example_prompt = PromptTemplate::new("{input}={output}");
-        let selected = selector.select_examples_by_length(&input_vars, &example_prompt, "", "");
+        let selected = selector.select_examples_by_length(&input_vars, &example_prompt, "", "", "");
         assert_eq!(selected.len(), 2);
+    }
+
+    #[test]
+    fn length_selector_does_not_force_an_oversized_first_example() {
+        let examples = vec![make_example("a very long example value", "also long")];
+        let prompt = PromptTemplate::new("{input} {output}");
+        let input = HashMap::new();
+
+        // Zero budget: nothing may be selected, including the first example.
+        let zero = LengthBasedExampleSelector::new(examples.clone()).with_max_length(0);
+        assert!(zero.select_examples(&input).is_empty());
+        assert!(zero
+            .select_examples_by_length(&input, &prompt, "", "", "\n\n")
+            .is_empty());
+
+        // A budget smaller than the first rendered example also selects none.
+        let small = LengthBasedExampleSelector::new(examples).with_max_length(5);
+        assert!(small
+            .select_examples_by_length(&input, &prompt, "", "", "\n\n")
+            .is_empty());
+    }
+
+    #[test]
+    fn length_selector_uses_the_actual_separator_length() {
+        // Each example renders as one character. With a 20-char separator the
+        // full prompt is 1 + 20 + 1 + 20 + 1 = 43 chars for three examples, so
+        // a 40-char cap admits two. The old fixed 10-char allowance admitted
+        // three (3 * 11 = 33 <= 40).
+        let examples = vec![
+            make_example("a", ""),
+            make_example("b", ""),
+            make_example("c", ""),
+        ];
+        let prompt = PromptTemplate::new("{input}");
+        let separator = "X".repeat(20);
+        let input: HashMap<String, String> = HashMap::new();
+
+        let selector = LengthBasedExampleSelector::new(examples.clone()).with_max_length(40);
+        let selected = selector.select_examples_by_length(&input, &prompt, "", "", &separator);
+        assert_eq!(selected.len(), 2);
+
+        // End-to-end: the selected prompt stays within the configured cap.
+        let few_shot =
+            FewShotPromptTemplate::new(examples, PromptTemplate::new("{input}"), "", "", vec![])
+                .with_example_separator(separator)
+                .with_example_selector(Box::new(
+                    LengthBasedExampleSelector::new(vec![
+                        make_example("a", ""),
+                        make_example("b", ""),
+                        make_example("c", ""),
+                    ])
+                    .with_max_length(40),
+                ));
+
+        let vars: HashMap<&str, &str> = HashMap::new();
+        let rendered = few_shot.format(&vars).unwrap();
+        assert_eq!(rendered.chars().count(), 22);
+        assert!(rendered.chars().count() <= 40);
+    }
+
+    #[test]
+    fn length_selector_counts_formatted_prefix_and_suffix() {
+        // prefix "P", two 1-char examples joined by "xx", suffix "S":
+        // 1 + 2 + 1 + 2 + 1 + 2 + 1 = 10 chars exactly.
+        let examples = vec![make_example("a", ""), make_example("b", "")];
+        let prompt = PromptTemplate::new("{input}");
+        let input = HashMap::new();
+
+        let selector = LengthBasedExampleSelector::new(examples).with_max_length(10);
+        let selected = selector.select_examples_by_length(&input, &prompt, "P", "S", "xx");
+        assert_eq!(selected.len(), 2);
+
+        let selector =
+            LengthBasedExampleSelector::new(vec![make_example("a", ""), make_example("b", "")])
+                .with_max_length(9);
+        let selected = selector.select_examples_by_length(&input, &prompt, "P", "S", "xx");
+        assert_eq!(
+            selected.len(),
+            1,
+            "one char over the cap must drop an example"
+        );
     }
 
     #[test]

@@ -13,8 +13,15 @@ use serde_json::Value;
 pub struct ElicitationRequest {
     /// Message text shown to the user
     pub message: String,
-    /// Optional JSON Schema form the user is expected to fill in
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional JSON Schema form the user is expected to fill in.
+    ///
+    /// MCP wire field is `requestedSchema`; the legacy `schema` spelling is
+    /// accepted on input for backward compatibility.
+    #[serde(
+        rename = "requestedSchema",
+        alias = "schema",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub schema: Option<Value>,
 }
 

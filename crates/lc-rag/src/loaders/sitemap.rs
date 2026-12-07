@@ -77,11 +77,15 @@ impl SitemapLoader {
         self
     }
 
-    /// Parses sitemap XML, extracting the URL list
+    /// Parses sitemap XML, extracting the URL list.
+    ///
+    /// FA-99: sitemap `<loc>` values are XML-escaped (for example
+    /// `?a=1&amp;b=2`), so the captured text is entity-decoded before it is
+    /// handed to the HTTP fetcher; otherwise the crawler requests the wrong URL.
     fn parse_urls(xml: &str) -> Vec<String> {
         LOC_REGEX
             .captures_iter(xml)
-            .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_string()))
+            .filter_map(|cap| cap.get(1).map(|m| super::xml_unescape(m.as_str())))
             .collect()
     }
 
@@ -172,6 +176,25 @@ mod tests {
         let xml = r#"<?xml version="1.0"?><urlset></urlset>"#;
         let urls = SitemapLoader::parse_urls(xml);
         assert!(urls.is_empty());
+    }
+
+    /// FA-99: XML entities in `<loc>` are decoded before the URL is fetched.
+    #[test]
+    fn test_parse_urls_decodes_xml_entities() {
+        let xml = r#"<urlset>
+            <url><loc>https://example.com/?a=1&amp;b=2</loc></url>
+            <url><loc>https://example.com/search?q=x&#38;y</loc></url>
+            <url><loc>https://example.com/path?q=&lt;tag&gt;</loc></url>
+        </urlset>"#;
+        let urls = SitemapLoader::parse_urls(xml);
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/?a=1&b=2",
+                "https://example.com/search?q=x&y",
+                "https://example.com/path?q=<tag>",
+            ]
+        );
     }
 
     #[test]

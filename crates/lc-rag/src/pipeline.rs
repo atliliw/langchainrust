@@ -18,6 +18,7 @@
 //! ```
 
 use lc_core::language_models::BaseChatModel;
+use lc_core::runnables::RunnableConfig;
 use lc_embeddings::Embeddings;
 use lc_providers::ProviderError;
 use lc_schema::Message;
@@ -72,6 +73,14 @@ impl std::fmt::Debug for RAGPipeline {
     }
 }
 
+/// True when the optional config carries a cancelled cancellation token.
+fn is_cancelled(config: &Option<RunnableConfig>) -> bool {
+    config
+        .as_ref()
+        .and_then(|config| config.cancellation_token.as_ref())
+        .is_some_and(|token| token.is_cancelled())
+}
+
 impl RAGPipeline {
     /// Indexes documents
     ///
@@ -87,7 +96,19 @@ impl RAGPipeline {
     /// 2. Retrieve similar documents from the VectorStore
     /// 3. Use the retrieved results as context and let the LLM generate the answer
     pub async fn query(&self, question: &str) -> Result<String, RetrieverError> {
-        let result = self.query_with_sources(question).await?;
+        self.query_with_config(question, None).await
+    }
+
+    /// Query with an LCEL [`RunnableConfig`].
+    ///
+    /// FA-50: forwards the caller's config (cancellation token, callbacks,
+    /// sampling overrides) to the LLM instead of dropping it.
+    pub async fn query_with_config(
+        &self,
+        question: &str,
+        config: Option<RunnableConfig>,
+    ) -> Result<String, RetrieverError> {
+        let result = self.query_with_sources_config(question, config).await?;
         Ok(result.answer)
     }
 
@@ -98,11 +119,34 @@ impl RAGPipeline {
         &self,
         question: &str,
     ) -> Result<RAGQueryResult, RetrieverError> {
+        self.query_with_sources_config(question, None).await
+    }
+
+    /// [`Self::query_with_sources`] with a caller-supplied [`RunnableConfig`].
+    ///
+    /// The config is forwarded to the generation call so cancellation,
+    /// callbacks and sampling overrides reach the model (FA-50). A token that
+    /// is already cancelled short-circuits before retrieval or generation.
+    pub async fn query_with_sources_config(
+        &self,
+        question: &str,
+        config: Option<RunnableConfig>,
+    ) -> Result<RAGQueryResult, RetrieverError> {
+        if is_cancelled(&config) {
+            return Err(RetrieverError::LlmError(
+                "RAG query cancelled by caller".to_string(),
+            ));
+        }
         let (sources, messages) = self.retrieve_messages(question).await?;
+        if is_cancelled(&config) {
+            return Err(RetrieverError::LlmError(
+                "RAG query cancelled by caller".to_string(),
+            ));
+        }
 
         let llm_result = self
             .llm
-            .chat(messages, None)
+            .chat(messages, config)
             .await
             .map_err(|e| RetrieverError::LlmError(format!("LLM call failed: {}", e)))?;
 

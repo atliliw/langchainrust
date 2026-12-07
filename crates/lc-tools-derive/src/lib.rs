@@ -228,11 +228,24 @@ fn tool_impl(attrs: ToolAttrs, mut func: ItemFn) -> Result<TokenStream2> {
 
     // 3. Determine the output type from the function return type
     // D2:非 `Result` 返回类型必须干净拒绝。`invoke`/`run` 都以 `.map_err(...)` 联动函数
-    // 返回值,只有 `Result<T, E>`(或无返回 `()`)才生成可编译代码;直接放行原类型会让
-    // 用户看到一堆语义不明的类型错误,改为清晰的 `compile_error!` 并给 span 提示。
-    let mut output_is_string = false;
+    // 返回值,只有 `Result<T, E>` 才生成可编译代码;直接放行原类型会让用户看到一堆语义
+    // 不明的类型错误,改为清晰的 `compile_error!` 并给 span 提示。
+    //
+    // FA-72:无显式返回类型(`fn foo() {}`)的函数返回 `()`,旧代码把它当作受支持的
+    // `Output = ()` 放行,随后生成 `().map_err(...)` 而无法编译。`()` 无法构成有意义的
+    // 工具输出(既非 `String`、也不携带可序列化的结果),因此在宏展开期明确拒绝,而不是
+    // 产出坏的代码。需要空结果时写 `Result<(), E>`,输出会序列化为 JSON `null`。
+    let output_is_string;
     let output_type = match &func.sig.output {
-        syn::ReturnType::Default => quote! { () },
+        syn::ReturnType::Default => {
+            return Err(syn::Error::new_spanned(
+                &func.sig,
+                "tool functions must declare an explicit `Result<T, E>` return type; \
+                 a function without a return type returns `()`, which #[tool] does not \
+                 support — return `Result<(), E>` (serialized as JSON `null`) or a \
+                 serializable value instead",
+            ));
+        }
         syn::ReturnType::Type(_, _) => {
             // If it's Result<T, E>, extract T.
             if let Some(inner) = extract_result_ok(&func.sig.output) {
@@ -241,8 +254,8 @@ fn tool_impl(attrs: ToolAttrs, mut func: ItemFn) -> Result<TokenStream2> {
             } else {
                 return Err(syn::Error::new_spanned(
                     &func.sig.output,
-                    "tool functions must return `Result<T, E>` (or have no return type); \
-                     non-Result return types are not supported by #[tool]",
+                    "tool functions must return `Result<T, E>`; non-Result return types \
+                     (including an explicit `-> ()`) are not supported by #[tool]",
                 ));
             }
         }
@@ -866,5 +879,54 @@ mod tests {
         assert!(is_valid_ident_seed("_private"));
         assert!(!is_valid_ident_seed("9lives"));
         assert!(!is_valid_ident_seed(""));
+    }
+
+    /// FA-72:无返回类型(`fn noop() {}`,即 `()`)在宏展开期被明确拒绝,而不是放行后
+    /// 生成 `().map_err(...)` 导致无法编译。
+    #[test]
+    fn unit_return_type_is_rejected_with_actionable_diagnostic() {
+        let func: ItemFn = syn::parse_str("fn noop() {}").unwrap();
+        let err = tool_impl(
+            ToolAttrs {
+                description: "does nothing".into(),
+                error: ErrorMode::Auto,
+            },
+            func,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("without a return type"), "{msg}");
+        assert!(msg.contains("Result<(), E>"), "应给出可行的替代写法: {msg}");
+    }
+
+    /// FA-72:显式 `-> ()` 走非 Result 分支,同样被拒绝(诊断不再声称 unit 受支持)。
+    #[test]
+    fn explicit_unit_return_type_is_rejected() {
+        let func: ItemFn = syn::parse_str("fn noop() -> () {}").unwrap();
+        let err = tool_impl(
+            ToolAttrs {
+                description: "does nothing".into(),
+                error: ErrorMode::Auto,
+            },
+            func,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("non-Result return types"), "{err}");
+    }
+
+    /// FA-72:拒绝 unit 不能误伤正常的 `Result<T, E>` 展开。
+    #[test]
+    fn result_return_type_still_expands() {
+        let func: ItemFn =
+            syn::parse_str("fn add(a: i64) -> Result<i64, String> { Ok(a) }").unwrap();
+        let tokens = tool_impl(
+            ToolAttrs {
+                description: "adds".into(),
+                error: ErrorMode::Auto,
+            },
+            func,
+        )
+        .unwrap();
+        assert!(tokens.to_string().contains("AddTool"));
     }
 }

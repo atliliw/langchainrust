@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -120,27 +120,54 @@ fn encode_run_id(run_id: &str) -> String {
     encoded
 }
 
-/// Parses a JSONL body, silently dropping torn or otherwise invalid lines.
-fn parse_messages(text: &str) -> Vec<GroupMessage> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() {
-                return None;
-            }
-            serde_json::from_str::<GroupMessage>(line).ok()
-        })
-        .collect()
+/// Parses a JSONL body.
+///
+/// Every newline-terminated record must be valid UTF-8 and valid JSON; a
+/// corrupt complete record is an error rather than a silently dropped turn.
+/// Only the unterminated bytes after the final newline may be a torn record left
+/// by a crashed writer, and only those are discarded.
+fn parse_messages(bytes: &[u8]) -> Result<Vec<GroupMessage>, GroupChatError> {
+    let (complete, tail) = match bytes.iter().rposition(|&byte| byte == b'\n') {
+        Some(end) => (&bytes[..=end], &bytes[end + 1..]),
+        None => (&bytes[..0], bytes),
+    };
+    let text = std::str::from_utf8(complete).map_err(|error| {
+        GroupChatError::TranscriptStore(format!(
+            "transcript is not valid UTF-8 in a complete record: {error}"
+        ))
+    })?;
+
+    let mut messages = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let message = serde_json::from_str::<GroupMessage>(line).map_err(|error| {
+            GroupChatError::TranscriptStore(format!(
+                "malformed transcript record {line:?}: {error}"
+            ))
+        })?;
+        messages.push(message);
+    }
+
+    if !tail.is_empty() {
+        log::warn!(
+            target: "lc_agents::group_chat",
+            "dropping unterminated trailing transcript record ({} byte(s))",
+            tail.len()
+        );
+    }
+    Ok(messages)
 }
 
-/// Reads a transcript file as (lossy) UTF-8; a missing file reads as `None`.
+/// Reads a transcript file as raw bytes; a missing file reads as `None`.
 ///
-/// Lossy decoding matters for torn-line tolerance: a crash mid-write can leave a
-/// trailing fragment that is not valid UTF-8, and dropping the whole file because
-/// of it would lose every earlier message.
-fn read_content(path: &Path) -> Result<Option<String>, GroupChatError> {
+/// Decoding is deferred to [`parse_messages`] so a torn trailing fragment can be
+/// dropped without accepting lossy conversions of complete records.
+fn read_content(path: &Path) -> Result<Option<Vec<u8>>, GroupChatError> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(store_error("read", path, error)),
     }
@@ -151,8 +178,8 @@ fn read_content(path: &Path) -> Result<Option<String>, GroupChatError> {
 /// Appends are serialized with a process-local lock, written with a single
 /// `write_all`, and flushed with `sync_all` before returning. A torn trailing line
 /// left by a crashed writer is ignored by [`load`](GroupChatTranscriptStore::load)
-/// and separated from the next record by [`append`](GroupChatTranscriptStore::append)
-/// so it cannot corrupt the new line.
+/// and truncated before the next append, so it can never become a malformed
+/// complete record.
 #[derive(Debug)]
 pub struct FileGroupChatTranscriptStore {
     dir: PathBuf,
@@ -198,9 +225,10 @@ impl GroupChatTranscriptStore for FileGroupChatTranscriptStore {
     fn load(&self, run_id: &str) -> Result<Vec<GroupMessage>, GroupChatError> {
         let _guard = self.lock();
         let path = self.path(run_id);
-        Ok(read_content(&path)?
-            .map(|text| parse_messages(&text))
-            .unwrap_or_default())
+        match read_content(&path)? {
+            Some(bytes) => parse_messages(&bytes),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn append(&self, run_id: &str, message: &GroupMessage) -> Result<(), GroupChatError> {
@@ -209,8 +237,8 @@ impl GroupChatTranscriptStore for FileGroupChatTranscriptStore {
         let _guard = self.lock();
         let existing = read_content(&path)?;
 
-        if let Some(text) = &existing {
-            let duplicate = parse_messages(text)
+        if let Some(bytes) = &existing {
+            let duplicate = parse_messages(bytes)?
                 .iter()
                 .any(|stored| stored.round == message.round && stored.speaker == message.speaker);
             if duplicate {
@@ -221,22 +249,36 @@ impl GroupChatTranscriptStore for FileGroupChatTranscriptStore {
         let line = serde_json::to_string(message)
             .map_err(|error| store_error("serialize transcript message for", &path, error))?;
         let mut body = String::with_capacity(line.len() + 1);
-        // A torn tail has no trailing newline; start a fresh line so the new
-        // record stays parseable (the fragment itself is skipped on load).
-        if existing
-            .as_deref()
-            .is_some_and(|text| !text.is_empty() && !text.ends_with('\n'))
-        {
-            body.push('\n');
-        }
         body.push_str(&line);
         body.push('\n');
 
+        // Append mode opens with FILE_APPEND_DATA only on Windows, which makes
+        // `set_len` fail with access denied. Open read/write instead: the
+        // transcript lock plus the in-process mutex serialize writers, and the
+        // explicit seek-to-end below restores append semantics.
         let mut file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
             .open(&path)
             .map_err(|error| store_error("open", &path, error))?;
+        // A torn tail has no trailing newline. Truncate it before appending:
+        // leaving it in place would turn the fragment into a malformed complete
+        // record once the new line follows it, and strict loading would reject
+        // the whole file.
+        if let Some(bytes) = existing.as_deref() {
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                let keep = bytes
+                    .iter()
+                    .rposition(|&byte| byte == b'\n')
+                    .map_or(0, |end| end + 1);
+                file.set_len(keep as u64)
+                    .map_err(|error| store_error("truncate torn tail", &path, error))?;
+            }
+        }
+        file.seek(SeekFrom::End(0))
+            .map_err(|error| store_error("seek", &path, error))?;
         file.write_all(body.as_bytes())
             .map_err(|error| store_error("write", &path, error))?;
         file.sync_all()
@@ -308,6 +350,7 @@ mod tests {
             round,
             speaker: speaker.to_string(),
             content: content.to_string(),
+            kind: crate::orchestrator::GroupMessageKind::Speak,
         }
     }
 
@@ -375,6 +418,93 @@ mod tests {
         assert!(store.load("run/1").unwrap().is_empty());
         store.clear("run/1").unwrap();
     }
+
+    #[test]
+    fn malformed_complete_record_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileGroupChatTranscriptStore::new(dir.path()).unwrap();
+        let path = store.path("run");
+        std::fs::write(
+            &path,
+            b"{\"round\":1,\"speaker\":\"A\",\"content\":\"ok\"}\n\
+              {\"round\":2,\"oops\":true}\n",
+        )
+        .unwrap();
+
+        let message = store.load("run").unwrap_err().to_string();
+        assert!(message.contains("malformed transcript record"), "{message}");
+    }
+
+    #[test]
+    fn invalid_utf8_complete_record_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileGroupChatTranscriptStore::new(dir.path()).unwrap();
+        let path = store.path("run");
+        std::fs::write(
+            &path,
+            b"{\"round\":1,\"speaker\":\"A\",\"content\":\"ok\"}\n\
+              {\"round\":2,\"speaker\":\"B\",\"content\":\"\xff\"}\n",
+        )
+        .unwrap();
+
+        let message = store.load("run").unwrap_err().to_string();
+        assert!(message.contains("valid UTF-8"), "{message}");
+    }
+
+    #[test]
+    fn torn_trailing_record_is_dropped_without_losing_complete_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileGroupChatTranscriptStore::new(dir.path()).unwrap();
+        let path = store.path("run");
+        // The first line is complete; the second is a crash fragment with invalid
+        // UTF-8 and no terminating newline.
+        std::fs::write(
+            &path,
+            b"{\"round\":1,\"speaker\":\"A\",\"content\":\"ok\"}\n\
+              {\"round\":2,\"speaker\":\"B\",\"cont\xff",
+        )
+        .unwrap();
+
+        assert_eq!(store.load("run").unwrap(), vec![message(1, "A", "ok")]);
+    }
+
+    #[test]
+    fn legacy_records_infer_failure_placeholders() {
+        use crate::orchestrator::GroupMessageKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileGroupChatTranscriptStore::new(dir.path()).unwrap();
+        let path = store.path("run");
+        // Records written before `kind` existed: no `"kind"` field at all.
+        std::fs::write(
+            &path,
+            b"{\"round\":1,\"speaker\":\"A\",\"content\":\"real output\"}\n\
+              {\"round\":2,\"speaker\":\"B\",\"content\":\"[worker failed: B: boom]\"}\n",
+        )
+        .unwrap();
+
+        let loaded = store.load("run").unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].kind, GroupMessageKind::Speak);
+        assert_eq!(loaded[1].kind, GroupMessageKind::Failure);
+    }
+
+    #[test]
+    fn terminal_record_serializes_its_kind() {
+        use crate::orchestrator::GroupMessageKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileGroupChatTranscriptStore::new(dir.path()).unwrap();
+        let terminal = GroupMessage {
+            round: 2,
+            speaker: "\u{0}group_chat:router".to_string(),
+            content: "final answer".to_string(),
+            kind: GroupMessageKind::Finish,
+        };
+        store.append("run", &terminal).unwrap();
+
+        assert_eq!(store.load("run").unwrap(), vec![terminal]);
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +518,7 @@ mod concurrency_tests {
             round: 1,
             speaker: "alice".to_string(),
             content: "hello".to_string(),
+            kind: crate::orchestrator::GroupMessageKind::Speak,
         };
 
         let handles: Vec<_> = (0..12)

@@ -201,15 +201,57 @@ fn test_token_rows_from_3d_short_data() {
     assert!(matches!(err, EmbeddingError::ParseError(_)));
 }
 
-/// 0.21.0 S5.2: char offsets -> byte spans through the real WordPiece tokenizer
-/// (this fixture tokenizer has no special tokens, so offsets cover real words).
+/// FA-81: `tokenizers` offsets are BYTE offsets. The token path must slice the
+/// original text directly with them (no char→byte reinterpretation).
 #[test]
-fn test_token_level_offsets_to_byte_spans() {
+fn test_token_level_offsets_are_byte_offsets() {
     let tok = tiny_tokenizer(false);
     let enc = tok.encode("hello world", true).unwrap();
-    let offsets = enc.get_offsets().to_vec();
-    let spans = crate::char_spans_to_byte_spans("hello world", &offsets);
-    assert_eq!(spans.len(), 2);
-    assert_eq!(&"hello world"[spans[0].start..spans[0].end], "hello");
-    assert_eq!(&"hello world"[spans[1].start..spans[1].end], "world");
+    let offsets = enc.get_offsets();
+    assert_eq!(offsets.len(), 2);
+    assert_eq!(&"hello world"[offsets[0].0..offsets[0].1], "hello");
+    assert_eq!(&"hello world"[offsets[1].0..offsets[1].1], "world");
+}
+
+/// FA-81: multibyte UTF-8 offsets are byte positions, not char indices — the
+/// second token starts at byte 7 (`"你好 "` is 7 bytes) rather than char 3.
+#[test]
+fn test_tokenizer_offsets_are_byte_offsets_for_multibyte() {
+    let tok = tiny_tokenizer(false);
+    let text = "你好 world";
+    let enc = tok.encode(text, true).unwrap();
+    let offsets = enc.get_offsets();
+    assert!(!offsets.is_empty());
+    for &(start, end) in offsets {
+        assert!(
+            text.is_char_boundary(start) && text.is_char_boundary(end),
+            "offset ({start}, {end}) must land on char boundaries"
+        );
+        assert!(text.get(start..end).is_some());
+    }
+    assert!(
+        offsets.iter().any(|&(start, _)| start == 7),
+        "world must start at byte 7, got {offsets:?}"
+    );
+}
+
+/// FA-81: the keep mask drops positions with invalid byte offsets so the row
+/// list and the span list cannot drift apart.
+#[test]
+fn test_token_keep_mask_rejects_invalid_byte_offsets() {
+    // "你好 x": 你 0..3, 好 3..6, ' ' 6, x 7..8.
+    let text = "你好 x";
+    let mask = [1i64, 1, 1, 1];
+    let special = [0u32, 0, 0, 0];
+    let offsets = [(0, 6), (7, 8), (0, 0), (1, 2)];
+    let keep = LocalInner::token_keep_mask(&mask, &special, &offsets, text, 4);
+    assert_eq!(
+        keep,
+        vec![true, true, false, false],
+        "empty and non-char-boundary offsets are excluded"
+    );
+
+    // A special token is excluded even when its offset looks valid.
+    let keep = LocalInner::token_keep_mask(&[1], &[1], &[(0, 3)], text, 1);
+    assert_eq!(keep, vec![false]);
 }

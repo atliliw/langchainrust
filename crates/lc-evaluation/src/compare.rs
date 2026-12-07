@@ -229,6 +229,12 @@ pub struct ReportComparison {
     /// so CI gates on it via [`is_gate_failing`](Self::is_gate_failing).
     #[serde(default)]
     pub count_mismatches: Vec<String>,
+    /// Example identity/coverage differences between the two runs, keyed by dataset index
+    /// (index-sorted). An example present in only one report, or the same index carrying a
+    /// different `input`/`reference`, is recorded here. Equal score *counts* alone are not
+    /// proof both runs covered the same examples, so CI gates on this too.
+    #[serde(default)]
+    pub coverage_mismatches: Vec<String>,
     /// Allowed negative movement: a drop strictly larger than this is a regression.
     pub tolerance: f64,
     /// Whether [`is_gate_failing`](Self::is_gate_failing) treats evaluators present only in the
@@ -262,6 +268,8 @@ impl ReportComparison {
     /// B6: whether the CI gate should fail. Fails when any of:
     /// - at least one evaluator regressed beyond the tolerance ([`is_regressed`](Self::is_regressed)),
     /// - any shared evaluator's sample count differs between baseline and candidate,
+    /// - the two runs do not cover the same examples (missing indices or changed
+    ///   input/reference — [`coverage_mismatches`](Self::coverage_mismatches)),
     /// - an evaluator present only in the baseline run (`dropped`) is gated (`gate_on_dropped`,
     ///   the default — the candidate silently dropping an evaluator is usually a real regression),
     /// - there are **zero** shared evaluators to compare at all (an empty/diverged run is not
@@ -271,6 +279,7 @@ impl ReportComparison {
         self.is_regressed()
             || dropped_gated
             || !self.count_mismatches.is_empty()
+            || !self.coverage_mismatches.is_empty()
             || self.metrics.is_empty()
     }
 
@@ -333,6 +342,12 @@ impl ReportComparison {
                 self.count_mismatches.join(", ")
             ));
         }
+        if !self.coverage_mismatches.is_empty() {
+            out.push_str(&format!(
+                "coverage mismatches: {}\n",
+                self.coverage_mismatches.join("; ")
+            ));
+        }
         out.push_str(&format!(
             "regressions: {}\n",
             if self.is_regressed() {
@@ -342,7 +357,7 @@ impl ReportComparison {
             }
         ));
         out.push_str(&format!(
-            "gate: {} (regressions={}, dropped={}{}, count_mismatches={}, zero_shared={}, level={:.3})\n",
+            "gate: {} (regressions={}, dropped={}{}, count_mismatches={}, coverage_mismatches={}, zero_shared={}, level={:.3})\n",
             if self.is_gate_failing() {
                 "FAILING"
             } else {
@@ -356,6 +371,7 @@ impl ReportComparison {
                 "(not gated)"
             },
             self.count_mismatches.len(),
+            self.coverage_mismatches.len(),
             self.metrics.is_empty(),
             self.significance_level,
         ));
@@ -369,6 +385,70 @@ fn dash_if_empty(s: &str) -> &str {
     } else {
         s
     }
+}
+
+/// FA-63: compares example identity/coverage by dataset index. Equal counts are
+/// not enough — a candidate may have scored a different row at the same position,
+/// or one run may have skipped a row while another scored a duplicate. Indices
+/// come from `ExampleReport::index`; `input` and `reference` are the stable
+/// description of the example itself. Output is index-sorted and deterministic.
+fn coverage_mismatches(baseline: &Report, candidate: &Report) -> Vec<String> {
+    use std::collections::BTreeMap;
+
+    // The authoritative check: both runs must carry the same multiset of
+    // (index, input, reference) rows. Sorting makes it order-independent.
+    let mut base_rows: Vec<(usize, &str, &str)> = baseline
+        .per_example
+        .iter()
+        .map(|e| (e.index, e.input.as_str(), e.reference.as_str()))
+        .collect();
+    let mut cand_rows: Vec<(usize, &str, &str)> = candidate
+        .per_example
+        .iter()
+        .map(|e| (e.index, e.input.as_str(), e.reference.as_str()))
+        .collect();
+    base_rows.sort_unstable();
+    cand_rows.sort_unstable();
+    if base_rows == cand_rows {
+        return Vec::new();
+    }
+
+    // Build human-readable per-index reasons from maps (the common case: one row
+    // per index). If the maps happen to agree but the row multisets do not
+    // (duplicate indices), fall back to a summary message so the gate still fails.
+    let base: BTreeMap<usize, &crate::ExampleReport> =
+        baseline.per_example.iter().map(|e| (e.index, e)).collect();
+    let cand: BTreeMap<usize, &crate::ExampleReport> =
+        candidate.per_example.iter().map(|e| (e.index, e)).collect();
+
+    let mut indices: Vec<usize> = base.keys().copied().chain(cand.keys().copied()).collect();
+    indices.sort_unstable();
+    indices.dedup();
+
+    let mut out = Vec::new();
+    for index in indices {
+        match (base.get(&index), cand.get(&index)) {
+            (Some(_), None) => out.push(format!("index {index}: missing in candidate")),
+            (None, Some(_)) => out.push(format!("index {index}: missing in baseline")),
+            (Some(b), Some(c)) => {
+                if b.input != c.input {
+                    out.push(format!("index {index}: input differs"));
+                }
+                if b.reference != c.reference {
+                    out.push(format!("index {index}: reference differs"));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    if out.is_empty() {
+        out.push(format!(
+            "example rows differ (baseline {}, candidate {})",
+            base_rows.len(),
+            cand_rows.len()
+        ));
+    }
+    out
 }
 
 /// Equivalent to [`compare_reports_with`] with `CompareOptions { tolerance, ..Default::default() }`
@@ -458,6 +538,9 @@ pub fn compare_reports_with(
         }
     }
 
+    // FA-63: verify both runs scored the same example set, not merely the same count.
+    let coverage = coverage_mismatches(baseline, candidate);
+
     ReportComparison {
         baseline_run_id: baseline.run_id.clone(),
         candidate_run_id: candidate.run_id.clone(),
@@ -466,6 +549,7 @@ pub fn compare_reports_with(
         added,
         dropped,
         count_mismatches,
+        coverage_mismatches: coverage,
         tolerance,
         gate_on_dropped: options.gate_on_dropped,
         significance,
@@ -620,6 +704,83 @@ mod tests {
         let cmp = compare_reports(&base, &cand, 0.0);
         let table = cmp.to_table();
         assert!(table.contains("count mismatches: m"));
+    }
+
+    /// Builds a report whose per-example rows carry example identity (input/reference)
+    /// plus one evaluator score, enough to exercise the coverage gate.
+    fn report_with_identity(run_id: &str, examples: Vec<(usize, &str, &str)>) -> Report {
+        let count = examples.len();
+        Report {
+            per_example: examples
+                .into_iter()
+                .map(|(index, input, reference)| crate::ExampleReport {
+                    index,
+                    input: input.to_string(),
+                    reference: reference.to_string(),
+                    prediction: String::new(),
+                    contexts: Vec::new(),
+                    scores: [("m".to_string(), crate::Score::new(1.0))]
+                        .into_iter()
+                        .collect(),
+                })
+                .collect(),
+            summary: [(
+                "m".to_string(),
+                ScoreSummary {
+                    mean: 1.0,
+                    std: 0.0,
+                    count,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            failures: Vec::new(),
+            cost: OverallCost::default(),
+            run_id: run_id.to_string(),
+        }
+    }
+
+    /// FA-63: equal evaluator counts are not proof both runs covered the same
+    /// examples. A changed input/reference at an index, or disjoint indices with
+    /// the same total count, must fail the gate.
+    #[test]
+    fn gate_fails_when_equal_counts_cover_different_examples() {
+        let base = report_with_identity("b", vec![(0, "q0", "a0"), (1, "q1", "a1")]);
+
+        // Same count; index 1 now holds a different example.
+        let changed = report_with_identity("c", vec![(0, "q0", "a0"), (1, "q0", "a0")]);
+        let cmp = compare_reports(&base, &changed, 0.0);
+        assert_eq!(cmp.count_mismatches, Vec::<String>::new());
+        assert_eq!(
+            cmp.coverage_mismatches,
+            vec![
+                "index 1: input differs".to_string(),
+                "index 1: reference differs".to_string()
+            ]
+        );
+        assert!(
+            cmp.is_gate_failing(),
+            "identity divergence must trip the gate"
+        );
+        assert!(cmp.to_table().contains("coverage mismatches: index 1"));
+
+        // Same count, disjoint indices: each side is missing one example.
+        let shifted = report_with_identity("c", vec![(0, "q0", "a0"), (2, "q2", "a2")]);
+        let cmp = compare_reports(&base, &shifted, 0.0);
+        assert_eq!(
+            cmp.coverage_mismatches,
+            vec![
+                "index 1: missing in candidate".to_string(),
+                "index 2: missing in baseline".to_string()
+            ]
+        );
+        assert!(cmp.is_gate_failing());
+
+        // Equal identity/coverage introduces no mismatch and passes the gate.
+        let same = report_with_identity("c", vec![(0, "q0", "a0"), (1, "q1", "a1")]);
+        let cmp = compare_reports(&base, &same, 0.0);
+        assert!(cmp.coverage_mismatches.is_empty());
+        assert!(!cmp.is_gate_failing());
     }
 
     /// Builds a report carrying per-example scores (indexed by dataset position) for the paired sign test.
@@ -790,6 +951,10 @@ mod tests {
         );
         assert!(old.significance.is_empty());
         assert!((old.significance_level - 0.05).abs() < 1e-9);
+        assert!(
+            old.coverage_mismatches.is_empty(),
+            "old artifact must default coverage mismatches to empty"
+        );
     }
 
     /// sign-test p-value ground truths.

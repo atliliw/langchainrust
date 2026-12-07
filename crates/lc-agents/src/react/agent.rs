@@ -6,6 +6,7 @@
 
 use super::parser::ReActOutputParser;
 use super::prompt::{build_react_prompt, format_scratchpad};
+use crate::executor::{delimited_memory_block, SEMANTIC_MEMORY_INPUT_KEY};
 use crate::{AgentAction, AgentError, AgentOutput, AgentStep, BaseAgent, ToolInput};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -72,8 +73,11 @@ impl ReActAgent {
         // Get the conversation history (if any)
         let history = inputs.get("history").map(|s| s.as_str());
 
+        // FA-115: recalled semantic memory injected by the executor.
+        let semantic_memory = inputs.get(SEMANTIC_MEMORY_INPUT_KEY).map(|s| s.as_str());
+
         // Build the prompt
-        let prompt_text = self.build_prompt(input, intermediate_steps, history);
+        let prompt_text = self.build_prompt(input, intermediate_steps, history, semantic_memory);
 
         // Create the message
         let messages = vec![Message::human(prompt_text)];
@@ -131,7 +135,8 @@ impl ReActAgent {
             }
         };
         let history = inputs.get("history").map(|s| s.as_str());
-        let prompt_text = self.build_prompt(input, intermediate_steps, history);
+        let semantic_memory = inputs.get(SEMANTIC_MEMORY_INPUT_KEY).map(|s| s.as_str());
+        let prompt_text = self.build_prompt(input, intermediate_steps, history, semantic_memory);
         let messages = vec![Message::human(prompt_text)];
 
         // A18: stream planning carries the same config as non-streaming plan.
@@ -252,6 +257,7 @@ impl ReActAgent {
         input: &str,
         intermediate_steps: &[AgentStep],
         history: Option<&str>,
+        semantic_memory: Option<&str>,
     ) -> String {
         // Format the tool descriptions
         let tools_description = self.format_tools();
@@ -262,6 +268,12 @@ impl ReActAgent {
 
         // Build the base prompt
         let mut prompt = build_react_prompt(&tools_description, &tool_names, input, &scratchpad);
+
+        // FA-115: recalled semantic memory, clearly delimited and kept separate
+        // from both the conversation history and the user's question.
+        if let Some(memories) = semantic_memory.filter(|block| !block.is_empty()) {
+            prompt = format!("{}\n\n{}", delimited_memory_block(memories), prompt);
+        }
 
         // Prepend the conversation history if present
         if let Some(h) = history {
@@ -473,7 +485,7 @@ mod tests {
         let tools: Vec<Arc<dyn BaseTool>> = vec![Arc::new(Calculator)];
         let agent = ReActAgent::new(llm, tools, None);
 
-        let prompt = agent.build_prompt("计算 2 + 2", &[], None);
+        let prompt = agent.build_prompt("计算 2 + 2", &[], None, None);
 
         assert!(prompt.contains("计算 2 + 2"));
         assert!(prompt.contains("calculator"));
@@ -488,7 +500,7 @@ mod tests {
         let tools: Vec<Arc<dyn BaseTool>> = vec![Arc::new(Calculator)];
         let agent = ReActAgent::new(llm, tools, None);
 
-        let prompt = agent.build_prompt("计算 3 + 3", &[], Some("用户: 你好\n助手: 你好！"));
+        let prompt = agent.build_prompt("计算 3 + 3", &[], Some("用户: 你好\n助手: 你好！"), None);
 
         assert!(prompt.contains("之前的对话历史"));
         assert!(prompt.contains("你好"));
@@ -501,9 +513,34 @@ mod tests {
         let tools: Vec<Arc<dyn BaseTool>> = vec![Arc::new(Calculator)];
         let agent = ReActAgent::new(llm, tools, Some("你是一个数学助手".to_string()));
 
-        let prompt = agent.build_prompt("计算 4 + 4", &[], None);
+        let prompt = agent.build_prompt("计算 4 + 4", &[], None, None);
 
         assert!(prompt.contains("你是一个数学助手"));
+    }
+
+    /// FA-115: recalled semantic memory is embedded as delimited context instead
+    /// of being silently dropped, and it does not replace the history block or
+    /// the user question.
+    #[test]
+    fn test_build_prompt_with_semantic_memory() {
+        let config = create_test_config();
+        let llm = OpenAIChat::new(config);
+        let tools: Vec<Arc<dyn BaseTool>> = vec![Arc::new(Calculator)];
+        let agent = ReActAgent::new(llm, tools, None);
+
+        let memories = "Relevant memories about the user:\n- prefers metric units";
+        let prompt = agent.build_prompt("how tall am I", &[], Some("用户: 你好"), Some(memories));
+
+        assert!(prompt.contains("<remembered_context>"));
+        assert!(prompt.contains("</remembered_context>"));
+        assert!(prompt.contains("prefers metric units"));
+        // Historical context and the live question are still present once each.
+        assert!(prompt.contains("之前的对话历史"));
+        assert_eq!(prompt.matches("how tall am I").count(), 1);
+        // The remembered block precedes the question so it reads as context.
+        let memory_pos = prompt.find("<remembered_context>").unwrap();
+        let input_pos = prompt.find("how tall am I").unwrap();
+        assert!(memory_pos < input_pos);
     }
 
     /// S1 streaming mock: returns text chunk by chunk, with the last chunk

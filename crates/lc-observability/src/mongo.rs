@@ -29,9 +29,20 @@ pub struct MongoSink {
 impl MongoSink {
     /// Builds a sink from a MongoDB connection string.
     pub async fn new(uri: &str, database: &str, collection: &str) -> Result<Self, ObsError> {
-        let client = mongodb::Client::with_uri_str(uri)
-            .await
-            .map_err(|e| ObsError::Transport(format!("mongo: connect {uri}: {e}")))?;
+        let client = mongodb::Client::with_uri_str(uri).await.map_err(|e| {
+            // FA-154: the parse/init error is often logged verbatim; never
+            // interpolate the URI userinfo or credential-bearing query values.
+            let redacted = redact_mongo_uri(uri);
+            // The driver's own message may echo the original URI, so scrub it
+            // there too (skipped for an empty input, where `replace` would
+            // otherwise insert the replacement between every character).
+            let driver_error = if uri.is_empty() {
+                e.to_string()
+            } else {
+                e.to_string().replace(uri, &redacted)
+            };
+            ObsError::Transport(format!("mongo: connect {redacted}: {driver_error}"))
+        })?;
         Ok(Self::with_client(&client, database, collection))
     }
 
@@ -98,6 +109,67 @@ fn clamp_ttl_seconds(seconds: i64) -> i64 {
     seconds.max(1)
 }
 
+/// Query parameters whose values are credentials and must not appear in logs.
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "password",
+    "proxyPassword",
+    "tlsCertificateKeyFilePassword",
+    "authMechanismProperties",
+    "awsSessionToken",
+    "keyFilePath",
+];
+
+/// Redacts credentials from a MongoDB connection string for diagnostics.
+///
+/// Replaces the whole `user[:password]` userinfo with `<redacted>` and the value
+/// of every credential-bearing query parameter (see [`SENSITIVE_QUERY_KEYS`])
+/// with `<redacted>`. Scheme, hosts, database, and non-sensitive options stay
+/// readable so the message is still useful.
+fn redact_mongo_uri(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return redact_sensitive_query(uri);
+    };
+    // Authority ends at the first path/query/fragment delimiter.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    let redacted_authority = match authority.rfind('@') {
+        Some(at) => format!("<redacted>@{}", &authority[at + 1..]),
+        None => authority.to_string(),
+    };
+    format!(
+        "{scheme}://{redacted_authority}{}",
+        redact_sensitive_query(tail)
+    )
+}
+
+/// Redacts the values of sensitive query parameters, preserving their names and
+/// every non-sensitive parameter. Also handles a `#fragment` suffix.
+fn redact_sensitive_query(tail: &str) -> String {
+    let Some(query_start) = tail.find('?') else {
+        return tail.to_string();
+    };
+    let (prefix, after_question) = tail.split_at(query_start + 1);
+    let (query, fragment) = match after_question.find('#') {
+        Some(position) => (&after_question[..position], &after_question[position..]),
+        None => (after_question, ""),
+    };
+    let redacted: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, _value))
+                if SENSITIVE_QUERY_KEYS
+                    .iter()
+                    .any(|sensitive| sensitive.eq_ignore_ascii_case(key)) =>
+            {
+                format!("{key}=<redacted>")
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{prefix}{}{fragment}", redacted.join("&"))
+}
+
 #[async_trait::async_trait]
 impl MetricsSink for MongoSink {
     async fn export(&self, event: &ObsEvent) -> Result<(), ObsError> {
@@ -125,6 +197,47 @@ mod tests {
         assert_eq!(clamp_ttl_seconds(0), 1);
         assert_eq!(clamp_ttl_seconds(-5), 1);
         assert_eq!(clamp_ttl_seconds(3600), 3600);
+    }
+
+    /// FA-154: diagnostics must not carry the URI userinfo or credential query
+    /// values, while hosts and benign options stay readable.
+    #[test]
+    fn redacts_mongo_uri_credentials() {
+        let uri = "mongodb://alice:s3cret@db.example.com:27017,db2.example.com:27017/app\
+                   ?authSource=admin&replicaSet=rs0&tlsCertificateKeyFilePassword=keypass\
+                   &proxyPassword=proxysecret#frag";
+        let redacted = redact_mongo_uri(uri);
+
+        assert!(!redacted.contains("alice"), "userinfo leaked: {redacted}");
+        assert!(!redacted.contains("s3cret"), "password leaked: {redacted}");
+        assert!(
+            !redacted.contains("keypass"),
+            "query secret leaked: {redacted}"
+        );
+        assert!(
+            !redacted.contains("proxysecret"),
+            "query secret leaked: {redacted}"
+        );
+        assert!(redacted.starts_with("mongodb://<redacted>@db.example.com:27017"));
+        assert!(redacted.contains("authSource=admin"));
+        assert!(redacted.contains("replicaSet=rs0"));
+        assert!(redacted.contains("tlsCertificateKeyFilePassword=<redacted>"));
+        assert!(redacted.contains("proxyPassword=<redacted>"));
+        assert!(redacted.ends_with("#frag"));
+    }
+
+    /// A credential-free URI is left intact; sensitive query values on a plain
+    /// URI are still redacted.
+    #[test]
+    fn redaction_preserves_non_secret_uris() {
+        let plain = "mongodb://db.example.com:27017/app?replicaSet=rs0";
+        assert_eq!(redact_mongo_uri(plain), plain);
+
+        let with_password = "mongodb://db.example.com/app?password=topsecret&appName=lc";
+        assert_eq!(
+            redact_mongo_uri(with_password),
+            "mongodb://db.example.com/app?password=<redacted>&appName=lc"
+        );
     }
 
     #[tokio::test]

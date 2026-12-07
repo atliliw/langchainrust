@@ -105,9 +105,15 @@ impl RunLedger for SqliteLedger {
         for row in rows {
             let payload =
                 row.map_err(|error| LedgerError::Backend(format!("sqlite row: {error}")))?;
-            if let Ok(event) = serde_json::from_str::<DecisionEvent>(&payload) {
-                events.push(event);
-            }
+            // A stored row that cannot be decoded is corruption, not something
+            // to skip: silently returning the surviving rows made callers
+            // believe the ledger was complete. Matches the JSONL hardening.
+            let event = serde_json::from_str::<DecisionEvent>(&payload).map_err(|error| {
+                LedgerError::Backend(format!(
+                    "corrupt ledger record in sqlite for run '{run_id}': {error}"
+                ))
+            })?;
+            events.push(event);
         }
         Ok(events)
     }

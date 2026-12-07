@@ -152,70 +152,75 @@ where
         config: Option<RunnableConfig>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<Box<dyn Any + Send>, LcelError>> + Send>>, LcelError>
     {
-        // We can't forward the input stream to `self.inner.transform()` directly
-        // because the error types don't match (LcelError vs `R::Error` and
-        // `R::Error: From<LcelError>` does not hold for e.g. `Infallible`).
+        // Dispatch to `inner.transform` rather than driving every item through
+        // `inner.stream`. Steps that override `transform` (incremental parsers,
+        // aggregators) must see the whole input stream; the previous elementwise
+        // `stream` loop made `Runnable::transform` unreachable through a
+        // `RunnableSequence` and broke e.g. `llm.pipe(JsonOutputParser)`.
         //
-        // Instead we drive each input item through `inner.stream(item, ..)`
-        // **lazily**: as soon as an input item arrives it is immediately run
-        // through `stream` and its output yielded, before pulling the next input
-        // item. This matches `Runnable::transform` default semantics — a step
-        // that overrides `stream` (e.g. an LLM) yields a real token stream per
-        // item, while a step using the default `stream` (single-element) degrades
-        // to elementwise `invoke`. Downstream receives output incrementally
-        // instead of waiting for the whole input stream, and an infinite/long-lived
-        // upstream never accumulates unboundedly in memory.
-        //
-        // The stream owns a cloned `Arc` of the inner runnable, so it can keep
-        // calling `stream` per item **after** this method returns — no `&self`
-        // borrow escapes into the returned `'static` stream.
-        //
-        // Note: `?` is not usable inside `async_stream::stream!`, so errors are
-        // yielded and the stream terminates after them.
+        // The typed `transform` input carries `R::Error`, which cannot represent
+        // an upstream `LcelError`. Upstream errors are therefore stashed and
+        // close the typed input stream early; the stashed error is yielded after
+        // the transform output finishes. Downcast failures take the same path.
         use futures_util::StreamExt;
 
         let inner = Arc::clone(&self.inner);
         let config = config.clone();
         let out = async_stream::stream! {
             let mut input = input;
-            loop {
-                let boxed = match input.next().await {
-                    Some(item) => item,
-                    None => return,
-                };
-                let boxed = match boxed {
-                    Ok(b) => b,
-                    Err(e) => {
-                        yield Err(e);
-                        return;
+            let pending_error: Arc<std::sync::Mutex<Option<LcelError>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let feeder_errors = Arc::clone(&pending_error);
+            let typed_input = async_stream::stream! {
+                loop {
+                    match input.next().await {
+                        Some(Ok(boxed)) => match boxed.downcast::<I>() {
+                            Ok(typed) => yield Ok::<I, R::Error>(*typed),
+                            Err(_) => {
+                                *feeder_errors
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                    Some(LcelError::TypeMismatch(format!(
+                                        "transform_any input: expected {}",
+                                        std::any::type_name::<I>()
+                                    )));
+                                return;
+                            }
+                        },
+                        Some(Err(error)) => {
+                            *feeder_errors
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some(error);
+                            return;
+                        }
+                        None => return,
                     }
-                };
-                let typed = match boxed.downcast::<I>() {
-                    Ok(t) => *t,
-                    Err(_) => {
-                        yield Err(LcelError::TypeMismatch(format!(
-                            "transform_any input: expected {}",
-                            std::any::type_name::<I>()
-                        )));
-                        return;
-                    }
-                };
-                // drive the current item through `stream`, draining its output before pulling the next input.
-                let item_stream = match inner.stream(typed, config.clone()).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        yield Err(e.into());
-                        return;
-                    }
-                };
-                let mut any_stream = item_stream.map(|result| {
-                    result
-                        .map(|output| Box::new(output) as Box<dyn Any + Send>)
-                        .map_err(Into::into)
-                });
-                while let Some(res) = any_stream.next().await {
-                    yield res;
                 }
+            };
+
+            let mut stream = match inner.transform(Box::pin(typed_input), config.clone()).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    yield Err(error.into());
+                    return;
+                }
+            };
+            while let Some(item) = stream.next().await {
+                yield item
+                    .map(|output| Box::new(output) as Box<dyn Any + Send>)
+                    .map_err(Into::into);
+            }
+            drop(stream);
+
+            // Take the error in its own statement: holding the MutexGuard
+            // across the `yield` makes the stream non-Send.
+            let pending = pending_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(error) = pending {
+                yield Err(error);
             }
         };
         Ok(Box::pin(out))

@@ -109,6 +109,8 @@ pub use security::{
 pub use server::{
     A2AServer, AuthError, Authenticator, Principal, PushNotificationConfig, StaticBearer,
 };
+#[cfg(feature = "axum")]
+pub use server::{TaskEventStream, TaskStreamError};
 pub use store::{
     in_memory_store, FileTaskStore, InMemoryTaskStore, StoreError, StoredTask, TaskStore,
 };

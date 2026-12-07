@@ -1090,6 +1090,15 @@ pub struct TwoTierMemory {
     scorer: Arc<dyn SemanticScorer>,
     weights: DecayWeights,
     clock: Clock,
+    /// Serializes a write-through `put`, a `forget`, and a consolidation pass.
+    ///
+    /// `put` reads the long-tier presence bit and then writes; consolidation
+    /// removes a short entry and promotes it; `forget` deletes from both tiers.
+    /// Without one lock across these paths, a `put` that observed "absent" can
+    /// interleave with a promotion and leave the older promoted value in the long
+    /// tier (where it resurfaces after short-tier eviction), and a concurrent
+    /// `forget` can be undone by the promotion's in-flight insert (FA-86).
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for TwoTierMemory {
@@ -1113,6 +1122,7 @@ impl TwoTierMemory {
             scorer,
             weights,
             clock: real_clock(),
+            write_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1158,6 +1168,9 @@ impl TwoTierMemory {
     /// Promotes qualifying short-term entries of one namespace into long-term memory,
     /// removing promoted entries from the short tier. Returns the promoted keys.
     pub async fn consolidate_namespace(&self, namespace: &str) -> Result<Vec<String>, MemoryError> {
+        // Serialize against write-through `put`: the presence check and the
+        // short-tier write must not interleave with take+promote.
+        let _write = self.write_lock.lock().await;
         let policy = *self
             .policy
             .lock()
@@ -1213,6 +1226,11 @@ impl MemoryStore for TwoTierMemory {
         // value: the short tier is bounded, and evicting the fresh value used to
         // resurrect the older long-term text on the next `get`. Keeping the long
         // tier in sync means the newest value always survives eviction.
+        //
+        // The presence check and both writes are one critical section with
+        // `consolidate_namespace`, so a concurrent promotion cannot insert the
+        // older short value into the long tier between our check and write.
+        let _write = self.write_lock.lock().await;
         let in_long = self.long.contains(namespace, &item.key)?;
         let for_long = in_long.then(|| item.clone());
         self.short.put(namespace, item).await?;
@@ -1286,6 +1304,12 @@ impl MemoryStore for TwoTierMemory {
     }
 
     async fn forget(&self, namespace: &str, key: &str) -> Result<bool, MemoryError> {
+        // FA-86: participate in the promotion write lock. Consolidation removes a
+        // qualifying short-term entry and then inserts it into the long tier; without
+        // this lock a concurrent `forget` could delete the key from both tiers between
+        // those two steps and return with the key absent, only for the in-flight
+        // promotion to insert it again (resurrecting a forgotten entry).
+        let _write = self.write_lock.lock().await;
         let in_short = self.short.forget(namespace, key).await?;
         let in_long = self.long.forget(namespace, key).await?;
         Ok(in_short || in_long)
@@ -1679,6 +1703,40 @@ mod tests {
         );
     }
 
+    /// A `put` that observes "absent from the long tier" must not race a
+    /// consolidation that promotes the older short-tier value. Both paths share
+    /// one write lock, so after eviction the durable tier holds the newest text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_put_and_consolidate_do_not_resurrect_a_stale_value() {
+        for _ in 0..64 {
+            let mem = Arc::new(
+                TwoTierMemory::new(1)
+                    .with_policy(PromotionPolicy::default().with_min_importance(0.0))
+                    .with_clock(clock_at(0)),
+            );
+            mem.put("ns", item("x", "old", 0.5)).await.unwrap();
+
+            let writer = {
+                let mem = mem.clone();
+                tokio::spawn(async move { mem.put("ns", item("x", "new", 0.5)).await })
+            };
+            let promoter = {
+                let mem = mem.clone();
+                tokio::spawn(async move { mem.consolidate_namespace("ns").await })
+            };
+            writer.await.unwrap().unwrap();
+            promoter.await.unwrap().unwrap();
+
+            // Evict the short-tier copy so `get` falls back to the durable tier.
+            mem.put("ns", item("other", "evicts x", 0.5)).await.unwrap();
+            let got = mem.get("ns", "x").await.unwrap().unwrap();
+            assert_eq!(
+                got.text, "new",
+                "a concurrent consolidation resurrected the stale value"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn two_tier_search_merges_dedupes_and_ranks_on_one_scale() {
         let mem = TwoTierMemory::new(10)
@@ -1857,5 +1915,42 @@ mod tests {
         let mem = TwoTierMemory::new(4);
         assert!(mem.search(&MemoryQuery::new(" ", "x")).await.is_err());
         assert!(mem.put(" ", item("k", "v", 0.5)).await.is_err());
+    }
+
+    /// FA-86: `forget` and promotion share the write lock, so a concurrent
+    /// consolidation can never re-insert an entry that `forget` removed. Without the
+    /// lock, consolidation's take-then-upsert window let a forgotten key reappear in
+    /// the long tier after `forget` returned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_forget_and_consolidate_leave_the_key_absent() {
+        for _ in 0..128 {
+            let mem = Arc::new(
+                TwoTierMemory::new(1)
+                    .with_policy(PromotionPolicy::default().with_min_importance(0.0))
+                    .with_clock(clock_at(0)),
+            );
+            mem.put("ns", item("x", "secret fact", 0.5)).await.unwrap();
+
+            let forgetter = {
+                let mem = mem.clone();
+                tokio::spawn(async move { mem.forget("ns", "x").await })
+            };
+            let promoter = {
+                let mem = mem.clone();
+                tokio::spawn(async move { mem.consolidate_namespace("ns").await })
+            };
+            forgetter.await.unwrap().unwrap();
+            promoter.await.unwrap().unwrap();
+
+            assert!(
+                mem.get("ns", "x").await.unwrap().is_none(),
+                "a concurrent consolidation resurrected a forgotten key"
+            );
+            assert_eq!(
+                mem.len_namespace("ns").await.unwrap(),
+                0,
+                "a forgotten key must stay absent in every tier"
+            );
+        }
     }
 }

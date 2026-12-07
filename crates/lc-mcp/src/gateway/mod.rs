@@ -58,11 +58,12 @@ use std::time::SystemTime;
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::connection_manager::ConnectionManager;
+use crate::connection_manager::{ConnectionManager, ManagedToolClient};
 use crate::execution::{authorize_call, ToolCallApprover};
 use crate::health::ServerHealth;
 use crate::protocol::MCPError;
 use crate::tool_adapter::{from_mcp_error, result_to_string_or_error, MCPToolAdapter};
+use crate::tool_client::McpToolClient;
 use crate::tool_discovery::ToolDiscovery;
 use crate::tool_namespace::{NamespacedTool, ToolConflict, ToolNamespace};
 use crate::tool_timeout::call_tool_with_timeout;
@@ -82,7 +83,10 @@ use policy::ServerPolicy;
 /// Exposes the unified tool registry ([`tools`](Self::tools)), callable directly via `call("server:tool")`
 /// or converted into [`BaseTool`](Self::as_base_tools) adapters to attach to an Agent.
 pub struct MCPGateway {
-    manager: ConnectionManager,
+    /// Shared with `as_base_tools` adapters (FA-47): an adapter routes each
+    /// invocation back through the manager so the health breaker is applied
+    /// and call outcomes are reported.
+    manager: Arc<ConnectionManager>,
     /// Server name → policy.
     policies: RwLock<HashMap<String, ServerPolicy>>,
     /// Unified tool registry: full_name → (server, raw) routing + definition.
@@ -93,6 +97,9 @@ pub struct MCPGateway {
     discovery: RwLock<ToolDiscovery>,
     /// Server names whose tools have been synced (idempotent sync).
     synced: RwLock<HashSet<String>>,
+    /// Serializes `sync` so two concurrent calls for the same server cannot
+    /// both pass the `synced` check and double-register its tools.
+    sync_lock: Mutex<()>,
     /// Per-server rate limiter. Stored behind an `Arc<StdMutex<_>>` so the
     /// same shared bucket can be handed to `as_base_tools` adapters (M1, framework
     /// review): a tool reduced to a `BaseTool` must throttle against the *same*
@@ -116,12 +123,13 @@ impl MCPGateway {
     /// Creates a Gateway (default audit cap 1000 entries).
     pub fn new() -> Self {
         Self {
-            manager: ConnectionManager::new(),
+            manager: Arc::new(ConnectionManager::new()),
             policies: RwLock::new(HashMap::new()),
             namespace: RwLock::new(ToolNamespace::new()),
             definitions: RwLock::new(HashMap::new()),
             discovery: RwLock::new(ToolDiscovery::new()),
             synced: RwLock::new(HashSet::new()),
+            sync_lock: Mutex::new(()),
             rate_limiters: Mutex::new(HashMap::new()),
             approver: RwLock::new(None),
             audit: Arc::new(StdMutex::new(VecDeque::new())),
@@ -177,8 +185,15 @@ impl MCPGateway {
 
     /// Syncs a server's tools into the unified registry (lazy connection; idempotent).
     ///
-    /// Returns an error on connection failure / conflict-policy rejection; already-registered entries are not rolled back.
+    /// Returns an error on connection failure / conflict-policy rejection. FA-04:
+    /// namespace registration is transactional, so a rejected tool set leaves the
+    /// namespace untouched (no partially inserted tools, no synced marker) and an
+    /// ordinary retry can succeed once the conflict is resolved.
     pub async fn sync(&self, server: &str) -> Result<Vec<NamespacedTool>, MCPError> {
+        // One sync at a time: the `synced` check below must not race a second
+        // caller into registering the same tools (the second registration used
+        // to fail on already-present names, despite the idempotency contract).
+        let _guard = self.sync_lock.lock().await;
         if self.synced.read().await.contains(server) {
             return Ok(self.tools_for_server(server).await);
         }
@@ -366,7 +381,10 @@ impl MCPGateway {
     /// Each adapter automatically carries the namespace prefix + per-server timeout and the
     /// same A16 fail-closed execution gate the unified `call` entry enforces (sandbox / explicit
     /// unattended opt-in / the Gateway's approval gate) — invoking an adapter directly cannot
-    /// bypass it. Tools must be `sync`ed first before they can be converted.
+    /// bypass it. FA-47: adapters are also manager-backed, so every invocation re-checks the
+    /// health breaker and reports success/failure, just like `call` (a stale pre-acquired client
+    /// can no longer keep calling a server after its breaker opened). Tools must be `sync`ed
+    /// first before they can be converted.
     pub async fn as_base_tools(&self) -> Result<Vec<Arc<dyn BaseTool>>, MCPError> {
         let approver = self.approver.read().await.clone();
         // M1 (framework review): the ring is shared (Arc) with the unified `call`
@@ -378,15 +396,22 @@ impl MCPGateway {
             self.rate_limiters.lock().await.clone();
         let mut out = Vec::new();
         for nt in self.tools().await {
-            let client = self.manager.client(&nt.server).await?;
             let policy = self.policies.read().await.get(&nt.server).cloned();
             let execution = policy
                 .as_ref()
                 .map(|p| p.execution.clone())
                 .unwrap_or_default();
-            let mut adapter = MCPToolAdapter::namespaced(client, &nt.server, nt.definition)
-                .with_execution_policy(execution)
-                .with_shared_audit(shared_audit.clone());
+            // FA-47: do NOT hand the adapter a pre-acquired client. The adapter
+            // gets a manager-backed client so every invocation re-checks the
+            // breaker and reports its outcome, exactly like `call`.
+            let client: Arc<dyn McpToolClient> = Arc::new(ManagedToolClient::new(
+                self.manager.clone(),
+                nt.server.clone(),
+            ));
+            let mut adapter =
+                MCPToolAdapter::namespaced_from_client(client, &nt.server, nt.definition)
+                    .with_execution_policy(execution)
+                    .with_shared_audit(shared_audit.clone());
             if let Some(limiter) = limiter_by_server.get(&nt.server) {
                 adapter = adapter.with_shared_rate_limiter(Arc::clone(limiter));
             }
@@ -407,8 +432,22 @@ impl MCPGateway {
     }
 
     /// Reaps all tripped (broken) servers (P2-5).
+    ///
+    /// FA-44: reaping also drops every gateway-side registration for the
+    /// removed servers (policy, synced marker, namespace/definitions/discovery
+    /// entries and rate limiter). A later registration under the same name then
+    /// performs a fresh `tools/list` and cannot keep serving the old tool set.
     pub async fn reap_unhealthy(&self) -> Vec<String> {
-        self.manager.reap_unhealthy().await
+        let removed = self.manager.reap_unhealthy().await;
+        if !removed.is_empty() {
+            // Serialize against `sync` so a concurrent sync cannot re-install
+            // entries for a server this reap is forgetting.
+            let _guard = self.sync_lock.lock().await;
+            for name in &removed {
+                self.forget_server(name).await;
+            }
+        }
+        removed
     }
 
     /// Manually triggers a round of idle reaping.
@@ -474,6 +513,27 @@ impl MCPGateway {
                 })
             })
             .collect()
+    }
+
+    /// Drops all gateway-side state for a server that was reaped (FA-44).
+    ///
+    /// The connection manager has already removed the server; leaving the
+    /// policy/synced/namespace/definitions/discovery/limiter entries behind
+    /// made a same-name re-registration replay the stale tool list instead of
+    /// fetching the new server's tools.
+    async fn forget_server(&self, server: &str) {
+        let removed_tools = self.namespace.write().await.remove_server(server);
+        {
+            let mut defs = self.definitions.write().await;
+            let mut disc = self.discovery.write().await;
+            for full_name in &removed_tools {
+                defs.remove(full_name);
+                disc.remove(full_name);
+            }
+        }
+        self.synced.write().await.remove(server);
+        self.policies.write().await.remove(server);
+        self.rate_limiters.lock().await.remove(server);
     }
 
     /// Records one unified audit entry (ring buffer, cap max_audit).

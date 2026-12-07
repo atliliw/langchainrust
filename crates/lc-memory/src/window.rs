@@ -42,6 +42,10 @@ pub struct ConversationBufferWindowMemory {
 
     /// Whether to return message objects
     return_messages: bool,
+
+    /// FA-140/FA-161: summary of compacted history, kept outside the window so
+    /// it cannot be evicted by later turns. Prepended on load.
+    compacted_summary: Option<String>,
 }
 
 impl ConversationBufferWindowMemory {
@@ -57,6 +61,7 @@ impl ConversationBufferWindowMemory {
             output_key: "output".to_string(),
             memory_key: "history".to_string(),
             return_messages: false,
+            compacted_summary: None,
         }
     }
 
@@ -106,11 +111,13 @@ impl ConversationBufferWindowMemory {
     fn get_window_messages(&self) -> Vec<Message> {
         let messages = self.chat_memory.messages();
         let total = messages.len();
-        if total == 0 {
+        // FA-77: a zero-round window has no turns to expose. Without this guard the
+        // backward Human search below selected the last turn anyway.
+        if total == 0 || self.k == 0 {
             return Vec::new();
         }
 
-        let max_messages = self.k * 2;
+        let max_messages = self.k.saturating_mul(2);
         if total <= max_messages {
             return messages.to_vec();
         }
@@ -167,6 +174,14 @@ impl BaseMemory for ConversationBufferWindowMemory {
         vec![&self.memory_key]
     }
 
+    fn input_key(&self) -> &str {
+        &self.input_key
+    }
+
+    fn output_key(&self) -> &str {
+        &self.output_key
+    }
+
     async fn load_memory_variables(
         &self,
         _inputs: &HashMap<String, String>,
@@ -176,20 +191,37 @@ impl BaseMemory for ConversationBufferWindowMemory {
         if self.return_messages {
             // 0.25.0 D6 (M-me5): propagate folding failures instead of
             // silently injecting Null.
-            let messages: Vec<Value> = self
-                .get_window_messages()
-                .iter()
-                .map(serialize_message_to_prompt)
-                .collect::<Result<Vec<_>, MemoryError>>()?;
+            let mut messages: Vec<Value> = Vec::new();
+            if let Some(summary) = &self.compacted_summary {
+                messages.push(serialize_message_to_prompt(&Message::system(
+                    summary.clone(),
+                ))?);
+            }
+            messages.extend(
+                self.get_window_messages()
+                    .iter()
+                    .map(serialize_message_to_prompt)
+                    .collect::<Result<Vec<_>, MemoryError>>()?,
+            );
             result.insert(self.memory_key.clone(), Value::Array(messages));
         } else {
-            result.insert(
-                self.memory_key.clone(),
-                Value::String(self.buffer_as_string()),
-            );
+            let window = self.buffer_as_string();
+            let history = match &self.compacted_summary {
+                Some(summary) if window.is_empty() => format!("System: {summary}"),
+                Some(summary) => format!("System: {summary}\n{window}"),
+                None => window,
+            };
+            result.insert(self.memory_key.clone(), Value::String(history));
         }
 
         Ok(result)
+    }
+
+    /// FA-140/FA-161: keep the compacted-history summary outside the window so
+    /// later turns cannot evict it. Returns true (supported).
+    fn set_compacted_summary(&mut self, summary: String) -> bool {
+        self.compacted_summary = Some(summary);
+        true
     }
 
     async fn save_context(
@@ -197,15 +229,18 @@ impl BaseMemory for ConversationBufferWindowMemory {
         inputs: &HashMap<String, String>,
         outputs: &HashMap<String, String>,
     ) -> Result<(), MemoryError> {
-        // M76: Return error when required keys are missing instead of silently skipping
+        // M76: Return error when required keys are missing instead of silently skipping.
+        // FA-76: validate BOTH keys before touching the history. The old order appended
+        // the user turn and only then failed on the missing output key, so a retry
+        // duplicated that turn and left an incomplete turn in the buffer.
         let input = inputs.get(&self.input_key).ok_or_else(|| {
             MemoryError::SaveError(format!("Missing input key '{}'", self.input_key))
         })?;
-        self.chat_memory.add_user_message(input);
-
         let output = outputs.get(&self.output_key).ok_or_else(|| {
             MemoryError::SaveError(format!("Missing output key '{}'", self.output_key))
         })?;
+
+        self.chat_memory.add_user_message(input);
         self.chat_memory.add_ai_message(output);
 
         Ok(())
@@ -213,6 +248,7 @@ impl BaseMemory for ConversationBufferWindowMemory {
 
     async fn clear(&mut self) -> Result<(), MemoryError> {
         self.chat_memory.clear();
+        self.compacted_summary = None;
         Ok(())
     }
 }
@@ -277,5 +313,70 @@ mod tests {
 
         memory.clear().await.unwrap();
         assert_eq!(memory.chat_memory().len(), 0);
+    }
+
+    /// FA-76: a save that fails on the output key must not mutate the history, so a
+    /// retry cannot duplicate the user turn or expose a half-turn.
+    #[tokio::test]
+    async fn missing_output_key_leaves_history_unchanged_for_retry() {
+        let mut memory = ConversationBufferWindowMemory::new(2);
+
+        let inputs = HashMap::from([("input".to_string(), "question".to_string())]);
+        let missing_output = HashMap::new();
+
+        assert!(memory.save_context(&inputs, &missing_output).await.is_err());
+        assert_eq!(
+            memory.chat_memory().len(),
+            0,
+            "a failed save must not append the user turn"
+        );
+
+        // Retrying the same turn succeeds exactly once.
+        let outputs = HashMap::from([("output".to_string(), "answer".to_string())]);
+        memory.save_context(&inputs, &outputs).await.unwrap();
+        assert_eq!(memory.chat_memory().len(), 2);
+        assert_eq!(memory.chat_memory().messages()[0].content, "question");
+        assert_eq!(memory.chat_memory().messages()[1].content, "answer");
+    }
+
+    /// FA-140/FA-161: the inherited summary lives outside the window, so it is
+    /// still present after later turns have evicted the original dialogue.
+    #[tokio::test]
+    async fn compacted_summary_survives_window_eviction() {
+        let mut memory = ConversationBufferWindowMemory::new(1);
+        assert!(memory.set_compacted_summary("[context summary] old".to_string()));
+
+        for i in 1..=2 {
+            let inputs = HashMap::from([("input".to_string(), format!("Question{i}"))]);
+            let outputs = HashMap::from([("output".to_string(), format!("Answer{i}"))]);
+            memory.save_context(&inputs, &outputs).await.unwrap();
+        }
+
+        let vars = memory.load_memory_variables(&HashMap::new()).await.unwrap();
+        let history = vars.get("history").unwrap().as_str().unwrap();
+        assert!(
+            history.starts_with("System: [context summary] old"),
+            "the summary must outlive the evicted window: {history:?}"
+        );
+        assert!(history.contains("Question2"));
+        assert!(!history.contains("Question1"));
+    }
+
+    /// FA-77: a window of zero rounds must expose no turns even though the backing
+    /// buffer still holds the last human turn.
+    #[tokio::test]
+    async fn zero_sized_window_exposes_no_turns() {
+        let mut memory = ConversationBufferWindowMemory::new(0);
+        let inputs = HashMap::from([("input".to_string(), "question".to_string())]);
+        let outputs = HashMap::from([("output".to_string(), "answer".to_string())]);
+        memory.save_context(&inputs, &outputs).await.unwrap();
+
+        assert_eq!(memory.chat_memory().len(), 2);
+        let vars = memory.load_memory_variables(&HashMap::new()).await.unwrap();
+        assert_eq!(
+            vars.get("history").unwrap().as_str().unwrap(),
+            "",
+            "k = 0 must return an empty window"
+        );
     }
 }

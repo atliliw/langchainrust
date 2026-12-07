@@ -230,6 +230,17 @@ pub trait StreamingOutputGuardrail: Send + Sync {
     /// reused across independent streams (K2). Defaults to a no-op; stateful rails like
     /// [`crate::pii::PiiRedactionGuardrail`] override it to clear their buffer.
     fn reset(&self) {}
+
+    /// Returns an independent instance carrying fresh per-stream state, or `None` when the
+    /// rail is stateless.
+    ///
+    /// [`GuardedAgent::invoke_stream`](crate::guarded_agent::GuardedAgent::invoke_stream) forks every
+    /// streaming rail once per invocation, so two concurrently active guarded streams can
+    /// never share one hold-back buffer or release cursor. Stateful rails must override
+    /// this; the default `None` reuses the shared `Arc`, which is safe for stateless rails.
+    fn fork_stream_state(&self) -> Option<Arc<dyn StreamingOutputGuardrail>> {
+        None
+    }
 }
 
 /// Guardrails configuration

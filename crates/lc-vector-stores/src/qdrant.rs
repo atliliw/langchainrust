@@ -3,15 +3,16 @@
 
 use crate::hybrid_native::{NativeHybridQuery, NativeHybridSearch};
 use crate::{
-    validate_namespace, Document, FilterOp, MetadataFilter, SearchResult, VectorStore,
-    VectorStoreError,
+    validate_document_id, validate_namespace, Document, FilterOp, MetadataFilter, SearchResult,
+    VectorStore, VectorStoreError,
 };
 use async_trait::async_trait;
 use qdrant_client::{
     qdrant::{
-        Condition, CreateCollectionBuilder, DeletePointsBuilder, Distance, Filter, Fusion, PointId,
-        PointStruct, PrefetchQuery, PrefetchQueryBuilder, Query, QueryPointsBuilder, Range,
-        ScoredPoint, UpsertPointsBuilder, VectorParamsBuilder,
+        vector_output, vectors_output::VectorsOptions, Condition, CreateCollectionBuilder,
+        DeletePointsBuilder, Distance, Filter, Fusion, GetPointsBuilder, PointId, PointStruct,
+        PrefetchQuery, PrefetchQueryBuilder, Query, QueryPointsBuilder, Range, ScoredPoint,
+        UpsertPointsBuilder, VectorParamsBuilder, VectorsOutput,
     },
     Payload, Qdrant,
 };
@@ -262,6 +263,12 @@ impl QdrantVectorStore {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
+        validate_namespace(namespace)?;
+        for document in &documents {
+            if let Some(id) = &document.id {
+                validate_document_id(id)?;
+            }
+        }
         for embedding in &embeddings {
             if embedding.len() != self.config.vector_size {
                 return Err(VectorStoreError::StorageError(format!(
@@ -284,11 +291,16 @@ impl QdrantVectorStore {
             payload.insert("content", doc.content.clone());
             payload.insert("doc_id", user_id.clone());
             payload.insert("namespace", namespace.to_string());
-            for (key, value) in &doc.metadata {
-                if key == "content" || key == "doc_id" || key == "namespace" {
-                    continue;
-                }
-                payload.insert(key.clone(), value.clone());
+            // FA-45: caller metadata keys that collide with an internal field
+            // go into the reserved envelope so they survive the round trip
+            // instead of being silently dropped. Non-colliding keys stay at
+            // the top level, where server-side filters can reach them.
+            let (top_level, envelope) = split_caller_metadata(&doc.metadata);
+            for (key, value) in top_level {
+                payload.insert(key, value);
+            }
+            if let Some(envelope) = envelope {
+                payload.insert(USER_METADATA_ENVELOPE, envelope);
             }
 
             points.push(PointStruct::new(point_id, embedding, payload));
@@ -306,6 +318,67 @@ impl QdrantVectorStore {
             })?;
         Ok(ids)
     }
+}
+
+/// Reserved payload keys the store writes for its own bookkeeping.
+const RESERVED_PAYLOAD_KEYS: [&str; 3] = ["content", "doc_id", "namespace"];
+
+/// Reserved payload key holding caller metadata that would otherwise collide
+/// with an internal field.
+const USER_METADATA_ENVELOPE: &str = "_lc_user_metadata";
+
+/// Splits caller metadata into top-level payload entries and the reserved
+/// envelope.
+///
+/// FA-45: keys named `content` / `doc_id` / `namespace` would otherwise be
+/// overwritten by internal fields (or skipped on write), so they are preserved
+/// inside [`USER_METADATA_ENVELOPE`] and merged back on read. All other keys
+/// stay top-level and remain filterable.
+fn split_caller_metadata(
+    metadata: &HashMap<String, Value>,
+) -> (Vec<(String, Value)>, Option<Value>) {
+    let mut top_level = Vec::new();
+    let mut envelope = serde_json::Map::new();
+    for (key, value) in metadata {
+        if RESERVED_PAYLOAD_KEYS.contains(&key.as_str()) || key == USER_METADATA_ENVELOPE {
+            envelope.insert(key.clone(), value.clone());
+        } else {
+            top_level.push((key.clone(), value.clone()));
+        }
+    }
+    let envelope = if envelope.is_empty() {
+        None
+    } else {
+        Some(Value::Object(envelope))
+    };
+    (top_level, envelope)
+}
+
+/// Builds caller-visible metadata from a Qdrant payload map, merging any
+/// colliding keys out of the reserved envelope.
+fn metadata_from_payload(
+    payload: &HashMap<String, qdrant_client::qdrant::Value>,
+) -> HashMap<String, Value> {
+    let mut metadata = HashMap::new();
+    for (key, value) in payload {
+        if RESERVED_PAYLOAD_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if key == USER_METADATA_ENVELOPE {
+            // Restore colliding caller keys; the envelope itself is internal.
+            if let Some(Value::Object(fields)) = payload_value_to_json(value) {
+                metadata.extend(fields);
+            }
+            continue;
+        }
+        // M-21: preserve the original value (number / bool / object), not just
+        // strings — previously numeric/bool metadata was silently dropped on
+        // round-trip (server-side filtering matched, but the returned type was lost).
+        if let Some(json) = payload_value_to_json(value) {
+            metadata.insert(key.clone(), json);
+        }
+    }
+    metadata
 }
 
 /// Payload filter selecting exactly one namespace.
@@ -330,6 +403,47 @@ fn payload_value_to_json(value: &qdrant_client::qdrant::Value) -> Option<serde_j
     serde_json::to_value(value.clone()).ok()
 }
 
+/// Extracts the dense vector data from a Qdrant vectors output (FA-97).
+///
+/// The store writes one unnamed dense vector, so the unnamed vector is
+/// preferred. A collection configured with a single named vector returns it
+/// through `VectorsOptions::Vectors`; that sole entry is used rather than
+/// reporting a false `None`. Qdrant's conventional names for the default
+/// vector (`""` and `"default"`) are tried next if several named vectors
+/// exist, and anything else is ambiguous, so it yields `None`.
+fn dense_vector_from_output(vectors: Option<&VectorsOutput>) -> Option<Vec<f32>> {
+    let vectors = vectors?;
+    if let Some(vector) = vectors.get_vector() {
+        return dense_vector_data(vector);
+    }
+    let Some(VectorsOptions::Vectors(named)) = vectors.vectors_options.as_ref() else {
+        return None;
+    };
+    if let Some(vector) = named
+        .vectors
+        .get("")
+        .or_else(|| named.vectors.get("default"))
+    {
+        return dense_vector_data(vector.clone().into_vector());
+    }
+    if named.vectors.len() == 1 {
+        return named
+            .vectors
+            .values()
+            .next()
+            .and_then(|vector| dense_vector_data(vector.clone().into_vector()));
+    }
+    None
+}
+
+/// Returns the data of a dense vector, rejecting sparse/multi/other forms.
+fn dense_vector_data(vector: vector_output::Vector) -> Option<Vec<f32>> {
+    match vector {
+        vector_output::Vector::Dense(dense) => Some(dense.data),
+        _ => None,
+    }
+}
+
 /// Maps a Qdrant `ScoredPoint` to a [`SearchResult`].
 ///
 /// Pure (0.21.0 S4.3): extracted from the inline map so the native-hybrid path
@@ -350,17 +464,7 @@ pub(crate) fn scored_point_to_result(scored_point: ScoredPoint) -> SearchResult 
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let mut metadata = HashMap::new();
-    for (key, value) in &payload {
-        if key != "content" && key != "doc_id" && key != "namespace" {
-            // M-21: preserve the original value (number / bool / object), not just
-            // strings — previously numeric/bool metadata was silently dropped on
-            // round-trip (server-side filtering matched, but the returned type was lost).
-            if let Some(json) = payload_value_to_json(value) {
-                metadata.insert(key.clone(), json);
-            }
-        }
-    }
+    let metadata = metadata_from_payload(&payload);
 
     SearchResult {
         document: Document {
@@ -528,6 +632,11 @@ impl VectorStore for QdrantVectorStore {
         self.add_documents(documents, embeddings).await
     }
 
+    fn upsert_is_in_place(&self) -> bool {
+        // Deterministic point ids written through `upsert_points`.
+        true
+    }
+
     async fn upsert_documents_in_namespace(
         &self,
         documents: Vec<Document>,
@@ -636,15 +745,7 @@ impl VectorStore for QdrantVectorStore {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
 
-            let mut metadata = HashMap::new();
-            for (key, value) in &payload_map {
-                if key != "content" && key != "doc_id" && key != "namespace" {
-                    // M-21: preserve original number/bool/object values, not only strings.
-                    if let Some(json) = payload_value_to_json(value) {
-                        metadata.insert(key.clone(), json);
-                    }
-                }
-            }
+            let metadata = metadata_from_payload(&payload_map);
 
             Ok(Some(Document {
                 content,
@@ -670,21 +771,41 @@ impl VectorStore for QdrantVectorStore {
                     .query(vec![0.0; self.config.vector_size])
                     .filter(filter)
                     .limit(1)
-                    .with_payload(true),
+                    .with_payload(true)
+                    // FA-97: Qdrant omits vectors unless asked for them, so the
+                    // previous request returned payload only and this method
+                    // reported an existing embedding as `None`.
+                    .with_vectors(true),
             )
             .await
             .map_err(|e| VectorStoreError::StorageError(format!("failed to get vector: {}", e)))?;
 
-        if let Some(point) = results.result.first() {
-            if let Some(vectors) = &point.vectors {
-                if let Some(qdrant_client::qdrant::vector_output::Vector::Dense(dense)) =
-                    vectors.get_vector()
-                {
-                    return Ok(Some(dense.data.clone()));
-                }
-            }
+        let Some(point) = results.result.first() else {
+            return Ok(None);
+        };
+        if let Some(vector) = dense_vector_from_output(point.vectors.as_ref()) {
+            return Ok(Some(vector));
         }
-        Ok(None)
+
+        // FA-97: a server or proxy can still answer a query without vectors.
+        // Re-fetch the exact returned point by id with vectors enabled so a
+        // payload-only response is not mistaken for a missing embedding.
+        let Some(point_id) = point.id.clone() else {
+            return Ok(None);
+        };
+        let fetched = self
+            .client
+            .get_points(
+                GetPointsBuilder::new(&self.config.collection_name, vec![point_id])
+                    .with_vectors(true),
+            )
+            .await
+            .map_err(|e| VectorStoreError::StorageError(format!("failed to get vector: {}", e)))?;
+
+        Ok(fetched
+            .result
+            .first()
+            .and_then(|point| dense_vector_from_output(point.vectors.as_ref())))
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
@@ -752,10 +873,21 @@ fn deterministic_point_uuid(collection: &str, namespace: &str, doc_id: &str) -> 
     let uuid_namespace = uuid::uuid!("167f0e54-3d37-4a72-a58b-8b2a1c6d5f10");
     // Keep the pre-namespace key for the default namespace so existing points
     // keep the same id (re-ingest stays an upsert, not a duplicate).
+    //
+    // Non-empty namespaces use a `\0` marker plus byte-length prefixes. `\0`
+    // cannot appear in a validated document id, so a default-namespace key can
+    // never collide with a namespaced one, and the length prefixes make
+    // `(namespace, doc_id)` decomposition unambiguous even when either side
+    // contains `:` (the old `collection:namespace:doc_id` let `(a:b, c)` and
+    // `(a, b:c)` map to the same point).
     let key = if namespace.is_empty() {
         format!("{collection}:{doc_id}")
     } else {
-        format!("{collection}:{namespace}:{doc_id}")
+        format!(
+            "{collection}:\u{0}{}:{namespace}{}:{doc_id}",
+            namespace.len(),
+            doc_id.len()
+        )
     };
     Uuid::new_v5(&uuid_namespace, key.as_bytes())
 }
@@ -782,6 +914,46 @@ mod tests {
         assert_eq!(config.collection_name, "test_collection");
         assert_eq!(config.vector_size, 3072);
         assert!(matches!(config.distance, QdrantDistance::Euclid));
+    }
+
+    /// FA-45: caller metadata keys that collide with an internal payload field
+    /// round-trip through the reserved envelope instead of being dropped.
+    #[test]
+    fn reserved_metadata_roundtrips_through_envelope() {
+        let mut caller = HashMap::new();
+        caller.insert("content".to_string(), serde_json::json!("caller body"));
+        caller.insert("doc_id".to_string(), serde_json::json!("caller-id"));
+        caller.insert("source".to_string(), serde_json::json!("x"));
+
+        let (top_level, envelope) = split_caller_metadata(&caller);
+        assert_eq!(
+            top_level.len(),
+            1,
+            "only the non-colliding key stays top-level"
+        );
+        let envelope = envelope.expect("reserved keys use the envelope");
+
+        let mut payload = Payload::new();
+        payload.insert("content", "real body");
+        payload.insert("doc_id", "real-id");
+        payload.insert("namespace", "");
+        for (key, value) in top_level {
+            payload.insert(key, value);
+        }
+        payload.insert(USER_METADATA_ENVELOPE, envelope);
+
+        let stored: HashMap<String, qdrant_client::qdrant::Value> = payload.into();
+        let restored = metadata_from_payload(&stored);
+        assert_eq!(
+            restored.get("content").and_then(Value::as_str),
+            Some("caller body")
+        );
+        assert_eq!(
+            restored.get("doc_id").and_then(Value::as_str),
+            Some("caller-id")
+        );
+        assert_eq!(restored.get("source").and_then(Value::as_str), Some("x"));
+        assert!(!restored.contains_key(USER_METADATA_ENVELOPE));
     }
 
     /// S3: single-field Eq → must match condition.
@@ -891,6 +1063,78 @@ mod tests {
             empty_in,
             Err(VectorStoreError::UnsupportedFilter(_))
         ));
+    }
+
+    /// FA-97: the unnamed dense vector is returned from a vectors output.
+    #[test]
+    fn dense_vector_reads_unnamed_vector() {
+        let output = VectorsOutput {
+            vectors_options: Some(VectorsOptions::Vector(
+                qdrant_client::qdrant::VectorOutput {
+                    vector: Some(vector_output::Vector::Dense(
+                        qdrant_client::qdrant::DenseVector {
+                            data: vec![0.25, 0.5, 0.75],
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+        };
+        assert_eq!(
+            dense_vector_from_output(Some(&output)),
+            Some(vec![0.25, 0.5, 0.75])
+        );
+    }
+
+    /// FA-97: a collection with one named vector must not report `None`.
+    #[test]
+    fn dense_vector_reads_single_named_vector() {
+        let named = qdrant_client::qdrant::NamedVectorsOutput {
+            vectors: HashMap::from([(
+                "custom".to_string(),
+                qdrant_client::qdrant::VectorOutput {
+                    vector: Some(vector_output::Vector::Dense(
+                        qdrant_client::qdrant::DenseVector {
+                            data: vec![1.0, 2.0],
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )]),
+        };
+        let output = VectorsOutput {
+            vectors_options: Some(VectorsOptions::Vectors(named)),
+        };
+        assert_eq!(
+            dense_vector_from_output(Some(&output)),
+            Some(vec![1.0, 2.0])
+        );
+    }
+
+    /// FA-97: payload-only (absent vectors) is a genuine `None`, not a panic,
+    /// and sparse vectors are not mistaken for dense embeddings.
+    #[test]
+    fn dense_vector_handles_missing_and_non_dense_output() {
+        assert_eq!(dense_vector_from_output(None), None);
+        assert_eq!(
+            dense_vector_from_output(Some(&VectorsOutput::default())),
+            None
+        );
+
+        let sparse = VectorsOutput {
+            vectors_options: Some(VectorsOptions::Vector(
+                qdrant_client::qdrant::VectorOutput {
+                    vector: Some(vector_output::Vector::Sparse(
+                        qdrant_client::qdrant::SparseVector {
+                            values: vec![1.0],
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+        };
+        assert_eq!(dense_vector_from_output(Some(&sparse)), None);
     }
 }
 

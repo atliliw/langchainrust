@@ -250,6 +250,15 @@ fn uct(nodes: &[LatsNode], parent_visits: usize, child: usize, exploration: f32)
     average + bonus
 }
 
+/// Outcome of one simulated rollout.
+struct Rollout {
+    /// Value used for backpropagation (1.0 for a terminal success).
+    value: f32,
+    /// Root-to-terminal path when the rollout ended in success, even though the
+    /// terminal node itself was never added to the search tree.
+    success_path: Option<Vec<LatsStep>>,
+}
+
 /// Language Agent Tree Search orchestrator (A3).
 pub struct LatsAgent {
     expander: Agent,
@@ -297,6 +306,8 @@ impl LatsAgent {
                 terminal: false,
                 success: false,
             }];
+
+            let mut successful_rollout: Option<Vec<LatsStep>> = None;
 
             for _ in 0..self.config.iterations {
                 ctx.check_governor()?;
@@ -371,7 +382,13 @@ impl LatsAgent {
                 // 3. Simulate from the new node (or the selected one when the
                 //    expansion produced nothing).
                 let start = expanded.first().copied().unwrap_or(current);
-                let value = self.rollout(objective, &nodes, start, ctx).await?;
+                let rollout = self.rollout(objective, &nodes, start, ctx).await?;
+                // A successful terminal reached by simulation is a real answer
+                // even if that exact path is never expanded into the tree.
+                if successful_rollout.is_none() {
+                    successful_rollout = rollout.success_path;
+                }
+                let value = rollout.value;
 
                 // 4. Backpropagate.
                 let mut cursor = Some(start);
@@ -382,7 +399,7 @@ impl LatsAgent {
                 }
             }
 
-            let result = self.best_result(&nodes)?;
+            let result = self.best_result(&nodes, successful_rollout.as_deref())?;
             Ok(result)
         }
         .await;
@@ -430,10 +447,13 @@ impl LatsAgent {
         nodes: &[LatsNode],
         start: usize,
         ctx: &RunContext,
-    ) -> Result<f32, AgentError> {
+    ) -> Result<Rollout, AgentError> {
         let mut path = path_of(nodes, start);
         if nodes[start].terminal {
-            return Ok(if nodes[start].success { 1.0 } else { 0.0 });
+            return Ok(Rollout {
+                value: if nodes[start].success { 1.0 } else { 0.0 },
+                success_path: nodes[start].success.then_some(path),
+            });
         }
 
         let mut remaining = self.config.depth.saturating_sub(nodes[start].depth);
@@ -454,7 +474,10 @@ impl LatsAgent {
                 observation: outcome.observation,
             });
             if outcome.done {
-                return Ok(if outcome.success { 1.0 } else { 0.0 });
+                return Ok(Rollout {
+                    value: if outcome.success { 1.0 } else { 0.0 },
+                    success_path: outcome.success.then_some(path),
+                });
             }
             remaining -= 1;
         }
@@ -466,11 +489,19 @@ impl LatsAgent {
                 ctx,
             )
             .await?;
-        parse_score(&response)
-            .ok_or_else(|| AgentError::Other(format!("LATS: unparseable score: {response}")))
+        let value = parse_score(&response)
+            .ok_or_else(|| AgentError::Other(format!("LATS: unparseable score: {response}")))?;
+        Ok(Rollout {
+            value,
+            success_path: None,
+        })
     }
 
-    fn best_result(&self, nodes: &[LatsNode]) -> Result<LatsResult, AgentError> {
+    fn best_result(
+        &self,
+        nodes: &[LatsNode],
+        successful_rollout: Option<&[LatsStep]>,
+    ) -> Result<LatsResult, AgentError> {
         let average = |node: &LatsNode| {
             if node.visits == 0 {
                 0.0
@@ -490,10 +521,21 @@ impl LatsAgent {
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .then_with(|| left.depth.cmp(&right.depth))
-            })
-            .ok_or_else(|| AgentError::Other("LATS: no actions were explored".to_string()))?;
+            });
 
-        let best_path = path_of(nodes, best.id);
+        // Prefer a tree node that ended in success (stable tree selection), then
+        // a successful simulated rollout, then the best dead-end node for
+        // inspection.
+        let (best_path, success) = match (best, successful_rollout) {
+            (Some(best), _) if best.success => (path_of(nodes, best.id), true),
+            (_, Some(path)) => (path.to_vec(), true),
+            (Some(best), None) => (path_of(nodes, best.id), false),
+            (None, None) => {
+                return Err(AgentError::Other(
+                    "LATS: no actions were explored".to_string(),
+                ))
+            }
+        };
         let answer = best_path
             .last()
             .map(|step| {
@@ -508,7 +550,7 @@ impl LatsAgent {
         Ok(LatsResult {
             answer,
             best_path,
-            success: best.success,
+            success,
             iterations: self.config.iterations,
             nodes: nodes.to_vec(),
         })
@@ -701,6 +743,31 @@ mod tests {
 
         let err = lats.run_detailed("goal", &ctx()).await.unwrap_err();
         assert!(err.to_string().contains("unparseable actions"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn successful_rollout_path_is_returned_even_if_not_expanded() {
+        // One iteration expands only depth 1; the rollout reaches count 3 at
+        // depth 3, so that terminal node never enters `nodes`.
+        let expander = Scripted::new(vec![
+            r#"{"actions":["add1"]}"#,
+            r#"{"actions":["add1"]}"#,
+            r#"{"actions":["add1"]}"#,
+        ]);
+        let lats = LatsAgent::new(
+            expander,
+            Arc::new(PartialEvaluator),
+            CounterEnv::new(),
+            LatsConfig::new(1, 3, 1),
+        );
+
+        let result = lats.run_detailed("reach count 3", &ctx()).await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.best_path.len(), 3);
+        assert_eq!(result.answer, "count=3");
+        // The success came from the rollout, not from an expanded tree node.
+        assert!(result.nodes.iter().all(|node| !node.success));
+        assert!(result.nodes.iter().all(|node| node.depth <= 1));
     }
 
     #[tokio::test]

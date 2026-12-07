@@ -235,7 +235,9 @@ impl ConversationRetrievalChain {
 
     async fn load_history(&self, question: &str) -> Result<Vec<Message>, ChainError> {
         let memory = self.memory.lock().await;
-        let inputs = HashMap::from([(self.input_key.clone(), question.to_string())]);
+        // FA-122: the memory's own key, not the chain's (setter-owned) input key.
+        let memory_key = memory.input_key().to_string();
+        let inputs = HashMap::from([(memory_key, question.to_string())]);
         let vars = memory
             .load_memory_variables(&inputs)
             .await
@@ -245,8 +247,13 @@ impl ConversationRetrievalChain {
 
     async fn save_context(&self, input: &str, output: &str) -> Result<(), ChainError> {
         let mut memory = self.memory.lock().await;
-        let inputs = HashMap::from([(self.input_key.clone(), input.to_string())]);
-        let outputs = HashMap::from([(self.output_key.clone(), output.to_string())]);
+        // FA-122: `with_input_key` / `with_output_key` only rename the chain's
+        // invoke/output map entries; persistence must keep using the memory's own
+        // configured keys (query/result for `new`'s buffer memory).
+        let input_key = memory.input_key().to_string();
+        let output_key = memory.output_key().to_string();
+        let inputs = HashMap::from([(input_key, input.to_string())]);
+        let outputs = HashMap::from([(output_key, output.to_string())]);
         memory
             .save_context(&inputs, &outputs)
             .await
@@ -410,13 +417,15 @@ impl ConversationRetrievalChain {
             .map_err(|e| ChainError::StreamError(format!("LLM stream failed: {}", e)))?;
 
         let memory = self.memory.clone();
-        let input_key = self.input_key.clone();
-        let output_key = self.output_key.clone();
         let question_str = question.to_string();
 
         // Queue tokens through an unbounded channel; the finalizer drains every
         // token and writes the full output to memory (never a truncated one).
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // Track upstream failure so a partial prefix is never persisted as a
+        // complete turn.
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed_for_stream = failed.clone();
 
         let stream = llm_stream.map(move |result| match result {
             Ok(chunk) => {
@@ -426,10 +435,13 @@ impl ConversationRetrievalChain {
                     is_final: false,
                 })
             }
-            Err(e) => Err(ChainError::StreamError(format!(
-                "Stream token error: {}",
-                e
-            ))),
+            Err(e) => {
+                failed_for_stream.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(ChainError::StreamError(format!(
+                    "Stream token error: {}",
+                    e
+                )))
+            }
         });
 
         let finalizer_stream = async move {
@@ -439,24 +451,36 @@ impl ConversationRetrievalChain {
                 output.push_str(&token);
             }
 
+            if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                // Do not save a partial answer, and do not emit the terminal
+                // success marker that would make it look complete.
+                return Err(ChainError::StreamError(
+                    "stream failed; partial output was not saved to memory".to_string(),
+                ));
+            }
+
             // Step 5: Save to memory
             if !output.is_empty() {
                 let mut mem = memory.lock().await;
-                let ctx_inputs = HashMap::from([(input_key.clone(), question_str.clone())]);
-                let ctx_outputs = HashMap::from([(output_key.clone(), output)]);
-                if let Err(e) = mem.save_context(&ctx_inputs, &ctx_outputs).await {
-                    log::error!("[ConversationRetrievalChain] failed to save context: {}", e);
-                }
+                // FA-122: use the memory's own keys so streaming finalization also
+                // survives input/output key setters.
+                let mem_input_key = mem.input_key().to_string();
+                let mem_output_key = mem.output_key().to_string();
+                let ctx_inputs = HashMap::from([(mem_input_key, question_str.clone())]);
+                let ctx_outputs = HashMap::from([(mem_output_key, output)]);
+                mem.save_context(&ctx_inputs, &ctx_outputs)
+                    .await
+                    .map_err(|e| {
+                        ChainError::ExecutionError(format!("failed to save context: {e}"))
+                    })?;
             }
-        };
-
-        let final_stream = stream.chain(futures_util::stream::once(async move {
-            finalizer_stream.await;
             Ok(StreamToken {
                 token: String::new(),
                 is_final: true,
             })
-        }));
+        };
+
+        let final_stream = stream.chain(futures_util::stream::once(finalizer_stream));
 
         Ok(Box::pin(final_stream))
     }
@@ -692,5 +716,51 @@ mod tests {
         let count_b = ctx.matches("b").count();
         assert_eq!(count_a, 1, "duplicate 'a' dropped: {ctx}");
         assert_eq!(count_b, 1, "duplicate 'b' dropped: {ctx}");
+    }
+
+    /// FA-122: renaming the chain's input/output keys must not break persistence
+    /// into the default (memory-owned `query`/`result`) buffer on either path.
+    #[tokio::test]
+    async fn test_key_setters_keep_default_memory_writable() {
+        let retriever: Arc<dyn RetrieverTrait> = Arc::new(MockRetriever(vec![doc("ctx")]));
+        let chain =
+            ConversationRetrievalChain::new(MockLLM, retriever, ConversationBufferMemory::new())
+                .with_input_key("question")
+                .with_output_key("answer");
+
+        // Invoke path saves the turn under the memory's own keys.
+        let result = chain
+            .invoke(HashMap::from([(
+                "question".to_string(),
+                Value::String("hi".to_string()),
+            )]))
+            .await
+            .expect("invoke must persist after key setters");
+        assert_eq!(
+            result.get("answer").and_then(|v| v.as_str()),
+            Some("hello world")
+        );
+
+        // Streaming finalization must persist too (no `Missing input key` error).
+        let mut stream = chain
+            .stream(HashMap::from([(
+                "question".to_string(),
+                Value::String("again".to_string()),
+            )]))
+            .await
+            .expect("stream must start");
+        let mut saw_final = false;
+        while let Some(item) = stream.next().await {
+            let token = item.expect("stream finalization must persist after key setters");
+            saw_final |= token.is_final;
+        }
+        assert!(saw_final);
+
+        let memory = chain.memory().clone();
+        let mem = memory.lock().await;
+        let vars = mem.load_memory_variables(&HashMap::new()).await.unwrap();
+        let messages = crate::base::variables_to_messages(&vars);
+        assert!(messages.iter().any(|m| m.content.contains("hi")));
+        assert!(messages.iter().any(|m| m.content.contains("hello world")));
     }
 }

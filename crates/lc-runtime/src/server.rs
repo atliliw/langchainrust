@@ -54,6 +54,38 @@ impl<B: ChatBackend + 'static> RuntimeState<B> {
     }
 }
 
+/// Marks a session as in-flight for the lifetime of one request, so capacity
+/// eviction cannot drop the history the request already read. Released on drop
+/// (including every early-return path); for streaming requests the guard moves
+/// into the background task and is released after the final append.
+struct SessionActivity {
+    sessions: Arc<dyn SessionStore>,
+    session_id: Option<String>,
+}
+
+impl SessionActivity {
+    async fn begin(sessions: Arc<dyn SessionStore>, session_id: Option<String>) -> Self {
+        if let Some(id) = &session_id {
+            sessions.begin_request(id).await;
+        }
+        Self {
+            sessions,
+            session_id,
+        }
+    }
+}
+
+impl Drop for SessionActivity {
+    fn drop(&mut self) {
+        if let Some(id) = self.session_id.take() {
+            let sessions = self.sessions.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move { sessions.end_request(&id).await });
+            }
+        }
+    }
+}
+
 impl<B: ChatBackend + 'static> Clone for RuntimeState<B> {
     fn clone(&self) -> Self {
         Self {
@@ -283,6 +315,12 @@ async fn chat_completions<B: ChatBackend + 'static>(
         .as_deref()
         .map(|id| state.scoped_session(id, key.as_ref().map(|key| &key.0)));
 
+    // Keep this session non-evictable for the whole request. Without it, a
+    // burst of new session ids could evict this one while the model is still
+    // generating, and the append below would recreate it with only the new
+    // turn (history loss).
+    let activity = SessionActivity::begin(state.sessions.clone(), session_id.clone()).await;
+
     // Serialize one request per session: read history, generate, append under
     // the same guard so a concurrent request cannot answer from stale history.
     let session_lock = match &session_id {
@@ -309,9 +347,9 @@ async fn chat_completions<B: ChatBackend + 'static>(
     };
 
     if streaming {
-        stream_completion(state, messages, user, session_id, session_lock).await
+        stream_completion(state, messages, user, session_id, session_lock, activity).await
     } else {
-        complete(state, messages, user, session_id, session_lock).await
+        complete(state, messages, user, session_id, session_lock, activity).await
     }
 }
 
@@ -321,6 +359,7 @@ async fn complete<B: ChatBackend + 'static>(
     user: Option<Message>,
     session_id: Option<String>,
     _session_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _activity: SessionActivity,
 ) -> Response {
     let timeout = Duration::from_secs(state.config.request_timeout_secs);
     let result = match tokio::time::timeout(timeout, state.backend.complete(messages)).await {
@@ -350,6 +389,12 @@ async fn complete<B: ChatBackend + 'static>(
         {
             log::error!("failed to persist session {session_id}: {error}");
             state.metrics.record_error();
+            // Report the failure instead of a successful completion the client
+            // would assume was stored.
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("session persistence failed: {error}"),
+            );
         }
     }
 
@@ -362,6 +407,7 @@ async fn stream_completion<B: ChatBackend + 'static>(
     user: Option<Message>,
     session_id: Option<String>,
     session_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    activity: SessionActivity,
 ) -> Response {
     let timeout = Duration::from_secs(state.config.request_timeout_secs);
     let stream = match tokio::time::timeout(timeout, state.backend.stream_chat(messages)).await {
@@ -379,6 +425,7 @@ async fn stream_completion<B: ChatBackend + 'static>(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
     let task_state = state.clone();
     tokio::spawn(async move {
+        let _activity = activity;
         stream_events(task_state, stream, user, session_id, tx, session_lock).await;
     });
 
@@ -480,6 +527,35 @@ async fn stream_events<B: ChatBackend + 'static>(
         }
     }
 
+    // Persist before signaling success. The answer text has already been
+    // streamed to the client, so a persistence failure is reported as an SSE
+    // error frame instead of the success terminator.
+    if let (Some(session_id), Some(user)) = (session_id, user) {
+        let assistant = match tool_calls {
+            Some(calls) => Message::ai_with_tool_calls(text, calls),
+            None => Message::ai(text),
+        };
+        if let Err(error) = state
+            .sessions
+            .append_turn(&session_id, user, assistant)
+            .await
+        {
+            log::error!("failed to persist session {session_id}: {error}");
+            state.metrics.record_error();
+            let payload = json!({
+                "error": {
+                    "message": format!("session persistence failed: {error}"),
+                    "type": "server_error"
+                }
+            });
+            let _ = tx
+                .send(Ok(Event::default().data(payload.to_string())))
+                .await;
+            // A failed stream must not send the success terminator.
+            return;
+        }
+    }
+
     let final_reason = finish_reason.unwrap_or_else(|| {
         if had_tools {
             "tool_calls".to_string()
@@ -511,21 +587,6 @@ async fn stream_events<B: ChatBackend + 'static>(
             .await;
     }
     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-
-    if let (Some(session_id), Some(user)) = (session_id, user) {
-        let assistant = match tool_calls {
-            Some(calls) => Message::ai_with_tool_calls(text, calls),
-            None => Message::ai(text),
-        };
-        if let Err(error) = state
-            .sessions
-            .append_turn(&session_id, user, assistant)
-            .await
-        {
-            log::error!("failed to persist session {session_id}: {error}");
-            state.metrics.record_error();
-        }
-    }
 }
 
 fn completion_json(model: &str, result: &LLMResult) -> Value {

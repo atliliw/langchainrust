@@ -34,6 +34,8 @@ use crate::auth::AuthScheme;
 use crate::client_stateless::StatelessMcpClient;
 use crate::health::{probe_health, BreakerState, CircuitBreaker, HealthStatus, ServerHealth};
 use crate::protocol::MCPError;
+use crate::tool_client::McpToolClient;
+use crate::types::{ListToolsResult, MCPToolDefinition, MCPToolResult};
 
 /// Default idle-reap scan interval.
 const DEFAULT_REAP_INTERVAL: Duration = Duration::from_secs(60);
@@ -441,6 +443,63 @@ impl ConnectionManager {
     }
 }
 
+/// An [`McpToolClient`] that routes every operation through a
+/// [`ConnectionManager`] entry (FA-47).
+///
+/// Holding a pre-acquired `StatelessMcpClient` forever bypasses the manager's
+/// health breaker: calls keep flowing to a server after its breaker opened, and
+/// their failures are never reported. This wrapper instead re-enters
+/// [`ConnectionManager::client`] on every operation (which applies the breaker
+/// gate) and reports each tool-call outcome via
+/// [`ConnectionManager::report`], so `as_base_tools` adapters observe exactly
+/// the same breaker state as `MCPGateway::call`.
+pub(crate) struct ManagedToolClient {
+    manager: Arc<ConnectionManager>,
+    server: String,
+}
+
+impl ManagedToolClient {
+    pub(crate) fn new(manager: Arc<ConnectionManager>, server: impl Into<String>) -> Self {
+        Self {
+            manager,
+            server: server.into(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl McpToolClient for ManagedToolClient {
+    async fn list_tools(&self) -> Result<Vec<MCPToolDefinition>, MCPError> {
+        let client = self.manager.client(&self.server).await?;
+        let result = client.list_tools().await;
+        // List operations traverse the same connection: feed their outcomes to
+        // the breaker as well, so an agent that only enumerates tools can still
+        // trip/recover a failing server.
+        let _ = self.manager.report(&self.server, result.is_ok()).await;
+        result
+    }
+
+    async fn list_tools_page(&self, cursor: Option<String>) -> Result<ListToolsResult, MCPError> {
+        let client = self.manager.client(&self.server).await?;
+        let result = client.list_tools_page(cursor).await;
+        let _ = self.manager.report(&self.server, result.is_ok()).await;
+        result
+    }
+
+    async fn call_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<MCPToolResult, MCPError> {
+        let client = self.manager.client(&self.server).await?;
+        let result = client.call_tool(name, arguments).await;
+        // H-P6 for the adapter path: feed real call outcomes to the breaker so
+        // an adapter-only agent can trip and recover servers like `call` does.
+        let _ = self.manager.report(&self.server, result.is_ok()).await;
+        result
+    }
+}
+
 /// Scans the registry, reaping non-`keep_alive` connections idle beyond the threshold.
 async fn reap_idle(servers: &Arc<RwLock<HashMap<String, Arc<ManagedServer>>>>) -> usize {
     let mut to_reap = Vec::new();
@@ -713,6 +772,44 @@ mod tests {
         assert!(
             server.breaker.lock().await.allow_request(),
             "the probe grant must survive a client() acquisition"
+        );
+    }
+
+    /// FA-47: a `ManagedToolClient` (the client behind `as_base_tools`
+    /// adapters) re-enters the manager on every call, so an open breaker
+    /// rejects the call before any network I/O, and a failed call is reported
+    /// back to the breaker.
+    #[tokio::test]
+    async fn managed_tool_client_routes_through_breaker() {
+        use crate::test_support::{start_fake_stateless_server, StatelessMode};
+        use serde_json::json;
+
+        let fake = start_fake_stateless_server(StatelessMode::Normal).await;
+        let manager = Arc::new(ConnectionManager::new());
+        manager
+            .register(ServerSpec::new("s", &fake.url).with_max_failures(1))
+            .await
+            .unwrap();
+        let client = ManagedToolClient::new(manager.clone(), "s");
+
+        // A real call goes through the manager and reports its success.
+        client
+            .call_tool("echo", json!({"msg": "hi"}))
+            .await
+            .expect("first call should reach the server");
+
+        // Trip the breaker (same report path a gateway call uses).
+        manager.report("s", false).await.unwrap();
+        let before = fake.request_count.load(std::sync::atomic::Ordering::SeqCst);
+        let err = client
+            .call_tool("echo", json!({}))
+            .await
+            .expect_err("open breaker must reject the call");
+        assert!(err.to_string().contains("circuit"), "{}", err);
+        assert_eq!(
+            fake.request_count.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "a breaker-rejected adapter call must not reach the server"
         );
     }
 

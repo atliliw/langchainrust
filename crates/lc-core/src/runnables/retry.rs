@@ -159,6 +159,36 @@ impl RetryConfig {
     }
 }
 
+/// The error returned when a retry loop observes cancellation.
+fn cancelled_error() -> LcelError {
+    LcelError::Other("Operation cancelled".to_string())
+}
+
+/// Sleep for `delay`, waking early when the config's cancellation token fires.
+///
+/// A plain `tokio::time::sleep` would keep the retry loop parked for the whole
+/// backoff even after the caller cancelled. Selecting against
+/// [`CancellationToken::cancelled`](super::cancellation::CancellationToken::cancelled)
+/// makes the wait cancellation-aware; the caller still re-checks the token
+/// after the sleep because `select!` can pick the timer when both are ready.
+async fn sleep_or_cancel(
+    delay: Duration,
+    config: Option<&RunnableConfig>,
+) -> Result<(), LcelError> {
+    match config.and_then(|c| c.cancellation_token.as_ref()) {
+        Some(token) => {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => Ok(()),
+                _ = token.cancelled() => Err(cancelled_error()),
+            }
+        }
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
+    }
+}
+
 /// Check if an error looks like a transient (retriable) error.
 ///
 /// `LcelError` is type-erased to a string by the time it reaches a retry
@@ -240,21 +270,27 @@ where
     async fn invoke(&self, input: I, config: Option<RunnableConfig>) -> Result<O, Self::Error> {
         // Check cancellation before starting
         if config.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Err(LcelError::Other("Operation cancelled".to_string()));
+            return Err(cancelled_error());
         }
 
         let mut last_error = None;
 
         for attempt in 0..=self.retry_config.max_retries {
-            // Check cancellation before each attempt
-            if attempt > 0 && config.as_ref().is_some_and(|c| c.is_cancelled()) {
-                return Err(LcelError::Other("Operation cancelled".to_string()));
+            // Check cancellation before each attempt (including the first).
+            if config.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(cancelled_error());
             }
 
-            // Delay before retry (not on first attempt)
+            // Delay before retry (not on first attempt). The wait aborts as soon
+            // as the cancellation token fires, and the flag is re-checked after
+            // the sleep so a cancel racing the timer can never start another
+            // attempt.
             if attempt > 0 {
                 let delay = self.retry_config.delay_for_attempt(attempt - 1);
-                tokio::time::sleep(delay).await;
+                sleep_or_cancel(delay, config.as_ref()).await?;
+                if config.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    return Err(cancelled_error());
+                }
             }
 
             match self
@@ -295,13 +331,18 @@ where
         let mut last_error = None;
 
         for attempt in 0..=self.retry_config.max_retries {
-            if attempt > 0 && config.as_ref().is_some_and(|c| c.is_cancelled()) {
-                return Err(LcelError::Other("Operation cancelled".to_string()));
+            // Check cancellation before each attempt, including the very first:
+            // a stream whose token is already cancelled must not be started.
+            if config.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(cancelled_error());
             }
 
             if attempt > 0 {
                 let delay = self.retry_config.delay_for_attempt(attempt - 1);
-                tokio::time::sleep(delay).await;
+                sleep_or_cancel(delay, config.as_ref()).await?;
+                if config.as_ref().is_some_and(|c| c.is_cancelled()) {
+                    return Err(cancelled_error());
+                }
             }
 
             match self
@@ -476,6 +517,83 @@ mod tests {
         let result: Result<i32, _> = retry.invoke(5, Some(config)).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("cancelled"));
+    }
+
+    // ---- FA-91: cancellation during backoff ----
+
+    /// Cancelling during the backoff sleep must abort the wait promptly and
+    /// must not start another attempt (previously the sleep ran to completion
+    /// and the wrapped runnable was invoked again).
+    #[tokio::test]
+    async fn retry_invoke_stops_when_cancelled_during_backoff() {
+        use std::time::Instant;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let runnable = RunnableLambda::new_async(move |_: i32| {
+            let calls = calls_clone.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err::<i32, LcelError>(LcelError::Other(
+                    "HTTP 503: Service Unavailable".to_string(),
+                ))
+            }
+        });
+
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        let _canceller_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+
+        let retry = runnable
+            .with_retry(
+                RetryConfig::new(3)
+                    .with_initial_delay(Duration::from_secs(5))
+                    .with_max_delay(Duration::from_secs(5)),
+            )
+            .unwrap();
+        let config = RunnableConfig::new().with_cancellation_token(token);
+
+        let start = Instant::now();
+        let result: Result<i32, _> = retry.invoke(1, Some(config)).await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("cancelled"),
+            "expected a cancellation error"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry after cancel");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "backoff must wake on cancellation, waited {elapsed:?}"
+        );
+    }
+
+    /// A stream whose token is already cancelled must not even start the first
+    /// attempt (the old `stream` only checked `attempt > 0`).
+    #[tokio::test]
+    async fn retry_stream_refuses_to_start_when_already_cancelled() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+        let runnable = RunnableLambda::new_async(move |_: i32| {
+            let calls = calls_clone.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<i32, LcelError>(42)
+            }
+        });
+
+        let token = CancellationToken::new();
+        token.cancel();
+        let retry = runnable.with_retry(RetryConfig::new(2)).unwrap();
+        let config = RunnableConfig::new().with_cancellation_token(token);
+
+        let result = retry.stream(1, Some(config)).await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no attempt may start");
     }
 
     // ---- 0.25.0: constructor-time validation ----

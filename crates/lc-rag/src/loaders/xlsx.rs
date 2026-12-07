@@ -152,7 +152,13 @@ fn parse_workbook(data: &[u8], source: &str) -> Result<Vec<Document>, LoaderErro
             }
             documents.push(
                 Document::new(cells.join("\t"))
-                    .with_id(format!("xlsx:{sheet_label}:{row_number}"))
+                    // FA-100: the source file is part of the id so two
+                    // workbooks with a `sheet1` row 1 stay distinct.
+                    .with_id(super::source_document_id(
+                        "xlsx",
+                        source,
+                        &format!("{sheet_label}:{row_number}"),
+                    ))
                     .with_metadata("source", source.to_string())
                     .with_metadata("sheet", sheet_label.clone())
                     .with_metadata("row", row_number),
@@ -234,6 +240,15 @@ mod tests {
         assert_eq!(documents[2].content, "inline & text");
         assert_eq!(documents[0].metadata["sheet"], "sheet1");
         assert_eq!(documents[1].metadata["row"], 2);
+        // FA-100: the workbook path is part of the deterministic id.
+        assert!(
+            documents[0]
+                .id
+                .as_deref()
+                .is_some_and(|id| id.contains("book.xlsx") && id.ends_with("sheet1:1")),
+            "id should include the source: {:?}",
+            documents[0].id
+        );
     }
 
     #[test]

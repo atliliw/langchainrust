@@ -166,12 +166,16 @@ impl Embeddings for OpenAIEmbeddings {
 
         // v0.27.0 T2: pace the request through the optional token-bucket limiter.
         // F-01: a burst-only bucket's exhaustion surfaces as an error immediately
-        // instead of hanging the request forever.
-        if let Some(l) = &self.config.rate_limiter {
-            l.acquire()
-                .await
-                .map_err(|e| EmbeddingError::RateLimited(e.to_string()))?;
-        }
+        // instead of hanging the request forever. FA-148: the returned permit holds
+        // an in-flight slot; keep it alive until the request below has finished.
+        let _rate_permit = match &self.config.rate_limiter {
+            Some(l) => Some(
+                l.acquire()
+                    .await
+                    .map_err(|e| EmbeddingError::RateLimited(e.to_string()))?,
+            ),
+            None => None,
+        };
 
         let body = serde_json::json!({
             "model": self.config.model,
@@ -260,13 +264,18 @@ impl Embeddings for OpenAIEmbeddings {
             .map(|(chunk_idx, chunk)| {
                 let limiter = limiter.clone();
                 async move {
-                    if let Some(l) = &limiter {
-                        // F-01: a burst-only bucket's exhaustion surfaces as an error
-                        // immediately instead of hanging the chunk dispatch forever.
-                        l.acquire()
-                            .await
-                            .map_err(|e| EmbeddingError::RateLimited(e.to_string()))?;
-                    }
+                    // F-01: a burst-only bucket's exhaustion surfaces as an error
+                    // immediately instead of hanging the chunk dispatch forever.
+                    // FA-148: hold the permit for this chunk's whole HTTP round-trip
+                    // so the documented in-flight (concurrency) cap actually holds.
+                    let _rate_permit = match &limiter {
+                        Some(l) => Some(
+                            l.acquire()
+                                .await
+                                .map_err(|e| EmbeddingError::RateLimited(e.to_string()))?,
+                        ),
+                        None => None,
+                    };
                     let body = serde_json::json!({
                         "model": model,
                         "input": chunk,

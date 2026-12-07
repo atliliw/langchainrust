@@ -55,7 +55,7 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
         /// Backend to serve: model | agent | chain.
-        #[arg(long, default_value = "model")]
+        #[arg(long, default_value = "model", value_parser = ["model", "agent", "chain"])]
         backend: String,
         /// Optional Bearer token; when set, every request must carry `Authorization: Bearer <token>`.
         #[arg(long)]
@@ -168,5 +168,27 @@ mod tests {
         };
         assert!(error.contains("exact"));
         assert!(error.contains("distance"));
+    }
+
+    #[test]
+    fn serve_rejects_unknown_backend_before_starting() {
+        let result = Cli::try_parse_from(["lc", "serve", "--backend", "agnet"]);
+        let error = match result {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("invalid backend accepted"),
+        };
+        assert!(error.contains("model"));
+        assert!(error.contains("agent"));
+        assert!(error.contains("chain"));
+    }
+
+    #[test]
+    fn serve_accepts_known_backends() {
+        for backend in ["model", "agent", "chain"] {
+            assert!(
+                Cli::try_parse_from(["lc", "serve", "--backend", backend]).is_ok(),
+                "backend {backend} should parse"
+            );
+        }
     }
 }

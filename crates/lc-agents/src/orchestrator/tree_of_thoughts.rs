@@ -221,7 +221,7 @@ impl TreeOfThoughts {
                         ))
                     })?;
 
-                    for thought in thoughts {
+                    for thought in thoughts.into_iter().take(self.config.breadth) {
                         if next_id.saturating_sub(1) >= self.config.max_nodes {
                             break;
                         }
@@ -439,6 +439,20 @@ mod tests {
 
         let err = tot.run_detailed("goal", &ctx()).await.unwrap_err();
         assert!(err.to_string().contains("unparseable thoughts"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn breadth_limits_evaluated_thoughts_per_node() {
+        // The generator returns four thoughts, but breadth is two: only two may
+        // be evaluated (the evaluator script has room for exactly two).
+        let generator = Scripted::new(vec![r#"{"thoughts":["a","b","c","d"]}"#]);
+        let evaluator = Scripted::new(vec!["0.1", "0.2"]);
+        let tot = TreeOfThoughts::new(generator, evaluator, TotConfig::new(2, 1, 2));
+
+        let result = tot.run_detailed("goal", &ctx()).await.unwrap();
+        assert_eq!(result.nodes, 2);
+        assert_eq!(result.states.len(), 3); // root + two thoughts
+        assert_eq!(result.answer, "b");
     }
 
     #[tokio::test]

@@ -12,7 +12,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::ssrf::{guarded_put_bytes_with_headers, read_body_bounded};
+use crate::saas::resolve_trusted_endpoint;
+use crate::ssrf::{
+    guarded_post_bytes_with_headers, guarded_put_bytes_with_headers, read_body_bounded,
+};
 use lc_core::tools::{BaseTool, Tool, ToolError};
 
 // ── SigV4 ──────────────────────────────────────────────────────────────────
@@ -42,14 +45,28 @@ fn uri_encode(value: &str) -> String {
     encoded
 }
 
-fn encode_path(path: &str) -> String {
-    let joined = path
-        .trim_matches('/')
-        .split('/')
-        .map(uri_encode)
-        .collect::<Vec<_>>()
-        .join("/");
-    format!("/{joined}")
+/// Percent-encodes an object key exactly once and roots it with `/`.
+///
+/// Slashes are path separators and stay literal; every other non-unreserved byte is
+/// `%XX`. The root separator is always prepended and the key's own leading/trailing
+/// slashes are preserved, so keys such as `/a/b/` keep the exact object name the caller
+/// asked for instead of having them trimmed (FA-126).
+fn encode_path(key: &str) -> String {
+    let encoded = key.split('/').map(uri_encode).collect::<Vec<_>>().join("/");
+    format!("/{encoded}")
+}
+
+/// Ensures a canonical URI is rooted with `/` without changing its encoding.
+///
+/// The path handed to [`sign_v4`] is already the percent-encoded path that will be sent
+/// (e.g. [`url::Url::path`]). Re-encoding it here would turn `%20` into `%2520` and sign
+/// a different URI than the request (FA-126).
+fn canonical_uri(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    }
 }
 
 /// Inputs for one SigV4 signature.
@@ -58,7 +75,9 @@ pub struct SigV4Request<'a> {
     pub method: &'a str,
     /// Request host, e.g. `bucket.s3.amazonaws.com`.
     pub host: &'a str,
-    /// Path (percent-encoded once by the signer).
+    /// Canonical path exactly as sent, percent-encoded once by the caller.
+    ///
+    /// The signer does not encode it again; a leading `/` is added when missing.
     pub path: &'a str,
     /// Query string without `?` (empty for S3 PUT).
     pub query: &'a str,
@@ -113,7 +132,7 @@ pub fn sign_v4(request: &SigV4Request<'_>) -> Vec<(String, String)> {
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         request.method.to_ascii_uppercase(),
-        encode_path(request.path),
+        canonical_uri(request.path),
         request.query,
         canonical_headers,
         signed_headers,
@@ -295,7 +314,7 @@ impl BaseTool for S3PutTool {
     }
 }
 
-// ── GCS PUT ────────────────────────────────────────────────────────────────
+// ── GCS media upload ───────────────────────────────────────────────────────
 
 /// Input for [`GcsPutTool`].
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -309,12 +328,33 @@ pub struct GcsPutInput {
     /// Content type (default `text/plain`).
     pub content_type: Option<String>,
     /// Endpoint override (emulators/tests).
+    ///
+    /// Only accepted when its origin matches the endpoint bound at tool
+    /// construction; the bearer token is never sent to another origin (FA-146).
     pub endpoint: Option<String>,
 }
 
 /// Uploads an object to GCS with a bearer token.
+///
+/// The endpoint is bound at construction (`https://storage.googleapis.com` by
+/// default). A tool-input `endpoint` override is accepted only when it has the
+/// same origin, so a model cannot redirect the OAuth token to an arbitrary
+/// public host (FA-146).
 #[derive(Debug, Default)]
-pub struct GcsPutTool;
+pub struct GcsPutTool {
+    endpoint: Option<String>,
+}
+
+impl GcsPutTool {
+    /// Binds a different upload endpoint at construction (emulators/tests).
+    ///
+    /// The bearer token is only ever sent to this bound origin; tool input
+    /// cannot redirect it elsewhere (FA-146).
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint = Some(endpoint.into());
+        self
+    }
+}
 
 /// Builds the GCS media-upload URL.
 pub fn gcs_upload_url(bucket: &str, object: &str, endpoint: Option<&str>) -> String {
@@ -333,16 +373,25 @@ impl Tool for GcsPutTool {
     type Output = String;
 
     async fn invoke(&self, input: Self::Input) -> Result<Self::Output, ToolError> {
+        // Resolve the endpoint before reading the token so an untrusted
+        // override is rejected without touching credentials (FA-146).
+        let trusted = self
+            .endpoint
+            .as_deref()
+            .unwrap_or("https://storage.googleapis.com");
+        let endpoint = resolve_trusted_endpoint(trusted, input.endpoint.as_deref(), "GCS upload")?;
         let token = std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN").map_err(|_| {
             ToolError::InvalidInput("GOOGLE_OAUTH_ACCESS_TOKEN is not set".to_string())
         })?;
-        let url = gcs_upload_url(&input.bucket, &input.object, input.endpoint.as_deref());
+        let url = gcs_upload_url(&input.bucket, &input.object, Some(endpoint.as_str()));
         let authorization = format!("Bearer {token}");
         let content_type = input
             .content_type
             .as_deref()
             .unwrap_or("text/plain; charset=utf-8");
-        let response = guarded_put_bytes_with_headers(
+        // The JSON API `uploadType=media` endpoint requires POST; a PUT is
+        // rejected by a conforming GCS endpoint (FA-144).
+        let response = guarded_post_bytes_with_headers(
             &url,
             input.body.as_bytes(),
             Some(content_type),
@@ -432,6 +481,65 @@ mod tests {
     }
 
     #[test]
+    fn paths_keep_their_slashes_and_encode_non_ascii_once() {
+        // FA-126: leading/trailing slashes are part of the object key, not noise to trim.
+        assert_eq!(encode_path("/a/b/"), "//a/b/");
+        assert_eq!(encode_path("a//b"), "/a//b");
+        assert_eq!(
+            encode_path("目录/报告 1.txt"),
+            "/%E7%9B%AE%E5%BD%95/%E6%8A%A5%E5%91%8A%201.txt"
+        );
+        // A literal `%` is itself encoded, so an incoming escape is not mistaken for one.
+        assert_eq!(encode_path("a%20b"), "/a%2520b");
+    }
+
+    /// Signature vector for a key containing a space. `object_url` encodes the key once,
+    /// `Url::path` returns that encoded path, and `sign_v4` must sign it verbatim; signing
+    /// `%2520` instead of `%20` produces a different signature (FA-126).
+    #[test]
+    fn s3_signature_covers_the_encoded_key_exactly_once() {
+        let tool = S3PutTool::new();
+        let input = S3PutInput {
+            bucket: "bucket".into(),
+            key: "folder/report one.txt".into(),
+            body: "hello".into(),
+            content_type: None,
+            region: None,
+            endpoint: None,
+        };
+        let url = tool.object_url(&input, "us-east-1");
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.path(), "/folder/report%20one.txt");
+
+        let timestamp = Utc.with_ymd_and_hms(2024, 1, 15, 12, 0, 0).unwrap();
+        let headers = sign_v4(&SigV4Request {
+            method: "PUT",
+            host: parsed.host_str().unwrap(),
+            path: parsed.path(),
+            query: "",
+            payload: b"hello",
+            region: "us-east-1",
+            service: "s3",
+            access_key: "AKIDEXAMPLE",
+            secret_key: "SECRETEXAMPLE",
+            session_token: None,
+            extra_headers: Vec::new(),
+            timestamp,
+        });
+        let authorization = headers
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert!(
+            authorization.ends_with(
+                "Signature=5c309874084b3ad010204e5fc11d081131609e246145a1deb6e1fd01d97d8819"
+            ),
+            "signature must cover /folder/report%20one.txt exactly once: {authorization}"
+        );
+    }
+
+    #[test]
     fn s3_urls_cover_virtual_host_and_custom_endpoints() {
         let tool = S3PutTool::new();
         let input = S3PutInput {
@@ -462,5 +570,44 @@ mod tests {
             gcs_upload_url("bucket", "folder/report one.txt", None),
             "https://storage.googleapis.com/upload/storage/v1/b/bucket/o?uploadType=media&name=folder%2Freport%20one.txt"
         );
+    }
+
+    #[tokio::test]
+    async fn gcs_tool_rejects_untrusted_endpoint_before_reading_credentials() {
+        // FA-146: the token must never be attached to a model-supplied origin.
+        // Endpoint validation runs first, so this does not depend on the env.
+        let error = GcsPutTool::default()
+            .invoke(GcsPutInput {
+                bucket: "bucket".into(),
+                object: "o.txt".into(),
+                body: "hello".into(),
+                content_type: None,
+                endpoint: Some("https://evil.example".into()),
+            })
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("origin"), "{text}");
+        assert!(text.contains("evil.example"), "{text}");
+    }
+
+    #[test]
+    fn gcs_endpoint_binding_is_per_tool_instance() {
+        let tool = GcsPutTool::default().with_endpoint("http://127.0.0.1:4443/");
+        assert_eq!(tool.endpoint.as_deref(), Some("http://127.0.0.1:4443/"));
+        // The test/emulator binding is the trusted origin; a tool-input
+        // override of the same origin is accepted, a different host is not.
+        assert!(resolve_trusted_endpoint(
+            tool.endpoint.as_deref().unwrap(),
+            Some("http://127.0.0.1:4443"),
+            "GCS upload"
+        )
+        .is_ok());
+        assert!(resolve_trusted_endpoint(
+            tool.endpoint.as_deref().unwrap(),
+            Some("https://storage.googleapis.com"),
+            "GCS upload"
+        )
+        .is_err());
     }
 }

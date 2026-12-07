@@ -1255,6 +1255,7 @@ async fn resumed_completed_tool_still_consumes_budget() {
         tool_calls_consumed: 0,
         tokens_consumed: None,
         trace_id: Some(trace.clone()),
+        skip_tool: false,
     };
     store.save_pending(&pending).await.unwrap();
     let key = crate::resume::scoped_journal_key(Some(&trace), "call").unwrap();
@@ -1309,6 +1310,7 @@ async fn test_resume_budget_continues_from_consumed() {
             tool_calls_consumed: 0,
             tokens_consumed: None,
             trace_id: None,
+            skip_tool: false,
         })
         .await
         .unwrap();
@@ -1337,8 +1339,15 @@ async fn test_resume_budget_continues_from_consumed() {
     // (Recounting from 0 would have executed the second tool first, making the count 2.)
     assert_eq!(counter.calls.load(Ordering::SeqCst), 1);
 
-    // The checkpoint has been claimed (cleared).
-    assert!(exec.pending_approval().await.unwrap().is_none());
+    // The resumed run executed the pending tool and then hit the budget cap.
+    // Without a run checkpoint there is no durable post-approval progress to
+    // fold into the approval, so the fail-closed path blocks the claim instead
+    // of deleting it: clearing it would let a retry replay the tool. An
+    // operator must clear the blocked approval explicitly.
+    assert!(
+        exec.pending_approval().await.unwrap().is_some(),
+        "a failed resume without durable progress must keep the blocked claim"
+    );
 }
 
 /// §4.2 / H2 regression: a `Deny` on resume must NOT consume `max_tool_calls`.
@@ -1416,8 +1425,14 @@ async fn test_resume_deny_does_not_consume_tool_calls() {
     // Only the *executed* tool ran — the denied one did not, and did not reserve a slot.
     assert_eq!(counter.calls.load(Ordering::SeqCst), 1);
 
-    // Checkpoint claimed.
-    assert!(exec_b.pending_approval().await.unwrap().is_none());
+    // The denied tool did not run, but the relayed agent executed a real tool
+    // before the budget cap stopped the run. That progress is not durable
+    // without a checkpoint, so the claim is kept and blocked: a retry must not
+    // replay the executed tool. An operator clears it explicitly.
+    assert!(
+        exec_b.pending_approval().await.unwrap().is_some(),
+        "a failed resume without durable progress must keep the blocked claim"
+    );
 }
 
 // --- v0.20.2: observability sink --------------------------------------------

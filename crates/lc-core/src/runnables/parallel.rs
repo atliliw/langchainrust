@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 /// A `Runnable` that runs multiple steps in parallel on the same input.
 ///
@@ -170,10 +171,12 @@ impl<I: Clone + Send + Sync + 'static> Runnable<I, HashMap<String, Value>> for R
 
     /// Execute all steps in parallel using tokio tasks.
     ///
-    /// Concurrency is bounded by `config.max_concurrency` (Semaphore), and all
-    /// tasks are awaited via `join_all` so an early error cannot orphan the
-    /// remaining in-flight tasks (a dropped `JoinHandle` only detaches — it
-    /// does not cancel). (A2)
+    /// Concurrency is bounded by `config.max_concurrency` (Semaphore), and the
+    /// spawned branches live in a [`JoinSet`]: every step is awaited so an early
+    /// error cannot orphan the remaining in-flight work, and — conversely —
+    /// dropping the invocation future aborts the set, so a cancelled
+    /// `RunnableParallel` does not leave detached tasks performing network calls
+    /// or side effects. (A2 / FA-92)
     ///
     /// 0.26.0 M10: `tokio::spawn` panics when no tokio runtime is active
     /// (`block_on` over a foreign executor, wasm, an offline non-runtime call).
@@ -221,15 +224,37 @@ impl<I: Clone + Send + Sync + 'static> Runnable<I, HashMap<String, Value>> for R
 
         let results: Vec<(String, Value)> = if on_tokio {
             // Dedicated tasks on the multi-thread runtime → true parallelism.
-            let handles = futures.into_iter().map(tokio::spawn).collect::<Vec<_>>();
-            let mut out = Vec::with_capacity(handles.len());
-            for res in join_all(handles).await {
-                // Outer = JoinError (task panicked/cancelled), inner = LcelError.
-                let inner =
-                    res.map_err(|e| LcelError::Other(format!("parallel task join error: {e}")))?;
-                out.push(inner?);
+            // The steps are tagged with their position so completion order does
+            // not affect the result map (or which error is reported first).
+            let step_count = futures.len();
+            let mut set: JoinSet<(usize, Result<(String, Value), LcelError>)> = JoinSet::new();
+            for (index, future) in futures.into_iter().enumerate() {
+                set.spawn(async move { (index, future.await) });
             }
-            out
+            let mut slots: Vec<Option<Result<(String, Value), LcelError>>> =
+                (0..step_count).map(|_| None).collect();
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok((index, result)) => slots[index] = Some(result),
+                    Err(join_error) => {
+                        // The task panicked or was cancelled. Dropping `set`
+                        // aborts every remaining branch instead of detaching it.
+                        return Err(LcelError::Other(format!(
+                            "parallel task join error: {join_error}"
+                        )));
+                    }
+                }
+            }
+            slots
+                .into_iter()
+                .map(|slot| {
+                    slot.unwrap_or_else(|| {
+                        Err(LcelError::Other(
+                            "parallel task produced no result".to_string(),
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             // No tokio runtime: same steps, cooperative scheduling, no spawn.
             join_all(futures)
@@ -480,6 +505,43 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(45),
             "invoke returned after {elapsed:?} — orphaned steps were not awaited"
+        );
+    }
+
+    /// FA-92: dropping an in-flight `invoke` future must ABORT the spawned
+    /// branch tasks. Before `JoinSet`, the branches were detached `JoinHandle`s:
+    /// dropping the caller's future only dropped the handles, so a cancelled
+    /// parallel call's branches kept running (network calls, side effects).
+    #[tokio::test]
+    async fn parallel_invoke_drop_aborts_running_branches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = completed.clone();
+        let slow = RunnableLambda::new_async(move |_: String| {
+            let done = flag.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                done.store(true, Ordering::SeqCst);
+                Ok::<i64, LcelError>(1)
+            }
+        });
+
+        let parallel = RunnableParallel::<String>::new().with("slow", slow);
+        let handle = tokio::spawn(async move { parallel.invoke("x".to_string(), None).await });
+
+        // Let the branch spawn and enter its sleep, then cancel the invocation.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        handle.abort();
+        let _ = handle.await;
+
+        // If the branch were merely detached it would still wake and set the
+        // flag within this window.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "dropping invoke must abort branch tasks instead of detaching them"
         );
     }
 

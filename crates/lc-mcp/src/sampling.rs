@@ -25,7 +25,9 @@ pub enum SamplingContent {
     Image {
         /// Image data (base64-encoded)
         data: String,
-        /// Image MIME type
+        /// Image MIME type (wire field `mimeType`; `mime_type` is accepted as a
+        /// legacy input alias).
+        #[serde(rename = "mimeType", alias = "mime_type")]
         mime_type: String,
     },
 }
@@ -94,8 +96,13 @@ pub struct SamplingRequest {
     /// Optional sampling temperature
     #[serde(rename = "temperature", skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
-    /// Optional stop sequences
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Optional stop sequences (wire field `stopSequences`; `stop_sequences` is
+    /// accepted as a legacy input alias).
+    #[serde(
+        rename = "stopSequences",
+        alias = "stop_sequences",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub stop_sequences: Option<Vec<String>>,
     /// Optional context inclusion policy (see the MCP spec)
     #[serde(rename = "includeContext", skip_serializing_if = "Option::is_none")]
@@ -260,15 +267,34 @@ impl SamplingGuard {
                 max_depth: self.max_depth,
             });
         }
-        // Token budget: accumulate the request's max_tokens; over the limit, roll back (depth rolls back too).
-        let used = self.tokens_used.fetch_add(request_tokens, Ordering::SeqCst) + request_tokens;
-        if used > self.total_token_budget {
-            self.tokens_used.fetch_sub(request_tokens, Ordering::SeqCst);
-            self.depth.fetch_sub(1, Ordering::SeqCst);
-            return Err(SamplingGuardError::TokenBudgetExceeded {
-                tokens_used: used,
-                total_budget: self.total_token_budget,
-            });
+        // Token budget: accumulate the request's max_tokens atomically. Overflow
+        // (hostile/huge max_tokens) is treated as exceeding the budget instead of
+        // wrapping or panicking; on failure the depth taken above is rolled back.
+        let mut current = self.tokens_used.load(Ordering::SeqCst);
+        loop {
+            let Some(used) = current.checked_add(request_tokens) else {
+                self.depth.fetch_sub(1, Ordering::SeqCst);
+                return Err(SamplingGuardError::TokenBudgetExceeded {
+                    tokens_used: usize::MAX,
+                    total_budget: self.total_token_budget,
+                });
+            };
+            if used > self.total_token_budget {
+                self.depth.fetch_sub(1, Ordering::SeqCst);
+                return Err(SamplingGuardError::TokenBudgetExceeded {
+                    tokens_used: used,
+                    total_budget: self.total_token_budget,
+                });
+            }
+            match self.tokens_used.compare_exchange_weak(
+                current,
+                used,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
         Ok(SamplingLease { guard: self })
     }
@@ -364,6 +390,38 @@ mod tests {
         };
         let json = serde_json::to_string(&content).unwrap();
         assert!(json.contains("\"type\":\"image\""));
+        // FA-166: the MCP wire field is `mimeType`, never `mime_type`.
+        assert!(json.contains("\"mimeType\":\"image/png\""), "{json}");
+        assert!(!json.contains("mime_type"), "{json}");
+    }
+
+    /// FA-166: image content round-trips through the MCP wire field, and the
+    /// legacy `mime_type` spelling is still accepted on input.
+    #[test]
+    fn test_sampling_content_image_round_trip() {
+        let wire = r#"{"type":"image","data":"aGVsbG8=","mimeType":"image/jpeg"}"#;
+        let content: SamplingContent = serde_json::from_str(wire).unwrap();
+        match &content {
+            SamplingContent::Image { data, mime_type } => {
+                assert_eq!(data, "aGVsbG8=");
+                assert_eq!(mime_type, "image/jpeg");
+            }
+            other => panic!("expected image content, got {other:?}"),
+        }
+
+        let encoded = serde_json::to_value(&content).unwrap();
+        assert_eq!(encoded["mimeType"], "image/jpeg");
+        assert!(encoded.get("mime_type").is_none());
+
+        // Backward-compatible input alias for callers written against the old
+        // (incorrect) field name.
+        let legacy: SamplingContent =
+            serde_json::from_str(r#"{"type":"image","data":"aGVsbG8=","mime_type":"image/png"}"#)
+                .unwrap();
+        match legacy {
+            SamplingContent::Image { mime_type, .. } => assert_eq!(mime_type, "image/png"),
+            other => panic!("expected image content, got {other:?}"),
+        }
     }
 
     #[test]
@@ -441,6 +499,46 @@ mod tests {
         assert!(json.contains("\"systemPrompt\":\"You are helpful\""));
         assert!(json.contains("\"temperature\":0.7"));
         assert!(json.contains("\"costPriority\":0.5"));
+    }
+
+    /// FA-166: stop sequences use the MCP `stopSequences` wire field, and the
+    /// legacy `stop_sequences` spelling is still accepted on input.
+    #[test]
+    fn test_sampling_request_stop_sequences_wire_field() {
+        let req = SamplingRequest {
+            messages: vec![],
+            max_tokens: 100,
+            system_prompt: None,
+            model_preferences: None,
+            temperature: None,
+            stop_sequences: Some(vec!["\n".to_string(), "END".to_string()]),
+            include_context: None,
+            metadata: None,
+        };
+
+        let value = serde_json::to_value(&req).unwrap();
+        assert_eq!(value["stopSequences"], serde_json::json!(["\n", "END"]));
+        assert!(
+            value.get("stop_sequences").is_none(),
+            "wire name must be camelCase"
+        );
+
+        // Serialize -> deserialize round-trip.
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: SamplingRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.stop_sequences,
+            Some(vec!["\n".to_string(), "END".to_string()])
+        );
+
+        // Canonical wire name and legacy alias both deserialize.
+        let canonical = r#"{"messages":[],"maxTokens":16,"stopSequences":["--"]}"#;
+        let decoded: SamplingRequest = serde_json::from_str(canonical).unwrap();
+        assert_eq!(decoded.stop_sequences, Some(vec!["--".to_string()]));
+
+        let legacy = r###"{"messages":[],"maxTokens":16,"stop_sequences":["##"]}"###;
+        let decoded: SamplingRequest = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.stop_sequences, Some(vec!["##".to_string()]));
     }
 
     #[test]

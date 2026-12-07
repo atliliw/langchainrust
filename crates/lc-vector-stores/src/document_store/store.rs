@@ -10,6 +10,15 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+/// Returns `document` with `id` set to the identifier used as its map key.
+///
+/// FA-139: callers may hand us a document without an id; the id we generate
+/// must be written into the stored copy so it can be looked up or updated.
+pub(super) fn with_id(mut document: Document, id: &str) -> Document {
+    document.id = Some(id.to_string());
+    document
+}
+
 // ============================================================================
 // InMemoryDocumentStore
 // ============================================================================
@@ -47,6 +56,11 @@ impl DocumentStore for InMemoryDocumentStore {
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
+        // FA-139: the stored document must carry the id returned to the caller,
+        // otherwise a caller that supplied no id cannot later identify or
+        // update what it just inserted.
+        let document = with_id(document, &id);
+
         let mut store = self.documents.write().await;
         store.insert(id.clone(), document);
 
@@ -62,6 +76,8 @@ impl DocumentStore for InMemoryDocumentStore {
 
         for doc in documents {
             let id = doc.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+            // FA-139: store the generated id on the document itself.
+            let doc = with_id(doc, &id);
             store.insert(id.clone(), doc);
             ids.push(id);
         }
@@ -103,6 +119,10 @@ impl DocumentStore for InMemoryChunkedDocumentStore {
             .id
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        // FA-139: the parent document must carry the generated id, matching the
+        // id returned here and used as the map key.
+        let document = with_id(document, &id);
 
         // Write to parent_docs so the document is retrievable as a parent
         {

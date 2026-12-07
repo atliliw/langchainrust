@@ -120,12 +120,18 @@ impl WikipediaTool {
         })
     }
 
-    /// Fetches the full content of an entry
-    async fn get_full_content(&self, title: &str, lang: &str) -> Result<String, ToolError> {
-        let url = format!(
-            "https://{}.wikipedia.org/w/api.php?action=query&prop=extracts&exintro&explaintext&titles={}&format=json",
-            lang, urlencoding(title)
-        );
+    /// Fetches the content of an entry.
+    ///
+    /// `full_content` selects the API mode: `false` asks only for the lead section
+    /// (`exintro`) and applies a short preview cap; `true` omits `exintro` so the API
+    /// returns the complete plain-text article, which is not truncated (FA-125).
+    async fn get_full_content(
+        &self,
+        title: &str,
+        lang: &str,
+        full_content: bool,
+    ) -> Result<String, ToolError> {
+        let url = extract_url(lang, title, !full_content);
 
         let response = self.client.get(&url).send().await.map_err(|e| {
             ToolError::ExecutionFailed(format!("failed to fetch page content: {}", e))
@@ -141,18 +147,39 @@ impl WikipediaTool {
             .unwrap_or_default();
         for (_, page) in pages {
             if let Some(extract) = page["extract"].as_str() {
-                if extract.len() > 5000 {
-                    return Ok(
-                        extract.chars().take(5000).collect::<String>() + "\n... [内容已截断]"
-                    );
-                }
-                return Ok(extract.to_string());
+                return Ok(render_extract(extract, !full_content));
             }
         }
 
         Err(ToolError::ExecutionFailed(
             "page content not found".to_string(),
         ))
+    }
+}
+
+/// Preview cap for introduction-only extracts (characters, not bytes).
+const INTRO_MAX_CHARS: usize = 5_000;
+
+/// Builds the extracts API URL.
+///
+/// `exintro` restricts the response to the lead section. Full-content requests must
+/// omit it, otherwise the "full content" option only ever yields the introduction.
+fn extract_url(lang: &str, title: &str, intro_only: bool) -> String {
+    let intro = if intro_only { "&exintro" } else { "" };
+    format!(
+        "https://{}.wikipedia.org/w/api.php?action=query&prop=extracts{}&explaintext&titles={}&format=json",
+        lang,
+        intro,
+        urlencoding(title)
+    )
+}
+
+/// Applies the introduction preview cap; full-content extracts are returned whole.
+fn render_extract(extract: &str, intro_only: bool) -> String {
+    if intro_only && extract.chars().count() > INTRO_MAX_CHARS {
+        extract.chars().take(INTRO_MAX_CHARS).collect::<String>() + "\n... [内容已截断]"
+    } else {
+        extract.to_string()
     }
 }
 
@@ -219,7 +246,7 @@ impl Tool for WikipediaTool {
 
         if full {
             for result in &mut output.results {
-                if let Ok(content) = self.get_full_content(&result.title, &lang).await {
+                if let Ok(content) = self.get_full_content(&result.title, &lang, full).await {
                     result.snippet = content;
                 }
             }
@@ -303,6 +330,35 @@ mod tests {
         assert_eq!(encoded, "Rust%20programming");
         assert!(urlencoding("a&b=c#d?e").contains("%26"));
         assert!(urlencoding("a&b=c#d?e").contains("%3D"));
+    }
+
+    #[test]
+    fn full_content_request_omits_exintro() {
+        // FA-125: full content must not be restricted to the lead section.
+        let full = extract_url("en", "Rust (programming language)", false);
+        assert!(
+            !full.contains("exintro"),
+            "full-content request must not send exintro: {full}"
+        );
+        assert!(full.contains("action=query&prop=extracts&explaintext"));
+    }
+
+    #[test]
+    fn intro_request_keeps_exintro() {
+        let intro = extract_url("en", "Rust (programming language)", true);
+        assert!(intro.contains("prop=extracts&exintro&explaintext"));
+    }
+
+    #[test]
+    fn full_content_extract_is_not_truncated_to_the_intro_cap() {
+        let long = "中".repeat(INTRO_MAX_CHARS + 100);
+        assert_eq!(render_extract(&long, false), long);
+        let intro = render_extract(&long, true);
+        assert!(intro.ends_with("[内容已截断]"));
+        assert_eq!(
+            intro.chars().count(),
+            INTRO_MAX_CHARS + "\n... [内容已截断]".chars().count()
+        );
     }
 
     #[test]

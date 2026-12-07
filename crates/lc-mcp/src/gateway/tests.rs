@@ -260,6 +260,54 @@ async fn test_gateway_health_and_reap() {
     assert_eq!(removed, vec!["bad".to_string()]);
 }
 
+/// FA-44: reaping an unhealthy server must also clear the gateway-side
+/// registration (policy, synced marker, namespace/definitions/discovery and
+/// rate limiter), so a same-name re-registration fetches the new tool set
+/// instead of replaying the stale one.
+#[tokio::test]
+async fn test_reap_unhealthy_clears_gateway_registration_state() {
+    let fake = start_fake_stateless_server(StatelessMode::Normal).await;
+    let gw = MCPGateway::new();
+    gw.register(
+        GatewayServerSpec::new("fs", &fake.url)
+            .allow_unattended_execution()
+            .with_max_failures(1)
+            .with_rate_limit(5, Duration::from_secs(60)),
+    )
+    .await
+    .unwrap();
+    gw.sync("fs").await.unwrap();
+    assert_eq!(gw.tools().await.len(), 1);
+
+    // Trip the breaker through the same report path `call` uses.
+    gw.manager.report("fs", false).await.unwrap();
+    let removed = gw.reap_unhealthy().await;
+    assert_eq!(removed, vec!["fs".to_string()]);
+
+    assert!(
+        gw.tools().await.is_empty(),
+        "namespace/definitions/discovery must be cleared with the reap"
+    );
+    assert!(
+        gw.select("echo", 5, usize::MAX).await.is_empty(),
+        "the discovery index must not keep selecting a reaped server's tools"
+    );
+    assert_eq!(
+        gw.server_count().await,
+        0,
+        "the server policy must be cleared with the reap"
+    );
+
+    // Re-registration + sync must refetch (the synced marker was cleared);
+    // a stale marker would short-circuit `sync` to the empty `tools_for_server`.
+    gw.register(GatewayServerSpec::new("fs", &fake.url).allow_unattended_execution())
+        .await
+        .unwrap();
+    let again = gw.sync("fs").await.unwrap();
+    assert_eq!(again.len(), 1, "re-registration must fetch tools again");
+    assert_eq!(gw.tools().await.len(), 1);
+}
+
 /// Audit ring cap: only the newest max_audit entries are kept.
 #[tokio::test]
 async fn test_audit_cap_keeps_newest() {

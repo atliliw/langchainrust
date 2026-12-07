@@ -243,7 +243,8 @@ mod tests {
             .complete(CompletionRequest {
                 reference: CompletionRef {
                     ref_type: "ref/prompt".into(),
-                    uri: prompts[0].name.clone(),
+                    uri: None,
+                    name: Some(prompts[0].name.clone()),
                 },
                 argument: CompletionArgument {
                     name: "language".into(),

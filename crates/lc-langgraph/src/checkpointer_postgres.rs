@@ -59,15 +59,32 @@ CREATE INDEX IF NOT EXISTS idx_lc_checkpoints_thread
 -- Idempotently add the fork-lineage column to databases created by older
 -- versions (`CREATE TABLE IF NOT EXISTS` does not alter existing tables).
 ALTER TABLE lc_checkpoints ADD COLUMN IF NOT EXISTS parent_id TEXT;
--- AGENT-08: at most one pending-node record per thread. Written before a node
--- body runs, deleted once the following checkpoint is persisted.
+-- AGENT-08 / FA-96: one pending-node record per (thread, run). Written before a
+-- node body runs, deleted once the following checkpoint is persisted. Keying by
+-- run keeps concurrent runs on the same thread from overwriting each other.
 CREATE TABLE IF NOT EXISTS lc_pending_tasks (
-    thread_id  TEXT PRIMARY KEY,
-    node       TEXT NOT NULL,
+    thread_id  TEXT NOT NULL,
     run_id     TEXT NOT NULL,
+    node       TEXT NOT NULL,
     seq        BIGINT NOT NULL,
-    created_at BIGINT NOT NULL
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (thread_id, run_id)
 );
+-- Migrate databases created with the old thread-only primary key.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'lc_pending_tasks'::regclass
+          AND contype = 'p'
+          AND pg_get_constraintdef(oid) LIKE '%(thread_id, run_id)%'
+    ) THEN
+        ALTER TABLE lc_pending_tasks DROP CONSTRAINT IF EXISTS lc_pending_tasks_pkey;
+        ALTER TABLE lc_pending_tasks
+            ADD CONSTRAINT lc_pending_tasks_pkey PRIMARY KEY (thread_id, run_id);
+    END IF;
+END $$;
 "#;
 
 /// Checkpointer persisting checkpoints to a Postgres database.
@@ -389,8 +406,8 @@ impl<S: StateSchema> Checkpointer<S> for PostgresCheckpointer<S> {
             .execute(
                 "INSERT INTO lc_pending_tasks (thread_id, node, run_id, seq, created_at) \
                  VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (thread_id) DO UPDATE SET \
-                   node = EXCLUDED.node, run_id = EXCLUDED.run_id, \
+                 ON CONFLICT (thread_id, run_id) DO UPDATE SET \
+                   node = EXCLUDED.node, \
                    seq = EXCLUDED.seq, created_at = EXCLUDED.created_at",
                 &[
                     &thread,
@@ -406,13 +423,12 @@ impl<S: StateSchema> Checkpointer<S> for PostgresCheckpointer<S> {
     }
 
     async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
-        // One pending slot per thread; the run id is diagnostic only.
-        let _ = run_id;
+        // FA-96: clear only this run's record; a concurrent run keeps its own.
         let client = self.client.lock().await;
         client
             .execute(
-                "DELETE FROM lc_pending_tasks WHERE thread_id = $1",
-                &[&thread],
+                "DELETE FROM lc_pending_tasks WHERE thread_id = $1 AND run_id = $2",
+                &[&thread, &run_id],
             )
             .await
             .map_err(pg_err)?;
@@ -424,7 +440,7 @@ impl<S: StateSchema> Checkpointer<S> for PostgresCheckpointer<S> {
         let row = client
             .query_opt(
                 "SELECT thread_id, node, run_id, seq, created_at FROM lc_pending_tasks \
-                 WHERE thread_id = $1",
+                 WHERE thread_id = $1 ORDER BY created_at DESC LIMIT 1",
                 &[&thread],
             )
             .await

@@ -16,6 +16,28 @@ use crate::{
 /// ("metadata": each vector's metadata is limited to 40 KiB).
 const PINECONE_METADATA_MAX_BYTES: usize = 40 * 1024;
 
+/// Reserved metadata field holding the document body.
+///
+/// Storing the body here (instead of the caller-visible `content` key) keeps a
+/// caller metadata entry named `content` from shadowing the document text on
+/// read-back. The field is stripped from the metadata returned to callers.
+const PINECONE_CONTENT_FIELD: &str = "_lc_content";
+
+/// Splits the reserved body field out of stored metadata.
+///
+/// Reads `_lc_content` first, falling back to legacy `content` for vectors
+/// written before the reserved field existed, and removes the internal field
+/// from the caller-visible metadata.
+fn take_document_body(mut metadata: HashMap<String, Value>) -> (String, HashMap<String, Value>) {
+    let content = metadata
+        .remove(PINECONE_CONTENT_FIELD)
+        // Legacy vectors stored the body under `content`.
+        .or_else(|| metadata.get("content").cloned())
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    (content, metadata)
+}
+
 /// Pinecone vector store client
 pub struct PineconeStore {
     api_key: String,
@@ -87,14 +109,16 @@ impl PineconeStore {
         VectorStoreError::ConnectionError(format!("{prefix}: {msg}"))
     }
 
-    /// Build the upsert request body, injecting each document's text into
-    /// `metadata.content` (only when the caller did not already set that key)
-    /// and failing loudly when a vector's metadata exceeds the 40 KiB cap.
+    /// Build the upsert request body, storing each document's text in the
+    /// reserved `_lc_content` metadata field and failing loudly
+    /// when a vector's metadata exceeds the 40 KiB cap.
     ///
-    /// 0.25.0 B3: read-back paths recover the document text from
-    /// `metadata.content` ([`PineconeStore::query`]); without the injection the
-    /// text is silently lost on the round trip. Oversized metadata is rejected
-    /// here instead of surfacing as an opaque Pinecone 400 transport error.
+    /// 0.25.0 B3: read-back paths recover the document text from the reserved
+    /// field ([`PineconeStore::query`]); without the injection the text is
+    /// silently lost on the round trip. FA-32: the body is no longer stored
+    /// under `content`, so caller metadata using that key cannot shadow it.
+    /// Oversized metadata is rejected here instead of surfacing as an opaque
+    /// Pinecone 400 transport error.
     pub fn build_upsert_body(
         docs: &[Document],
         vectors: &[Vec<f32>],
@@ -110,12 +134,14 @@ impl PineconeStore {
         }
         let mut vectors_json: Vec<serde_json::Value> = Vec::with_capacity(docs.len());
         for (i, (doc, id)) in docs.iter().zip(ids.iter()).enumerate() {
-            // Inject the content text under the reserved key unless the caller
-            // provided it (user-supplied wins).
+            // Store the body under the reserved field; caller metadata
+            // (including a `content` key) is preserved unchanged.
             let mut metadata = doc.metadata.clone();
-            if !metadata.contains_key("content") {
-                metadata.insert("content".to_string(), Value::from(doc.content.clone()));
-            }
+            metadata.remove(PINECONE_CONTENT_FIELD);
+            metadata.insert(
+                PINECONE_CONTENT_FIELD.to_string(),
+                Value::from(doc.content.clone()),
+            );
             let metadata_bytes = serde_json::to_vec(&metadata)
                 .map_err(|e| {
                     VectorStoreError::StorageError(format!(
@@ -239,15 +265,10 @@ impl PineconeStore {
             .matches
             .into_iter()
             .map(|m| {
-                let content = m
-                    .metadata
-                    .as_ref()
-                    .and_then(|md| md.get("content").and_then(|v| v.as_str()))
-                    .unwrap_or_default()
-                    .to_string();
+                let (content, metadata) = take_document_body(m.metadata.unwrap_or_default());
                 Document {
                     content,
-                    metadata: m.metadata.unwrap_or_default(),
+                    metadata,
                     id: Some(m.id),
                 }
             })
@@ -308,15 +329,10 @@ impl PineconeStore {
             .matches
             .into_iter()
             .map(|m| {
-                let content = m
-                    .metadata
-                    .as_ref()
-                    .and_then(|md| md.get("content").and_then(|v| v.as_str()))
-                    .unwrap_or_default()
-                    .to_string();
+                let (content, metadata) = take_document_body(m.metadata.unwrap_or_default());
                 let doc = Document {
                     content,
-                    metadata: m.metadata.unwrap_or_default(),
+                    metadata,
                     id: Some(m.id.clone()),
                 };
                 SearchResult {
@@ -411,6 +427,11 @@ impl VectorStore for PineconeStore {
         self.add_documents(documents, embeddings).await
     }
 
+    fn upsert_is_in_place(&self) -> bool {
+        // Native upsert endpoint.
+        true
+    }
+
     /// S3: similarity search with metadata filtering — filtering is delegated to the server (native Pinecone filter syntax).
     async fn similarity_search_with_filter(
         &self,
@@ -430,13 +451,9 @@ impl VectorStore for PineconeStore {
             return Ok(None);
         };
         let metadata = vector.metadata.unwrap_or_default();
-        // `build_upsert_body` stores the text under `metadata.content`; read it
-        // back the same way `query` does.
-        let content = metadata
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+        // `build_upsert_body` stores the text in the reserved field; read it
+        // back the same way `query` does and keep caller metadata intact.
+        let (content, metadata) = take_document_body(metadata);
         Ok(Some(Document {
             content,
             metadata,
@@ -598,8 +615,9 @@ mod tests {
         assert_eq!(vectors_arr.len(), 2);
         assert_eq!(vectors_arr[0]["id"], "1");
         assert_eq!(vectors_arr[0]["values"][0], 1.0);
-        // The document text is injected under metadata.content.
-        assert_eq!(vectors_arr[0]["metadata"]["content"], "hello");
+        // The document text is stored in the reserved body field, not `content`.
+        assert_eq!(vectors_arr[0]["metadata"]["_lc_content"], "hello");
+        assert!(vectors_arr[0]["metadata"].get("content").is_none());
     }
 
     /// The stored ids must be the caller-supplied ids; the caller generates one
@@ -623,16 +641,17 @@ mod tests {
         assert!(err.to_string().contains("shape mismatch"), "message: {err}");
     }
 
-    /// 0.25.0 B3: a caller-supplied `content` metadata key must win over the
-    /// injected document text.
+    /// FA-32: a caller-supplied `content` metadata key must not overwrite the
+    /// document body; both the body and the metadata survive.
     #[test]
-    fn test_build_upsert_body_respects_caller_content_key() {
+    fn test_build_upsert_body_preserves_caller_content_key() {
         let mut d = doc("1", "doc text");
         d.metadata
             .insert("content".to_string(), serde_json::json!("custom"));
         let body =
             PineconeStore::build_upsert_body(&[d], &[vec![1.0]], &["1".to_string()]).unwrap();
         assert_eq!(body["vectors"][0]["metadata"]["content"], "custom");
+        assert_eq!(body["vectors"][0]["metadata"]["_lc_content"], "doc text");
     }
 
     /// 0.25.0 B3: metadata that exceeds the 40 KiB per-vector cap is rejected
@@ -741,6 +760,40 @@ mod tests {
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].content, "hello world");
         assert_eq!(docs[0].id.as_deref(), Some("abc"));
+    }
+
+    /// FA-32: when caller metadata also has a `content` key, the body comes
+    /// from the reserved field and the caller's `content` stays in metadata.
+    #[tokio::test]
+    async fn test_query_prefers_reserved_body_field_over_metadata_content() {
+        let base = spawn_loopback(|_path, _request| {
+            (
+                200,
+                serde_json::json!({
+                    "matches": [{
+                        "id": "abc",
+                        "score": 1.0,
+                        "metadata": {
+                            "_lc_content": "document body",
+                            "content": "caller metadata"
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let store = PineconeStore::new("key", &base);
+        let docs = store.query(vec![1.0, 2.0], 3).await.unwrap();
+        assert_eq!(docs[0].content, "document body");
+        assert_eq!(
+            docs[0].metadata.get("content").and_then(Value::as_str),
+            Some("caller metadata")
+        );
+        assert!(
+            !docs[0].metadata.contains_key("_lc_content"),
+            "the reserved field must be stripped on read"
+        );
     }
 
     /// The ingest pre-check fetches by id to prove ownership; the data-plane

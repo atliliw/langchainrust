@@ -209,9 +209,11 @@ impl MultiQueryRetriever {
             .await
             .map_err(|e| MultiQueryError::LLMError(e.to_string()))?;
 
-            // Prefer tool_calls: the query string array
+            // Prefer tool_calls: the query string array, capped like the text
+            // fallback so extra structured queries do not trigger extra
+            // retriever calls (FA-39).
             if let Some(args) = &result.tool_args {
-                if let Some(queries) = parse_queries(args) {
+                if let Some(queries) = parse_queries(args, self.config.num_queries) {
                     if !queries.is_empty() {
                         return Ok(queries);
                     }
@@ -239,52 +241,21 @@ impl MultiQueryRetriever {
         ))
     }
 
-    /// Generates multiple query variants, retrieves each one, and returns the merged deduped documents
+    /// Generates multiple query variants, retrieves each one, and returns the merged deduped documents.
+    ///
+    /// FA-35: scored and unscored retrieval share `merge_ranked`, so asking
+    /// for scores never changes which documents are selected — the score is
+    /// only attached additionally.
     pub async fn retrieve_multi(&self, query: &str) -> Result<Vec<Document>, MultiQueryError> {
         let queries = self.generate_queries(query).await?;
 
         let all_queries: Vec<String> = std::iter::once(query.to_string()).chain(queries).collect();
 
-        let mut doc_scores: HashMap<String, (Document, f32)> = HashMap::new();
-
-        for q in &all_queries {
-            let results = self
-                .base_retriever
-                .retrieve_with_scores(q, self.config.k_per_query)
-                .await
-                .map_err(|e| MultiQueryError::RetrieverError(e.to_string()))?;
-
-            for result in results {
-                let doc_id = result
-                    .document
-                    .id
-                    .clone()
-                    .unwrap_or_else(|| doc_content_hash(&result.document.content));
-
-                doc_scores
-                    .entry(doc_id)
-                    .and_modify(|(_, score)| {
-                        // M3: use addition instead of no-op .max()
-                        *score += result.score;
-                    })
-                    .or_insert((result.document.clone(), result.score));
-            }
-        }
-
-        let mut scored_docs: Vec<(Document, f32)> = doc_scores
-            .values()
-            .map(|(doc, score)| (doc.clone(), *score))
-            .collect();
-
-        scored_docs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        let final_docs: Vec<Document> = scored_docs
+        let results = self.retrieve_all(&all_queries).await?;
+        Ok(merge_ranked(results, self.config.final_k)
             .into_iter()
-            .take(self.config.final_k)
             .map(|(doc, _)| doc)
-            .collect();
-
-        Ok(final_docs)
+            .collect())
     }
 
     /// Generates multiple query variants, retrieves each one, and returns the merged deduped results with scores
@@ -296,54 +267,28 @@ impl MultiQueryRetriever {
 
         let all_queries: Vec<String> = std::iter::once(query.to_string()).chain(queries).collect();
 
-        let mut doc_scores: HashMap<String, (Document, f32, usize)> = HashMap::new();
+        let results = self.retrieve_all(&all_queries).await?;
+        Ok(merge_ranked(results, self.config.final_k)
+            .into_iter()
+            .map(|(document, score)| SearchResult { document, score })
+            .collect())
+    }
 
-        for q in &all_queries {
-            let results = self
+    /// Runs the base retriever for every query and flattens the results.
+    async fn retrieve_all(
+        &self,
+        all_queries: &[String],
+    ) -> Result<Vec<SearchResult>, MultiQueryError> {
+        let mut results = Vec::new();
+        for q in all_queries {
+            let page = self
                 .base_retriever
                 .retrieve_with_scores(q, self.config.k_per_query)
                 .await
                 .map_err(|e| MultiQueryError::RetrieverError(e.to_string()))?;
-
-            for result in results {
-                let doc_id = result
-                    .document
-                    .id
-                    .clone()
-                    .unwrap_or_else(|| doc_content_hash(&result.document.content));
-
-                doc_scores
-                    .entry(doc_id)
-                    .and_modify(|(_, score, count)| {
-                        // M3: use addition instead of no-op .max()
-                        *score += result.score;
-                        *count += 1;
-                    })
-                    .or_insert((result.document.clone(), result.score, 1));
-            }
+            results.extend(page);
         }
-
-        let mut scored_docs: Vec<SearchResult> = doc_scores
-            .values()
-            .map(|(doc, score, count)| {
-                let combined_score = score * (1.0 + 0.1 * *count as f32);
-                SearchResult {
-                    document: doc.clone(),
-                    score: combined_score,
-                }
-            })
-            .collect();
-
-        scored_docs.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let final_results: Vec<SearchResult> =
-            scored_docs.into_iter().take(self.config.final_k).collect();
-
-        Ok(final_results)
+        Ok(results)
     }
 
     /// Returns the LLM-generated query variants (without retrieving)
@@ -370,13 +315,48 @@ fn queries_tool() -> ToolDefinition {
     }))
 }
 
-/// Extracts the query array from tool_call arguments.
-fn parse_queries(args: &serde_json::Value) -> Option<Vec<String>> {
+/// Extracts the query array from tool_call arguments, capped at `limit`.
+fn parse_queries(args: &serde_json::Value, limit: usize) -> Option<Vec<String>> {
     args.get("queries")?
         .as_array()?
         .iter()
         .map(|v| v.as_str().map(|s| s.trim().to_string()))
+        .take(limit)
         .collect()
+}
+
+/// Merges per-query results by summing scores, deduping by id/content hash,
+/// and returns the top `final_k` documents.
+///
+/// Both scored and unscored retrieval call this, so the selected documents are
+/// identical; only the returned score differs (FA-35). Ties break on content so
+/// the choice is deterministic.
+fn merge_ranked(results: Vec<SearchResult>, final_k: usize) -> Vec<(Document, f32)> {
+    let mut doc_scores: HashMap<String, (Document, f32)> = HashMap::new();
+    for result in results {
+        let doc_id = result
+            .document
+            .id
+            .clone()
+            .unwrap_or_else(|| doc_content_hash(&result.document.content));
+        let score = result.score;
+        doc_scores
+            .entry(doc_id)
+            .and_modify(|(_, total)| {
+                // M3: sum the scores across query variants.
+                *total += score;
+            })
+            .or_insert((result.document, score));
+    }
+
+    let mut ranked: Vec<(Document, f32)> = doc_scores.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.content.cmp(&b.0.content))
+    });
+    ranked.truncate(final_k);
+    ranked
 }
 
 /// Text-line parsing: strips numbering ("1. xxx"), bullets, and surrounding quotes so dirty
@@ -525,7 +505,7 @@ mod tests {
     #[test]
     fn test_parse_queries() {
         let args = json!({ "queries": ["数据库连接失败怎么办", "DB 连接错误排查"] });
-        let queries = parse_queries(&args).expect("should parse successfully");
+        let queries = parse_queries(&args, 3).expect("should parse successfully");
         assert_eq!(queries.len(), 2);
         assert_eq!(queries[0], "数据库连接失败怎么办");
     }
@@ -534,7 +514,46 @@ mod tests {
     #[test]
     fn test_parse_queries_missing_key() {
         let args = json!({ "other": 1 });
-        assert!(parse_queries(&args).is_none());
+        assert!(parse_queries(&args, 3).is_none());
+    }
+
+    /// FA-39: the structured path applies `num_queries` just like the text
+    /// fallback.
+    #[test]
+    fn test_parse_queries_applies_limit() {
+        let args = json!({ "queries": ["a", "b", "c", "d"] });
+        assert_eq!(
+            parse_queries(&args, 2),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+    }
+
+    /// FA-35: scored and unscored retrieval share one aggregation. A document
+    /// with a summed score of 1.0 across three results must lose to one with
+    /// 1.1 from a single result, regardless of the extra count multiplier the
+    /// scored path used to apply.
+    #[test]
+    fn test_merge_ranked_uses_sum_for_both_paths() {
+        let three_hits = SearchResult {
+            document: Document::new("spread").with_id("spread"),
+            score: 1.0 / 3.0,
+        };
+        let single_hit = SearchResult {
+            document: Document::new("focused").with_id("focused"),
+            score: 1.1,
+        };
+        let merged = merge_ranked(
+            vec![
+                three_hits.clone(),
+                three_hits.clone(),
+                three_hits,
+                single_hit,
+            ],
+            1,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].0.id.as_deref(), Some("focused"));
+        assert!((merged[0].1 - 1.1).abs() < 1e-6);
     }
 
     /// P2-1: Text-line parsing strips numbering/bullets/quotes and caps trailing prose by limit.

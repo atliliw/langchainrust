@@ -57,7 +57,7 @@
 //!   filesystem with working record locks; NFS setups vary by mount options.
 
 use super::model::SessionEvent;
-use super::store::EventStore;
+use super::store::{EventStore, PendingMemoryTurn};
 use crate::store::SessionError;
 use async_trait::async_trait;
 use fs4::{FileExt, TryLockError};
@@ -158,6 +158,15 @@ impl FileEventStore {
             .join(format!("{}.lock", Self::component(branch)))
     }
 
+    /// FA-06: per-session `chat()` pending-memory marker. It lives in the
+    /// (non-branch) session directory, so a manager retrying on any branch sees
+    /// the same marker and `clear_session` removes it with the session.
+    fn pending_memory_turn_path(&self, session_id: &str) -> PathBuf {
+        self.root
+            .join(Self::component(session_id))
+            .join("pending-memory.json")
+    }
+
     fn session_lock_for(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
         shared_session_lock(&self.root, session_id, Some(branch))
     }
@@ -213,6 +222,22 @@ enum TailFix {
     Truncate(u64),
 }
 
+/// Parses one JSONL line.
+///
+/// A line is either a single historical event object or a JSON array written
+/// for an atomic multi-event batch (FA-22). A torn array line fails both parses,
+/// so the whole batch is discarded by the tail-repair path instead of exposing
+/// a prefix of it.
+fn parse_event_line(line: &[u8]) -> Result<Vec<SessionEvent>, serde_json::Error> {
+    match serde_json::from_slice::<SessionEvent>(line) {
+        Ok(event) => Ok(vec![event]),
+        // Report the single-event error when the line is not a batch either.
+        Err(single_error) => {
+            serde_json::from_slice::<Vec<SessionEvent>>(line).map_err(|_| single_error)
+        }
+    }
+}
+
 /// Reads a branch file and reports how its tail must be repaired before an
 /// append. A missing file is an empty branch; only the trailing torn line is
 /// tolerated.
@@ -245,8 +270,8 @@ fn read_events_with_tail(path: &Path) -> Result<(Vec<SessionEvent>, TailFix), Se
         let is_last = end == len;
 
         if !line.iter().all(|byte| byte.is_ascii_whitespace()) {
-            match serde_json::from_slice::<SessionEvent>(line) {
-                Ok(event) => events.push(event),
+            match parse_event_line(line) {
+                Ok(parsed) => events.extend(parsed),
                 // A crash during an append can leave a torn final line. Ignore
                 // only the trailing one; corruption in the middle is an error.
                 Err(error) if is_last => {
@@ -338,6 +363,13 @@ fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<(), SessionError>
 
 /// Writes events as JSONL lines, appending and syncing once.
 ///
+/// FA-22: a multi-event batch is serialized as **one JSON array line**, so the
+/// unit of durability is the whole batch. A crash mid-write leaves a torn final
+/// line that the reader discards in full — it can never expose only the first
+/// (e.g. user) event of a pair. A single event keeps the historical one-object
+/// per-line format, so existing files remain readable and single appends keep
+/// their line granularity.
+///
 /// `leading_newline` is set when the existing file's final (valid) line lost
 /// its terminating newline, so the first appended event starts on its own
 /// line instead of concatenating onto it.
@@ -353,11 +385,16 @@ fn write_events_append(
     if leading_newline {
         body.push('\n');
     }
-    for event in events {
+    if events.len() == 1 {
         body.push_str(
-            &serde_json::to_string(event)
+            &serde_json::to_string(&events[0])
                 .map_err(|error| SessionError::StoreError(format!("serialize event: {error}")))?,
         );
+        body.push('\n');
+    } else {
+        body.push_str(&serde_json::to_string(events).map_err(|error| {
+            SessionError::StoreError(format!("serialize event batch: {error}"))
+        })?);
         body.push('\n');
     }
     let mut file = std::fs::OpenOptions::new()
@@ -398,6 +435,12 @@ fn repair_tail(path: &Path, fix: TailFix) -> Result<bool, SessionError> {
 fn unique_tmp_path(path: &Path) -> PathBuf {
     let serial = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     path.with_extension(format!("jsonl.{}.{serial}.tmp", std::process::id()))
+}
+
+/// Unique temp path for the per-session pending-memory marker.
+fn pending_memory_tmp_path(path: &Path) -> PathBuf {
+    let serial = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("json.{}.{serial}.tmp", std::process::id()))
 }
 
 /// Replaces the branch file with `events` (compaction), atomically via rename.
@@ -567,6 +610,66 @@ impl EventStore for FileEventStore {
         Ok(())
     }
 
+    async fn load_pending_memory_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<PendingMemoryTurn>, SessionError> {
+        let path = self.pending_memory_turn_path(session_id);
+        tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+                SessionError::StoreError(format!("parse {}: {error}", path.display()))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(SessionError::StoreError(format!(
+                "read {}: {error}",
+                path.display()
+            ))),
+        })
+        .await
+        .map_err(|error| SessionError::StoreError(format!("pending-memory read task: {error}")))?
+    }
+
+    async fn save_pending_memory_turn(
+        &self,
+        session_id: &str,
+        turn: &PendingMemoryTurn,
+    ) -> Result<(), SessionError> {
+        let path = self.pending_memory_turn_path(session_id);
+        let bytes = serde_json::to_vec(turn).map_err(|error| {
+            SessionError::StoreError(format!("serialize pending turn: {error}"))
+        })?;
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    SessionError::StoreError(format!("create {}: {error}", parent.display()))
+                })?;
+            }
+            let tmp = pending_memory_tmp_path(&path);
+            std::fs::write(&tmp, &bytes).map_err(|error| {
+                SessionError::StoreError(format!("write {}: {error}", tmp.display()))
+            })?;
+            std::fs::rename(&tmp, &path).map_err(|error| {
+                SessionError::StoreError(format!("rename {}: {error}", path.display()))
+            })
+        })
+        .await
+        .map_err(|error| SessionError::StoreError(format!("pending-memory write task: {error}")))?
+    }
+
+    async fn clear_pending_memory_turn(&self, session_id: &str) -> Result<(), SessionError> {
+        let path = self.pending_memory_turn_path(session_id);
+        tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(SessionError::StoreError(format!(
+                "remove {}: {error}",
+                path.display()
+            ))),
+        })
+        .await
+        .map_err(|error| SessionError::StoreError(format!("pending-memory clear task: {error}")))?
+    }
+
     async fn read(
         &self,
         session_id: &str,
@@ -640,6 +743,12 @@ impl EventStore for FileEventStore {
                     path.display()
                 )))
             }
+        }
+        // Drop this session's in-process IO locks; the table otherwise grew
+        // one entry per session for the lifetime of the process.
+        {
+            let mut locks = self.io_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|(session, _), _| session.as_str() != session_id);
         }
         Ok(())
     }
@@ -806,6 +915,120 @@ mod tests {
         assert_eq!(ids.len(), 100, "every id present exactly once");
         assert_eq!(ids, (1..=100u64).collect::<HashSet<_>>());
         assert_eq!(reopened.latest_id("s1", "main").await.unwrap(), 100);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// FA-22: a multi-event batch lands as one JSON array line, so a torn write
+    /// is discarded as a whole instead of exposing only the first event (e.g. an
+    /// orphan user message without its assistant reply).
+    #[tokio::test]
+    async fn batch_is_one_array_line_and_roundtrips() {
+        let root = temp_root();
+        let store = FileEventStore::new(&root);
+        let batch = vec![event(1, "s1", "main", 0), event(2, "s1", "main", 0)];
+        store.append_batch(&batch).await.unwrap();
+
+        let path = store.path("s1", "main");
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let non_empty_lines: Vec<&str> = contents
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(
+            non_empty_lines.len(),
+            1,
+            "a batch must be written as one line, got {contents:?}"
+        );
+        assert!(
+            non_empty_lines[0].trim_start().starts_with('['),
+            "batch line must be a JSON array, got {contents:?}"
+        );
+
+        let read = FileEventStore::new(&root)
+            .read("s1", "main", None)
+            .await
+            .unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].id, 1);
+        assert_eq!(read[1].id, 2);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// FA-22: a crash after only part of a batch line reached the file must not
+    /// expose the complete first event. The torn array line is dropped in full
+    /// and a later retry of the same ids appends cleanly.
+    #[tokio::test]
+    async fn torn_batch_line_leaves_no_orphan_event() {
+        let root = temp_root();
+        let store = FileEventStore::new(&root);
+        store.append(&event(1, "s1", "main", 0)).await.unwrap();
+
+        // Simulate a partial write of a two-event array line.
+        let path = store.path("s1", "main");
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .unwrap();
+        file.write_all(b"[{\"id\":2,\"session_id\":\"s1\",\"turn_index\":0,\"branch\":\"main\",")
+            .await
+            .unwrap();
+        file.sync_data().await.unwrap();
+        drop(file);
+
+        // Only the complete single event is visible; no orphan user event.
+        let reopened = FileEventStore::new(&root);
+        let events = reopened.read("s1", "main", None).await.unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "torn batch must not expose a partial event"
+        );
+        assert_eq!(events[0].id, 1);
+        assert_eq!(reopened.latest_id("s1", "main").await.unwrap(), 1);
+
+        // The retry can reuse ids 2 and 3; the torn tail is repaired first.
+        reopened
+            .append_batch(&[event(2, "s1", "main", 0), event(3, "s1", "main", 0)])
+            .await
+            .unwrap();
+        let after = FileEventStore::new(&root)
+            .read("s1", "main", None)
+            .await
+            .unwrap();
+        let ids: Vec<u64> = after.iter().map(|event| event.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    /// FA-06: the pending-memory marker is persisted, so it is visible to a
+    /// second store instance (shared retry dedupe) and survives a manager
+    /// restart. Clearing is instance-independent too.
+    #[tokio::test]
+    async fn pending_memory_marker_is_shared_across_instances() {
+        let root = temp_root();
+        let first = FileEventStore::new(&root);
+        let turn = PendingMemoryTurn {
+            branch: "main".to_string(),
+            input: "question".to_string(),
+            output: "answer".to_string(),
+        };
+        first.save_pending_memory_turn("s1", &turn).await.unwrap();
+
+        let second = FileEventStore::new(&root);
+        assert_eq!(
+            second.load_pending_memory_turn("s1").await.unwrap(),
+            Some(turn)
+        );
+        second.clear_pending_memory_turn("s1").await.unwrap();
+        assert!(first
+            .load_pending_memory_turn("s1")
+            .await
+            .unwrap()
+            .is_none());
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

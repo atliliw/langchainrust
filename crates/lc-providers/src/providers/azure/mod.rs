@@ -679,10 +679,14 @@ impl AzureOpenAIChat {
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            log::error!(
-                                "Failed to parse streaming SSE chunk (skipping this token): {}",
-                                e
-                            );
+                            // Never skip an unparseable SSE payload: a later terminal
+                            // marker would make a truncated answer look successful.
+                            let _ = tx
+                                .send(Err(AzureOpenAIError::StreamInterrupted(format!(
+                                    "unparseable streaming SSE chunk: {e}"
+                                ))))
+                                .await;
+                            return;
                         }
                     }
                 }

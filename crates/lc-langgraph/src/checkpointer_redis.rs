@@ -47,11 +47,79 @@ local new_version = redis.call('HINCRBY', key, 'version', 1)
 return {1, new_version}
 "#;
 
+/// Atomically returns the newest still-present pending record for a thread.
+///
+/// FA-96 follow-up: reading `ZREVRANGE` and then `HGETALL` in two commands left
+/// a window where the selected run could be cleared, making `pending_task`
+/// report `None` even though older pending runs still exist. The script walks
+/// the index newest-first and returns the first hash that exists, all in one
+/// server-side step.
+///
+/// `KEYS` = pending index. `ARGV[1]` = pending key prefix
+/// (`lc:cp:{thread}:pending:`).
+const PENDING_READ_SCRIPT: &str = r#"
+local ids = redis.call('ZREVRANGE', KEYS[1], 0, -1)
+for _, id in ipairs(ids) do
+    local key = ARGV[1] .. id
+    if redis.call('EXISTS', key) == 1 then
+        return redis.call('HMGET', key, 'thread_id', 'node', 'run_id', 'seq', 'created_at')
+    end
+end
+return nil
+"#;
+
+/// Atomic checkpoint insert: reserve the next per-thread sequence, write the
+/// checkpoint hash and index it in one server-side step.
+///
+/// FA-135: keeping `INCR` inside the same atomic unit as the index write means
+/// a concurrent [`RedisCheckpointer::clear_for_thread`] cannot reset the
+/// sequence *between* them and leave a re-indexed checkpoint whose score is
+/// out of order relative to later saves.
+///
+/// `KEYS` = seq, checkpoint hash, index. `ARGV` = id, state, ts,
+/// recursion_count, thread_id, parent_id.
+const INSERT_SCRIPT: &str = r#"
+local seq = redis.call('INCR', KEYS[1])
+redis.call('HSET', KEYS[2],
+    'state', ARGV[2],
+    'version', '1',
+    'ts', ARGV[3],
+    'recursion_count', ARGV[4],
+    'thread_id', ARGV[5],
+    'parent_id', ARGV[6])
+redis.call('ZADD', KEYS[3], seq, ARGV[1])
+return seq
+"#;
+
+/// Atomic thread clear: snapshot the index and delete every checkpoint hash,
+/// the index, and the sequence counter in one server-side step.
+///
+/// FA-135: because saves use [`INSERT_SCRIPT`], a concurrent save either fully
+/// precedes this script (and is deleted with the rest) or fully follows it (and
+/// remains reachable with a fresh sequence value). The read+delete can no
+/// longer interleave with a save and orphan its checkpoint.
+///
+/// `KEYS` = index, seq. `ARGV` = checkpoint-key prefix.
+const CLEAR_SCRIPT: &str = r#"
+local index = KEYS[1]
+local seq = KEYS[2]
+local prefix = ARGV[1]
+local ids = redis.call('ZRANGE', index, 0, -1)
+for i = 1, #ids do
+    redis.call('DEL', prefix .. ids[i])
+end
+redis.call('DEL', index)
+redis.call('DEL', seq)
+return #ids
+"#;
+
 /// Checkpointer persisting checkpoints to Redis.
 pub struct RedisCheckpointer<S: StateSchema> {
     conn: MultiplexedConnection,
     thread_id: String,
     update_script: redis::Script,
+    insert_script: redis::Script,
+    clear_script: redis::Script,
     _phantom: std::marker::PhantomData<S>,
 }
 
@@ -85,6 +153,8 @@ impl<S: StateSchema> RedisCheckpointer<S> {
             conn,
             thread_id,
             update_script: redis::Script::new(UPDATE_SCRIPT),
+            insert_script: redis::Script::new(INSERT_SCRIPT),
+            clear_script: redis::Script::new(CLEAR_SCRIPT),
             _phantom: std::marker::PhantomData,
         })
     }
@@ -102,14 +172,29 @@ impl<S: StateSchema> RedisCheckpointer<S> {
         format!("lc:cp:{{{thread}}}:index")
     }
 
-    fn checkpoint_key(thread: &str, id: &str) -> String {
-        format!("lc:cp:{{{thread}}}:cp:{id}")
+    fn checkpoint_prefix(thread: &str) -> String {
+        format!("lc:cp:{{{thread}}}:cp:")
     }
 
-    /// AGENT-08 pending-task record: one hash per thread, in the same Redis
-    /// Cluster hash slot as the thread's checkpoints (`{thread}` hashtag).
-    fn pending_key(thread: &str) -> String {
-        format!("lc:cp:{{{thread}}}:pending")
+    fn checkpoint_key(thread: &str, id: &str) -> String {
+        format!("{}{id}", Self::checkpoint_prefix(thread))
+    }
+
+    /// AGENT-08 / FA-96 pending-task record: one hash per (thread, run), in the
+    /// same Redis Cluster hash slot as the thread's checkpoints (`{thread}`
+    /// hashtag). The per-thread ZSET index makes `pending_task(thread)` return
+    /// the newest record without scanning run keys.
+    fn pending_prefix(thread: &str) -> String {
+        format!("lc:cp:{{{thread}}}:pending:")
+    }
+
+    fn pending_key(thread: &str, run_id: &str) -> String {
+        format!("{}{run_id}", Self::pending_prefix(thread))
+    }
+
+    /// Per-thread index of pending runs, scored by creation time.
+    fn pending_index_key(thread: &str) -> String {
+        format!("lc:cp:{{{thread}}}:pending_index")
     }
 
     /// A thread-bound backend only serves its own thread; the threaded trait
@@ -145,24 +230,19 @@ impl<S: StateSchema> RedisCheckpointer<S> {
         let parent = parent_id.unwrap_or("");
 
         let mut conn = self.conn.clone();
-        let seq: i64 = conn
-            .incr(Self::seq_key(thread), 1_i64)
-            .await
-            .map_err(redis_err)?;
-
-        let key = Self::checkpoint_key(thread, &id);
-        redis::pipe()
-            .atomic()
-            .hset(&key, "state", state_json)
-            .hset(&key, "version", 1_i64)
-            .hset(&key, "ts", ts)
-            .hset(&key, "recursion_count", recursion_count as i64)
-            .hset(&key, "thread_id", thread_id)
-            .hset(&key, "parent_id", parent)
-            // B4: ZADD key member score — redis 0.25.x is `zadd(key, member, score)`.
-            // (Previously member=seq and score=id were swapped, which hard-failed.)
-            .zadd(Self::index_key(thread), id.clone(), seq)
-            .query_async::<_, ()>(&mut conn)
+        // FA-135: sequence reservation, checkpoint write and index insertion
+        // are one atomic server-side operation (see `INSERT_SCRIPT`).
+        self.insert_script
+            .key(Self::seq_key(thread))
+            .key(Self::checkpoint_key(thread, &id))
+            .key(Self::index_key(thread))
+            .arg(id.clone())
+            .arg(state_json)
+            .arg(ts)
+            .arg(recursion_count as i64)
+            .arg(thread_id)
+            .arg(parent)
+            .invoke_async::<_, i64>(&mut conn)
             .await
             .map_err(redis_err)?;
         Ok(id)
@@ -301,21 +381,18 @@ impl<S: StateSchema> RedisCheckpointer<S> {
     /// [`Checkpointer::clear_pending_task`] for that.
     pub async fn clear_for_thread(&self, thread: &str) -> GraphResult<usize> {
         let mut conn = self.conn.clone();
-        let ids: Vec<String> = conn
-            .zrange(Self::index_key(thread), 0, -1)
+        // FA-135: the index snapshot and every deletion happen in one Lua
+        // invocation, so a concurrent save can no longer land between the read
+        // and the transaction and become an unreachable orphan.
+        let removed: i64 = self
+            .clear_script
+            .key(Self::index_key(thread))
+            .key(Self::seq_key(thread))
+            .arg(Self::checkpoint_prefix(thread))
+            .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
-        // One atomic pipeline; every key carries the same `{thread}` hash tag.
-        let mut pipe = redis::pipe();
-        pipe.atomic();
-        for id in &ids {
-            pipe.del(Self::checkpoint_key(thread, id));
-        }
-        pipe.del(Self::index_key(thread)).del(Self::seq_key(thread));
-        pipe.query_async::<_, ()>(&mut conn)
-            .await
-            .map_err(redis_err)?;
-        Ok(ids.len())
+        Ok(removed as usize)
     }
 }
 
@@ -389,17 +466,17 @@ impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
     ) -> GraphResult<()> {
         validate_thread(thread)?;
         let mut conn = self.conn.clone();
+        let now = chrono::Utc::now();
+        let key = Self::pending_key(thread, run_id);
+        let index = Self::pending_index_key(thread);
         redis::pipe()
             .atomic()
-            .hset(Self::pending_key(thread), "thread_id", thread)
-            .hset(Self::pending_key(thread), "node", node)
-            .hset(Self::pending_key(thread), "run_id", run_id)
-            .hset(Self::pending_key(thread), "seq", seq as i64)
-            .hset(
-                Self::pending_key(thread),
-                "created_at",
-                chrono::Utc::now().timestamp(),
-            )
+            .hset(&key, "thread_id", thread)
+            .hset(&key, "node", node)
+            .hset(&key, "run_id", run_id)
+            .hset(&key, "seq", seq as i64)
+            .hset(&key, "created_at", now.timestamp())
+            .zadd(&index, run_id, now.timestamp_millis())
             .query_async::<_, ()>(&mut conn)
             .await
             .map_err(redis_err)?;
@@ -407,31 +484,45 @@ impl<S: StateSchema> Checkpointer<S> for RedisCheckpointer<S> {
     }
 
     async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
-        // One pending slot per thread; the run id is diagnostic only.
-        let _ = run_id;
+        // FA-96: clear only this run's record; a concurrent run keeps its own.
         let mut conn = self.conn.clone();
-        conn.del::<_, ()>(Self::pending_key(thread))
+        let key = Self::pending_key(thread, run_id);
+        let index = Self::pending_index_key(thread);
+        redis::pipe()
+            .atomic()
+            .del(&key)
+            .zrem(&index, run_id)
+            .query_async::<_, ()>(&mut conn)
             .await
-            .map_err(redis_err)
+            .map_err(redis_err)?;
+        Ok(())
     }
 
     async fn pending_task(&self, thread: &str) -> GraphResult<Option<PendingTask>> {
         let mut conn = self.conn.clone();
-        let (thread_id, node, run_id, seq, created_at): (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-        ) = redis::pipe()
-            .hget(Self::pending_key(thread), "thread_id")
-            .hget(Self::pending_key(thread), "node")
-            .hget(Self::pending_key(thread), "run_id")
-            .hget(Self::pending_key(thread), "seq")
-            .hget(Self::pending_key(thread), "created_at")
-            .query_async(&mut conn)
+        let index = Self::pending_index_key(thread);
+        let prefix = Self::pending_prefix(thread);
+        let fields: Option<Vec<Option<String>>> = redis::Script::new(PENDING_READ_SCRIPT)
+            .key(&index)
+            .arg(&prefix)
+            .invoke_async(&mut conn)
             .await
             .map_err(redis_err)?;
+        let Some(fields) = fields else {
+            return Ok(None);
+        };
+        if fields.len() != 5 {
+            return Ok(None);
+        }
+        let thread_id = fields[0].clone();
+        let node = fields[1].clone();
+        let run_id = fields[2].clone();
+        let seq = fields[3]
+            .as_deref()
+            .and_then(|value| value.parse::<i64>().ok());
+        let created_at = fields[4]
+            .as_deref()
+            .and_then(|value| value.parse::<i64>().ok());
         match (thread_id, node, run_id, seq, created_at) {
             (Some(thread), Some(node), Some(run_id), Some(seq), Some(created_at)) => {
                 Ok(Some(PendingTask {
@@ -523,6 +614,22 @@ mod tests {
 
     use super::*;
     use crate::state::AgentState;
+
+    /// FA-135: the prefix the clear script concatenates with each indexed id
+    /// must be exactly the checkpoint-key prefix, or the Lua deletions target
+    /// non-existent keys and leave every hash orphaned.
+    #[test]
+    fn clear_prefix_matches_checkpoint_key_layout() {
+        let thread = "thread-1";
+        assert_eq!(
+            format!(
+                "{}{}",
+                RedisCheckpointer::<AgentState>::checkpoint_prefix(thread),
+                "abc"
+            ),
+            RedisCheckpointer::<AgentState>::checkpoint_key(thread, "abc")
+        );
+    }
 
     async fn test_client(thread: &str) -> Option<RedisCheckpointer<AgentState>> {
         let Ok(url) = std::env::var("LANGCHAINRUST_TEST_REDIS_URL") else {

@@ -1321,13 +1321,16 @@ impl GeminiChat {
                                     }
                                 }
                                 Err(e) => {
-                                    // 0.22.0 (audit Medium): a bad datum no longer ends the
-                                    // stream silently — log and skip (transport errors are
-                                    // still surfaced below).
-                                    log::error!(
-                                        "Failed to parse Gemini streaming SSE event (skipping this token): {e}; data: {}",
-                                        truncate_at_char_boundary(data, 200)
-                                    );
+                                    // A malformed datum is not skippable: a later
+                                    // terminal marker would make a truncated reply look
+                                    // complete. Surface it and terminate the stream.
+                                    let _ = tx
+                                        .send(Err(GeminiError::StreamInterrupted(format!(
+                                            "unparseable streaming event: {e}; data: {}",
+                                            truncate_at_char_boundary(data, 200)
+                                        ))))
+                                        .await;
+                                    return;
                                 }
                             }
                         }

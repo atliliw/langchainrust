@@ -132,7 +132,13 @@ impl ContextualEnhancer {
     }
 
     /// Sets the configuration.
-    pub fn with_config(mut self, config: ContextualConfig) -> Self {
+    ///
+    /// FA-88: `max_concurrency` is clamped to at least 1. A zero-permit
+    /// [`Semaphore`] can never release a permit, so every non-empty batch would
+    /// wait forever; treating 0 as 1 (the builder already does) keeps the
+    /// documented "bounded concurrency" contract total.
+    pub fn with_config(mut self, mut config: ContextualConfig) -> Self {
+        config.max_concurrency = config.max_concurrency.max(1);
         self.semaphore = Arc::new(Semaphore::new(config.max_concurrency));
         self.config = config;
         self
@@ -245,14 +251,20 @@ impl ContextualEnhancer {
             }));
         }
         let mut out = Vec::with_capacity(handles.len());
-        for handle in handles {
-            out.push(handle.await.unwrap_or_else(|e| {
-                log::warn!(
-                    "contextual retrieval: enhancement task panicked ({}), keeping placeholder",
-                    e
-                );
-                Document::new("")
-            }));
+        for (idx, handle) in handles.into_iter().enumerate() {
+            out.push(match handle.await {
+                Ok(doc) => doc,
+                Err(e) => {
+                    log::warn!(
+                        "contextual retrieval: enhancement task panicked ({}), keeping original content",
+                        e
+                    );
+                    // FA-89: fail-open means "unchanged", not "empty". The input
+                    // slice outlives the tasks, so fall back to this chunk's
+                    // original content, id and metadata.
+                    docs[idx].clone()
+                }
+            });
         }
         out
     }
@@ -405,6 +417,56 @@ mod tests {
         }
     }
 
+    /// Mock that panics inside the spawned enhancement task (FA-89).
+    struct PanickingChat;
+
+    #[async_trait::async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for PanickingChat {
+        type Error = ProviderError;
+        async fn invoke(
+            &self,
+            _input: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            panic!("enhancement task exploded");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for PanickingChat {
+        fn model_name(&self) -> &str {
+            "panicking"
+        }
+        fn get_num_tokens(&self, t: &str) -> usize {
+            t.len()
+        }
+        fn with_temperature(self, _: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _: usize) -> Self {
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BaseChatModel for PanickingChat {
+        async fn chat(
+            &self,
+            messages: Vec<Message>,
+            config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            <Self as Runnable<Vec<Message>, LLMResult>>::invoke(self, messages, config).await
+        }
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
+        {
+            Err(ProviderError::Config("no stream".to_string()))
+        }
+    }
+
     #[test]
     fn config_defaults_and_builders() {
         let config = ContextualConfig::default();
@@ -487,6 +549,43 @@ mod tests {
                 "no context metadata on failure"
             );
         }
+    }
+
+    /// FA-88: `max_concurrency: 0` must be treated as 1, not used to build a
+    /// zero-permit semaphore that would make every batch wait forever.
+    #[tokio::test]
+    async fn zero_max_concurrency_is_clamped_and_does_not_hang() {
+        let config = ContextualConfig {
+            prompt_template: "Context: {chunk}".to_string(),
+            max_concurrency: 0,
+        };
+        let enhancer = ContextualEnhancer::new(MockChat::new("ctx")).with_config(config);
+
+        let out = enhancer.enhance_documents(&[Document::new("chunk")]).await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].content.starts_with("ctx"));
+        assert!(out[0].metadata.contains_key(CONTEXTUAL_METADATA_KEY));
+    }
+
+    /// FA-89: a panicked enhancement task falls back to the original document,
+    /// preserving content, id and metadata (not an empty placeholder).
+    #[tokio::test]
+    async fn batch_keeps_original_document_when_task_panics() {
+        let enhancer = ContextualEnhancer::new(PanickingChat);
+        let doc = Document::new("chunk text")
+            .with_id("doc-1")
+            .with_metadata("source", "a.md");
+
+        let out = enhancer.enhance_documents(std::slice::from_ref(&doc)).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].content, doc.content, "content preserved");
+        assert_eq!(out[0].id.as_deref(), Some("doc-1"), "id preserved");
+        assert_eq!(
+            out[0].metadata.get("source").and_then(|v| v.as_str()),
+            Some("a.md"),
+            "metadata preserved"
+        );
+        assert!(!out[0].metadata.contains_key(CONTEXTUAL_METADATA_KEY));
     }
 
     /// Batch enhancement prefixes each chunk and reports the call count.

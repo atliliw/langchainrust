@@ -43,13 +43,15 @@ impl TokenSpan {
     }
 }
 
-/// Converts HuggingFace tokenizers offsets (char positions of the original
-/// text) into byte spans for [`TokenSpan`].
+/// Converts character-index offsets into byte spans for [`TokenSpan`].
 ///
-/// Pure (0.21.0 S5.2): the token-level ONNX path gets char offsets from
-/// `tokenizers::Encoding::get_offsets`, while [`TokenSpan`] is byte-based (so
-/// late chunking can slice the original string directly). Out-of-range or
-/// reversed spans are clamped/skipped defensively rather than panicking.
+/// Pure (0.21.0 S5.2): [`TokenSpan`] is byte-based so late chunking can slice
+/// the original string directly. Use this only for offsets that are genuinely
+/// character indices; the HuggingFace `tokenizers` crate's
+/// `Encoding::get_offsets` already returns **byte** offsets (the local ONNX
+/// token path consumes those directly and must not pass them through this
+/// helper). Out-of-range or reversed spans are clamped/skipped defensively
+/// rather than panicking.
 pub fn char_spans_to_byte_spans(text: &str, offsets: &[(usize, usize)]) -> Vec<TokenSpan> {
     let char_to_byte: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
     let text_len_chars = char_to_byte.len();

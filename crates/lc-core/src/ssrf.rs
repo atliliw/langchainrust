@@ -45,7 +45,7 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
 
 /// IPv4 private / special-purpose ranges (RFC 6890 / 5735).
 fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let [a, b, c, _] = v4.octets();
     match a {
         // 0.0.0.0/8       "this network"
         0 => true,
@@ -59,16 +59,20 @@ fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
         169 => b == 254,
         // 172.16.0.0/12   private
         172 => (16..=31).contains(&b),
-        // 192.0.0.0/24 IETF protocol assignments + 192.0.2.0/24 TEST-NET-1 (doc)
-        192 if b == 0 => true,
+        // 192.0.0.0/24    IETF protocol assignments
+        192 if b == 0 && c == 0 => true,
+        // 192.0.2.0/24    TEST-NET-1 (documentation)
+        192 if b == 0 && c == 2 => true,
         // 192.88.99.0/24  6to4 relay anycast (deprecated)
-        192 if b == 88 => true,
+        192 if b == 88 && c == 99 => true,
         // 192.168.0.0/16  private
         192 if b == 168 => true,
-        // 198.18.0.0/15 benchmarking + 198.51.100.0/24 TEST-NET-2 (doc)
-        198 => (b & 0xfe) == 0x12 || b == 51,
-        // 203.0.113.0/24   TEST-NET-3 (doc)
-        203 if b == 0 => v4.octets()[2] == 113,
+        // 198.18.0.0/15   benchmarking
+        198 if (b & 0xfe) == 0x12 => true,
+        // 198.51.100.0/24 TEST-NET-2 (documentation)
+        198 if b == 51 && c == 100 => true,
+        // 203.0.113.0/24  TEST-NET-3 (documentation)
+        203 if b == 0 && c == 113 => true,
         // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
         224..=255 => true,
         _ => false,
@@ -86,8 +90,8 @@ fn is_private_ipv6(v6: std::net::Ipv6Addr) -> bool {
     if (seg[0] & 0xfe00) == 0xfc00 {
         return true;
     }
-    // fe80::/10 link-local
-    if matches!(seg, [0xfe80, ..]) {
+    // fe80::/10 link-local (mask the full 10 bits: fe80 through febf)
+    if (seg[0] & 0xffc0) == 0xfe80 {
         return true;
     }
     // :: unspecified
@@ -261,6 +265,30 @@ fn pinned_client(
 /// Maximum number of hops for manual redirect following (matches the reqwest default).
 const MAX_REDIRECTS: usize = 10;
 
+/// Headers that carry credentials and must not follow a cross-origin redirect
+/// (FA-103). Names are matched case-insensitively.
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "www-authenticate"
+            | "x-api-key"
+            | "api-key"
+            | "x-auth-token"
+            | "x-access-token"
+    )
+}
+
+/// Whether a caller-supplied header may be forwarded to a redirect hop.
+///
+/// Same-origin hops keep every header (including credentials); a hop to a
+/// different scheme/host/port keeps only non-sensitive headers.
+fn forward_header(name: &str, cross_origin: bool) -> bool {
+    !cross_origin || !is_sensitive_header(name)
+}
+
 /// GET request with per-hop SSRF checks and IP pinning, following redirects manually.
 ///
 /// reqwest follows 30x by default but does not re-check the redirect target, which is the
@@ -289,18 +317,23 @@ pub async fn guarded_get(
 
 /// [`guarded_get`] with caller-supplied headers (e.g. bearer tokens for SaaS APIs).
 ///
-/// Headers are applied on every redirect hop. Callers must only forward
-/// credentials to origins they trust; the SSRF guard restricts *where* the
-/// request can go, not *which* headers are sent.
+/// FA-103: headers are applied on every **same-origin** redirect hop. Once a
+/// redirect crosses the origin (scheme/host/port), credential-bearing headers
+/// such as `Authorization`, `Cookie`, and API-key headers are dropped, so a
+/// redirect to another public origin cannot exfiltrate the caller's
+/// credentials. The SSRF guard restricts *where* the request can go; this
+/// restriction covers *which* headers a redirect can carry there.
 pub async fn guarded_get_with_headers(
     url: &str,
     check_ssrf: bool,
     timeout: Option<Duration>,
     headers: &[(&str, &str)],
 ) -> Result<reqwest::Response, ToolError> {
+    let initial_origin = parse_http_url(url)?.origin();
     let mut current = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let parsed = parse_http_url(&current)?;
+        let cross_origin = parsed.origin() != initial_origin;
         let addrs = resolve_url_addrs(&parsed).await?;
         if check_ssrf {
             ensure_all_public(&addrs)?;
@@ -309,6 +342,9 @@ pub async fn guarded_get_with_headers(
 
         let mut request = client.get(&current);
         for (name, value) in headers {
+            if !forward_header(name, cross_origin) {
+                continue;
+            }
             request = request.header(*name, *value);
         }
         let resp = request
@@ -383,6 +419,42 @@ pub async fn guarded_put_bytes_with_headers(
     let client = pinned_client(&parsed, &addrs, timeout)?;
 
     let mut request = client.put(url).body(body.to_vec());
+    if let Some(content_type) = content_type {
+        request = request.header(reqwest::header::CONTENT_TYPE, content_type);
+    }
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    request
+        .send()
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("HTTP request failed: {}", e)))
+}
+
+/// POST request with a raw body and caller-supplied headers, behind the same
+/// resolve-once / validate-all / pin-IP protection as
+/// [`guarded_put_bytes_with_headers`]. Redirects are not followed (the 3xx
+/// response is handed back as-is).
+///
+/// Used by APIs that accept a raw media body over POST — the GCS JSON API
+/// `uploadType=media` endpoint rejects PUT, so the object writer must use this
+/// helper instead of the PUT variant (FA-144).
+pub async fn guarded_post_bytes_with_headers(
+    url: &str,
+    body: &[u8],
+    content_type: Option<&str>,
+    headers: &[(&str, &str)],
+    check_ssrf: bool,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response, ToolError> {
+    let parsed = parse_http_url(url)?;
+    let addrs = resolve_url_addrs(&parsed).await?;
+    if check_ssrf {
+        ensure_all_public(&addrs)?;
+    }
+    let client = pinned_client(&parsed, &addrs, timeout)?;
+
+    let mut request = client.post(url).body(body.to_vec());
     if let Some(content_type) = content_type {
         request = request.header(reqwest::header::CONTENT_TYPE, content_type);
     }
@@ -593,6 +665,54 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_special_blocks_are_exact_slash_24s() {
+        // FA-26: only the documented /24 is special, not the whole /16.
+        for s in &[
+            "192.0.0.1",    // 192.0.0.0/24
+            "192.0.2.1",    // 192.0.2.0/24 TEST-NET-1
+            "192.88.99.1",  // 192.88.99.0/24
+            "198.51.100.1", // 198.51.100.0/24
+        ] {
+            assert!(
+                is_private_ip(&s.parse::<IpAddr>().unwrap()),
+                "expected {s} to be flagged"
+            );
+        }
+
+        for s in &[
+            "192.0.1.1",   // inside 192.0.0.0/16 but outside the /24s
+            "192.0.3.1",   // inside 192.0.0.0/16 but outside the /24s
+            "192.88.1.1",  // inside 192.88.0.0/16 but outside 192.88.99.0/24
+            "192.88.98.1", // just below the relay /24
+            "198.51.1.1",  // inside 198.51.0.0/16 but outside 198.51.100.0/24
+            "198.51.99.1", // just below TEST-NET-2
+        ] {
+            assert!(
+                !is_private_ip(&s.parse::<IpAddr>().unwrap()),
+                "expected {s} to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_link_local_covers_the_full_slash_10() {
+        // FA-25: the link-local block is fe80::/10, so fe81..febf must be
+        // blocked, not only the first 16-bit segment 0xfe80.
+        for s in &[
+            "fe80::1", "fe81::1", "fe8f::1", "fe90::1", "fea0::1", "febf::1",
+        ] {
+            assert!(
+                is_private_ip(&s.parse::<IpAddr>().unwrap()),
+                "expected {s} to be flagged"
+            );
+        }
+        // A public IPv6 address outside the special ranges stays allowed.
+        assert!(!is_private_ip(
+            &"2001:4860:4860::8888".parse::<IpAddr>().unwrap()
+        ));
+    }
+
+    #[test]
     fn resolve_redirect_relative_and_absolute() {
         assert_eq!(
             resolve_redirect("https://a.com/x", "/internal").unwrap(),
@@ -608,6 +728,41 @@ mod tests {
     fn resolve_redirect_rejects_non_http() {
         assert!(resolve_redirect("https://a.com/x", "file:///etc/passwd").is_err());
         assert!(resolve_redirect("https://a.com/x", "ftp://b.com").is_err());
+    }
+
+    /// FA-103: credential-bearing headers never cross an origin boundary.
+    #[test]
+    fn sensitive_headers_are_stripped_cross_origin() {
+        for name in &[
+            "Authorization",
+            "authorization",
+            "Cookie",
+            "Proxy-Authorization",
+            "X-Api-Key",
+            // non-ASCII case folding is not needed for these ASCII names.
+            "X-AUTH-TOKEN",
+        ] {
+            assert!(!forward_header(name, true), "{name} must not cross origins");
+            assert!(forward_header(name, false), "same-origin keeps {name}");
+        }
+        for name in &["Notion-Version", "Accept", "User-Agent"] {
+            assert!(forward_header(name, true), "non-sensitive {name} may cross");
+        }
+    }
+
+    /// FA-103: origin comparison uses scheme/host/port, not the path.
+    #[test]
+    fn redirect_origin_comparison_ignores_path() {
+        let initial = parse_http_url("https://api.notion.com/v1/blocks/x").unwrap();
+        let same = parse_http_url("https://api.notion.com/v1/other").unwrap();
+        let other_host = parse_http_url("https://evil.example.com/v1/blocks/x").unwrap();
+        let other_scheme = parse_http_url("http://api.notion.com/v1/blocks/x").unwrap();
+        let other_port = parse_http_url("https://api.notion.com:8443/v1/blocks/x").unwrap();
+
+        assert_eq!(initial.origin(), same.origin());
+        assert_ne!(initial.origin(), other_host.origin());
+        assert_ne!(initial.origin(), other_scheme.origin());
+        assert_ne!(initial.origin(), other_port.origin());
     }
 
     // ---- A3: resolve-once / validate-all / IP pinning -----------------------
@@ -709,5 +864,60 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("SSRF"), "got: {err}");
+    }
+
+    /// FA-144: the raw-body helper must actually send POST (the GCS media
+    /// endpoint rejects PUT) while keeping the guarded-request contract.
+    #[tokio::test]
+    async fn guarded_post_bytes_sends_post_with_body_and_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let read = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf))
+                    .await
+                    .map(|result| result.unwrap_or(0))
+                    .unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.push_str(&String::from_utf8_lossy(&buf[..read]));
+                if request.contains("payload") {
+                    break;
+                }
+            }
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            request
+        });
+
+        // `check_ssrf = false` is the private-address opt-in; it keeps address
+        // pinning but lets this offline loopback server stand in for GCS.
+        let response = guarded_post_bytes_with_headers(
+            &format!("http://{addr}/upload"),
+            b"payload",
+            Some("text/plain"),
+            &[("authorization", "Bearer test-token")],
+            false,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+        assert!(response.status().is_success());
+
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /upload HTTP/1.1"), "{request}");
+        assert!(request.contains("payload"), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-token"),
+            "{request}"
+        );
     }
 }

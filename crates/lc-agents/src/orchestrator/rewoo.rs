@@ -294,11 +294,50 @@ pub fn rewoo_solve_envelope(
     .to_string()
 }
 
+/// Replaces `#<id>` references in one deterministic left-to-right pass.
+///
+/// Matching runs against the original input only: inserted output is copied to
+/// the result and never rescanned, so an observation containing `#E1` cannot be
+/// expanded again. Among references that match at the same position the longest
+/// token wins (`#E10` is not corrupted by `#E1`), and ties are broken
+/// lexicographically so HashMap iteration order never affects the result.
 fn substitute_references(input: &str, outputs: &HashMap<String, String>) -> String {
-    let mut resolved = input.to_string();
-    for (id, output) in outputs {
-        resolved = resolved.replace(&format!("#{id}"), output);
+    if outputs.is_empty() || !input.contains('#') {
+        return input.to_string();
     }
+
+    let mut references: Vec<(String, &str)> = outputs
+        .iter()
+        .map(|(id, output)| (format!("#{id}"), output.as_str()))
+        .collect();
+    references.sort_by(|left, right| {
+        right
+            .0
+            .len()
+            .cmp(&left.0.len())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+
+    let mut resolved = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(hash) = rest.find('#') {
+        resolved.push_str(&rest[..hash]);
+        let candidate = &rest[hash..];
+        match references
+            .iter()
+            .find(|(token, _)| candidate.starts_with(token.as_str()))
+        {
+            Some((token, output)) => {
+                resolved.push_str(output);
+                rest = &candidate[token.len()..];
+            }
+            None => {
+                resolved.push('#');
+                rest = &candidate[1..];
+            }
+        }
+    }
+    resolved.push_str(rest);
     resolved
 }
 
@@ -827,5 +866,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer, "answer");
+    }
+
+    #[test]
+    fn reference_substitution_is_longest_first_and_never_rescans() {
+        let mut outputs = HashMap::new();
+        outputs.insert("E1".to_string(), "one".to_string());
+        outputs.insert("E10".to_string(), "ten".to_string());
+        // Inserted output that itself looks like a reference must not be expanded.
+        outputs.insert("E2".to_string(), "#E1".to_string());
+
+        assert_eq!(
+            substitute_references("#E10 then #E1 then #E2 then #missing", &outputs),
+            "ten then one then #E1 then #missing"
+        );
+    }
+
+    #[test]
+    fn reference_substitution_ignores_hashmap_iteration_order() {
+        // Fresh maps use fresh RandomState seeds and therefore may iterate in a
+        // different order; the result must not change.
+        for _ in 0..8 {
+            let mut outputs = HashMap::new();
+            outputs.insert("E1".to_string(), "one".to_string());
+            outputs.insert("E10".to_string(), "ten".to_string());
+            assert_eq!(
+                substitute_references("#E10+#E1", &outputs),
+                "ten+one",
+                "substitution must be deterministic"
+            );
+        }
     }
 }

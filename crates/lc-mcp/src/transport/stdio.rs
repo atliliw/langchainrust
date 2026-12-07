@@ -23,13 +23,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::oneshot;
 
 use crate::client_request::{answer_client_request, ClientRequestHandler};
 use crate::protocol::{
@@ -98,13 +98,18 @@ impl StdioCommand {
 
 /// Shared transport state (held behind [`Arc`] so the reader/writer tasks and
 /// the public handle share one session).
+///
+/// FA-66: the process/pipe state uses synchronised (`std`) mutexes rather than
+/// async mutexes so [`StdioTransport`]'s synchronous `Drop` can close the frame
+/// channel and take the child. All critical sections are short and contain no
+/// `.await`, so a std mutex is appropriate.
 struct Inner {
     /// Outgoing-frame channel sender; `None` after shutdown (channel closed).
-    out_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    out_tx: StdMutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     /// Pending requests keyed by JSON-RPC id (a number or string id — B8).
-    pending: Mutex<HashMap<JsonRpcId, oneshot::Sender<MCPResponse>>>,
+    pending: StdMutex<HashMap<JsonRpcId, oneshot::Sender<MCPResponse>>>,
     next_id: AtomicU64,
-    child: Mutex<Option<Child>>,
+    child: StdMutex<Option<Child>>,
     closed: AtomicBool,
     /// Optional handler for server-initiated requests (PROTO-03). `None` keeps
     /// the historical behavior: only `ping` is answered, everything else is
@@ -136,12 +141,116 @@ impl Inner {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    /// Remove a pending request synchronously (used from `Drop`, which cannot
+    /// await the async mutex). Returns whether an entry was present.
+    fn remove_pending(&self, id: &JsonRpcId) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+            .is_some()
+    }
+
+    /// Best-effort enqueue a `notifications/cancelled` frame (B8).
+    ///
+    /// Synchronous so [`PendingGuard`] can emit it from `Drop`. The id
+    /// serializes as-is so a numeric id stays numeric on the wire.
+    fn enqueue_cancelled(&self, request_id: JsonRpcId) {
+        let Ok(rid_value) = serde_json::to_value(request_id) else {
+            return;
+        };
+        let params = json!({ "requestId": rid_value });
+        let message = notification_message("notifications/cancelled", Some(params));
+        let Ok(mut frame) = serde_json::to_string(&message) else {
+            return;
+        };
+        frame.push('\n');
+        let guard = self.out_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(frame);
+        }
+    }
+}
+
+/// RAII cleanup for a registered stdio request (FA-70).
+///
+/// [`StdioTransport::request`] registers a oneshot before writing the frame.
+/// Cleanup used to run only in the awaited result branches, so dropping the
+/// request future (caller cancellation) left the entry in `pending` forever and
+/// never asked the server to stop. This guard removes the entry synchronously
+/// when the future is dropped and, if the request was still unanswered,
+/// best-effort enqueues `notifications/cancelled`.
+struct PendingGuard {
+    inner: Arc<Inner>,
+    id: JsonRpcId,
+    notify_on_drop: bool,
+}
+
+impl PendingGuard {
+    fn new(inner: Arc<Inner>, id: JsonRpcId) -> Self {
+        Self {
+            inner,
+            id,
+            notify_on_drop: true,
+        }
+    }
+
+    /// The request never reached the wire: remove the entry without emitting a
+    /// cancellation notification.
+    fn settle_without_cancel(mut self) {
+        self.notify_on_drop = false;
+        self.inner.remove_pending(&self.id);
+    }
+
+    /// The reader task already resolved the request; nothing to clean up.
+    fn settle(mut self) {
+        self.notify_on_drop = false;
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let removed = self.inner.remove_pending(&self.id);
+        // Only an unanswered request needs a cancellation; a resolved one was
+        // already removed by the reader. A closed session has nothing to tell.
+        if removed && self.notify_on_drop && !self.inner.closed.load(Ordering::Acquire) {
+            self.inner.enqueue_cancelled(self.id.clone());
+        }
+    }
 }
 
 /// MCP stdio transport: one spawned subprocess, newline-delimited JSON-RPC.
 #[derive(Debug)]
 pub struct StdioTransport {
     inner: Arc<Inner>,
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        // FA-66: a public client/transport dropped without an async `shutdown`
+        // must still stop the session. The writer task holds an `Arc<Inner>`,
+        // which kept the frame sender alive, so nothing closed the child's
+        // stdin and `kill_on_drop` never fired. Close the frame channel here
+        // (the writer then drops stdin and exits) and take/drop the child
+        // synchronously so `kill_on_drop` reaps the process. The stdout reader
+        // observes EOF once the child dies and also releases its `Arc`.
+        self.inner.closed.store(true, Ordering::Release);
+        let tx = self
+            .inner
+            .out_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(tx);
+        let child = self
+            .inner
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(child);
+    }
 }
 
 impl StdioTransport {
@@ -175,6 +284,9 @@ impl StdioTransport {
             .stderr(Stdio::piped())
             // Safety net: if the handle is dropped without `shutdown`, the
             // reaped child must not outlive the client as an orphan process.
+            // `StdioTransport::drop` (FA-66) takes and drops this child, which
+            // is what makes `kill_on_drop` fire even when the writer/reader
+            // tasks are still winding down.
             .kill_on_drop(true);
         if let Some(dir) = &command.working_dir {
             cmd.current_dir(dir);
@@ -204,10 +316,10 @@ impl StdioTransport {
 
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let inner = Arc::new(Inner {
-            out_tx: Mutex::new(Some(out_tx)),
-            pending: Mutex::new(HashMap::new()),
+            out_tx: StdMutex::new(Some(out_tx)),
+            pending: StdMutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
-            child: Mutex::new(Some(child)),
+            child: StdMutex::new(Some(child)),
             closed: AtomicBool::new(false),
             request_handler: RwLock::new(request_handler),
         });
@@ -244,6 +356,11 @@ impl StdioTransport {
     /// A process exit / pipe EOF fails with [`MCPError::connection_lost`];
     /// `timeout` elapsing without a response fails with
     /// [`MCP_ERROR_REQUEST_TIMEOUT`] (-32004).
+    ///
+    /// FA-70: the registered pending entry is owned by a `PendingGuard`, so
+    /// dropping this future (caller cancellation) removes it synchronously and
+    /// best-effort sends `notifications/cancelled` — cleanup no longer depends
+    /// on reaching an awaited result branch.
     pub async fn request(
         &self,
         method: &str,
@@ -252,6 +369,9 @@ impl StdioTransport {
     ) -> Result<Value, MCPError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let json_id: JsonRpcId = id.into();
+        let frame = serde_json::to_string(&MCPRequest::new(json_id.clone(), method, params))
+            .map_err(|e| MCPError::new(-32603, format!("failed to encode request: {e}")))?;
+
         let (tx, rx) = oneshot::channel();
         // Register before sending, and re-check `closed` while holding the
         // pending lock: `fail_all_pending` stores `closed` and THEN takes this
@@ -259,55 +379,41 @@ impl StdioTransport {
         // entry on EOF) or it has run (and we fail here) — no entry can be
         // inserted after the drain and abandoned to a timeout.
         {
-            let mut pending = self.inner.pending.lock().await;
+            let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             if self.inner.closed.load(Ordering::Acquire) {
                 return Err(MCPError::connection_lost());
             }
             pending.insert(json_id.clone(), tx);
         }
+        let guard = PendingGuard::new(self.inner.clone(), json_id.clone());
 
-        let frame = serde_json::to_string(&MCPRequest::new(json_id.clone(), method, params))
-            .map_err(|e| MCPError::new(-32603, format!("failed to encode request: {e}")))?;
         if self.send_frame(frame).await.is_err() {
-            self.inner.pending.lock().await.remove(&json_id);
+            // The frame never reached the wire; remove the entry without
+            // emitting a cancellation for a request the server never saw.
+            guard.settle_without_cancel();
             return Err(MCPError::connection_lost());
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(response)) => response.into_result(),
+            Ok(Ok(response)) => {
+                // The reader removed the entry before delivering the response.
+                guard.settle();
+                response.into_result()
+            }
             Ok(Err(_)) => {
                 // The reader task dropped the sender after EOF / parse shutdown.
-                self.inner.pending.lock().await.remove(&json_id);
+                guard.settle();
                 Err(MCPError::connection_lost())
             }
             Err(_) => {
-                self.inner.pending.lock().await.remove(&json_id);
-                // B8: the client abandoned this request — best-effort tell the
-                // server to stop working on it (stdio cancellation delivery).
-                self.cancel_remote(json_id.clone()).await;
+                // Dropping the guard below removes the still-pending entry and
+                // sends `notifications/cancelled` (B8/FA-70).
                 Err(MCPError::new(
                     MCP_ERROR_REQUEST_TIMEOUT,
                     format!("MCP stdio request '{method}' timed out after {timeout:?}"),
                 ))
             }
         }
-    }
-
-    /// Best-effort sends a `notifications/cancelled` for `request_id` (B8).
-    /// Used when a request times out / is abandoned; delivery is not
-    /// guaranteed (the server may already be gone). The id serializes as-is so
-    /// a numeric id stays numeric on the wire.
-    async fn cancel_remote(&self, request_id: JsonRpcId) {
-        let Ok(rid_value) = serde_json::to_value(request_id) else {
-            return;
-        };
-        let params = json!({ "requestId": rid_value });
-        let message = notification_message("notifications/cancelled", Some(params));
-        let frame = match serde_json::to_string(&message) {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        let _ = self.send_frame(frame).await;
     }
 
     /// Sends a JSON-RPC notification (no id, no response expected).
@@ -327,7 +433,7 @@ impl StdioTransport {
     /// gone (process shutting down / dead).
     async fn send_frame(&self, mut frame: String) -> Result<(), MCPError> {
         frame.push('\n');
-        let guard = self.inner.out_tx.lock().await;
+        let guard = self.inner.out_tx.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(tx) => tx.send(frame).map_err(|_| MCPError::connection_lost()),
             None => Err(MCPError::connection_lost()),
@@ -342,11 +448,23 @@ impl StdioTransport {
         }
         // Drop the outgoing channel: the writer task finishes and closes the
         // child's stdin, giving the server an EOF to exit on.
-        let tx = self.inner.out_tx.lock().await.take();
+        let tx = self
+            .inner
+            .out_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         drop(tx);
 
-        let mut guard = self.inner.child.lock().await;
-        if let Some(child) = guard.as_mut() {
+        // Take the child out under the synchronous lock, then await it after
+        // dropping the guard (a std mutex guard must not live across `.await`).
+        let mut child = self
+            .inner
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(child) = child.as_mut() {
             match tokio::time::timeout(STDIO_SHUTDOWN_GRACE, child.wait()).await {
                 Ok(_) => {}
                 Err(_) => {
@@ -356,8 +474,7 @@ impl StdioTransport {
                 }
             }
         }
-        *guard = None;
-        drop(guard);
+        drop(child);
 
         // Nothing can answer now; unblock any in-flight requests.
         fail_all_pending(&self.inner).await;
@@ -502,7 +619,12 @@ async fn handle_line(inner: &Arc<Inner>, line: &str) {
         if let Ok(response) = serde_json::from_value::<MCPResponse>(message) {
             let id = response.id.clone();
             if let Some(id) = id {
-                if let Some(tx) = inner.pending.lock().await.remove(&id) {
+                let sender = inner
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                if let Some(tx) = sender {
                     let _ = tx.send(response);
                 }
             }
@@ -570,7 +692,7 @@ async fn handle_line(inner: &Arc<Inner>, line: &str) {
 /// Enqueues an outgoing frame without failing the reader if the session is
 /// already closing.
 async fn enqueue_best_effort(inner: &Arc<Inner>, frame: String) {
-    let guard = inner.out_tx.lock().await;
+    let guard = inner.out_tx.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tx) = guard.as_ref() {
         let _ = tx.send(format!("{frame}\n"));
     }
@@ -579,8 +701,14 @@ async fn enqueue_best_effort(inner: &Arc<Inner>, frame: String) {
 /// Fails every pending request with a connection-lost response.
 async fn fail_all_pending(inner: &Arc<Inner>) {
     inner.closed.store(true, Ordering::Release);
-    let mut pending = inner.pending.lock().await;
-    for (id, tx) in pending.drain() {
+    // Drain under the lock, then resolve outside it (a oneshot send is
+    // synchronous, but keeping the critical section to the map operation leaves
+    // Drop's `remove_pending` uncontended).
+    let pending: Vec<_> = {
+        let mut guard = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().collect()
+    };
+    for (id, tx) in pending {
         let response = MCPResponse {
             jsonrpc: "2.0".to_string(),
             id: Some(id),
@@ -743,5 +871,180 @@ mod tests {
         assert_eq!(cmd.args, vec!["--x", "a", "b"]);
         assert_eq!(cmd.envs, vec![("TOKEN".to_string(), "t".to_string())]);
         assert_eq!(cmd.working_dir, Some(PathBuf::from("/tmp")));
+    }
+
+    // ---- FA-70: cancellation-safe pending cleanup ----
+
+    #[test]
+    fn pending_guard_removes_the_entry_and_emits_cancelled_on_drop() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let inner = Arc::new(Inner {
+            out_tx: StdMutex::new(Some(tx)),
+            pending: StdMutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            child: StdMutex::new(None),
+            closed: AtomicBool::new(false),
+            request_handler: RwLock::new(None),
+        });
+        let id: JsonRpcId = 7u64.into();
+        let (resp_tx, _resp_rx) = oneshot::channel();
+        inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), resp_tx);
+
+        {
+            let _guard = PendingGuard::new(inner.clone(), id.clone());
+            // Dropped here, as if the request future were cancelled.
+        }
+
+        assert!(
+            inner
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "a dropped request must remove its pending entry"
+        );
+        let frame = rx.try_recv().expect("cancellation frame enqueued");
+        assert!(frame.contains("notifications/cancelled"), "{frame}");
+        assert!(frame.contains("\"requestId\":7"), "{frame}");
+    }
+
+    #[test]
+    fn settled_pending_guard_does_not_emit_a_cancellation() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let inner = Arc::new(Inner {
+            out_tx: StdMutex::new(Some(tx)),
+            pending: StdMutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            child: StdMutex::new(None),
+            closed: AtomicBool::new(false),
+            request_handler: RwLock::new(None),
+        });
+        let id: JsonRpcId = 9u64.into();
+        let (resp_tx, _resp_rx) = oneshot::channel();
+        inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), resp_tx);
+        // Simulate the reader removing the entry before delivering the reply.
+        inner.remove_pending(&id);
+
+        PendingGuard::new(inner.clone(), id).settle();
+        assert!(
+            rx.try_recv().is_err(),
+            "a normal completion must not cancel"
+        );
+    }
+
+    // ---- FA-66: Drop without async shutdown ----
+
+    /// A child that stays alive until killed (so the test proves Drop reaps it).
+    fn long_lived_command() -> StdioCommand {
+        if cfg!(windows) {
+            // `ping` is the direct child and waits ~30s.
+            StdioCommand::new("ping").args(["-n", "30", "127.0.0.1"])
+        } else {
+            StdioCommand::new("sleep").arg("30")
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_transport_without_shutdown_releases_child_and_tasks() {
+        let transport = StdioTransport::spawn(long_lived_command()).expect("spawn");
+        let inner = transport.inner.clone();
+        let weak = Arc::downgrade(&inner);
+
+        // Drop without `shutdown()`.
+        drop(transport);
+
+        // Drop takes the child synchronously, so `kill_on_drop` fires.
+        assert!(
+            inner
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "Drop must take the child so kill_on_drop can reap it"
+        );
+
+        // Closing the frame channel lets the writer exit; killing the child
+        // gives the stdout reader EOF. Both must release their Arc<Inner>.
+        drop(inner);
+        for _ in 0..100 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "reader/writer tasks must release Inner after Drop (no Arc cycle)"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_request_future_clears_its_pending_entry() {
+        let transport = Arc::new(StdioTransport::spawn(long_lived_command()).expect("spawn"));
+        let inner = transport.inner.clone();
+
+        let handle = tokio::spawn({
+            let transport = transport.clone();
+            async move {
+                transport
+                    .request("test/never-answers", None, Duration::from_secs(30))
+                    .await
+            }
+        });
+
+        // Wait until the request has registered its pending entry.
+        for _ in 0..100 {
+            let len = inner
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if len == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            inner
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        // The RAII guard runs when the aborted future is dropped.
+        for _ in 0..100 {
+            if inner
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            inner
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "a cancelled request must remove its pending entry"
+        );
+
+        drop(transport);
     }
 }

@@ -42,7 +42,7 @@
 //! error does abort a batch, observations already collected from completed
 //! siblings are preserved in `AgentError::BatchAborted::partial` (stage-G G3).
 
-use super::budget::{budget_tool_gate, BudgetConfig};
+use super::budget::{budget_tool_gate, BudgetConfig, BudgetExceeded};
 use super::engine::AgentExecutor;
 use super::tools::{
     denied_observation, run_tool_with_timeout, tool_error_observation, wrap_tool_output,
@@ -451,27 +451,13 @@ impl ToolGate {
             }
         }
         let result = run_tool_with_timeout(tool, input_for_tool.clone(), self.timeout).await;
-        if let (Some((ctx, key)), Ok(output)) = (&journaled, &result) {
-            let recorded = JournalObservation {
-                observation: output.clone(),
-                executed: true,
-            };
-            if let Ok(encoded) = serde_json::to_string(&recorded) {
-                if let Err(e) = ctx.store.mark_completed(key, &encoded).await {
-                    log::warn!(target: "lc_agents::resume", "failed to journal tool completion: {e}");
-                }
-            }
-        }
-        // The tool has now run (or its timeout fired): the checkpoint's job is done,
-        // this step's fate is fixed regardless of success or error, so clear it.
-        Self::clear_resume(resume, resume_token.as_ref()).await;
         let tool_duration_ms = started.elapsed().as_millis();
         let trace = root_run
             .trace_id
             .map(|id| id.to_string())
             .unwrap_or_default();
 
-        match result {
+        let outcome = match result {
             Ok(output) => {
                 log::info!(
                     target: "lc_agents::audit",
@@ -537,7 +523,39 @@ impl ToolGate {
                     other => Err(AgentError::ToolExecutionError(other.to_string())),
                 }
             }
+        };
+
+        // Journal the **final** observation — after `on_after_tool_call` hooks and
+        // spotlight wrapping — so a resumed step sees exactly what normal execution
+        // would have fed the model. Recording the raw tool output here used to let a
+        // resume bypass both transformers. Written before the pending approval is
+        // cleared so a crash keeps the completion recoverable.
+        if let (Some((ctx, key)), Ok(ToolOutcome::Done { observation, .. })) =
+            (&journaled, &outcome)
+        {
+            let recorded = JournalObservation {
+                observation: observation.clone(),
+                executed: true,
+            };
+            let encoded = serde_json::to_string(&recorded).map_err(|error| {
+                AgentError::Resume(format!(
+                    "tool completed but its journal record could not be serialized: {error}"
+                ))
+            })?;
+            // A completion journal that cannot be written means the crash-recovery
+            // guarantee is gone: the tool already ran, but a replay would run it
+            // again. Fail loudly instead of warning and clearing the only recovery
+            // marker (the pending approval is left in place for the operator).
+            if let Err(error) = ctx.store.mark_completed(key, &encoded).await {
+                return Err(AgentError::Resume(format!(
+                    "tool completed but its completion journal could not be written: {error}"
+                )));
+            }
         }
+        // The tool has now run (or its timeout fired): the checkpoint's job is done,
+        // this step's fate is fixed regardless of success or error, so clear it.
+        Self::clear_resume(resume, resume_token.as_ref()).await;
+        outcome
     }
 
     /// Executes a parallel batch through the gate.
@@ -552,15 +570,17 @@ impl ToolGate {
     ///
     /// Concurrency is capped by the gate's shared semaphore.
     ///
-    /// `budget` / `loop_start` / `base_tool_calls` enable the R-1 mid-batch budget
-    /// recheck: the pre-launch gate in `agent_loop.rs` only verifies the batch *start*
-    /// is under `max_tool_calls`, so a batch of `N` in-flight tools could all execute
-    /// even when the limit allows far fewer. As each member completes, its *executed*
-    /// count (tool ran — a `Deny` / `ToolNotFound` / `Skip` / Rule-of-Two block does not
-    /// count) is added to `base_tool_calls` and re-gated. When the cumulative count
-    /// reaches `max_tool_calls`, the remaining in-flight members are aborted so the
-    /// batch never exceeds the budget — order of completion, not spawn order, decides
-    /// who survives.
+    /// `budget` / `loop_start` / `base_tool_calls` enable the batch budget gate.
+    ///
+    /// FA-31: the tool-call cap is enforced **before launch**, not after results
+    /// join. With `base_tool_calls` already consumed, at most
+    /// `max_tool_calls - base_tool_calls` members are spawned; any remaining
+    /// members are reported as a `BatchAborted`/`BudgetExceeded` instead of being
+    /// launched and aborted later (which let more side-effecting tools start
+    /// than the cap allowed). The post-result recheck therefore runs only while
+    /// unreported members remain, so a batch that reaches the cap **exactly**
+    /// with no member left to start completes normally rather than returning a
+    /// spurious budget error.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_many(
         &self,
@@ -571,12 +591,31 @@ impl ToolGate {
         base_tool_calls: usize,
     ) -> Result<(Vec<String>, usize), AgentError> {
         let sem = self.concurrency.clone();
+        // FA-31: constrain the batch before any task starts. `None` = unlimited;
+        // `0` = the cap is already exhausted, so nothing may execute.
+        let tool_limit = budget.and_then(|budget| budget.max_tool_calls);
+        let run_len = match tool_limit {
+            Some(limit) => actions.len().min(limit.saturating_sub(base_tool_calls)),
+            None => actions.len(),
+        };
+        let deferred = run_len < actions.len();
+        if deferred && run_len == 0 {
+            // No tool may start. Callers normally gate before calling, but this
+            // keeps a direct call safe instead of launching the whole batch.
+            return Err(AgentError::BatchAborted {
+                cause: Box::new(AgentError::BudgetExceeded(BudgetExceeded::ToolCalls {
+                    limit: tool_limit.unwrap_or(0),
+                    actual: base_tool_calls,
+                })),
+                partial: Vec::new(),
+            });
+        }
         // Shared parent for the spawned tasks. `RunTree::create_child` takes `&self`,
         // so a shared Arc (cloned snapshot — the parent is not mutated mid-batch) lets
         // each task build its own tool child-run while staying `'static` (JoinSet).
         let shared_root = Arc::new(root_run.clone());
         let mut set: tokio::task::JoinSet<BatchJoinOutput> = tokio::task::JoinSet::new();
-        for (idx, action) in actions.iter().enumerate() {
+        for (idx, action) in actions[..run_len].iter().enumerate() {
             let gate = self.clone();
             let sem = sem.clone();
             let action = action.clone();
@@ -636,20 +675,26 @@ impl ToolGate {
                 Err(AgentError::ToolExecutionError(_)) => {
                     batch_executed += 1;
                     results.push((idx, r));
-                    if let Some(err) = budget_tool_gate(
-                        budget,
-                        &AgentMetrics {
-                            tool_calls: base_tool_calls + batch_executed,
-                            ..Default::default()
-                        },
-                        loop_start,
-                    ) {
-                        let partial = collect_partial(&results);
-                        set.abort_all();
-                        return Err(AgentError::BatchAborted {
-                            cause: Box::new(err),
-                            partial,
-                        });
+                    // FA-31: only re-gate while another member is still pending.
+                    // With the pre-launch cap above, the count cannot exceed the
+                    // limit; skipping the check once the set is empty avoids the
+                    // old exact-limit spurious `BudgetExceeded`.
+                    if !set.is_empty() {
+                        if let Some(err) = budget_tool_gate(
+                            budget,
+                            &AgentMetrics {
+                                tool_calls: base_tool_calls + batch_executed,
+                                ..Default::default()
+                            },
+                            loop_start,
+                        ) {
+                            let partial = collect_partial(&results);
+                            set.abort_all();
+                            return Err(AgentError::BatchAborted {
+                                cause: Box::new(err),
+                                partial,
+                            });
+                        }
                     }
                 }
                 Err(AgentError::ToolNotFound(_)) => {
@@ -672,23 +717,42 @@ impl ToolGate {
                         batch_executed += 1;
                     }
                     results.push((idx, r));
-                    if let Some(err) = budget_tool_gate(
-                        budget,
-                        &AgentMetrics {
-                            tool_calls: base_tool_calls + batch_executed,
-                            ..Default::default()
-                        },
-                        loop_start,
-                    ) {
-                        let partial = collect_partial(&results);
-                        set.abort_all();
-                        return Err(AgentError::BatchAborted {
-                            cause: Box::new(err),
-                            partial,
-                        });
+                    // FA-31: as above, recheck only while a member could still
+                    // start/completed; an exact-cap final result is not an error.
+                    if !set.is_empty() {
+                        if let Some(err) = budget_tool_gate(
+                            budget,
+                            &AgentMetrics {
+                                tool_calls: base_tool_calls + batch_executed,
+                                ..Default::default()
+                            },
+                            loop_start,
+                        ) {
+                            let partial = collect_partial(&results);
+                            set.abort_all();
+                            return Err(AgentError::BatchAborted {
+                                cause: Box::new(err),
+                                partial,
+                            });
+                        }
                     }
                 }
             }
+        }
+
+        // FA-31: members beyond the remaining budget were never launched. The
+        // batch cannot complete with observations for every action, so surface
+        // the budget stop (with the completed members' observations preserved)
+        // rather than silently returning a short batch.
+        if deferred {
+            let partial = collect_partial(&results);
+            return Err(AgentError::BatchAborted {
+                cause: Box::new(AgentError::BudgetExceeded(BudgetExceeded::ToolCalls {
+                    limit: tool_limit.unwrap_or(0),
+                    actual: base_tool_calls + batch_executed,
+                })),
+                partial,
+            });
         }
 
         // Reassemble in the action order the model emitted.
@@ -724,6 +788,7 @@ mod tests {
     use super::*;
     use crate::types::{AgentAction, ToolInput};
     use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::sync::Semaphore;
@@ -756,6 +821,26 @@ mod tests {
         }
     }
 
+    /// Counts how many times it actually ran (FA-31 launch constraint).
+    struct CountingTool {
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BaseTool for CountingTool {
+        fn name(&self) -> &str {
+            "count"
+        }
+        fn description(&self) -> &str {
+            "counts executions"
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok("done".to_string())
+        }
+    }
+
     fn action(tool: &str) -> AgentAction {
         AgentAction {
             tool: tool.to_string(),
@@ -768,15 +853,62 @@ mod tests {
         }
     }
 
-    /// F-21: a parallel-batch member that ran and failed (`ToolExecutionError`)
-    /// still consumed a `max_tool_calls` slot. A budget cap of 2 with a
-    /// two-member batch of [success, failure] — both of which actually execute —
-    /// must trip the R-1 mid-batch recheck on the *failure* being counted toward
-    /// the cumulative count. Before the fix the failure slipped past
-    /// `batch_executed`, the recheck saw only the success, and the batch returned
-    /// `Ok` (budget effectively bypassed).
+    /// F-21 + FA-31: a parallel-batch member that ran and failed
+    /// (`ToolExecutionError`) still consumes a `max_tool_calls` slot, and a
+    /// batch larger than the remaining budget is constrained before launch. A
+    /// cap of 2 with a three-member batch: only the first two may start, both
+    /// execute (one success + one failure), and the deferred member yields a
+    /// `BudgetExceeded` batch abort. Pre-F-21 the failure was not counted; the
+    /// old FA-31 behavior also launched all three before aborting.
     #[tokio::test]
     async fn parallel_failed_execution_counts_toward_tool_budget() {
+        let mut tools: HashMap<String, Arc<dyn BaseTool>> = HashMap::new();
+        tools.insert("ok".to_string(), Arc::new(OkTool));
+        tools.insert("boom".to_string(), Arc::new(BoomTool));
+        let gate = ToolGate::from_parts(
+            tools,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(5)),
+            Arc::new(Semaphore::new(3)),
+        );
+        let budget = BudgetConfig {
+            max_tool_calls: Some(2),
+            ..Default::default()
+        };
+        let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
+        let actions = [action("ok"), action("boom"), action("ok")];
+
+        let result = gate
+            .execute_many(&actions, &root, Some(&budget), Instant::now(), 0)
+            .await;
+
+        match result {
+            Err(AgentError::BatchAborted { cause, partial }) => {
+                assert!(
+                    matches!(
+                        cause.as_ref(),
+                        AgentError::BudgetExceeded(BudgetExceeded::ToolCalls { .. })
+                    ),
+                    "expected tool-call budget cause, got {cause:?}"
+                );
+                assert_eq!(partial.len(), 2, "both launched members' observations");
+            }
+            other => panic!("expected BatchAborted, got {other:?}"),
+        }
+    }
+
+    /// FA-31: reaching the cap *exactly* is not an error when no further member
+    /// remains to start. Two executing members with a cap of 2 complete normally
+    /// (the old post-result `>=` check aborted here).
+    #[tokio::test]
+    async fn parallel_batch_reaching_cap_exactly_is_not_aborted() {
         let mut tools: HashMap<String, Arc<dyn BaseTool>> = HashMap::new();
         tools.insert("ok".to_string(), Arc::new(OkTool));
         tools.insert("boom".to_string(), Arc::new(BoomTool));
@@ -803,14 +935,55 @@ mod tests {
         let result = gate
             .execute_many(&actions, &root, Some(&budget), Instant::now(), 0)
             .await;
+        let (observations, executed) = result.expect("exact cap is not an overrun");
+        assert_eq!(observations.len(), 2);
+        assert_eq!(executed, 2);
+    }
 
-        // Both members executed (2 total: one success + one failure) and 2 is the
-        // cap, so the batch must be stopped. Pre-F-21 the failed member was not
-        // counted → `batch_executed` stuck at 1 → the recheck passed and the batch
-        // returned `Ok`, dodging the budget.
+    /// FA-31: the batch is constrained before spawning. With `base_tool_calls`
+    /// already consumed, at most `max_tool_calls - base_tool_calls` tools run —
+    /// the remaining members must never reach the tool implementation.
+    #[tokio::test]
+    async fn parallel_batch_never_launches_more_than_remaining_budget() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut tools: HashMap<String, Arc<dyn BaseTool>> = HashMap::new();
+        tools.insert(
+            "count".to_string(),
+            Arc::new(CountingTool { runs: runs.clone() }),
+        );
+        let gate = ToolGate::from_parts(
+            tools,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(5)),
+            Arc::new(Semaphore::new(3)),
+        );
+        // One slot remains (cap 2, base 1): exactly one of the three may run.
+        let budget = BudgetConfig {
+            max_tool_calls: Some(2),
+            ..Default::default()
+        };
+        let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
+        let actions = [action("count"), action("count"), action("count")];
+
+        let result = gate
+            .execute_many(&actions, &root, Some(&budget), Instant::now(), 1)
+            .await;
+
         assert!(
             matches!(result, Err(AgentError::BatchAborted { .. })),
-            "failed-execution member must count toward budget; got {result:?}"
+            "deferred members must surface a budget stop"
+        );
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "only max_tool_calls - base_tool_calls tools may start"
         );
     }
 

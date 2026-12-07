@@ -199,6 +199,31 @@ impl MediaPart<'_> {
     }
 }
 
+/// Returns whether an ordered content part carries a media attachment.
+fn is_media_content_part(part: &ContentPart) -> bool {
+    matches!(
+        part,
+        ContentPart::Image { .. }
+            | ContentPart::Audio { .. }
+            | ContentPart::Video { .. }
+            | ContentPart::File { .. }
+    )
+}
+
+/// Projects an ordered media content part onto the unified [`MediaPart`] view.
+fn content_part_media(part: &ContentPart) -> Option<MediaPart<'_>> {
+    match part {
+        ContentPart::Image { image } => Some(MediaPart::Image(image)),
+        ContentPart::Audio { audio } => Some(MediaPart::Audio(audio)),
+        ContentPart::Video { video } => Some(MediaPart::Video(video)),
+        ContentPart::File { file } => Some(MediaPart::File(file)),
+        ContentPart::Text { .. }
+        | ContentPart::ToolUse { .. }
+        | ContentPart::ToolResult { .. }
+        | ContentPart::Thinking { .. } => None,
+    }
+}
+
 /// Extracts the MIME segment from a data URI (`data:<mime>;base64,...`).
 pub(crate) fn data_uri_mime(url: &str) -> Option<&str> {
     url.strip_prefix("data:")?
@@ -481,36 +506,57 @@ impl Message {
     ///
     /// Convenient for dropping multimodal payloads (e.g. before streaming back
     /// a chat history that must stay textual) without clearing the text
-    /// `content` or replacing the whole message.
+    /// `content` or replacing the whole message. Ordered [`Self::content_parts`]
+    /// attachments are removed too, so a provider that consumes ordered blocks
+    /// cannot transmit media after the caller cleared it.
     pub fn clear_media(&mut self) {
         self.images.clear();
         self.audio.clear();
         self.videos.clear();
         self.files.clear();
+        self.content_parts
+            .retain(|part| !is_media_content_part(part));
     }
 
-    /// Returns whether the message has images.
+    /// Returns whether the message has images, in either the legacy `images`
+    /// vector or the ordered [`Self::content_parts`].
     pub fn has_images(&self) -> bool {
         !self.images.is_empty()
+            || self
+                .content_parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::Image { .. }))
     }
 
     /// Returns whether the message has audio content.
     pub fn has_audio(&self) -> bool {
         !self.audio.is_empty()
+            || self
+                .content_parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::Audio { .. }))
     }
 
     /// Returns whether the message has video content.
     pub fn has_videos(&self) -> bool {
         !self.videos.is_empty()
+            || self
+                .content_parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::Video { .. }))
     }
 
     /// Returns whether the message has file content.
     pub fn has_files(&self) -> bool {
         !self.files.is_empty()
+            || self
+                .content_parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::File { .. }))
     }
 
     /// Returns whether the message has any multimodal content (images, audio,
-    /// video, or files).
+    /// video, or files), in the legacy vectors or ordered content parts.
     pub fn is_multimodal(&self) -> bool {
         self.has_images() || self.has_audio() || self.has_videos() || self.has_files()
     }
@@ -519,15 +565,23 @@ impl Message {
     /// (images → audio → video → files, each in insertion order).
     ///
     /// B7 (v0.22.4): chat backends map this single stream onto their wire
-    /// blocks instead of special-casing the parallel content vectors.
+    /// blocks instead of special-casing the parallel content vectors. Ordered
+    /// [`Self::content_parts`] attachments are appended after the legacy
+    /// vectors in their original order.
     pub fn media_parts(&self) -> Vec<MediaPart<'_>> {
+        let ordered_media = self.content_parts.iter().filter_map(content_part_media);
         let mut parts: Vec<MediaPart<'_>> = Vec::with_capacity(
-            self.images.len() + self.audio.len() + self.videos.len() + self.files.len(),
+            self.images.len()
+                + self.audio.len()
+                + self.videos.len()
+                + self.files.len()
+                + self.content_parts.len(),
         );
         parts.extend(self.images.iter().map(MediaPart::Image));
         parts.extend(self.audio.iter().map(MediaPart::Audio));
         parts.extend(self.videos.iter().map(MediaPart::Video));
         parts.extend(self.files.iter().map(MediaPart::File));
+        parts.extend(ordered_media);
         parts
     }
 
@@ -860,6 +914,37 @@ mod tests {
             ])
             .with_image(ImageContent::from_url("c"));
         assert_eq!(msg.images.len(), 3);
+    }
+
+    /// FA-42: ordered `content_parts` attachments count for the capability
+    /// helpers and are removed by `clear_media`.
+    #[test]
+    fn test_ordered_content_parts_are_multimodal_and_clearable() {
+        let mut msg = Message::human("").with_content_parts(vec![
+            ContentPart::Text {
+                text: "look".into(),
+            },
+            ContentPart::Image {
+                image: ImageContent::from_url("https://e.com/a.png"),
+            },
+            ContentPart::File {
+                file: FileContent::from_base64("abc", "application/pdf"),
+            },
+        ]);
+        assert!(msg.has_images());
+        assert!(msg.has_files());
+        assert!(msg.is_multimodal());
+        assert_eq!(msg.media_parts().len(), 2);
+        assert_eq!(msg.media_parts()[0].url(), "https://e.com/a.png");
+
+        msg.clear_media();
+        assert!(!msg.has_images());
+        assert!(!msg.has_files());
+        assert!(!msg.is_multimodal());
+        assert!(msg.media_parts().is_empty());
+        // Only the non-media ordered part remains.
+        assert_eq!(msg.content_parts.len(), 1);
+        assert_eq!(msg.parts_text(), "look");
     }
 
     /// v0.27.0: media attachments can be cleared individually and all at once

@@ -1,19 +1,14 @@
 //! SQL tool (read-only, SQLite, supports bind parameters)
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use regex::Regex;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use lc_core::tools::ToolError;
 use lc_core::BaseTool;
-
-/// Lazy-compiled regex for extracting table names from SQL.
-static TABLE_NAME_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*(?:\s*,\s*[a-zA-Z_][a-zA-Z0-9_]*)*)")
-        .expect("static regex literal must compile")
-});
 
 /// Hard cap on rows a single SELECT may materialize (F-33). An LLM-generated query over a large
 /// table is otherwise materialized in full — a DoS vector. Exceeded → the query errors instead.
@@ -44,20 +39,6 @@ impl SQLTool {
     pub fn with_allowed_tables(mut self, tables: Vec<String>) -> Self {
         self.allowed_tables = tables;
         self
-    }
-
-    /// Extract table names from a SELECT SQL statement.
-    fn extract_table_names(sql: &str) -> Vec<String> {
-        let mut tables = Vec::new();
-        for cap in TABLE_NAME_RE.captures_iter(sql) {
-            for name in cap[1].split(',') {
-                let trimmed = name.trim().to_lowercase();
-                if !trimmed.is_empty() {
-                    tables.push(trimmed);
-                }
-            }
-        }
-        tables
     }
 
     /// Execute a SELECT query (read-only, without bind parameters).
@@ -133,33 +114,83 @@ impl SQLTool {
             }
         }
 
-        if !self.allowed_tables.is_empty() {
-            let tables_in_sql = Self::extract_table_names(sql);
-            let allowed_lower: Vec<String> = self
-                .allowed_tables
-                .iter()
-                .map(|t| t.to_lowercase())
-                .collect();
-            for table in &tables_in_sql {
-                if !allowed_lower.contains(table) {
-                    return Err(ToolError::InvalidInput(format!(
-                        "Table '{}' is not in the allowed list. Allowed: {:?}, found: {:?}",
-                        table, self.allowed_tables, tables_in_sql
-                    )));
-                }
-            }
-            if tables_in_sql.is_empty() {
-                return Err(ToolError::InvalidInput(
-                    "SQL does not reference any table. At least one table must be specified."
-                        .to_string(),
-                ));
-            }
-        }
-
         let conn = self
             .conn
             .lock()
             .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+
+        if self.allowed_tables.is_empty() {
+            return Self::run_query(&conn, sql, params);
+        }
+
+        // Enforce the whitelist inside SQLite itself. A regex over `FROM`/`JOIN`
+        // misses quoted/bracketed/backticked identifiers and aliases, so
+        // `FROM allowed JOIN "secret"` used to pass. The authorizer is invoked
+        // for every table SQLite resolves while preparing the statement, so no
+        // spelling variant can hide a read.
+        let allowed_lower: Vec<String> = self
+            .allowed_tables
+            .iter()
+            .map(|table| table.to_ascii_lowercase())
+            .collect();
+        let saw_table = Arc::new(AtomicBool::new(false));
+        let denied_table: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        {
+            let saw_table = Arc::clone(&saw_table);
+            let denied_table = Arc::clone(&denied_table);
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read { table_name, .. } => {
+                    saw_table.store(true, Ordering::SeqCst);
+                    if allowed_lower
+                        .iter()
+                        .any(|allowed| table_name.eq_ignore_ascii_case(allowed))
+                    {
+                        Authorization::Allow
+                    } else {
+                        *denied_table.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(table_name.to_string());
+                        Authorization::Deny
+                    }
+                }
+                _ => Authorization::Allow,
+            }));
+        }
+
+        let outcome = Self::run_query(&conn, sql, params);
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+        let rows = match outcome {
+            Ok(rows) => rows,
+            Err(error) => {
+                let denied = denied_table
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(table) = denied {
+                    return Err(ToolError::InvalidInput(format!(
+                        "Table '{}' is not in the allowed list. Allowed: {:?}",
+                        table, self.allowed_tables
+                    )));
+                }
+                return Err(error);
+            }
+        };
+
+        if !saw_table.load(Ordering::SeqCst) {
+            return Err(ToolError::InvalidInput(
+                "SQL does not reference any table. At least one table must be specified."
+                    .to_string(),
+            ));
+        }
+        Ok(rows)
+    }
+
+    /// Prepares and materializes one SELECT under the row/byte caps.
+    fn run_query(
+        conn: &rusqlite::Connection,
+        sql: &str,
+        params: &[rusqlite::types::Value],
+    ) -> Result<Vec<HashMap<String, String>>, ToolError> {
         let mut stmt = conn
             .prepare(sql)
             .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
@@ -326,18 +357,23 @@ mod tests {
         assert!(tool.execute("SELECT * FROM users").is_err());
     }
 
+    /// FA-51 regression: the exact quoted-identifier bypass from the audit.
     #[test]
-    fn test_extract_table_names() {
-        let tables = SQLTool::extract_table_names("SELECT * FROM users WHERE id = 1");
-        assert_eq!(tables, vec!["users"]);
-
-        let tables = SQLTool::extract_table_names(
-            "SELECT * FROM users JOIN orders ON users.id = orders.user_id",
-        );
-        assert_eq!(tables, vec!["users", "orders"]);
-
-        let tables = SQLTool::extract_table_names("SELECT * FROM users, orders");
-        assert_eq!(tables, vec!["users", "orders"]);
+    fn quoted_join_bypass_is_rejected() {
+        let tool = SQLTool::new(":memory:").unwrap();
+        {
+            let conn = tool.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute("CREATE TABLE allowed (id INTEGER)", [])
+                .unwrap();
+            conn.execute("CREATE TABLE secret (id INTEGER)", [])
+                .unwrap();
+            conn.execute("INSERT INTO secret VALUES (1)", []).unwrap();
+        }
+        let tool = tool.with_allowed_tables(vec!["allowed".to_string()]);
+        let error = tool
+            .execute(r#"SELECT * FROM allowed JOIN "secret" ON 1=1"#)
+            .expect_err("quoted table bypassed the whitelist");
+        assert!(error.to_string().contains("secret"), "got: {error}");
     }
 
     #[test]
@@ -347,6 +383,27 @@ mod tests {
         assert!(tool
             .execute("SELECT * FROM users JOIN orders ON users.id = orders.user_id")
             .is_ok());
+    }
+
+    /// FA-51: quoted/bracketed/backticked identifiers and aliases must not slip
+    /// past the whitelist. The authorizer sees the resolved table name.
+    #[test]
+    fn test_allowed_tables_rejects_quoted_bypass() {
+        let tool = tool_with_data().with_allowed_tables(vec!["users".to_string()]);
+        for sql in [
+            "SELECT * FROM users JOIN \"orders\" ON 1=1",
+            "SELECT * FROM users JOIN [orders] ON 1=1",
+            "SELECT * FROM users JOIN `orders` ON 1=1",
+            "SELECT * FROM users AS u JOIN orders AS o ON 1=1",
+            "SELECT * FROM \"orders\"",
+        ] {
+            assert!(
+                tool.execute(sql).is_err(),
+                "whitelist bypass was allowed: {sql}"
+            );
+        }
+        // The quoted spelling of an ALLOWED table still works.
+        assert!(tool.execute("SELECT * FROM \"users\"").is_ok());
     }
 
     #[test]

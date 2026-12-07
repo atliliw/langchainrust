@@ -194,7 +194,9 @@ async fn structured_prompt_fallback_parses_content_without_response_format() {
     let system = body["messages"][0]["content"]
         .as_str()
         .expect("schema prompt injected");
-    assert!(system.contains("response_format"), "{system}");
+    // The fallback prompt embeds the JSON-schema payload; it never mentions the
+    // `response_format` field (that field is precisely what the fallback avoids).
+    assert!(system.contains("json_schema"), "{system}");
     assert!(system.contains("value"), "{system}");
 }
 

@@ -20,10 +20,13 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{Document, FilterOp, MetadataFilter, SearchResult, VectorStore, VectorStoreError};
+use crate::{
+    encode_path_segment, Document, FilterOp, MetadataFilter, SearchResult, VectorStore,
+    VectorStoreError,
+};
 
 /// LanceDB configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LanceDBConfig {
     /// LanceDB server URI (e.g., "http://localhost:1337" or "db://my-db").
     pub uri: String,
@@ -33,6 +36,18 @@ pub struct LanceDBConfig {
     pub api_key: Option<String>,
     /// Region (optional, for LanceDB Cloud).
     pub region: Option<String>,
+}
+
+impl std::fmt::Debug for LanceDBConfig {
+    /// FA-134: never print the API key; only whether one is configured.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanceDBConfig")
+            .field("uri", &self.uri)
+            .field("table_name", &self.table_name)
+            .field("api_key", &crate::redacted_secret(self.api_key.is_some()))
+            .field("region", &self.region)
+            .finish()
+    }
 }
 
 impl LanceDBConfig {
@@ -386,7 +401,7 @@ impl VectorStore for LanceDBVectorStore {
     }
 
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
-        let url = format!("{}/get/{}", self.table_url(), id);
+        let url = format!("{}/get/{}", self.table_url(), encode_path_segment(id));
 
         let req = self.client.get(&url);
         let req = self.add_auth(req);
@@ -420,7 +435,7 @@ impl VectorStore for LanceDBVectorStore {
     }
 
     async fn get_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
-        let url = format!("{}/get/{}", self.table_url(), id);
+        let url = format!("{}/get/{}", self.table_url(), encode_path_segment(id));
 
         let req = self.client.get(&url);
         let req = self.add_auth(req);
@@ -450,7 +465,7 @@ impl VectorStore for LanceDBVectorStore {
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
-        let url = format!("{}/delete/{}", self.table_url(), id);
+        let url = format!("{}/delete/{}", self.table_url(), encode_path_segment(id));
 
         let req = self.client.delete(&url);
         let req = self.add_auth(req);
@@ -526,6 +541,17 @@ mod tests {
         assert_eq!(config.uri, "http://localhost:1337");
         assert_eq!(config.table_name, "my_table");
         assert!(config.api_key.is_none());
+    }
+
+    /// FA-134: logging a config must not emit the API key.
+    #[test]
+    fn config_debug_redacts_api_key() {
+        let mut config = LanceDBConfig::new("http://localhost:1337", "my_table");
+        config.api_key = Some("lancedb-secret-key".to_string());
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("lancedb-secret-key"));
+        assert!(debug.contains("<set>"));
+        assert!(debug.contains("http://localhost:1337"));
     }
 
     #[test]

@@ -276,13 +276,20 @@ impl RetrieverTrait for CompressionRetriever {
             .into_iter()
             .enumerate()
             .map(|(idx, document)| {
-                let score = document
-                    .id
-                    .as_ref()
-                    .and_then(|id| score_by_id.get(id).copied())
-                    .or_else(|| score_by_content.get(&document.content).copied())
-                    .or_else(|| positional.then(|| original[idx].score))
-                    .unwrap_or(0.0);
+                // FA-90: an equal-length result is positionally aligned by contract,
+                // so use the original per-index score first. Consulting a content
+                // map first collapsed duplicate/ID-less documents to one score (the
+                // max), which silently rewrote the inner retriever's ranking.
+                let score = if positional {
+                    original[idx].score
+                } else {
+                    document
+                        .id
+                        .as_ref()
+                        .and_then(|id| score_by_id.get(id).copied())
+                        .or_else(|| score_by_content.get(&document.content).copied())
+                        .unwrap_or(0.0)
+                };
                 SearchResult { document, score }
             })
             .collect();
@@ -334,5 +341,53 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].content, "keep me");
         assert!(out[0].metadata.contains_key("source"));
+    }
+
+    /// Inner retriever returning two ID-less documents with identical content but
+    /// different scores — the FA-90 trigger.
+    struct DuplicateContentRetriever;
+
+    #[async_trait::async_trait]
+    impl RetrieverTrait for DuplicateContentRetriever {
+        async fn retrieve(&self, _query: &str, _k: usize) -> Result<Vec<Document>, RetrieverError> {
+            Ok(vec![
+                Document::new("same content"),
+                Document::new("same content"),
+            ])
+        }
+
+        async fn retrieve_with_scores(
+            &self,
+            _query: &str,
+            _k: usize,
+        ) -> Result<Vec<SearchResult>, RetrieverError> {
+            Ok(vec![
+                SearchResult {
+                    document: Document::new("same content"),
+                    score: 0.9,
+                },
+                SearchResult {
+                    document: Document::new("same content"),
+                    score: 0.1,
+                },
+            ])
+        }
+
+        async fn add_documents(&self, _documents: Vec<Document>) -> Result<(), RetrieverError> {
+            Ok(())
+        }
+    }
+
+    /// FA-90: with equal-length (pass-through) compression, scores stay aligned by
+    /// document position; duplicate identical content must not collapse both
+    /// documents to the maximum score.
+    #[tokio::test]
+    async fn duplicate_identical_content_keeps_per_document_scores() {
+        let retriever = CompressionRetriever::with_noop(Arc::new(DuplicateContentRetriever));
+        let results = retriever.retrieve_with_scores("q", 2).await.unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].score, 0.9, "first document keeps its own score");
+        assert_eq!(results[1].score, 0.1, "second document keeps its own score");
     }
 }

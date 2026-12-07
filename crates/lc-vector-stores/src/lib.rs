@@ -110,6 +110,18 @@ pub(crate) fn encode_path_segment(segment: &str) -> String {
     encoded
 }
 
+/// Renders a credential in `Debug` output as presence only, never its value.
+///
+/// Configuration structs are commonly logged, so a derived `Debug` would put
+/// API keys, tokens and passwords into logs and diagnostics.
+pub(crate) fn redacted_secret(is_set: bool) -> &'static str {
+    if is_set {
+        "<set>"
+    } else {
+        "<unset>"
+    }
+}
+
 pub mod batch;
 pub mod chromadb;
 pub mod chunked_vector_store;
@@ -306,6 +318,18 @@ pub trait VectorStore: Send + Sync {
         self.add_documents(documents, embeddings).await
     }
 
+    /// Whether [`upsert_documents`](Self::upsert_documents) replaces an
+    /// existing vector in place, without a delete-then-write window.
+    ///
+    /// The trait default deletes first and is therefore **not** atomic. Callers
+    /// that must preserve the previous version when a write fails (for example
+    /// a RAG index re-ingest) can use this flag to snapshot the overlapping
+    /// ids first. Override it only for backends whose write path really does
+    /// overwrite/merge by id in one operation.
+    fn upsert_is_in_place(&self) -> bool {
+        false
+    }
+
     /// Idempotently writes one document (RAG-02).
     ///
     /// See [`upsert_documents`](Self::upsert_documents). Returns the stored id.
@@ -434,14 +458,7 @@ pub trait VectorStore: Send + Sync {
                 .unwrap_or("")
                 .cmp(b.id.as_deref().unwrap_or(""))
         });
-        let start = match cursor {
-            None => 0,
-            Some(cursor) => documents
-                .iter()
-                .position(|d| d.id.as_deref() == Some(cursor))
-                .map(|i| i + 1)
-                .unwrap_or(documents.len()),
-        };
+        let start = scan_start_index(&documents, cursor);
         let total = documents.len();
         let end = start.saturating_add(limit).min(total);
         let page: Vec<Document> = documents.drain(start..end).collect();
@@ -586,6 +603,23 @@ pub trait VectorStore: Send + Sync {
     async fn clear(&self) -> Result<(), VectorStoreError>;
 }
 
+/// Resolves the first page index after `cursor` in an id-sorted slice.
+///
+/// An exact cursor match resumes at the next row. When the cursor row was
+/// deleted (FA-53), fall back to a keyset lookup — the first id strictly
+/// greater than the cursor — so later ids are still returned instead of
+/// silently ending the scan.
+fn scan_start_index(documents: &[Document], cursor: Option<&str>) -> usize {
+    let Some(cursor) = cursor else {
+        return 0;
+    };
+    documents
+        .iter()
+        .position(|d| d.id.as_deref() == Some(cursor))
+        .map(|i| i + 1)
+        .unwrap_or_else(|| documents.partition_point(|d| d.id.as_deref().unwrap_or("") <= cursor))
+}
+
 /// Embedding model trait — re-exported from lc-embeddings.
 ///
 /// Used by vector store implementations that need to embed documents on the fly
@@ -614,6 +648,24 @@ mod tests {
     fn test_document_page_content() {
         let doc = Document::new("Test content");
         assert_eq!(doc.page_content(), "Test content");
+    }
+
+    /// FA-53: a deleted cursor row must resume by keyset (first id greater than
+    /// the cursor), not end the scan.
+    #[test]
+    fn scan_start_index_resumes_after_deleted_cursor() {
+        let docs = vec![
+            Document::new("a").with_id("a"),
+            Document::new("c").with_id("c"),
+            Document::new("d").with_id("d"),
+        ];
+        assert_eq!(scan_start_index(&docs, None), 0);
+        assert_eq!(scan_start_index(&docs, Some("a")), 1);
+        assert_eq!(scan_start_index(&docs, Some("c")), 2);
+        // "b" was deleted: resume at the first id after it ("c").
+        assert_eq!(scan_start_index(&docs, Some("b")), 1);
+        // A cursor past the end yields an empty page.
+        assert_eq!(scan_start_index(&docs, Some("z")), 3);
     }
 
     /// RAG-02: re-upserting the same id replaces the stored document instead of

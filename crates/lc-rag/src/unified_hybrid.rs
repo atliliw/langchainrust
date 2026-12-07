@@ -112,6 +112,28 @@ impl HybridIndexConfig {
     }
 }
 
+/// Rebuilds the parent-facing `Document` from a BM25 chunked hit, preserving the
+/// metadata the parent/chunks were indexed with (merged parent first, otherwise
+/// the first leaf chunk). Without this, hybrid results dropped source/title/
+/// business fields that downstream consumers rely on.
+fn bm25_hit_document(result: ChunkedSearchResult) -> Document {
+    let metadata = result
+        .merged_parent
+        .as_ref()
+        .map(|parent| parent.metadata.clone())
+        .or_else(|| {
+            result
+                .leaf_chunks
+                .first()
+                .map(|chunk| chunk.metadata.clone())
+        })
+        .unwrap_or_default();
+    let content = result.content();
+    let mut document = Document::new(content).with_id(result.parent_id);
+    document.metadata = metadata;
+    document
+}
+
 /// 把一腿的原始分数(可正可负可零)线性归一化到 \[0,1\]。空表返回空;若
 /// max == min(单元素或全同值)该腿所有出现项都记为 1.0——避免归一化把
 /// 唯一一项压成 0 而让加权融合中这一腿彻底失声。
@@ -266,8 +288,10 @@ impl UnifiedHybridIndex {
             chunk_embeddings.push(vector);
         }
 
-        // C5: capture the stale chunk ids BEFORE the store replaces the
-        // chunk set, then delete their vectors before replacing the stored chunk list.
+        // C5: capture the previous chunk ids. Their vectors are only deleted
+        // AFTER the fresh vectors are written (and never for ids the new
+        // version still uses) — the old order deleted them first, so a backend
+        // failure during the write left the document with no vector leg.
         let stale_chunk_ids = self
             .document_store
             .get_chunks_for_parent(&parent_id)
@@ -277,7 +301,82 @@ impl UnifiedHybridIndex {
             .map(|c| c.chunk_id)
             .collect::<Vec<_>>();
 
+        // Chunk ids are deterministic `{parent}::{segment}` (the same
+        // convention the document store uses when it splits), so the new
+        // vectors can be written before the chunk set is replaced.
+        let new_chunk_ids: Vec<String> = (0..texts.len())
+            .map(|segment| format!("{parent_id}::{segment}"))
+            .collect();
+        let chunk_docs: Vec<Document> = texts
+            .iter()
+            .zip(&new_chunk_ids)
+            .map(|(text, chunk_id)| Document::new(text.clone()).with_id(chunk_id.clone()))
+            .collect();
+        // For backends whose `upsert_documents` is the trait default
+        // (delete-then-add), snapshot the overlapping ids so a failed write can
+        // restore the previous version. Backends with an in-place upsert skip
+        // the extra reads.
+        let mut previous_chunks: Vec<(Document, Vec<f32>)> = Vec::new();
+        if !self.vector_store.upsert_is_in_place() {
+            for chunk_id in &new_chunk_ids {
+                if !stale_chunk_ids.contains(chunk_id) {
+                    continue;
+                }
+                let old_document = self
+                    .vector_store
+                    .get_document(chunk_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let old_vector = self
+                    .vector_store
+                    .get_embedding(chunk_id)
+                    .await
+                    .ok()
+                    .flatten();
+                if let (Some(document), Some(vector)) = (old_document, old_vector) {
+                    previous_chunks.push((document, vector));
+                }
+            }
+        }
+        if !chunk_docs.is_empty() {
+            // Upsert, not add: Chroma's `add` refuses an existing id, so
+            // re-indexing the same parent failed (or left the old vector).
+            // `upsert_documents` uses the backend's native overwrite where
+            // available.
+            if let Err(error) = self
+                .vector_store
+                .upsert_documents(chunk_docs, chunk_embeddings)
+                .await
+            {
+                // Best effort: a default (delete-then-add) backend has already
+                // removed the previous vectors for these ids.
+                if !previous_chunks.is_empty() {
+                    let (documents, embeddings): (Vec<_>, Vec<_>) =
+                        previous_chunks.into_iter().unzip();
+                    if let Err(restore) = self
+                        .vector_store
+                        .upsert_documents(documents, embeddings)
+                        .await
+                    {
+                        log::warn!(
+                            target: "lc_rag::unified_hybrid",
+                            "failed to restore previous chunk vectors after a failed upsert: {restore}"
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        }
+
+        // Remove vectors for chunks the new version no longer has BEFORE the
+        // chunk list is replaced. New ids are skipped (they hold the fresh
+        // vector), and a failure here leaves the old chunk list intact so a
+        // retry can still discover and delete these ids.
         for chunk_id in &stale_chunk_ids {
+            if new_chunk_ids.contains(chunk_id) {
+                continue;
+            }
             if let Err(error) = self.vector_store.delete_document(chunk_id).await {
                 if !matches!(error, VectorStoreError::DocumentNotFound(_)) {
                     return Err(error);
@@ -289,10 +388,7 @@ impl UnifiedHybridIndex {
         // storing; otherwise the store generates a new uuid internally, making
         // get_chunks_for_parent look up the wrong key and return nothing.
         self.document_store
-            .add_parent_document(
-                document.clone().with_id(parent_id.clone()),
-                self.config.chunk_size,
-            )
+            .add_parent_document(document.with_id(parent_id.clone()), self.config.chunk_size)
             .await?;
 
         let chunks = self
@@ -300,10 +396,9 @@ impl UnifiedHybridIndex {
             .get_chunks_for_parent(&parent_id)
             .await?;
 
-        // P1-1: Build the BM25 index per chunk + vectorize, then write to vector_store in batch.
+        // P1-1: Rebuild the BM25 slots from the stored chunk set.
         // Chunks are stored by unique chunk_id (the InMemory backend overwrites by id,
         // avoiding id collisions among multiple chunks of the same parent).
-        let mut chunk_docs = Vec::new();
         {
             let mut bm25 = self.bm25_retriever.lock().await;
             bm25.remove_parent_from_index(&parent_id);
@@ -317,14 +412,6 @@ impl UnifiedHybridIndex {
                     &chunk.content,
                 );
             }
-
-            chunk_docs.push(Document::new(chunk.content.clone()).with_id(chunk.chunk_id.clone()));
-        }
-
-        if !chunk_docs.is_empty() {
-            self.vector_store
-                .add_documents(chunk_docs, chunk_embeddings)
-                .await?;
         }
 
         Ok(parent_id)
@@ -373,10 +460,26 @@ impl UnifiedHybridIndex {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        // C2: mirror `add_document`'s idempotency — capture the stale segment
-        // chunk ids BEFORE `add_parent_with_chunks` replaces the chunk set, so a
-        // duplicate late-chunk ingest removes the previous segment vectors instead
-        // of leaving parallel copies that crowd out top-k.
+        // Validate every supplied vector BEFORE the stale chunk set is deleted:
+        // a backend rejection afterwards would leave the previous index removed
+        // with the new one never written.
+        let expected = self.embeddings.dimension();
+        for (segment, chunk) in chunks.iter().enumerate() {
+            if chunk.vector.is_empty()
+                || chunk.vector.len() != expected
+                || chunk.vector.iter().any(|v| !v.is_finite())
+            {
+                return Err(VectorStoreError::EmbeddingError(format!(
+                    "invalid late-chunk embedding at segment {segment}: expected {expected} \
+                     finite dimensions, got {}",
+                    chunk.vector.len()
+                )));
+            }
+        }
+
+        // C2: mirror `add_document`'s idempotency — capture the previous segment
+        // chunk ids, write the fresh vectors first, and only then remove vector
+        // ids the new segment set no longer contains.
         let stale_chunk_ids = self
             .document_store
             .get_chunks_for_parent(&parent_id)
@@ -386,7 +489,72 @@ impl UnifiedHybridIndex {
             .map(|c| c.chunk_id)
             .collect::<Vec<_>>();
 
+        let mut new_chunk_ids = Vec::with_capacity(chunks.len());
+        let mut chunk_docs = Vec::with_capacity(chunks.len());
+        let mut chunk_embeddings = Vec::with_capacity(chunks.len());
+        for (segment, chunk) in chunks.iter().enumerate() {
+            let chunk_id = format!("{parent_id}::{segment}");
+            new_chunk_ids.push(chunk_id.clone());
+            chunk_docs.push(Document::new(chunk.text.clone()).with_id(chunk_id));
+            chunk_embeddings.push(chunk.vector.clone());
+        }
+        // Snapshot overlapping ids for default (delete-then-add) backends so a
+        // failed upsert can restore the previous version.
+        let mut previous_chunks: Vec<(Document, Vec<f32>)> = Vec::new();
+        if !self.vector_store.upsert_is_in_place() {
+            for chunk_id in &new_chunk_ids {
+                if !stale_chunk_ids.contains(chunk_id) {
+                    continue;
+                }
+                let old_document = self
+                    .vector_store
+                    .get_document(chunk_id)
+                    .await
+                    .ok()
+                    .flatten();
+                let old_vector = self
+                    .vector_store
+                    .get_embedding(chunk_id)
+                    .await
+                    .ok()
+                    .flatten();
+                if let (Some(document), Some(vector)) = (old_document, old_vector) {
+                    previous_chunks.push((document, vector));
+                }
+            }
+        }
+        if !chunk_docs.is_empty() {
+            // Upsert (Chroma's `add` refuses existing ids on re-ingest).
+            if let Err(error) = self
+                .vector_store
+                .upsert_documents(chunk_docs, chunk_embeddings)
+                .await
+            {
+                if !previous_chunks.is_empty() {
+                    let (documents, embeddings): (Vec<_>, Vec<_>) =
+                        previous_chunks.into_iter().unzip();
+                    if let Err(restore) = self
+                        .vector_store
+                        .upsert_documents(documents, embeddings)
+                        .await
+                    {
+                        log::warn!(
+                            target: "lc_rag::unified_hybrid",
+                            "failed to restore previous late-chunk vectors after a failed upsert: {restore}"
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        }
+
+        // Delete no-longer-used vectors before replacing the chunk list, so a
+        // failed delete leaves the old list (and these ids) discoverable for a
+        // retry.
         for chunk_id in &stale_chunk_ids {
+            if new_chunk_ids.contains(chunk_id) {
+                continue;
+            }
             if let Err(error) = self.vector_store.delete_document(chunk_id).await {
                 if !matches!(error, VectorStoreError::DocumentNotFound(_)) {
                     return Err(error);
@@ -414,22 +582,12 @@ impl UnifiedHybridIndex {
             bm25.remove_parent_from_index(&parent_id);
         }
 
-        let mut chunk_docs = Vec::new();
-        let mut chunk_embeddings = Vec::new();
         for (segment, chunk) in chunks.iter().enumerate() {
-            let chunk_id = format!("{parent_id}::{segment}");
+            let chunk_id = new_chunk_ids[segment].clone();
             {
                 let mut bm25 = self.bm25_retriever.lock().await;
-                bm25.add_chunk_index(chunk_id.clone(), parent_id.clone(), &chunk.text);
+                bm25.add_chunk_index(chunk_id, parent_id.clone(), &chunk.text);
             }
-            chunk_docs.push(Document::new(chunk.text.clone()).with_id(chunk_id));
-            chunk_embeddings.push(chunk.vector.clone());
-        }
-
-        if !chunk_docs.is_empty() {
-            self.vector_store
-                .add_documents(chunk_docs, chunk_embeddings)
-                .await?;
         }
 
         Ok(parent_id)
@@ -460,10 +618,7 @@ impl UnifiedHybridIndex {
             bm25.search(query, bm25_k)
         };
 
-        let bm25_docs: Vec<Document> = bm25_docs
-            .into_iter()
-            .map(|r: ChunkedSearchResult| Document::new(r.content()).with_id(r.parent_id))
-            .collect();
+        let bm25_docs: Vec<Document> = bm25_docs.into_iter().map(bm25_hit_document).collect();
 
         let vector_docs = self.vector_search(query).await?;
 
@@ -485,7 +640,10 @@ impl UnifiedHybridIndex {
 
         let bm25_results: Vec<(Document, f32)> = bm25_results
             .into_iter()
-            .map(|r| (Document::new(r.content()).with_id(r.parent_id), r.score))
+            .map(|r| {
+                let score = r.score;
+                (bm25_hit_document(r), score)
+            })
             .collect();
 
         let vector_results = self
@@ -728,7 +886,11 @@ impl UnifiedHybridIndex {
         for r in results {
             let chunk_id = r.document.id.as_deref().unwrap_or_default();
             if let Some(chunk) = self.document_store.get_chunk(chunk_id).await? {
-                docs.push(Document::new(chunk.content).with_id(chunk.parent_id));
+                let mut doc = Document::new(chunk.content).with_id(chunk.parent_id);
+                // Preserve the source/title/business metadata the parent was
+                // indexed with; downstream consumers depend on it.
+                doc.metadata = chunk.metadata;
+                docs.push(doc);
             }
         }
 
@@ -759,11 +921,9 @@ impl UnifiedHybridIndex {
         for r in results {
             let chunk_id = r.document.id.as_deref().unwrap_or_default();
             if let Some(chunk) = self.document_store.get_chunk(chunk_id).await? {
-                docs.push((
-                    Document::new(chunk.content).with_id(chunk.parent_id),
-                    r.score,
-                    chunk_id.to_string(),
-                ));
+                let mut doc = Document::new(chunk.content).with_id(chunk.parent_id);
+                doc.metadata = chunk.metadata;
+                docs.push((doc, r.score, chunk_id.to_string()));
             }
         }
 

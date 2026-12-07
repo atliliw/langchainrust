@@ -30,9 +30,14 @@ impl ReActOutputParser {
     /// Creates a new parser
     pub fn new() -> Self {
         Self {
-            // Matches: Action: xxx\nAction Input: yyy
-            action_regex: Regex::new(r"Action\s*:\s*(.*?)\s*\nAction\s*Input\s*:\s*(.*?)(?:\n|$)")
-                .expect("Invalid regex"),
+            // Locates the `Action:` / `Action Input:` header pair and points at
+            // the start of the input. The input itself is captured separately —
+            // it may span multiple lines (pretty-printed JSON, multiline code),
+            // so it must not be restricted to the header line.
+            action_regex: Regex::new(
+                r"(?m)^[ \t]*Action[ \t]*:[ \t]*(?P<tool>[^\r\n]*?)[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*Action[ \t]*Input[ \t]*:[ \t]*",
+            )
+            .expect("Invalid regex"),
             final_answer_marker: "Final Answer:",
         }
     }
@@ -100,16 +105,17 @@ impl ReActOutputParser {
     fn parse_action(&self, text: &str) -> Result<Option<AgentAction>, AgentError> {
         if let Some(caps) = self.action_regex.captures(text) {
             let tool = caps
-                .get(1)
+                .name("tool")
                 .map(|m| m.as_str().trim().to_string())
                 .ok_or_else(|| AgentError::OutputParsingError("missing Action".to_string()))?;
 
-            let tool_input_str = caps
-                .get(2)
-                .map(|m| m.as_str().trim().to_string())
-                .ok_or_else(|| {
-                    AgentError::OutputParsingError("missing Action Input".to_string())
-                })?;
+            // Everything after the `Action Input:` header is the raw input.
+            // FA-107: capture to the matching closing marker (JSON bracket /
+            // end of text) instead of stopping at the first newline.
+            let input_start = caps.get(0).map(|m| m.end()).ok_or_else(|| {
+                AgentError::OutputParsingError("missing Action Input".to_string())
+            })?;
+            let tool_input_str = capture_action_input(&text[input_start..]);
 
             // Parse the tool input
             let tool_input = self.parse_tool_input(&tool_input_str);
@@ -144,6 +150,68 @@ impl ReActOutputParser {
             value: cleaned.to_string(),
         }
     }
+}
+
+/// Captures a ReAct action input that may span multiple lines.
+///
+/// - If the input starts with `{` or `[`, scan to the matching closing bracket
+///   (string- and escape-aware) so pretty-printed JSON is captured whole.
+/// - Otherwise capture to the end of the output, preserving internal newlines
+///   and trimming only the surrounding whitespace (multiline code / text).
+fn capture_action_input(rest: &str) -> String {
+    let input = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+    if input.starts_with('{') || input.starts_with('[') {
+        if let Some(end) = matching_json_end(input) {
+            let candidate = input[..end].trim();
+            // Only stop at the closing bracket when the captured slice really
+            // is JSON; otherwise a non-JSON snippet that happens to start with
+            // a brace would be truncated.
+            if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+                return candidate.to_string();
+            }
+        }
+    }
+    input.trim().to_string()
+}
+
+/// Returns the byte offset just past the bracket that closes the JSON value
+/// starting at byte 0 of `text`, or `None` when the value is unterminated.
+///
+/// Tracks strings and escapes so braces inside JSON strings do not affect the
+/// nesting depth.
+fn matching_json_end(text: &str) -> Option<usize> {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                if stack.pop() != Some(ch) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(index + ch.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 impl Default for ReActOutputParser {
@@ -257,6 +325,97 @@ Final Answer: 正式答案是 42"#;
                 assert_eq!(finish.output(), Some("正式答案是 42"));
             }
             _ => panic!("期望 Finish"),
+        }
+    }
+
+    /// FA-107: a pretty-printed JSON action input must be captured whole and
+    /// parsed as an object, not truncated at the first newline.
+    #[test]
+    fn test_parse_multiline_json_action_input() {
+        let parser = ReActOutputParser::new();
+
+        let text = "Thought: 需要计算\n\
+                    Action: calculator\n\
+                    Action Input: {\n\
+                      \"expression\": \"2 + 3\",\n\
+                      \"note\": \"a closing brace } inside a string\"\n\
+                    }\n\
+                    Observation: this trailing text is not part of the input";
+
+        match parser.parse(text).unwrap() {
+            AgentOutput::Action(action) => {
+                assert_eq!(action.tool, "calculator");
+                match action.tool_input {
+                    ToolInput::Object { value } => {
+                        assert_eq!(value["expression"], "2 + 3");
+                        assert_eq!(value["note"], "a closing brace } inside a string");
+                        assert!(
+                            value.get("Observation").is_none(),
+                            "capture must stop at the matching closing brace"
+                        );
+                    }
+                    other => panic!("expected JSON object input, got {other:?}"),
+                }
+            }
+            other => panic!("expected Action, got {other:?}"),
+        }
+    }
+
+    /// FA-107: multiline plain-text input (code) keeps every line.
+    #[test]
+    fn test_parse_multiline_text_action_input() {
+        let parser = ReActOutputParser::new();
+
+        let text = "Thought: 运行代码\n\
+                    Action: code_runner\n\
+                    Action Input: fn main() {\n    println!(\"hello\");\n}";
+
+        match parser.parse(text).unwrap() {
+            AgentOutput::Action(action) => {
+                assert_eq!(action.tool, "code_runner");
+                match action.tool_input {
+                    ToolInput::String { value } => {
+                        assert_eq!(value, "fn main() {\n    println!(\"hello\");\n}");
+                    }
+                    other => panic!("expected string input, got {other:?}"),
+                }
+            }
+            other => panic!("expected Action, got {other:?}"),
+        }
+    }
+
+    /// JSON may start on the line after the `Action Input:` header.
+    #[test]
+    fn test_parse_json_action_input_on_next_line() {
+        let parser = ReActOutputParser::new();
+
+        let text = "Thought: 计算\nAction: calculator\nAction Input:\n{\n  \"x\": 1\n}";
+
+        match parser.parse(text).unwrap() {
+            AgentOutput::Action(action) => match action.tool_input {
+                ToolInput::Object { value } => assert_eq!(value["x"], 1),
+                other => panic!("expected JSON object input, got {other:?}"),
+            },
+            other => panic!("expected Action, got {other:?}"),
+        }
+    }
+
+    /// A multiline JSON input nested in an array is captured through its
+    /// matching closing bracket and parsed as a value.
+    #[test]
+    fn test_parse_multiline_json_array_action_input() {
+        let parser = ReActOutputParser::new();
+
+        let text = "Action: batch\nAction Input: [\n  {\"a\": 1},\n  {\"b\": 2}\n]";
+
+        match parser.parse(text).unwrap() {
+            AgentOutput::Action(action) => match action.tool_input {
+                ToolInput::Object { value } => {
+                    assert_eq!(value.as_array().map(|items| items.len()), Some(2));
+                }
+                other => panic!("expected JSON array input, got {other:?}"),
+            },
+            other => panic!("expected Action, got {other:?}"),
         }
     }
 }

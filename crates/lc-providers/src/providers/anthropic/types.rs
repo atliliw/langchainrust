@@ -210,6 +210,17 @@ pub(crate) struct AnthropicStreamEvent {
     /// Token usage from the `message_delta` event (stream end).
     #[serde(default)]
     pub(crate) usage: Option<AnthropicUsage>,
+    /// The `message` payload of a `message_start` event. It carries the
+    /// prompt-side usage (input/cache tokens) that `message_delta` later omits.
+    #[serde(default)]
+    pub(crate) message: Option<AnthropicStreamMessage>,
+}
+
+/// The `message` payload of a `message_start` stream event.
+#[derive(Deserialize)]
+pub(crate) struct AnthropicStreamMessage {
+    #[serde(default)]
+    pub(crate) usage: Option<AnthropicUsage>,
 }
 
 /// The `content_block` payload of a `content_block_start` stream event.

@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Boxed stream of fallible agent events returned by the message-history stream path.
 pub type AgentEventResultStream =
@@ -41,31 +41,55 @@ pub type AgentEventResultStream =
 /// hook's `Forward`/`Replace`, or the empty string once a hook has `Filter`ed.
 /// Returns `Some(text)` to forward (Forward/Replace content) or `None` when the
 /// token was filtered to nothing and must be dropped from the stream.
-/// F-24: window after which a blocked stream send is abandoned because the
-/// consumer has stopped polling. Bounds each send so a consumer that stops
-/// reading (but has NOT dropped the stream — no `cancel` signal fires) fills the
-/// 32-slot mpsc buffer and then leaves `tx.send().await` blocked forever; with
-/// this bound the loop's producer returns and proceeds to its cancellation /
-/// termination path instead of hanging.
-const STREAM_SEND_STALE_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// F-24: a bounded wrapper over the stream's mpsc sender. Every `send` races the
-/// underlying `send().await` against [`STREAM_SEND_STALE_TIMEOUT`], so the
-/// background loop can never block indefinitely on a consumer that stopped
-/// polling.
+/// Sends events to the stream consumer with **backpressure**.
+///
+/// A bounded mpsc sender is used, but an event is never dropped on a slow
+/// consumer: `send` waits for capacity instead. Silently discarding events lost
+/// text, tool results, or the final answer while the run still reported success.
+/// Dropping the stream drops the receiver, which makes `send` return immediately,
+/// so an abandoned stream still cannot wedge the producer.
+///
+/// A consumer that keeps the receiver alive but never polls it used to block
+/// the producer forever. Sends are now bounded by [`STREAM_SEND_TIMEOUT`];
+/// after it elapses the stream latches closed, signals cancellation, and
+/// further sends return immediately. The dropped event also latches
+/// [`StreamTx::stalled`], so the receiver ends with one terminal
+/// "consumer stalled" error instead of a clean EOF that looks like success.
 #[derive(Clone)]
 struct StreamTx {
     inner: tokio::sync::mpsc::Sender<Result<AgentStreamEvent, AgentError>>,
-    stale: Duration,
+    cancel: tokio::sync::watch::Sender<bool>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when a send timed out and its event was dropped. Shared with
+    /// `AgentEventStream`, which turns the resulting EOF into a terminal error
+    /// instead of a clean end of stream.
+    stalled: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// How long one event send may wait for a non-polling consumer.
+const STREAM_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl StreamTx {
-    /// Bounded send: returns as soon as the event is enqueued, or after `stale`
-    /// elapses (consumer stopped reading). Also returns immediately when the
-    /// receiver has been dropped (`send`'s own `Err`), so a fully abandoned
-    /// stream never blocks either.
+    /// Delivers the event, waiting for capacity when the consumer is slow.
     async fn send(&self, event: Result<AgentStreamEvent, AgentError>) {
-        let _ = tokio::time::timeout(self.stale, self.inner.send(event)).await;
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if tokio::time::timeout(STREAM_SEND_TIMEOUT, self.inner.send(event))
+            .await
+            .is_err()
+        {
+            // The consumer holds the receiver without polling. Stop the agent
+            // loop at the next boundary instead of blocking this task forever.
+            // The dropped event must not look like a clean end of stream: the
+            // receiver latches this flag and emits one terminal error after
+            // draining whatever was already buffered.
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.stalled
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _ = self.cancel.send(true);
+        }
     }
 }
 
@@ -83,6 +107,56 @@ fn apply_stream_hooks(hooks: &[Arc<dyn crate::hooks::AgentHook>], token: &str) -
     } else {
         Some(current)
     }
+}
+
+/// FA-147: filters a complete final answer through the configured stream hooks.
+///
+/// The per-token `Text` events already run through the hooks, but the terminal
+/// `FinalAnswer`, the memory write and the chain/agent callbacks were fed the
+/// raw `AgentOutput::Finish` text — so a word a hook had redacted or dropped
+/// still leaked through those paths. Re-running the same hook chain over the
+/// whole answer produces the filtered text the terminal event must carry.
+///
+/// `on_stream_end` is drained afterwards: a hook may withhold a trailing
+/// sensitive-word prefix (e.g. `sec` for `secret`), and that legitimate text
+/// must be appended instead of lost. The hook state is left clean for the next
+/// run.
+fn filter_final_answer(hooks: &[Arc<dyn crate::hooks::AgentHook>], raw: &str) -> String {
+    let mut content = apply_stream_hooks(hooks, raw).unwrap_or_default();
+    if let Some(tail) = finish_stream_hooks(hooks) {
+        content.push_str(&tail);
+    }
+    content
+}
+
+/// FA-142: drains each hook's end-of-stream state and clears it.
+///
+/// A hook may withhold a suffix while it still looks like the start of a
+/// sensitive word; at end of stream that suffix must be released instead of
+/// being dropped. Each hook's flushed text is passed through the following
+/// hooks' `on_stream_chunk` so multi-hook chains see it exactly as they would
+/// have during the run.
+fn finish_stream_hooks(hooks: &[Arc<dyn crate::hooks::AgentHook>]) -> Option<String> {
+    let mut pending: Option<String> = None;
+    for hook in hooks {
+        let current = match pending.take() {
+            Some(text) => {
+                let forwarded = match hook.on_stream_chunk(&text) {
+                    StreamAction::Forward(t) | StreamAction::Replace(t) => t,
+                    StreamAction::Filter => String::new(),
+                };
+                match hook.on_stream_end() {
+                    Some(tail) => format!("{forwarded}{tail}"),
+                    None => forwarded,
+                }
+            }
+            None => hook.on_stream_end().unwrap_or_default(),
+        };
+        if !current.is_empty() {
+            pending = Some(current);
+        }
+    }
+    pending
 }
 
 impl AgentExecutor {
@@ -163,15 +237,12 @@ impl AgentExecutor {
         input: String,
         chat_messages: Option<String>,
     ) -> Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>> {
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        // F-24: bound every send with a stale-consumer timeout so a listener that
-        // stops polling (without dropping) cannot hang the loop's `send().await`
-        // forever once the buffer fills.
-        let tx = StreamTx {
-            inner: tx,
-            stale: STREAM_SEND_STALE_TIMEOUT,
-        };
-
+        // FA-142: every run starts with clean stream-scoped hook state. A run
+        // that ended in an error (or whose stream was dropped) may have left a
+        // withheld suffix behind; it must never be prepended to this run.
+        for hook in &self.hooks {
+            hook.on_stream_start();
+        }
         // 0.20.0 A-H2: dropping the returned stream must stop the background agent
         // loop. Without this, a consumer that stops reading (a client disconnect, an
         // early UI cancel) left the loop running — consuming tool calls and LLM tokens
@@ -179,6 +250,15 @@ impl AgentExecutor {
         // checks it at iteration / tool boundaries, and the wrapper (`AgentEventStream`)
         // sends `true` on drop.
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        // Sends apply backpressure instead of dropping events; dropping the stream
+        // (below) closes the receiver and unblocks the producer immediately.
+        let tx = StreamTx {
+            inner: tx,
+            cancel: cancel_tx.clone(),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
 
         // P2-2: the streaming path also fails fast — unregistered tools emit one error
         // event before ending.
@@ -186,12 +266,15 @@ impl AgentExecutor {
             .validate_tool_registration()
             .and_then(|_| self.validate_budget_pricing())
         {
+            let stalled = tx.stalled.clone();
             tokio::spawn(async move {
                 let _ = tx.send(Err(e)).await;
             });
             return Box::pin(AgentEventStream {
                 inner: tokio_stream::wrappers::ReceiverStream::new(rx),
                 cancel: cancel_tx,
+                stalled,
+                stalled_reported: false,
             });
         }
 
@@ -247,6 +330,9 @@ impl AgentExecutor {
             Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
         );
 
+        // The receiver shares the stall latch with the producer: when a send
+        // times out, the stream ends with a terminal error, not clean EOF.
+        let stalled = tx.stalled.clone();
         tokio::spawn(async move {
             let mut intermediate_steps: Vec<AgentStep> = Vec::new();
             let mut inputs = HashMap::new();
@@ -488,7 +574,14 @@ impl AgentExecutor {
 
                 match output {
                     AgentOutput::Finish(finish) => {
-                        let content = finish.output().unwrap_or("").to_string();
+                        let raw = finish.output().unwrap_or("").to_string();
+                        // FA-142: release any suffix the stream hooks had to withhold
+                        // (it is only a potential word prefix) before the terminal event.
+                        let streamed_tail = finish_stream_hooks(&hooks);
+                        // FA-147: the terminal answer, memory and callbacks must see the
+                        // same hook-filtered text the `Text` events carried; building them
+                        // from the raw `finish.output()` leaked filtered content.
+                        let content = filter_final_answer(&hooks, &raw);
                         // H-A1: memory save on the final answer, same as invoke's
                         // post-answer save_context. A save failure only warns — it
                         // must not mask a successfully finished stream.
@@ -523,6 +616,13 @@ impl AgentExecutor {
                         // by piece by plan_stream through on_token (Text events); here
                         // only the FinalAnswer terminal event is sent — the full answer is
                         // not repeated.
+                        // FA-142: emit the suffix withheld during streaming (it is
+                        // only a potential word prefix) before the terminal event.
+                        if let Some(flushed) = streamed_tail {
+                            let _ = tx
+                                .send(Ok(AgentStreamEvent::Text { content: flushed }))
+                                .await;
+                        }
                         publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
                         let _ = tx.send(Ok(AgentStreamEvent::FinalAnswer { content })).await;
                         return;
@@ -631,7 +731,9 @@ impl AgentExecutor {
                                     (outcome.into_observation(), executed)
                                 }
                                 Err(e @ AgentError::ToolExecutionError(_)) => {
-                                    (tool_error_observation(&e), false)
+                                    // The tool ran and failed: it consumes a
+                                    // max_tool_calls slot (parallel path parity).
+                                    (tool_error_observation(&e), true)
                                 }
                                 Err(AgentError::ToolNotFound(name)) => {
                                     (format!("[Tool not found: {name}]"), false)
@@ -834,7 +936,12 @@ impl AgentExecutor {
             // Legacy placeholder policy: the stopped response is treated as a final
             // answer — run the H-A1 terminal path (memory save + chain end) too.
             let finish = agent.return_stopped_response(&intermediate_steps);
-            let content = finish.output().unwrap_or("").to_string();
+            let raw = finish.output().unwrap_or("").to_string();
+            // FA-142: release the end-of-stream suffix of any withholding hook.
+            let streamed_tail = finish_stream_hooks(&hooks);
+            // FA-147: the placeholder answer is a terminal `FinalAnswer` too, so it
+            // must not bypass the stream hooks either.
+            let content = filter_final_answer(&hooks, &raw);
             if let Some(memory) = &memory {
                 let mut outputs = HashMap::new();
                 outputs.insert("output".to_string(), content.clone());
@@ -859,6 +966,12 @@ impl AgentExecutor {
                     log::warn!("Hook on_agent_end error: {}", e);
                 }
             }
+            // FA-142: release the end-of-stream suffix of any withholding hook.
+            if let Some(flushed) = streamed_tail {
+                let _ = tx
+                    .send(Ok(AgentStreamEvent::Text { content: flushed }))
+                    .await;
+            }
             publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
             let _ = tx.send(Ok(AgentStreamEvent::FinalAnswer { content })).await;
         });
@@ -866,6 +979,8 @@ impl AgentExecutor {
         Box::pin(AgentEventStream {
             inner: tokio_stream::wrappers::ReceiverStream::new(rx),
             cancel: cancel_tx,
+            stalled,
+            stalled_reported: false,
         })
     }
 }
@@ -880,6 +995,10 @@ struct AgentEventStream {
     /// Set to `true` on drop; the loop observes it via `cancel_rx` at iteration / tool
     /// boundaries and stops cooperatively (letting any in-flight tool finish).
     cancel: tokio::sync::watch::Sender<bool>,
+    /// Latched by the producer when a send timed out and dropped its event.
+    stalled: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the terminal stall error has already been emitted (once).
+    stalled_reported: bool,
 }
 
 impl Stream for AgentEventStream {
@@ -889,7 +1008,23 @@ impl Stream for AgentEventStream {
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        Pin::new(&mut self.inner).poll_next(cx)
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            std::task::Poll::Ready(Some(item)) => std::task::Poll::Ready(Some(item)),
+            std::task::Poll::Ready(None) => {
+                // A producer that timed out dropped an event: after draining the
+                // buffered items the consumer must see one terminal error, never
+                // a clean EOF without a final answer.
+                if !self.stalled_reported && self.stalled.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    self.stalled_reported = true;
+                    return std::task::Poll::Ready(Some(Err(AgentError::Other(
+                        "stream consumer stalled; event dropped".to_string(),
+                    ))));
+                }
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 }
 
@@ -974,24 +1109,82 @@ async fn publish_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
+    use std::time::Duration;
 
-    /// F-24: a consumer that stops polling but does NOT drop the stream (so no
-    /// `cancel` fires) must not wedge the producer. A bare mpsc `send().await`
-    /// on a 8-slot channel with no reader blocks forever at the 9th event; the
-    /// bounded wrapper makes the producer return within the stale window instead.
+    /// FA-142: the executor's end-of-stream path must return a hook's withheld
+    /// suffix (so the caller can emit it) and leave no state for the next run.
+    #[test]
+    fn finish_stream_hooks_flushes_withheld_suffix() {
+        let hook: Arc<dyn crate::hooks::AgentHook> =
+            Arc::new(crate::hooks::ContentFilterHook::new(vec![
+                "secret".to_string()
+            ]));
+        let hooks = vec![hook];
+        // "my sec" forwards "my " and withholds "sec".
+        assert_eq!(apply_stream_hooks(&hooks, "my sec").as_deref(), Some("my "));
+        assert_eq!(finish_stream_hooks(&hooks).as_deref(), Some("sec"));
+        // A second completion is empty: the buffer was cleared.
+        assert_eq!(finish_stream_hooks(&hooks), None);
+    }
+
+    /// FA-147: the terminal answer is filtered by the configured stream hooks,
+    /// so the redacted text — not the raw model output — reaches the consumer.
+    #[test]
+    fn final_answer_is_filtered_by_stream_hooks() {
+        let hook: Arc<dyn crate::hooks::AgentHook> =
+            Arc::new(crate::hooks::ContentFilterHook::new(vec![
+                "secret".to_string()
+            ]));
+        let hooks = vec![hook];
+        assert_eq!(
+            filter_final_answer(&hooks, "my secret value"),
+            "my [REDACTED] value"
+        );
+    }
+
+    /// FA-147: a final answer ending in a sensitive-word prefix is withheld by
+    /// the hook and then flushed, so legitimate trailing text is not lost.
+    #[test]
+    fn final_answer_flushes_a_withheld_suffix() {
+        let hook: Arc<dyn crate::hooks::AgentHook> =
+            Arc::new(crate::hooks::ContentFilterHook::new(vec![
+                "secret".to_string()
+            ]));
+        let hooks = vec![hook];
+        assert_eq!(filter_final_answer(&hooks, "sec"), "sec");
+        // The filter state is clean afterwards (the next run starts fresh).
+        assert_eq!(finish_stream_hooks(&hooks), None);
+    }
+
+    /// FA-147: in drop-token mode the whole terminal answer is suppressed when
+    /// it contains sensitive content — fail closed rather than leak.
+    #[test]
+    fn final_answer_in_drop_mode_fails_closed() {
+        let hook: Arc<dyn crate::hooks::AgentHook> = Arc::new(
+            crate::hooks::ContentFilterHook::new(vec!["secret".to_string()]).with_drop_token(true),
+        );
+        let hooks = vec![hook];
+        assert_eq!(filter_final_answer(&hooks, "my secret"), "");
+    }
+
+    /// A dropped consumer must not wedge the producer: `send` fails immediately
+    /// once the receiver is gone (the no-drop guarantee does not reintroduce the
+    /// old hang).
     #[tokio::test]
-    async fn stream_send_bounds_when_consumer_stops_polling() {
+    async fn stream_send_returns_when_consumer_drops() {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentStreamEvent, AgentError>>(8);
+        let (cancel, _cancel_rx) = tokio::sync::watch::channel(false);
         let tx = StreamTx {
             inner: tx,
-            stale: Duration::from_millis(20),
+            cancel,
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
-        // Hold the receiver alive but never read it: the consumer has stopped
-        // polling but has not dropped — the drop-based cancel would never fire.
-        let _held = rx;
+        drop(rx);
 
         let producer = tokio::spawn(async move {
-            for _ in 0..20 {
+            for _ in 0..100 {
                 tx.send(Ok(AgentStreamEvent::Text {
                     content: "x".to_string(),
                 }))
@@ -999,12 +1192,70 @@ mod tests {
             }
         });
 
-        // The producer must finish (bounded by the stale window) rather than block
-        // indefinitely on the overflow of the 8-slot buffer.
         let done = tokio::time::timeout(Duration::from_secs(3), producer).await;
         assert!(
             done.is_ok(),
-            "producer blocked forever while consumer stopped polling"
+            "producer blocked after the consumer dropped the stream"
         );
+    }
+
+    /// FA-03: once a send times out and drops its event, draining the buffered
+    /// channel must end with one terminal error — not a clean EOF that looks
+    /// like a finished run without a final answer.
+    #[tokio::test]
+    async fn stalled_stream_ends_with_terminal_error_not_clean_eof() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentStreamEvent, AgentError>>(8);
+        let (cancel, _cancel_rx) = tokio::sync::watch::channel(false);
+        let stalled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut stream = AgentEventStream {
+            inner: tokio_stream::wrappers::ReceiverStream::new(rx),
+            cancel,
+            stalled,
+            stalled_reported: false,
+        };
+        // Close the producer side: the receiver drains to EOF.
+        tx.send(Ok(AgentStreamEvent::Text {
+            content: "buffered".to_string(),
+        }))
+        .await
+        .unwrap();
+        drop(tx);
+
+        // The buffered item is delivered first.
+        match stream.next().await.unwrap().unwrap() {
+            AgentStreamEvent::Text { content } => assert_eq!(content, "buffered"),
+            other => panic!("expected buffered Text event, got {other:?}"),
+        }
+        // Then exactly one terminal error instead of `None`.
+        let terminal = stream.next().await.expect("terminal error, not EOF");
+        let error = terminal.expect_err("stalled stream must surface an error");
+        assert!(
+            error.to_string().contains("stalled"),
+            "unexpected terminal error: {error}"
+        );
+        // The error is emitted once; the next poll is a clean EOF.
+        assert!(stream.next().await.is_none());
+    }
+
+    /// A stream that ends normally (no dropped event) still ends with EOF.
+    #[tokio::test]
+    async fn healthy_stream_ends_with_clean_eof() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentStreamEvent, AgentError>>(8);
+        let (cancel, _cancel_rx) = tokio::sync::watch::channel(false);
+        let mut stream = AgentEventStream {
+            inner: tokio_stream::wrappers::ReceiverStream::new(rx),
+            cancel,
+            stalled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stalled_reported: false,
+        };
+        tx.send(Ok(AgentStreamEvent::FinalAnswer {
+            content: "done".to_string(),
+        }))
+        .await
+        .unwrap();
+        drop(tx);
+
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(stream.next().await.is_none());
     }
 }

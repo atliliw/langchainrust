@@ -143,27 +143,40 @@ impl PartialJsonParser {
 
     /// Get the final complete value.
     ///
-    /// Call this when the stream has ended. It first tries to parse the
-    /// fence-stripped buffer, then falls back to the repaired version.
+    /// Call this when the stream has ended. It parses the fence-stripped
+    /// buffer exactly; it never repairs it.
+    ///
+    /// A truncated or otherwise invalid final buffer is **not** repaired: a
+    /// repaired fragment would be indistinguishable from a complete value and
+    /// would let a cut-off model response look successful. The end-of-stream
+    /// caller receives [`PartialJsonError::Incomplete`] when a structure or
+    /// string is still open, and [`PartialJsonError::Invalid`] otherwise.
     pub fn finalize(self) -> Result<Value, PartialJsonError> {
         // H4: 同样先剥 ```json 围栏,否则带围栏的完整 JSON 会被误判为 Invalid。
         let json = Self::strip_markdown_fence(&self.buffer);
 
-        // Try full parse
+        // Try full parse. Only an exact parse proves the value is complete.
         if let Ok(value) = serde_json::from_str::<Value>(json) {
             return Ok(value);
         }
 
-        // Try repaired
-        let repaired = Self::repair_partial_json(json);
-        serde_json::from_str::<Value>(&repaired).map_err(|e| {
-            PartialJsonError::Invalid(format!(
-                "Failed to parse final buffer ({} chars): {}. Buffer: {}",
+        // Do not repair here: the final item is documented to be the complete
+        // value, so an open structure/string means the stream was truncated.
+        if self.depth > 0 || self.in_string {
+            return Err(PartialJsonError::Incomplete(format!(
+                "Stream ended with an incomplete JSON value ({} chars, depth={}, in_string={}). Buffer: {}",
                 self.buffer.len(),
-                e,
+                self.depth,
+                self.in_string,
                 truncate_at_char_boundary(&self.buffer, 200)
-            ))
-        })
+            )));
+        }
+
+        Err(PartialJsonError::Invalid(format!(
+            "Failed to parse final buffer ({} chars): buffer is not valid JSON. Buffer: {}",
+            self.buffer.len(),
+            truncate_at_char_boundary(&self.buffer, 200)
+        )))
     }
 
     /// Drop all non-JSON leading text, re-anchoring the internal buffer at the

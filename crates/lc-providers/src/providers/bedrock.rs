@@ -892,11 +892,31 @@ async fn run_event_stream<S, B, E>(
         }
     }
 
-    // The connection closed: flush any tool call whose `contentBlockStop` was
-    // lost rather than dropping it silently.
-    for chunk in state.finish() {
-        if sender.send(Ok(chunk)).await.is_err() {
-            return;
+    // A truncated body can end mid-frame: the framer then still holds bytes
+    // that never formed a complete event.
+    let pending = framer.pending_bytes();
+    if pending > 0 {
+        let _ = sender
+            .send(Err(BedrockError::Stream(format!(
+                "Bedrock event stream ended with {pending} undecoded byte(s); the response is truncated"
+            ))))
+            .await;
+        return;
+    }
+
+    // `messageStop` is the terminal event. A clean EOF before it (including in
+    // the middle of a tool-use block) is a truncated response, so fail instead
+    // of flushing a partial tool call with fabricated `{}` arguments.
+    match state.finish() {
+        Ok(chunks) => {
+            for chunk in chunks {
+                if sender.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        Err(error) => {
+            let _ = sender.send(Err(error)).await;
         }
     }
 }
@@ -1403,6 +1423,14 @@ impl EventStreamFramer {
         }
         Ok(frames)
     }
+
+    /// Bytes buffered that do not yet form a complete frame.
+    ///
+    /// Non-zero at EOF means the body ended mid-frame, which the caller must
+    /// treat as a truncated response rather than a clean completion.
+    fn pending_bytes(&self) -> usize {
+        self.buffer.len()
+    }
 }
 
 /// Parses the first frame out of `buffer`.
@@ -1668,6 +1696,8 @@ struct StreamReasoningDelta {
 struct BedrockStreamState {
     /// Content-block index -> tool call being assembled.
     tool_uses: std::collections::BTreeMap<usize, PendingToolUse>,
+    /// Set once the terminal `messageStop` event has been observed.
+    message_stopped: bool,
 }
 
 impl BedrockStreamState {
@@ -1790,6 +1820,7 @@ impl BedrockStreamState {
     }
 
     fn handle_message_stop(&mut self, payload: &StreamEventPayload) -> Vec<StreamChunk> {
+        self.message_stopped = true;
         let mut chunks: Vec<StreamChunk> = self.flush_tool_uses();
         if let Some(reason) = &payload.stop_reason {
             chunks.push(StreamChunk {
@@ -1810,9 +1841,19 @@ impl BedrockStreamState {
         }]
     }
 
-    /// Flushes tool calls still open when the connection ends.
-    fn finish(&mut self) -> Vec<StreamChunk> {
-        self.flush_tool_uses()
+    /// Validates that the stream reached its terminal event.
+    ///
+    /// A clean EOF before `messageStop` is a truncated response, not a
+    /// successful completion: flushing the open tool calls here would hand
+    /// callers a tool call with incomplete (or `{}` defaulted) arguments.
+    fn finish(&mut self) -> Result<Vec<StreamChunk>, BedrockError> {
+        if !self.message_stopped {
+            return Err(BedrockError::Stream(
+                "Bedrock event stream ended before `messageStop`; the response is truncated"
+                    .to_string(),
+            ));
+        }
+        Ok(self.flush_tool_uses())
     }
 
     fn take_tool_use(&mut self, index: usize) -> Option<PendingToolUse> {
@@ -2837,6 +2878,9 @@ mod tests {
     #[test]
     fn decodes_frame_with_string_bool_and_integer_headers() {
         let mut headers = encode_string_header(":event-type", "metadata");
+        // Real event frames carry `:message-type`; without it the assertion
+        // below was checking a header the fixture never encoded.
+        headers.extend(encode_string_header(":message-type", "event"));
         headers.extend(encode_bool_header("flag", true));
         headers.extend(encode_bool_header("other", false));
         headers.extend(encode_integer_header("count", 42));
@@ -3037,7 +3081,9 @@ mod tests {
     }
 
     #[test]
-    fn flushes_open_tool_use_when_the_connection_ends() {
+    fn eof_before_message_stop_is_a_truncated_stream_error() {
+        // FA-118: an open tool-use block plus a clean EOF must not be flushed
+        // as a successful tool call with fabricated `{}` arguments.
         let mut state = BedrockStreamState::default();
         for frame in decode_frames(&[
             event_frame(
@@ -3049,17 +3095,95 @@ mod tests {
             ),
             event_frame(
                 "contentBlockDelta",
-                &json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{}"}}}),
+                &json!({"contentBlockIndex": 0, "delta": {"toolUse": {"input": "{\"city\":"}}}),
             ),
         ]) {
             state.handle_frame(&frame).expect("event");
         }
 
-        let flushed = state.finish();
-        assert_eq!(flushed.len(), 1);
-        let calls = flushed[0].tool_calls.as_ref().expect("tool calls");
-        assert_eq!(calls[0].id, "tu-2");
-        assert_eq!(calls[0].function.arguments, "{}");
+        let error = state.finish().expect_err("truncated stream");
+        assert!(matches!(error, BedrockError::Stream(_)));
+        assert!(error.to_string().contains("messageStop"));
+        assert!(!state.message_stopped);
+        assert_eq!(
+            state.tool_uses.len(),
+            1,
+            "truncation must not flush the incomplete tool call"
+        );
+    }
+
+    #[test]
+    fn message_stop_completes_the_stream() {
+        let mut state = BedrockStreamState::default();
+        for frame in decode_frames(&[event_frame(
+            "messageStop",
+            &json!({"stopReason": "end_turn"}),
+        )]) {
+            state.handle_frame(&frame).expect("event");
+        }
+        assert!(state.finish().expect("complete stream").is_empty());
+    }
+
+    /// FA-118: bytes left after the last complete frame mean the body ended
+    /// mid-frame.
+    #[test]
+    fn framer_reports_bytes_remaining_mid_frame() {
+        let frame = event_frame("messageStop", &json!({"stopReason": "end_turn"}));
+        let split = frame.len() / 2;
+        let mut framer = EventStreamFramer::new();
+        assert!(framer.push(&frame[..split]).expect("partial").is_empty());
+        assert_eq!(framer.pending_bytes(), split);
+        assert_eq!(framer.push(&frame[split..]).expect("complete").len(), 1);
+        assert_eq!(framer.pending_bytes(), 0);
+    }
+
+    /// FA-118: the end-to-end task fails on EOF before the terminal event.
+    #[tokio::test]
+    async fn run_event_stream_rejects_eof_before_message_stop() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        run_event_stream(
+            futures_util::stream::iter(vec![Ok::<Vec<u8>, String>(event_frame(
+                "messageStart",
+                &json!({"role": "assistant"}),
+            ))]),
+            None,
+            sender,
+        )
+        .await;
+
+        let mut errors = Vec::new();
+        while let Some(item) = receiver.recv().await {
+            if let Err(error) = item {
+                errors.push(error.to_string());
+            }
+        }
+        assert_eq!(errors.len(), 1, "one terminal error expected: {errors:?}");
+        assert!(errors[0].contains("messageStop"), "{:?}", errors[0]);
+    }
+
+    /// FA-118: the end-to-end task fails when the body ends mid-frame, even if
+    /// the dropped suffix would have contained `messageStop`.
+    #[tokio::test]
+    async fn run_event_stream_rejects_truncated_final_frame() {
+        let frame = event_frame("messageStop", &json!({"stopReason": "end_turn"}));
+        let truncated = frame[..frame.len() - 3].to_vec();
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        run_event_stream(
+            futures_util::stream::iter(vec![Ok::<Vec<u8>, String>(truncated)]),
+            None,
+            sender,
+        )
+        .await;
+
+        let mut errors = Vec::new();
+        while let Some(item) = receiver.recv().await {
+            if let Err(error) = item {
+                errors.push(error.to_string());
+            }
+        }
+        assert_eq!(errors.len(), 1, "one terminal error expected: {errors:?}");
+        assert!(errors[0].contains("truncated"), "{:?}", errors[0]);
     }
 
     #[test]

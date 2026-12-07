@@ -153,6 +153,21 @@ pub(crate) fn read_zip_entry_text(
     Ok(Some(text))
 }
 
+/// Builds a deterministic document id from a loader format, a source identity,
+/// and an in-source position (FA-100).
+///
+/// Scheme: `{prefix}:{source}:{position}`. `source` is the caller-supplied
+/// source path, archive name, or repository path exactly as given (never
+/// canonicalized), so a relative path stays relative and no absolute path is
+/// invented. The source component is the stable identity that prevents two
+/// different files/workbooks/repositories of the same format from producing
+/// the same id and overwriting each other in an id-keyed store. `position` is
+/// the loader's own stable location (statement index, sheet/row, chapter,
+/// slide, message index, or repository-relative path).
+pub(crate) fn source_document_id(prefix: &str, source: &str, position: &str) -> String {
+    format!("{prefix}:{source}:{position}")
+}
+
 /// Decodes XML/HTML entities (`&amp;`, `&#233;`, `&#xE9;`, common named entities).
 pub(crate) fn xml_unescape(input: &str) -> String {
     let mut output = String::with_capacity(input.len());

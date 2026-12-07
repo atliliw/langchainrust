@@ -79,7 +79,13 @@ fn parse_deck(data: &[u8], source: &str) -> Result<Vec<Document>, LoaderError> {
         }
         documents.push(
             Document::new(text)
-                .with_id(format!("pptx:slide-{number}"))
+                // FA-100: the deck path is part of the id so slides from
+                // different presentations do not collide.
+                .with_id(super::source_document_id(
+                    "pptx",
+                    source,
+                    &format!("slide-{number}"),
+                ))
                 .with_metadata("source", source.to_string())
                 .with_metadata("slide", number),
         );
@@ -148,5 +154,14 @@ mod tests {
         );
         assert_eq!(documents[1].content, "Next steps");
         assert_eq!(documents[1].metadata["slide"], 2);
+        // FA-100: the deck path is part of the deterministic id.
+        assert!(
+            documents[0]
+                .id
+                .as_deref()
+                .is_some_and(|id| id.contains("deck.pptx")),
+            "id should include the source: {:?}",
+            documents[0].id
+        );
     }
 }

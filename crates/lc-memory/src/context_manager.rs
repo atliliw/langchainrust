@@ -137,6 +137,13 @@ impl ReadStrategy for BufferReadStrategy {
         let mem = self.store.lock().await;
         Ok(mem.chat_memory().messages().to_vec())
     }
+
+    /// FA-83: actually empty the shared backing buffer. The default trait `clear`
+    /// is a no-op, so `ContextManager::clear` used to leave saved history loadable.
+    async fn clear(&self) -> Result<(), MemoryError> {
+        let mut mem = self.store.lock().await;
+        mem.clear().await
+    }
 }
 
 /// Buffer-backed [`WriteStrategy`] reusing a [`ConversationBufferMemory`] over a shared
@@ -162,6 +169,13 @@ impl WriteStrategy for BufferWriteStrategy {
     ) -> Result<(), MemoryError> {
         let mut mem = self.store.lock().await;
         mem.save_context(inputs, outputs).await
+    }
+
+    /// FA-83: actually empty the shared backing buffer (the default trait `clear`
+    /// is a no-op, so cleared history stayed loadable).
+    async fn clear(&self) -> Result<(), MemoryError> {
+        let mut mem = self.store.lock().await;
+        mem.clear().await
     }
 }
 
@@ -214,6 +228,28 @@ impl Default for TokenBudgetCompressStrategy {
     }
 }
 
+/// Start index of the newest provider-valid tail.
+///
+/// FA-84: a truncating budget keeps a newest-suffix window, so it can cut between an
+/// assistant `tool_calls` message and its tool result. If the newest message is a tool
+/// result whose call fell outside the window, start the tail at that call instead, so
+/// the returned history never opens with an orphan result. Falls back to the newest
+/// message when no matching call is present (nothing better can be preserved).
+fn provider_valid_tail_start(messages: &[Message]) -> usize {
+    let Some(last) = messages.len().checked_sub(1) else {
+        return 0;
+    };
+    if !matches!(messages[last].message_type, MessageType::Tool { .. }) {
+        return last;
+    }
+    (0..last)
+        .rev()
+        .find(|&i| {
+            matches!(messages[i].message_type, MessageType::AI) && messages[i].tool_calls.is_some()
+        })
+        .unwrap_or(last)
+}
+
 #[async_trait]
 impl CompressStrategy for TokenBudgetCompressStrategy {
     async fn compress(&self, history: Vec<Message>) -> Result<Vec<Message>, MemoryError> {
@@ -235,14 +271,23 @@ impl CompressStrategy for TokenBudgetCompressStrategy {
             candidate.remove(0);
         }
 
+        // FA-84: the budget can cut right after an assistant `tool_calls` message,
+        // leaving the matching tool result as the first kept message. A standalone
+        // tool message is malformed for OpenAI/Anthropic (400); drop the orphan
+        // results whose call was removed with the older messages.
+        while candidate
+            .first()
+            .is_some_and(|m| matches!(m.message_type, MessageType::Tool { .. }))
+        {
+            candidate.remove(0);
+        }
+
         // H7-style guard: a single message that overflows the budget still survives.
+        // If that message is a tool result, keep its matching assistant call too so
+        // the tool call/result pair is never split.
         if candidate.is_empty() && !others.is_empty() {
-            candidate.push(
-                others
-                    .into_iter()
-                    .next_back()
-                    .unwrap_or_else(|| Message::system(String::new())),
-            );
+            let start = provider_valid_tail_start(&others);
+            candidate.extend(others[start..].iter().cloned());
         }
 
         let mut result = system;
@@ -331,6 +376,14 @@ impl WriteStrategy for SemanticWriteStrategy {
         let key = format!("turn-{:016x}", hasher.finish());
         let item = MemoryItem::new(key, content);
         self.store.put(&self.namespace, item).await
+    }
+
+    /// FA-83: drop this namespace from the semantic store. Without it the writer
+    /// inherited the trait's no-op `clear`, so `ContextManager::clear` left indexed
+    /// turns retrievable.
+    async fn clear(&self) -> Result<(), MemoryError> {
+        self.store.clear_namespace(&self.namespace).await?;
+        Ok(())
     }
 }
 
@@ -809,5 +862,123 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(joined.contains("mango"));
+    }
+
+    /// FA-83: `clear` on the default manager must empty the shared buffer instead of
+    /// leaving previously saved turns loadable.
+    #[tokio::test]
+    async fn clear_empties_default_buffer_history() {
+        let mut manager = ContextManagerBuilder::new().build();
+        let (inputs, outputs) = turn("Hello", "Hi there!");
+        manager.save_context(&inputs, &outputs).await.unwrap();
+
+        let vars = manager
+            .load_memory_variables(&HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(memory_variables_to_messages(&vars).len(), 2);
+
+        manager.clear().await.unwrap();
+
+        let vars = manager
+            .load_memory_variables(&HashMap::new())
+            .await
+            .unwrap();
+        assert!(
+            memory_variables_to_messages(&vars).is_empty(),
+            "clear must empty the default buffer store"
+        );
+    }
+
+    /// FA-83: the semantic writer must clear its indexed namespace so turns are no
+    /// longer retrievable after `ContextManager::clear`.
+    #[tokio::test]
+    async fn clear_empties_semantic_writer_index() {
+        let store: Arc<dyn MemoryStore> = Arc::new(LongTermMemory::new());
+        let mut manager = ContextManagerBuilder::new()
+            .write(SemanticWriteStrategy::new(store.clone(), "clear-ns"))
+            .compress(PassthroughCompressStrategy)
+            .retrieve(SemanticRetrieveStrategy::new(store.clone(), "clear-ns"))
+            .build();
+
+        let (inputs, outputs) = turn("I love Rust programming", "Great choice!");
+        manager.save_context(&inputs, &outputs).await.unwrap();
+        assert_eq!(store.len_namespace("clear-ns").await.unwrap(), 1);
+
+        manager.clear().await.unwrap();
+        assert_eq!(
+            store.len_namespace("clear-ns").await.unwrap(),
+            0,
+            "clear must drop the writer's indexed namespace"
+        );
+
+        let vars = manager
+            .load_memory_variables(&HashMap::from([(
+                "input".to_string(),
+                "tell me about Rust".to_string(),
+            )]))
+            .await
+            .unwrap();
+        let messages = memory_variables_to_messages(&vars);
+        assert!(
+            messages.is_empty(),
+            "cleared semantic turns must not be retrievable: {messages:?}"
+        );
+    }
+
+    fn tool_call(id: &str) -> lc_shared::ToolCall {
+        lc_shared::ToolCall::builder(id)
+            .name("search")
+            .arguments("{}")
+            .build()
+    }
+
+    /// FA-84: truncation must not leave an orphan tool result at the head of the
+    /// returned history; the call and its result are dropped together.
+    #[tokio::test]
+    async fn compress_drops_orphan_tool_result_with_its_call() {
+        // Counts (4 chars/token): call 4, tool 14, human 14, ai 14, +2 = 48.
+        // Budget 47 removes the assistant call, leaving the tool result at the head.
+        let strategy = TokenBudgetCompressStrategy::new(47, Box::new(CharRatioCounter::new(4)));
+        let history = vec![
+            Message::ai_with_tool_calls("", vec![tool_call("c1")]),
+            Message::tool("c1", "r".repeat(40)),
+            Message::human("q".repeat(40)),
+            Message::ai("a".repeat(40)),
+        ];
+
+        let out = strategy.compress(history).await.unwrap();
+
+        assert!(
+            !out.iter()
+                .any(|m| matches!(m.message_type, MessageType::Tool { .. })),
+            "the tool result whose call was dropped must be dropped too: {out:?}"
+        );
+        assert!(matches!(out[0].message_type, MessageType::Human));
+    }
+
+    /// FA-84: when the H7 guard has to keep the newest tool result, it must also keep
+    /// its matching assistant call so the sequence stays provider-valid.
+    #[tokio::test]
+    async fn compress_h7_guard_keeps_the_tool_call_with_its_result() {
+        let strategy = TokenBudgetCompressStrategy::new(1, Box::new(CharRatioCounter::new(4)));
+        let history = vec![
+            Message::human("hi"),
+            Message::ai_with_tool_calls("", vec![tool_call("c1")]),
+            Message::tool("c1", "r".repeat(40)),
+        ];
+
+        let out = strategy.compress(history).await.unwrap();
+
+        assert_eq!(
+            out.len(),
+            2,
+            "the call/result pair must survive together: {out:?}"
+        );
+        assert!(
+            matches!(out[0].message_type, MessageType::AI) && out[0].tool_calls.is_some(),
+            "the assistant tool call must lead the kept pair"
+        );
+        assert!(matches!(out[1].message_type, MessageType::Tool { .. }));
     }
 }

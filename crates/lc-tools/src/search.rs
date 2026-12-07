@@ -97,12 +97,35 @@ impl Tool for DuckDuckGoSearchTool {
             ToolError::ExecutionFailed(format!("failed to parse search results: {}", e))
         })?;
 
-        let abstract_text = body["AbstractText"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+        let (results, abstract_text) = parse_instant_answer(&body, &input.query, top_k);
 
-        let mut results = Vec::new();
+        Ok(SearchOutput {
+            query: input.query,
+            total: results.len(),
+            results,
+            abstract_text,
+        })
+    }
+}
+
+/// Builds the result list from a DuckDuckGo Instant Answer response.
+///
+/// `top_k` is a hard maximum for the caller-requested number of results: the
+/// topic loops stop at the limit and the abstract fallback only runs when the
+/// topic list is empty and the limit is nonzero. In particular `top_k == 0`
+/// yields no results at all instead of the previous one-result abstract (FA-124).
+fn parse_instant_answer(
+    body: &serde_json::Value,
+    query: &str,
+    top_k: usize,
+) -> (Vec<SearchResult>, Option<String>) {
+    let abstract_text = body["AbstractText"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let mut results = Vec::new();
+    if top_k > 0 {
         if let Some(topics) = body["RelatedTopics"].as_array() {
             for topic in topics.iter() {
                 if results.len() >= top_k {
@@ -142,24 +165,22 @@ impl Tool for DuckDuckGoSearchTool {
             }
         }
 
-        if results.is_empty() {
+        // Keep the original fallback scope (only when the topic list yielded nothing) and
+        // additionally respect the requested maximum: `top_k == 0` means "no results",
+        // not "one abstract result" (FA-124).
+        if results.is_empty() && top_k > 0 {
             if let Some(ref abstract_text) = abstract_text {
                 let source_url = body["AbstractURL"].as_str().unwrap_or("");
                 results.push(SearchResult {
-                    title: input.query.clone(),
+                    title: query.to_string(),
                     snippet: abstract_text.clone(),
                     url: source_url.to_string(),
                 });
             }
         }
-
-        Ok(SearchOutput {
-            query: input.query,
-            total: results.len(),
-            results,
-            abstract_text,
-        })
     }
+
+    (results, abstract_text)
 }
 
 /// URL encoding (using the urlencoding crate for complete encoding)
@@ -234,5 +255,44 @@ mod tests {
         let tool = DuckDuckGoSearchTool::new();
         let result = tool.run(r#"{"query": ""}"#.to_string()).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn search_zero_limit_returns_no_abstract_result() {
+        // FA-124: a nonempty instant answer must not bypass top_k == 0.
+        let body = serde_json::json!({
+            "AbstractText": "Rust is a systems programming language.",
+            "AbstractURL": "https://example.com/rust",
+            "RelatedTopics": [{"Text": "topic", "FirstURL": "https://example.com/topic"}]
+        });
+        let (results, abstract_text) = parse_instant_answer(&body, "rust", 0);
+        assert!(results.is_empty());
+        assert_eq!(
+            abstract_text.as_deref(),
+            Some("Rust is a systems programming language.")
+        );
+    }
+
+    #[test]
+    fn search_abstract_fallback_obeys_the_requested_maximum() {
+        let body = serde_json::json!({
+            "AbstractText": "abstract",
+            "AbstractURL": "https://example.com/abstract"
+        });
+
+        let (results, _) = parse_instant_answer(&body, "query", 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].snippet, "abstract");
+
+        // One related topic already fills the single-result budget; the abstract must not
+        // push the output past the requested maximum.
+        let body = serde_json::json!({
+            "AbstractText": "abstract",
+            "AbstractURL": "https://example.com/abstract",
+            "RelatedTopics": [{"Text": "topic", "FirstURL": "https://example.com/topic"}]
+        });
+        let (results, _) = parse_instant_answer(&body, "query", 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].snippet, "topic");
     }
 }

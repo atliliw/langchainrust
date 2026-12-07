@@ -18,7 +18,7 @@ use lc_shared::Document;
 use crate::{SearchResult, VectorStore, VectorStoreError};
 
 /// Milvus connection configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MilvusConfig {
     /// Base URL, e.g. `http://127.0.0.1:19530`.
     pub url: String,
@@ -30,6 +30,19 @@ pub struct MilvusConfig {
     pub dimension: usize,
     /// Metric type (`COSINE`, `L2`, `IP`).
     pub metric_type: String,
+}
+
+impl std::fmt::Debug for MilvusConfig {
+    /// FA-134: never print the API token; only whether one is configured.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MilvusConfig")
+            .field("url", &self.url)
+            .field("token", &crate::redacted_secret(self.token.is_some()))
+            .field("collection", &self.collection)
+            .field("dimension", &self.dimension)
+            .field("metric_type", &self.metric_type)
+            .finish()
+    }
 }
 
 impl MilvusConfig {
@@ -382,6 +395,17 @@ impl VectorStore for MilvusVectorStore {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// FA-134: logging a config must not emit the API token.
+    #[test]
+    fn config_debug_redacts_token() {
+        let config = MilvusConfig::new("http://localhost:19530", "docs", 8)
+            .with_token("milvus-super-secret");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("milvus-super-secret"));
+        assert!(debug.contains("<set>"));
+        assert!(debug.contains("http://localhost:19530"));
+    }
 
     #[test]
     fn insert_and_search_bodies_are_shaped_for_milvus() {

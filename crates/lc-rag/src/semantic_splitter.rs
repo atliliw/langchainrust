@@ -69,12 +69,21 @@ impl<E: Embeddings> SemanticSplitter<E> {
 
     /// Chunks text asynchronously
     pub async fn split_text(&self, text: &str) -> Result<Vec<String>, EmbeddingError> {
-        let sentences = Self::split_sentences(text);
+        // FA-36: `max_chunk_size` is a character budget, not a UTF-8 byte
+        // budget. A zero budget would make every split impossible, so treat it
+        // as one character.
+        let max_chunk_size = self.max_chunk_size.max(1);
+        // Split any single sentence that already exceeds the budget before
+        // embedding, so an oversized sentence is never returned whole.
+        let sentences: Vec<String> = Self::split_sentences(text)
+            .into_iter()
+            .flat_map(|sentence| split_oversized_sentence(&sentence, max_chunk_size))
+            .collect();
         if sentences.is_empty() {
             return Ok(Vec::new());
         }
         if sentences.len() == 1 {
-            return Ok(vec![sentences.into_iter().next().unwrap_or_default()]);
+            return Ok(sentences);
         }
 
         // Embed in batch
@@ -97,7 +106,8 @@ impl<E: Embeddings> SemanticSplitter<E> {
 
         for i in 1..sentences.len() {
             let sim = cosine_similarity(&embeddings[i - 1], &embeddings[i]).unwrap_or(0.0);
-            let would_exceed = current.len() + sentences[i].len() + 1 > self.max_chunk_size;
+            let would_exceed =
+                char_count(&current) + char_count(&sentences[i]) + 1 > max_chunk_size;
 
             if sim < self.breakpoint_threshold || would_exceed {
                 chunks.push(std::mem::take(&mut current));
@@ -133,6 +143,33 @@ impl<E: Embeddings> SemanticSplitter<E> {
             })
             .collect())
     }
+}
+
+/// Character count (not UTF-8 byte length) used for the chunk budget.
+fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// Splits a single sentence into chunks of at most `max` characters.
+fn split_oversized_sentence(sentence: &str, max: usize) -> Vec<String> {
+    if char_count(sentence) <= max {
+        return vec![sentence.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0;
+    for ch in sentence.chars() {
+        if count == max {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+        current.push(ch);
+        count += 1;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 #[cfg(test)]
@@ -220,6 +257,34 @@ mod tests {
             "max_chunk=5 应强制断块, 实际 {} 块",
             chunks.len()
         );
+    }
+
+    /// FA-36: the budget counts characters, not UTF-8 bytes, so multibyte text
+    /// is not split early.
+    #[tokio::test]
+    async fn test_max_chunk_size_counts_characters_not_bytes() {
+        let s = splitter(0.0, 5);
+        let text = "你好世界你好世界。";
+        let chunks = s.split_text(text).await.unwrap();
+        assert!(
+            chunks.iter().all(|c| c.chars().count() <= 5),
+            "every chunk must stay within the character budget: {chunks:?}"
+        );
+        assert_eq!(chunks.join(""), text);
+    }
+
+    /// FA-36: a single sentence longer than the budget is split rather than
+    /// returned whole.
+    #[tokio::test]
+    async fn test_oversized_single_sentence_is_split() {
+        let s = splitter(0.0, 5);
+        let chunks = s.split_text("abcdefghij").await.unwrap();
+        assert!(chunks.len() >= 2, "oversized sentence must be split");
+        assert!(
+            chunks.iter().all(|c| c.chars().count() <= 5),
+            "chunks exceed the character budget: {chunks:?}"
+        );
+        assert_eq!(chunks.join(""), "abcdefghij");
     }
 
     #[tokio::test]

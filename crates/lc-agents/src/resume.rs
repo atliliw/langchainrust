@@ -37,6 +37,17 @@
 //! callers should make such tools idempotent or pass an idempotency key derived
 //! from [`PendingApproval::tool_id`].
 //!
+//! # Fail-closed claims
+//!
+//! A resumed run can execute further tools and then fail before it can persist
+//! its post-approval progress into the claim. Simply retaining the claim would
+//! only delay a replay until `claim_ttl` expires. [`FileResumeStore`] therefore
+//! writes a durable `claimed.<id>.json.blocked` sidecar marker
+//! ([`ResumeStore::block_claim`]): a blocked claim is never reclaimed by TTL,
+//! but [`ResumeStore::load_pending`] still returns it for operator inspection.
+//! The block is lifted by the clear path ([`ResumeStore::clear_pending`] /
+//! [`ResumeStore::finish_pending_owned`]), which also removes the marker.
+//!
 //! Framework integration point (see `executor/agent_loop.rs::execute_tool_inner`):
 //! before each tool call enters the approval gate to wait for approval, the
 //! [`PendingApproval`] is written to the store; it is cleared once the approval
@@ -82,6 +93,11 @@ const JOURNAL_DIR: &str = "journal";
 const CLAIMED_PREFIX: &str = "claimed.";
 /// Suffix of claim file names.
 const CLAIMED_SUFFIX: &str = ".json";
+/// Suffix appended to a claim file name to mark it fail-closed. A marker file
+/// `claimed.<id>.json.blocked` makes the claim permanently non-reclaimable:
+/// `claim_with_path` refuses to take it over, while `load_pending` still
+/// surfaces it so an operator can inspect and clear it.
+const BLOCKED_SUFFIX: &str = ".blocked";
 
 /// Refreshes a claim file's mtime to "now".
 ///
@@ -138,6 +154,15 @@ pub struct PendingApproval {
     pub tokens_consumed: Option<usize>,
     /// Original run trace_id (reused after recovery to keep tracing continuous).
     pub trace_id: Option<String>,
+    /// When true, the recorded tool has already executed (and is journaled);
+    /// a retry must continue directly from [`steps`](Self::steps) and
+    /// [`iteration`](Self::iteration) instead of executing it again.
+    ///
+    /// Set when a resumed run fails after completing further tools: the latest
+    /// run-checkpoint progress is folded back into this approval before it is
+    /// released, so a retry does not replay side effects.
+    #[serde(default)]
+    pub skip_tool: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -216,6 +241,58 @@ pub trait ResumeStore: Send + Sync {
     /// may retain the claim for later recovery according to their lease policy.
     async fn release_claim(&self) -> Result<(), ResumeError> {
         Ok(())
+    }
+
+    /// Releases a specific claim after the resumed run failed, so the same
+    /// approval can be retried without waiting for `claim_ttl`.
+    ///
+    /// The default falls back to [`release_claim`](Self::release_claim).
+    async fn release_claim_owned(&self, _token: Option<&str>) -> Result<(), ResumeError> {
+        self.release_claim().await
+    }
+
+    /// Replaces the content of a claimed approval, preserving its token.
+    ///
+    /// Used to fold the latest run-checkpoint progress into the approval before
+    /// releasing it for a retry, so the retry does not replay tools that already
+    /// ran. The default does nothing; callers must treat a no-op as "progress
+    /// not recorded".
+    async fn update_claim(
+        &self,
+        _token: Option<&str>,
+        _pending: &PendingApproval,
+    ) -> Result<(), ResumeError> {
+        Ok(())
+    }
+
+    /// Marks a claimed approval as fail-closed (poisoned): a later resume must
+    /// not silently reclaim and replay it, even after the claim TTL expires.
+    ///
+    /// A failed resumed run that cannot persist its post-approval progress calls
+    /// this before leaving the claim in place. Persistent stores must make the
+    /// block durable so TTL reclaim cannot undo it; the block is removed only by
+    /// the store's clear path (`clear_pending` / `finish_pending_owned`).
+    /// [`load_pending`](Self::load_pending) should still surface a blocked
+    /// approval for operator inspection. The default is a no-op (in-memory
+    /// stores have no TTL reclaim, so a retained claim already stays put).
+    async fn block_claim(&self, _token: Option<&str>, _reason: &str) -> Result<(), ResumeError> {
+        Ok(())
+    }
+
+    /// Renews the lease on a claimed approval while the resumed run executes.
+    ///
+    /// Returns `Ok(false)` when the claim no longer exists (another process
+    /// reclaimed it), which the heartbeat turns into cancellation of the
+    /// resumed run. Without renewal, a run longer than the store's claim TTL
+    /// can be reclaimed and executed twice. The default returns `Ok(true)`
+    /// (in-memory stores have no cross-process lease).
+    async fn renew_claim(&self, _token: Option<&str>) -> Result<bool, ResumeError> {
+        Ok(true)
+    }
+
+    /// How often the resumer should renew its claim, if at all.
+    fn claim_renew_interval(&self) -> Option<Duration> {
+        None
     }
 
     /// Records that the claimed tool call is about to execute.
@@ -319,6 +396,53 @@ impl FileResumeStore {
         name.starts_with(CLAIMED_PREFIX) && name.ends_with(CLAIMED_SUFFIX)
     }
 
+    /// Sidecar marker path for a claim (`claimed.<id>.json.blocked`).
+    fn blocked_marker_path(claim: &Path) -> PathBuf {
+        let mut name = claim
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        name.push(BLOCKED_SUFFIX);
+        claim.with_file_name(name)
+    }
+
+    /// Whether `claim` has been marked fail-closed. The existence of the marker
+    /// is authoritative; its content is operator-facing context only.
+    fn is_claim_blocked(claim: &Path) -> bool {
+        Self::blocked_marker_path(claim).exists()
+    }
+
+    /// Lists `*.blocked` marker files (including orphans whose claim was
+    /// removed) so the clear path can remove them.
+    async fn list_blocked_markers(&self) -> Result<Vec<PathBuf>, ResumeError> {
+        let mut reader = match tokio::fs::read_dir(&self.dir).await {
+            Ok(reader) => reader,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(ResumeError::Io(format!(
+                    "read dir {}: {}",
+                    self.dir.display(),
+                    e
+                )));
+            }
+        };
+        let mut markers = Vec::new();
+        while let Some(entry) = reader
+            .next_entry()
+            .await
+            .map_err(|e| ResumeError::Io(format!("read dir {}: {}", self.dir.display(), e)))?
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if Self::is_claimed_name(&name) || !name.ends_with(BLOCKED_SUFFIX) {
+                continue;
+            }
+            if name.starts_with(CLAIMED_PREFIX) {
+                markers.push(entry.path());
+            }
+        }
+        Ok(markers)
+    }
+
     fn journal_path(&self, tool_id: &str, suffix: &str) -> PathBuf {
         let key = if tool_id.is_empty() {
             "anonymous".to_string()
@@ -376,13 +500,6 @@ impl FileResumeStore {
     }
 
     /// Returns the newest claim (by mtime, ties broken by path) if any.
-    fn newest_claim(claims: &[(PathBuf, SystemTime)]) -> Option<&Path> {
-        claims
-            .iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
-            .map(|(path, _)| path.as_path())
-    }
-
     /// Garbage-collects journal entries older than `journal_ttl`.
     async fn gc_journal(&self) -> Result<(), ResumeError> {
         let dir = self.journal_dir();
@@ -527,19 +644,51 @@ impl ResumeStore for FileResumeStore {
         if let Some(pending) = self.read_pending_file(&self.pending_path()).await? {
             return Ok(Some(pending));
         }
-        // No pending checkpoint: surface the most recent claim, so callers can
-        // inspect a crash-interrupted claim without stealing it.
         let claims = self.list_claimed_files().await?;
-        match Self::newest_claim(&claims) {
-            Some(path) => self.read_pending_file(path).await,
+        if claims.is_empty() {
+            return Ok(None);
+        }
+        // No pending checkpoint. Pick the SAME candidate `claim_with_path`
+        // would reclaim: the oldest stale claim. An operator who inspects
+        // `pending_approval()` and then calls `resume()` must review the
+        // approval that will actually execute. Blocked (fail-closed) claims are
+        // never reclaimed, so they are considered only after every reclaimable
+        // stale claim; surfacing them last still lets an operator inspect and
+        // clear a poisoned approval. Only when every claim is fresh (nothing is
+        // resumable) fall back to the newest claim for inspection.
+        let now = SystemTime::now();
+        let is_stale = |modified: SystemTime| {
+            now.duration_since(modified)
+                .map(|age| age > self.claim_ttl)
+                // A future mtime (clock skew) is treated as fresh.
+                .unwrap_or(false)
+        };
+        let oldest_stale = |blocked: bool| {
+            claims
+                .iter()
+                .filter(|(path, modified)| {
+                    is_stale(*modified) && Self::is_claim_blocked(path) == blocked
+                })
+                .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        };
+        let selected = oldest_stale(false)
+            .or_else(|| oldest_stale(true))
+            .or_else(|| {
+                claims
+                    .iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            });
+        match selected {
+            Some((path, _)) => self.read_pending_file(path).await,
             None => Ok(None),
         }
     }
 
     async fn clear_pending(&self) -> Result<(), ResumeError> {
         let _guard = self.ownership_lock().await?;
-        // Remove the pending checkpoint, any half-written temp, and every claim
-        // regardless of which process created it.
+        // Remove the pending checkpoint, any half-written temp, every claim
+        // regardless of which process created it, and the fail-closed markers
+        // that keep blocked claims from being reclaimed.
         let mut paths = vec![self.pending_path(), self.pending_tmp_path()];
         paths.extend(
             self.list_claimed_files()
@@ -547,6 +696,7 @@ impl ResumeStore for FileResumeStore {
                 .into_iter()
                 .map(|(path, _)| path),
         );
+        paths.extend(self.list_blocked_markers().await?);
         for path in paths {
             match tokio::fs::remove_file(&path).await {
                 Ok(()) => {}
@@ -604,6 +754,153 @@ impl ResumeStore for FileResumeStore {
         }))
     }
 
+    fn claim_renew_interval(&self) -> Option<Duration> {
+        // Renew at one third of the lease so scheduling jitter or a slow
+        // filesystem cannot let a live run look stale. The old `max(ttl/3, 1s)`
+        // floor exceeded the TTL whenever callers configured a short lease
+        // (<= 1s), so the first renewal could arrive after another process was
+        // already allowed to reclaim the claim.
+        if self.claim_ttl.is_zero() {
+            // No lease to renew (every claim is immediately stale by config).
+            return None;
+        }
+        let third = self.claim_ttl / 3;
+        if third.is_zero() {
+            // Sub-3ns TTLs are not meaningfully supported, but a zero interval
+            // would panic the timer; keep it strictly smaller than the TTL.
+            return Some(std::cmp::min(Duration::from_nanos(1), self.claim_ttl));
+        }
+        Some(third)
+    }
+
+    async fn renew_claim(&self, token: Option<&str>) -> Result<bool, ResumeError> {
+        let Some(token) = token else {
+            return Ok(true);
+        };
+        let Some(filename) = token.strip_prefix("claim:") else {
+            return Ok(true);
+        };
+        // Serialize with `claim_with_path`'s stale-check + reclaim: without the
+        // same ownership lock, a reclaimer could read an old mtime, the owner
+        // refresh it, and the reclaimer still take the claim — leaving two
+        // executors for one approval.
+        let _guard = self.ownership_lock().await?;
+        let path = self.dir.join(filename);
+        match refresh_claim_mtime(&path) {
+            Ok(()) => Ok(true),
+            // The claim was reclaimed or retired: the caller must stop.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(ResumeError::Io(format!(
+                "renew claim {}: {error}",
+                path.display()
+            ))),
+        }
+    }
+
+    async fn update_claim(
+        &self,
+        token: Option<&str>,
+        pending: &PendingApproval,
+    ) -> Result<(), ResumeError> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        let Some(filename) = token.strip_prefix("claim:") else {
+            return Ok(());
+        };
+        let _guard = self.ownership_lock().await?;
+        let path = self.dir.join(filename);
+        let bytes = serde_json::to_vec(pending)
+            .map_err(|error| ResumeError::Serialize(format!("serialize claim: {error}")))?;
+        let tmp = self
+            .dir
+            .join(format!("{filename}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        tokio::fs::write(&tmp, bytes)
+            .await
+            .map_err(|error| ResumeError::Io(format!("write {}: {error}", tmp.display())))?;
+        if let Err(error) = tokio::fs::rename(&tmp, &path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ResumeError::Io(format!(
+                "update claim {}: {error}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn block_claim(&self, token: Option<&str>, reason: &str) -> Result<(), ResumeError> {
+        let Some(filename) = token.and_then(|token| token.strip_prefix("claim:")) else {
+            return Ok(());
+        };
+        if !Self::is_claimed_name(filename) || filename.contains(['/', '\\']) {
+            return Ok(());
+        }
+        let _guard = self.ownership_lock().await?;
+        let claim = self.dir.join(filename);
+        if !claim.exists() {
+            // The claim was already finalized/cleared: nothing to block.
+            return Ok(());
+        }
+        let marker = Self::blocked_marker_path(&claim);
+        if marker.exists() {
+            return Ok(());
+        }
+        let tmp = self.dir.join(format!(
+            "{filename}.blocked.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        tokio::fs::write(&tmp, reason.as_bytes())
+            .await
+            .map_err(|error| ResumeError::Io(format!("write {}: {error}", tmp.display())))?;
+        match tokio::fs::rename(&tmp, &marker).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                // A concurrent blocker already published the marker.
+                if marker.exists() {
+                    Ok(())
+                } else {
+                    Err(ResumeError::Io(format!(
+                        "publish blocked marker {}: {error}",
+                        marker.display()
+                    )))
+                }
+            }
+        }
+    }
+
+    async fn release_claim_owned(&self, token: Option<&str>) -> Result<(), ResumeError> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        let Some(filename) = token.strip_prefix("claim:") else {
+            return Ok(());
+        };
+        let _guard = self.ownership_lock().await?;
+        let claim = self.dir.join(filename);
+        let pending = self.pending_path();
+        if pending.exists() {
+            // Another approval already owns the pending slot. Keep this claim;
+            // it becomes reclaimable when its lease expires rather than being
+            // silently discarded.
+            log::warn!(
+                target: "lc_agents::resume",
+                "cannot restore failed approval {}: pending.json is occupied",
+                claim.display()
+            );
+            return Ok(());
+        }
+        match tokio::fs::rename(&claim, &pending).await {
+            Ok(()) => Ok(()),
+            // Already finished/cleared concurrently.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(ResumeError::Io(format!(
+                "release claim {}: {error}",
+                claim.display()
+            ))),
+        }
+    }
+
     async fn finish_pending_owned(&self, token: Option<&str>) -> Result<(), ResumeError> {
         let _guard = self.ownership_lock().await?;
         let token =
@@ -629,11 +926,27 @@ impl ResumeStore for FileResumeStore {
         } else {
             return Err(ResumeError::Io("invalid approval ownership token".into()));
         };
+        // A blocked claim's sidecar marker must be cleared with the claim, or a
+        // future orphan-marker sweep/clear would miss it.
+        let blocked_marker = Self::blocked_marker_path(&path);
         match tokio::fs::remove_file(&path).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(ResumeError::Io(format!("remove {}: {e}", path.display()))),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ResumeError::Io(format!("remove {}: {e}", path.display()))),
         }
+        if blocked_marker != path {
+            match tokio::fs::remove_file(&blocked_marker).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(ResumeError::Io(format!(
+                        "remove {}: {e}",
+                        blocked_marker.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn mark_started(&self, tool_id: &str) -> Result<(), ResumeError> {
@@ -751,6 +1064,9 @@ impl FileResumeStore {
         if claims.is_empty() {
             return Ok(None);
         }
+        // A fresh claim belongs to a live process: skip it. Expired claims are reaped
+        // regardless of how many fresh ones exist — one active approval must not block
+        // recovery of another crashed run in the same shared directory.
         let now = SystemTime::now();
         let is_stale = |modified: SystemTime| {
             now.duration_since(modified)
@@ -758,11 +1074,16 @@ impl FileResumeStore {
                 // A future mtime (clock skew) is treated as fresh.
                 .unwrap_or(false)
         };
-        if claims.iter().any(|(_, modified)| !is_stale(*modified)) {
+        let mut stale: Vec<&(PathBuf, SystemTime)> = claims
+            .iter()
+            // A blocked claim is fail-closed on purpose: TTL expiry must not
+            // make it reclaimable, or a later resume could replay the tool.
+            .filter(|(path, modified)| is_stale(*modified) && !Self::is_claim_blocked(path))
+            .collect();
+        if stale.is_empty() {
             return Ok(None);
         }
 
-        let mut stale: Vec<&(PathBuf, SystemTime)> = claims.iter().collect();
         stale.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let source = stale[0].0.clone();
         let reclaimed_path = self.new_claimed_path();
@@ -838,6 +1159,17 @@ impl ResumeStore for MemoryResumeStore {
         Ok(pending.clone())
     }
 
+    async fn update_claim(
+        &self,
+        _token: Option<&str>,
+        pending: &PendingApproval,
+    ) -> Result<(), ResumeError> {
+        // The in-process claim has no filename token; the pending slot is the
+        // only durable-enough record and `release_claim` unclaims it.
+        *self.pending.lock().await = Some(pending.clone());
+        Ok(())
+    }
+
     async fn release_claim(&self) -> Result<(), ResumeError> {
         self.claimed
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -886,6 +1218,7 @@ mod tests {
             tool_calls_consumed: 4,
             tokens_consumed: Some(128),
             trace_id: Some("trace-1".to_string()),
+            skip_tool: false,
         }
     }
 
@@ -1107,6 +1440,50 @@ mod tests {
         assert!(store.load_pending().await.is_ok());
     }
 
+    /// The renewal interval must stay strictly inside the lease window; a fixed
+    /// 1s floor used to exceed short claim TTLs, letting another process reclaim
+    /// a live run before its first renewal.
+    #[test]
+    fn renew_interval_is_strictly_shorter_than_claim_ttl() {
+        for ttl in [
+            Duration::from_millis(30),
+            Duration::from_millis(900),
+            Duration::from_secs(5),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FileResumeStore::new(dir.path())
+                .unwrap()
+                .with_claim_ttl(ttl);
+            let interval = store.claim_renew_interval().expect("heartbeat enabled");
+            assert!(!interval.is_zero(), "ttl {ttl:?} produced a zero interval");
+            assert!(
+                interval < ttl,
+                "interval {interval:?} must be shorter than ttl {ttl:?}"
+            );
+        }
+    }
+
+    /// Folding post-approval progress into the claim before releasing it must
+    /// survive the release (claim -> pending) and skip the already-run tool.
+    #[tokio::test]
+    async fn released_claim_carries_updated_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileResumeStore::new(dir.path()).unwrap();
+        store.save_pending(&sample_pending()).await.unwrap();
+        let (mut pending, token) = store.claim_pending_owned().await.unwrap().unwrap();
+        pending.skip_tool = true;
+        pending.iteration = 9;
+        store
+            .update_claim(token.as_deref(), &pending)
+            .await
+            .unwrap();
+        store.release_claim_owned(token.as_deref()).await.unwrap();
+
+        let loaded = store.load_pending().await.unwrap().unwrap();
+        assert!(loaded.skip_tool, "progress marker must survive the release");
+        assert_eq!(loaded.iteration, 9);
+    }
+
     /// Two independent stores over the same directory race to claim one
     /// checkpoint: rename semantics must give exactly one winner.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1122,6 +1499,64 @@ mod tests {
         assert!(
             a ^ b,
             "exactly one process must win the claim (a={a}, b={b})"
+        );
+    }
+
+    /// FA-02: a claim that a failed resumed run could not advance is marked
+    /// fail-closed. Even past the claim TTL it must not be reclaimed (which
+    /// would replay the tool), yet `load_pending` still surfaces it for an
+    /// operator, and `clear_pending` removes both the claim and its marker.
+    #[tokio::test]
+    async fn blocked_claim_is_never_reclaimed_but_stays_inspectable() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_secs(1);
+        let store = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_claim_ttl(ttl);
+        store.save_pending(&sample_pending()).await.unwrap();
+        let (_, token) = store.claim_pending_owned().await.unwrap().unwrap();
+        store
+            .block_claim(token.as_deref(), "post-approval progress unavailable")
+            .await
+            .unwrap();
+
+        // Age the claim past the TTL so, without the block, it would be stolen.
+        let filename = token.as_deref().unwrap().strip_prefix("claim:").unwrap();
+        let claim_path = dir.path().join(filename);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&claim_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            FileResumeStore::blocked_marker_path(&claim_path).exists(),
+            "block marker must be durable"
+        );
+
+        let reclaimer = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_claim_ttl(ttl);
+        assert!(
+            reclaimer.claim_pending().await.unwrap().is_none(),
+            "a blocked claim must never be reclaimed"
+        );
+        // The blocked approval remains readable for operator inspection.
+        let inspected = reclaimer.load_pending().await.unwrap().unwrap();
+        assert_eq!(inspected.tool_name, "calculator");
+
+        // `clear_pending` is the operator path that lifts the block.
+        reclaimer.clear_pending().await.unwrap();
+        assert!(reclaimer.load_pending().await.unwrap().is_none());
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with("claimed.") || name.ends_with(".blocked")),
+            "clear_pending must remove the blocked claim and its marker, got {names:?}"
         );
     }
 
@@ -1169,6 +1604,47 @@ mod tests {
         assert!(second.claim_pending().await.unwrap().is_some());
         // The reclaimed claim is fresh again, so it is not stolen twice.
         assert!(first.claim_pending().await.unwrap().is_none());
+    }
+
+    /// A fresh claim for one approval must not block reclaiming a DIFFERENT
+    /// expired claim in the same shared directory.
+    #[tokio::test]
+    async fn test_fresh_claim_does_not_block_other_stale_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let ttl = Duration::from_secs(1);
+        let owner = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_claim_ttl(ttl);
+        owner.save_pending(&sample_pending()).await.unwrap();
+        assert!(owner.claim_pending().await.unwrap().is_some());
+
+        // Duplicate the freshly claimed payload into a second, aged claim file.
+        let fresh_path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("claimed.") && name.ends_with(".json"))
+            })
+            .expect("fresh claim file");
+        let stale_path = dir.path().join("claimed.stale.json");
+        std::fs::copy(&fresh_path, &stale_path).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+
+        let reaper = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_claim_ttl(ttl);
+        assert!(
+            reaper.claim_pending().await.unwrap().is_some(),
+            "a stale claim must be reclaimable even while another claim is fresh"
+        );
     }
 
     /// `clear_pending` removes `pending.json`, its temp file, and every

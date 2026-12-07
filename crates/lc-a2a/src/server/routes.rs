@@ -117,7 +117,19 @@ impl A2AServer {
         if let Some(trace_id) = req.trace_id() {
             stored = stored.with_trace_id(trace_id);
         }
+        // FA-07: register the cancellation handle BEFORE the task becomes
+        // observable. Persisting first opened a window in which `tasks/cancel`
+        // could mark the task cancelled but find no handle to signal, letting
+        // the worker invoke the chain (and produce side effects) afterwards.
+        let cancellations = self.cancellations.clone();
+        let cancel = Arc::new(CancelSignal::new());
+        cancellations
+            .write()
+            .await
+            .insert(task_id.clone(), cancel.clone());
         if self.store.upsert(stored).await.is_err() {
+            // The task never became observable; drop the just-registered handle.
+            cancellations.write().await.remove(&task_id);
             if let Some(mid) = &message_id {
                 if reserved {
                     self.abort_message_id(mid).await;
@@ -143,14 +155,6 @@ impl A2AServer {
         let bus = self.event_bus.clone();
         let history = task.message_history().into_owned();
         let spawned_id = task_id.clone();
-        // B7 point 6: register the task's cancellation handle so `tasks/cancel`
-        // can terminate this in-flight execution, not just mark status.
-        let cancellations = self.cancellations.clone();
-        let cancel = Arc::new(CancelSignal::new());
-        cancellations
-            .write()
-            .await
-            .insert(spawned_id.clone(), cancel.clone());
         tokio::spawn(async move {
             run_task(&store, chain, &spawned_id, history, bus, cancel).await;
             cancellations.write().await.remove(&spawned_id);
@@ -268,12 +272,45 @@ impl A2AServer {
         }
         stored.touch();
         let task = stored.task.clone();
-        if self.store.upsert(stored).await.is_err() {
-            self.release_resume_id(&message_id).await;
-            return A2AResponse::from_error_data(
-                req.id,
-                A2AErrorData::internal_error("task store write failed"),
-            );
+        // FA-07: register the cancellation handle BEFORE the resumed task is
+        // written back. Otherwise a cancel landing between the write and the
+        // handle insertion could mark the task cancelled without being able to
+        // signal the worker, which would then invoke the chain anyway.
+        let cancellations = self.cancellations.clone();
+        let cancel = Arc::new(CancelSignal::new());
+        cancellations
+            .write()
+            .await
+            .insert(task_id.clone(), cancel.clone());
+        // Use a compare-and-update so a concurrent `tasks/cancel` that lands
+        // after the status check above is not clobbered by this Working write.
+        match self.store.compare_and_update(&task_id, stored).await {
+            Ok(true) => {}
+            Ok(false) => {
+                cancellations.write().await.remove(&task_id);
+                self.release_resume_id(&message_id).await;
+                return match self.store.get(&task_id).await {
+                    Ok(Some(now)) if now.task.status.is_terminal() => {
+                        A2AResponse::ok(req.id, json!({ "task": now.task }))
+                    }
+                    Ok(Some(now)) => A2AResponse::from_error_data(
+                        req.id,
+                        A2AErrorData::new(
+                            -32002,
+                            format!("Cannot continue task in state {}", now.task.status),
+                        ),
+                    ),
+                    _ => task_not_found(req.id, &task_id),
+                };
+            }
+            Err(_) => {
+                cancellations.write().await.remove(&task_id);
+                self.release_resume_id(&message_id).await;
+                return A2AResponse::from_error_data(
+                    req.id,
+                    A2AErrorData::internal_error("task store write failed"),
+                );
+            }
         }
 
         // P1-6: idempotency — a retried resume with the same message_id must
@@ -292,14 +329,6 @@ impl A2AServer {
         let bus = self.event_bus.clone();
         let history = task.message_history().into_owned();
         let spawned_id = task_id.clone();
-        // B7 point 6: cancellation handle for the resumed run (see comment in
-        // `handle_tasks_send`).
-        let cancellations = self.cancellations.clone();
-        let cancel = Arc::new(CancelSignal::new());
-        cancellations
-            .write()
-            .await
-            .insert(spawned_id.clone(), cancel.clone());
         tokio::spawn(async move {
             run_task(&store, chain, &spawned_id, history, bus, cancel).await;
             cancellations.write().await.remove(&spawned_id);
@@ -545,14 +574,15 @@ impl A2AServer {
                     .collect();
                 visible.sort_by(|a, b| a.id.cmp(&b.id));
 
+                // FA-08: keyset pagination by the cursor *key*, not by its
+                // position. `visible` is filtered and sorted by the unique,
+                // monotonic task id, so the next page starts at the first id
+                // strictly greater than the cursor. If the cursor task was
+                // deleted/expired or is invisible under the current filter,
+                // this still advances past it instead of resetting to page 0
+                // (which duplicated entries and could loop forever).
                 let start = cursor
-                    .map(|c| {
-                        visible
-                            .iter()
-                            .position(|t| t.id.as_str() == c)
-                            .map(|i| i + 1)
-                            .unwrap_or(0)
-                    })
+                    .map(|c| visible.partition_point(|t| t.id.as_str() <= c))
                     .unwrap_or(0);
                 let end = (start + limit).min(visible.len());
                 let page = &visible[start..end];
@@ -671,6 +701,16 @@ impl A2AServer {
             }
         };
 
+        // FA-07: register the workflow's cancellation handle before the
+        // backing task is written (and therefore observable), so `tasks/cancel`
+        // can always signal the worker instead of only flipping its status.
+        let cancellations = self.cancellations.clone();
+        let cancel = Arc::new(CancelSignal::new());
+        cancellations
+            .write()
+            .await
+            .insert(task_id.clone(), cancel.clone());
+
         // H2/F4: a client-controlled `workflow_id` must not overwrite a task
         // the caller does not own (P1-4). The CAS below atomically inserts the
         // backing task, or replaces it only when the existing task is
@@ -681,8 +721,12 @@ impl A2AServer {
         // (0.22.0 audit fix).
         match self.store.upsert_claimed(&task_id, stored).await {
             Ok(true) => {}
-            Ok(false) => return forbidden(req.id, "caller does not own the existing task"),
+            Ok(false) => {
+                cancellations.write().await.remove(&task_id);
+                return forbidden(req.id, "caller does not own the existing task");
+            }
             Err(_) => {
+                cancellations.write().await.remove(&task_id);
                 return A2AResponse::from_error_data(
                     req.id,
                     A2AErrorData::internal_error("task store write failed"),
@@ -703,7 +747,8 @@ impl A2AServer {
         let event_bus = self.event_bus.clone();
         let spawned_id = task_id.clone();
         tokio::spawn(async move {
-            run_workflow(&store, steps, chains, &spawned_id, event_bus).await;
+            run_workflow(&store, steps, chains, &spawned_id, event_bus, cancel).await;
+            cancellations.write().await.remove(&spawned_id);
             drop(in_flight);
         });
 

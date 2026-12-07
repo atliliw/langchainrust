@@ -9,19 +9,70 @@
 use async_trait::async_trait;
 use lc_core::token_counter::{CharRatioCounter, TokenCounter};
 use lc_schema::Message;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{AgentHook, CompletionAction, CompletionContext, CompletionResult, HookError};
+
+/// Mutable accounting kept behind one mutex.
+///
+/// FA-106: the call-quota check + increment and the token-budget check +
+/// reservation must be a single atomic decision. Separate atomics let two
+/// concurrent completions both observe the same `calls` / `tokens_used` value
+/// and both pass, exceeding the configured quota or double-spending the same
+/// remaining budget.
+struct BudgetState {
+    /// Confirmed token usage from completed calls (plus the reserved estimate
+    /// for calls whose provider reported no usage).
+    tokens_used: usize,
+    /// Number of admitted LLM calls.
+    calls: usize,
+    /// Sum of estimates reserved by calls that are still in flight.
+    reserved_tokens: usize,
+    /// Per-call token reservations awaiting a completion.
+    reservations: Vec<usize>,
+}
+
+impl BudgetState {
+    /// Releases one reservation and returns its amount.
+    ///
+    /// Completions may finish out of order and `on_after_completion` carries no
+    /// call identity, so the caller can only know that *some* in-flight call
+    /// finished. Removing the **smallest** estimate leaves the largest ones
+    /// counted; the in-flight total is therefore never under-estimated, which is
+    /// the safe direction for admission control. The sum of releases still
+    /// equals the sum of admissions once every call has completed.
+    fn take_reservation(&mut self) -> usize {
+        let Some((index, value)) = self
+            .reservations
+            .iter()
+            .enumerate()
+            .min_by_key(|item| *item.1)
+            .map(|(index, value)| (index, *value))
+        else {
+            return 0;
+        };
+        self.reservations.swap_remove(index);
+        value
+    }
+}
 
 /// Pre-call rate-limiting hook based on a token budget + call quota.
 ///
 /// - `budget`: cumulative token cap for the whole run. `on_before_completion`
-///   pre-checks "confirmed usage + estimated input", returning `Reject` when
-///   exceeded; `on_after_completion` accumulates the real usage.
+///   atomically pre-checks "confirmed usage + in-flight reservations +
+///   estimated input", returning `Reject` when exceeded; `on_after_completion`
+///   releases the reservation and accumulates the real usage.
 /// - `max_calls`: optional maximum number of LLM calls.
 /// - Without a custom counter, input is estimated with
 ///   [`CharRatioCounter::new(4)`](CharRatioCounter) (characters / 4).
+///
+/// # Concurrency
+///
+/// Check-and-reserve runs under one mutex, so concurrent calls sharing this
+/// hook cannot both be admitted against the same remaining quota/budget.
+/// Each admitted call reserves its input estimate; the reservation is
+/// released when the completion reports usage (the real cost replaces it) or
+/// consumed as an estimate when the provider reports no usage.
 ///
 /// # Example
 ///
@@ -36,10 +87,8 @@ pub struct TokenBudgetHook {
     budget: usize,
     /// Optional maximum number of LLM calls.
     max_calls: Option<usize>,
-    /// Cumulative token usage (real usage from completed LLM calls).
-    tokens_used: AtomicUsize,
-    /// Number of LLM calls made so far.
-    calls: AtomicUsize,
+    /// Atomic check/reserve/account state (FA-106).
+    state: Mutex<BudgetState>,
     /// Precise counter (optional; defaults to characters/4 estimation).
     counter: Option<Arc<dyn TokenCounter>>,
 }
@@ -50,10 +99,24 @@ impl TokenBudgetHook {
         Self {
             budget,
             max_calls: None,
-            tokens_used: AtomicUsize::new(0),
-            calls: AtomicUsize::new(0),
+            state: Mutex::new(BudgetState {
+                tokens_used: 0,
+                calls: 0,
+                reserved_tokens: 0,
+                reservations: Vec::new(),
+            }),
             counter: None,
         }
+    }
+
+    /// Locks the accounting state, recovering from a poisoned mutex.
+    ///
+    /// Hook accounting is plain integers; a panic elsewhere while the lock was
+    /// held leaves the counters internally consistent, so recovering is safe.
+    fn lock_state(&self) -> MutexGuard<'_, BudgetState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Sets the maximum number of LLM calls.
@@ -73,19 +136,30 @@ impl TokenBudgetHook {
         self.budget
     }
 
-    /// Cumulative token usage (real usage from completed LLM calls).
+    /// Cumulative token usage: confirmed usage plus the reserved estimate for
+    /// calls whose provider reported no usage.
     pub fn tokens_used(&self) -> usize {
-        self.tokens_used.load(Ordering::SeqCst)
+        self.lock_state().tokens_used
     }
 
-    /// Number of LLM calls made so far.
+    /// Number of admitted LLM calls so far.
     pub fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
+        self.lock_state().calls
+    }
+
+    /// Tokens reserved by calls that are still in flight.
+    pub fn reserved(&self) -> usize {
+        self.lock_state().reserved_tokens
     }
 
     /// Remaining token budget (floored at 0).
+    ///
+    /// In-flight reservations are subtracted, so concurrent calls see the
+    /// budget actually available to them rather than the same stale value.
     pub fn remaining(&self) -> usize {
-        self.budget.saturating_sub(self.tokens_used())
+        let state = self.lock_state();
+        self.budget
+            .saturating_sub(state.tokens_used.saturating_add(state.reserved_tokens))
     }
 
     /// Estimates the token count of a message list: custom counter first, otherwise characters/4.
@@ -100,35 +174,63 @@ impl TokenBudgetHook {
 #[async_trait]
 impl AgentHook for TokenBudgetHook {
     fn on_before_completion(&self, ctx: &mut CompletionContext) -> CompletionAction {
+        // Estimate before locking: it only reads immutable configuration.
+        let estimate = self.estimate_messages(&ctx.messages);
+
+        // FA-106: quota check + increment + budget reservation are one critical
+        // section. Two concurrent completions can no longer both read a stale
+        // `calls` / `tokens_used` and both be admitted.
+        let mut state = self.lock_state();
+
         // Call quota.
         if let Some(max) = self.max_calls {
-            if self.calls.load(Ordering::SeqCst) >= max {
+            if state.calls >= max {
                 return CompletionAction::Reject {
                     reason: format!("LLM call quota exceeded: max_calls={max}"),
                 };
             }
         }
 
-        // Token-budget pre-check: confirmed usage + estimated input.
-        let used = self.tokens_used.load(Ordering::SeqCst);
-        let estimate = self.estimate_messages(&ctx.messages);
-        if used.saturating_add(estimate) > self.budget {
+        // Token-budget pre-check: confirmed usage + in-flight reservations +
+        // estimated input.
+        let used = state.tokens_used;
+        let reserved = state.reserved_tokens;
+        let committed = used.saturating_add(reserved);
+        if committed.saturating_add(estimate) > self.budget {
             return CompletionAction::Reject {
                 reason: format!(
-                    "token budget exceeded: budget={}, used={used}, estimate={estimate}",
+                    "token budget exceeded: budget={}, used={used}, reserved={reserved}, estimate={estimate}",
                     self.budget
                 ),
             };
         }
 
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        // Admit: count the call and reserve its estimated cost while it runs.
+        state.calls += 1;
+        state.reserved_tokens = reserved.saturating_add(estimate);
+        state.reservations.push(estimate);
         CompletionAction::Continue
     }
 
     fn on_after_completion(&self, ctx: &mut CompletionResult) -> Result<(), HookError> {
-        if let Some(usage) = &ctx.tokens_used {
-            self.tokens_used
-                .fetch_add(usage.total_tokens, Ordering::SeqCst);
+        let mut state = self.lock_state();
+        // Release this completion's reservation. Completions can arrive out of
+        // order, so the release is intentionally conservative (see
+        // `BudgetState::take_reservation`).
+        let reservation = state.take_reservation();
+        state.reserved_tokens = state.reserved_tokens.saturating_sub(reservation);
+
+        match &ctx.tokens_used {
+            Some(usage) => {
+                // Known cost: replace the estimate with the real usage. This is
+                // the refund path — any unused reservation is released.
+                state.tokens_used = state.tokens_used.saturating_add(usage.total_tokens);
+            }
+            None => {
+                // Unknown cost: consume the reserved estimate so an unreported
+                // completion cannot silently free budget for later calls.
+                state.tokens_used = state.tokens_used.saturating_add(reservation);
+            }
         }
         Ok(())
     }
@@ -225,5 +327,172 @@ mod tests {
             }
             other => panic!("expected Reject, got {:?}", other),
         }
+    }
+
+    /// FA-106: concurrent check+increment must never admit more than `max_calls`.
+    #[test]
+    fn test_concurrent_calls_never_exceed_max_calls() {
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 32;
+        const MAX_CALLS: usize = 8;
+
+        let hook = Arc::new(TokenBudgetHook::new(usize::MAX).with_max_calls(MAX_CALLS));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let hook = hook.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut ctx = completion_ctx("concurrent");
+                    barrier.wait();
+                    matches!(
+                        hook.on_before_completion(&mut ctx),
+                        CompletionAction::Continue
+                    )
+                })
+            })
+            .collect();
+
+        let admitted = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|admitted| *admitted)
+            .count();
+        assert_eq!(admitted, MAX_CALLS, "quota must be enforced atomically");
+        assert_eq!(hook.calls(), MAX_CALLS);
+    }
+
+    /// FA-106: two concurrent calls whose estimates each fit the budget alone
+    /// must not both be admitted — the second sees the first's reservation.
+    #[test]
+    fn test_concurrent_calls_cannot_both_use_the_same_budget() {
+        use std::sync::{Arc, Barrier};
+
+        let estimate = TokenBudgetHook::new(usize::MAX)
+            .estimate_messages(&completion_ctx("abcdefghij").messages);
+        assert!(estimate > 0);
+
+        // Budget fits exactly one call's estimate.
+        let hook = Arc::new(TokenBudgetHook::new(estimate));
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let hook = hook.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut ctx = completion_ctx("abcdefghij");
+                    barrier.wait();
+                    matches!(
+                        hook.on_before_completion(&mut ctx),
+                        CompletionAction::Continue
+                    )
+                })
+            })
+            .collect();
+
+        let admitted = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|admitted| *admitted)
+            .count();
+        assert_eq!(
+            admitted, 1,
+            "one budget unit must not admit two concurrent calls"
+        );
+        assert_eq!(hook.reserved(), estimate);
+    }
+
+    /// FA-106: a reported completion cost releases its reservation, replacing
+    /// the estimate with the actual usage (refund of the unused remainder).
+    #[test]
+    fn test_reservation_is_refunded_when_actual_usage_is_known() {
+        let hook = TokenBudgetHook::new(1_000);
+        assert!(matches!(
+            hook.on_before_completion(&mut completion_ctx("abcdefghij")),
+            CompletionAction::Continue
+        ));
+        let estimate = hook.reserved();
+        assert!(estimate > 0);
+        assert_eq!(hook.remaining(), 1_000 - estimate);
+
+        let mut result = CompletionResult {
+            message: Message::ai("hi"),
+            tokens_used: Some(TokenUsage {
+                prompt_tokens: 2,
+                completion_tokens: 1,
+                total_tokens: 3,
+                ..TokenUsage::default()
+            }),
+        };
+        hook.on_after_completion(&mut result).unwrap();
+
+        assert_eq!(hook.reserved(), 0, "in-flight reservation must be released");
+        assert_eq!(hook.tokens_used(), 3, "only the real usage is counted");
+        assert_eq!(hook.remaining(), 997);
+    }
+
+    /// FA-106: completions may arrive out of order and carry no call identity.
+    /// Releasing the smallest reservation keeps the larger in-flight call
+    /// accounted for, so a fast/cheap completion cannot free budget that a slow
+    /// call still holds.
+    #[test]
+    fn test_out_of_order_completion_does_not_under_reserve() {
+        let hook = TokenBudgetHook::new(10_000);
+        let long = "a".repeat(100);
+        assert!(matches!(
+            hook.on_before_completion(&mut completion_ctx(&long)),
+            CompletionAction::Continue
+        ));
+        let big = hook.reserved();
+
+        assert!(matches!(
+            hook.on_before_completion(&mut completion_ctx("ab")),
+            CompletionAction::Continue
+        ));
+        let total = hook.reserved();
+        let small = total - big;
+        assert!(small < big);
+
+        let mut result = CompletionResult {
+            message: Message::ai("hi"),
+            tokens_used: Some(TokenUsage {
+                prompt_tokens: big,
+                completion_tokens: 0,
+                total_tokens: big,
+                ..TokenUsage::default()
+            }),
+        };
+        hook.on_after_completion(&mut result).unwrap();
+
+        assert_eq!(
+            hook.reserved(),
+            big,
+            "the larger still-in-flight reservation must remain counted"
+        );
+
+        hook.on_after_completion(&mut result).unwrap();
+        assert_eq!(hook.reserved(), 0);
+    }
+
+    /// FA-106: when the provider reports no usage, the reserved estimate is
+    /// consumed instead of silently freeing budget for later calls.
+    #[test]
+    fn test_unreported_usage_consumes_reserved_estimate() {
+        let hook = TokenBudgetHook::new(1_000);
+        assert!(matches!(
+            hook.on_before_completion(&mut completion_ctx("abcdefghij")),
+            CompletionAction::Continue
+        ));
+        let estimate = hook.reserved();
+
+        let mut result = CompletionResult {
+            message: Message::ai("hi"),
+            tokens_used: None,
+        };
+        hook.on_after_completion(&mut result).unwrap();
+
+        assert_eq!(hook.reserved(), 0);
+        assert_eq!(hook.tokens_used(), estimate);
     }
 }

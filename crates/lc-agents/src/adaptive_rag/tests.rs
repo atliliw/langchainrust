@@ -18,13 +18,30 @@ use super::{build_context, parse_decision, route_tool};
 #[derive(Clone)]
 struct MockLLM {
     responses: Arc<Mutex<Vec<String>>>,
+    /// Configs seen by each call, for FA-112 trace-propagation assertions.
+    configs: Arc<Mutex<Vec<Option<RunnableConfig>>>>,
 }
 
 impl MockLLM {
     fn new(responses: Vec<String>) -> Self {
         Self {
             responses: Arc::new(Mutex::new(responses)),
+            configs: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn recorded_configs(&self) -> Vec<Option<RunnableConfig>> {
+        self.configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_config(&self, config: Option<RunnableConfig>) {
+        self.configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(config);
     }
 }
 
@@ -39,8 +56,9 @@ impl Runnable<Vec<Message>, LLMResult> for MockLLM {
     async fn invoke(
         &self,
         _input: Vec<Message>,
-        _config: Option<RunnableConfig>,
+        config: Option<RunnableConfig>,
     ) -> Result<LLMResult, Self::Error> {
+        self.record_config(config);
         let content = {
             let mut guard = self.responses.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_empty() {
@@ -90,8 +108,9 @@ impl BaseChatModel for MockLLM {
     async fn chat(
         &self,
         _messages: Vec<Message>,
-        _config: Option<RunnableConfig>,
+        config: Option<RunnableConfig>,
     ) -> Result<LLMResult, Self::Error> {
+        self.record_config(config);
         let content = {
             let mut guard = self.responses.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_empty() {
@@ -544,4 +563,46 @@ async fn test_adaptive_rag_stream_single_search() {
         events.last().unwrap(),
         crate::streaming::AgentStreamEvent::FinalAnswer { .. }
     ));
+}
+
+/// FA-112: `invoke_with_config` must forward the caller's config to the final
+/// generation call in every routing branch, not just to routing/planning.
+#[tokio::test]
+async fn test_invoke_with_config_reaches_final_generation_in_all_branches() {
+    let cases: Vec<(Vec<&str>, usize)> = vec![
+        (vec!["no_retrieval", "Generated without retrieval."], 2),
+        (vec!["single_search", "Generated after one search."], 2),
+        (
+            vec![
+                "multi_query",
+                "Alternative query one\nAlternative query two",
+                "Generated after multi-query retrieval.",
+            ],
+            3,
+        ),
+    ];
+
+    for (responses, expected_calls) in cases {
+        let llm = MockLLM::new(responses.into_iter().map(str::to_string).collect());
+        let retriever = MockRetriever::new(vec![Document::new("retrieved doc")]);
+        let rag = AdaptiveRAG::new(llm.clone(), retriever);
+        let config = RunnableConfig::default().with_tag("adaptive-final-gen");
+
+        rag.invoke_with_config("query", Some(&config))
+            .await
+            .unwrap();
+
+        let recorded = llm.recorded_configs();
+        assert_eq!(
+            recorded.len(),
+            expected_calls,
+            "unexpected model-call count for branch"
+        );
+        assert!(
+            recorded.iter().all(|c| c
+                .as_ref()
+                .is_some_and(|c| c.tags.iter().any(|t| t == "adaptive-final-gen"))),
+            "every model call, including final generation, must receive the caller config"
+        );
+    }
 }

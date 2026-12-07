@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use lc_core::BaseChatModel;
 use lc_memory::BaseMemory;
-use lc_schema::Message;
+use lc_schema::{Message, MessageType};
 use tokio::sync::Mutex;
 
 use super::checkpoint::SessionCheckpoint;
@@ -21,7 +21,7 @@ use super::model::{EventPayload, SessionEvent, Turn};
 use super::replay::{
     age_bounded_turns, merge_projections, project, replay_active_session, ProjectedSession,
 };
-use super::store::EventStore;
+use super::store::{EventStore, PendingMemoryTurn};
 use crate::store::SessionError;
 
 const MAIN_BRANCH: &str = "main";
@@ -68,10 +68,11 @@ impl AutoCompaction {
 
 /// Factory that produces a fresh per-session event memory instance.
 pub(crate) type MemoryFactory = Arc<dyn Fn() -> Arc<Mutex<dyn BaseMemory>> + Send + Sync + 'static>;
-/// Lazily-created per-session event memory instances, keyed by session id.
-pub(crate) type SessionMemories = Arc<Mutex<HashMap<String, Arc<Mutex<dyn BaseMemory>>>>>;
-
-type PendingMemoryTurns = Arc<std::sync::Mutex<HashMap<String, (String, String, String)>>>;
+/// Lazily-created per-session event memory instances, keyed by
+/// `(session id, branch)`. FA-140: the branch is part of the key so a fork's
+/// memory is a distinct instance from its parent's — a turn saved on one
+/// branch can never enter the other branch's model context.
+pub(crate) type SessionMemories = Arc<Mutex<HashMap<(String, String), Arc<Mutex<dyn BaseMemory>>>>>;
 
 /// Event-sourced session manager.
 pub struct EventSessionManager {
@@ -104,14 +105,13 @@ pub struct EventSessionManager {
     /// Optional durable checkpoint (`None` = recovery always replays the whole
     /// log, which is always correct but never skips work).
     checkpoint: Option<Arc<dyn SessionCheckpoint>>,
-
-    /// 0.28.1 F-10: per-session marker of the last event-log turn whose memory
-    /// save landed but whose log append failed. `chat()` records it so a retry
-    /// that reproduces the same `(input, output)` turn skips the redundant
-    /// memory save — otherwise the failed attempt plus the retry would register
-    /// the same sentence twice in memory. Cleared on the retry once the log
-    /// append succeeds.
-    pending_memory_turns: PendingMemoryTurns,
+    // FA-06 / F-10: the "memory saved, log append pending" marker previously
+    // lived here. It now lives on the `EventStore` surface so two managers over
+    // the same store share retry dedupe (and the file store persists it across
+    // a process restart). Residual limitation: a crash after the event batch is
+    // committed but before the marker is cleared can still make an explicit
+    // retry append the turn a second time — the marker prevents a duplicate
+    // *memory* save, not a duplicate log event.
 }
 
 /// Default auto-compaction threshold for [`EventSessionManager`] (0.25.0
@@ -140,7 +140,6 @@ impl EventSessionManager {
                 max_age: None,
             }),
             checkpoint: None,
-            pending_memory_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -229,30 +228,51 @@ impl EventSessionManager {
     }
 
     /// 0.22.0 H-M1: resolves the memory for a session. With a factory attached,
-    /// each session gets (and reuses) its own fresh instance; otherwise the
-    /// legacy shared instance is returned.
+    /// each `(session, branch)` gets (and reuses) its own fresh instance;
+    /// otherwise the legacy shared instance is returned.
+    ///
+    /// FA-140: scoping the factory instance by branch as well as session keeps a
+    /// fork's memory separate from its parent's, so trunk and fork turns never
+    /// leak into each other's model context.
     async fn session_memory(&self, session_id: &str) -> Option<Arc<Mutex<dyn BaseMemory>>> {
         if let Some(factory) = &self.memory_factory {
+            let key = (session_id.to_string(), self.branch.clone());
             let mut map = self.session_memories.lock().await;
-            Some(
-                map.entry(session_id.to_string())
-                    .or_insert_with(|| factory())
-                    .clone(),
-            )
+            Some(map.entry(key).or_insert_with(|| factory()).clone())
         } else {
             self.memory.clone()
         }
     }
 
     async fn turn_count(&self, session_id: &str) -> Result<(u64, u64), SessionError> {
-        // Returns (next_id, number of user-message events = turn count).
+        // Returns (next_id, next turn index). The index must stay monotonic
+        // after compaction prunes old turns — counting surviving UserMessage
+        // events reused indices, making `read_turns_range` and checkpoint
+        // merges address the wrong turn. Tool events deliberately share the
+        // index of the *next* chat turn (grouping tool activity with it), so
+        // only non-tool events raise the index; the compaction Snapshot floors
+        // it at the last index already used. Session-creation `Metadata` is
+        // bookkeeping, not a turn: counting it made the first real round start
+        // at 1, contradicting the documented 0-based turn contract.
         let events = self.store.read(session_id, &self.branch, None).await?;
         let next_id = events.last().map(|e| e.id + 1).unwrap_or(1);
-        let turns = events
+        let next_turn = events
             .iter()
-            .filter(|e| matches!(e.payload, EventPayload::UserMessage { .. }))
-            .count() as u64;
-        Ok((next_id, turns))
+            .filter(|event| {
+                !matches!(
+                    event.payload,
+                    EventPayload::Metadata { .. }
+                        | EventPayload::ToolCall { .. }
+                        | EventPayload::ToolResult { .. }
+                        | EventPayload::ToolEdit { .. }
+                        | EventPayload::ToolUndo { .. }
+                )
+            })
+            .map(|event| event.turn_index)
+            .max()
+            .map(|latest| latest.saturating_add(1))
+            .unwrap_or(0);
+        Ok((next_id, next_turn))
     }
 
     async fn append(
@@ -316,11 +336,14 @@ impl EventSessionManager {
         self.store.clear_session(session_id).await?;
         // Reap lazily-created per-session state (best-effort; the entries may
         // never have been created if the session was only created, not chatted).
-        self.session_memories.lock().await.remove(session_id);
-        self.pending_memory_turns
+        // FA-140: entries are keyed by `(session, branch)`, so drop every branch.
+        self.session_memories
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(session_id);
+            .await
+            .retain(|(session, _), _| session.as_str() != session_id);
+        // FA-06: the pending-memory marker lives on the store, so clear it there
+        // (shared by every manager over this store).
+        self.store.clear_pending_memory_turn(session_id).await?;
         if history_exists {
             Ok(())
         } else {
@@ -345,15 +368,15 @@ impl EventSessionManager {
         let Ok(_guard) = self.store.lock_session_operation(session_id).await else {
             return;
         };
-        if self
-            .pending_memory_turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(session_id)
-        {
+        if let Ok(Some(_)) = self.store.load_pending_memory_turn(session_id).await {
             return;
         }
-        self.session_memories.lock().await.remove(session_id);
+        // FA-140: memory entries are keyed by `(session, branch)`; this manager
+        // can only release its own branch's instance.
+        self.session_memories
+            .lock()
+            .await
+            .remove(&(session_id.to_string(), self.branch.clone()));
     }
 
     /// Full history of a session (compat view: projected messages).
@@ -379,24 +402,51 @@ impl EventSessionManager {
 
     /// Forks a session: copies the branch prefix into `dst_branch` and returns
     /// a manager pinned to it (callers keep the original untouched).
+    ///
+    /// FA-140: the fork's memory is branch-scoped and initialized from the
+    /// forked history, so trunk and fork never observe each other's turns.
+    /// Forking a session wired to a legacy *shared* memory instance
+    /// ([`Self::with_memory`]) is rejected — that instance cannot be copied per
+    /// branch, and sharing it would leak turns across branches. Use
+    /// [`Self::with_memory_factory`] instead.
     pub async fn fork_session(
         &self,
         session_id: &str,
         dst_branch: &str,
         until_id: Option<u64>,
     ) -> Result<EventSessionManager, SessionError> {
+        // FA-140: reject before copying anything — a shared `with_memory`
+        // instance cannot be branch-scoped, so a memory-backed fork must use a
+        // factory (or go without memory).
+        if self.memory_factory.is_none() && self.memory.is_some() {
+            return Err(SessionError::Memory(
+                "Unsupported: cannot fork a session backed by a shared memory instance \
+                 (`with_memory`); attach a per-session `with_memory_factory` so each \
+                 branch gets its own memory"
+                    .to_string(),
+            ));
+        }
         // Exclude in-flight turns on every branch while the fork copies the log;
         // all mutators take this lock before their branch lock.
         let _wide_guard = self.store.lock_session_operation(session_id).await?;
+        // FA-162: remember whether this call creates the destination branch. Only
+        // a branch created by this attempt may be rolled back on a seeding error —
+        // an already-existing destination is an idempotent re-fork and must survive.
+        let dst_was_empty = self
+            .store
+            .read(session_id, dst_branch, None)
+            .await?
+            .is_empty();
         self.store
             .fork(session_id, &self.branch, dst_branch, until_id)
             .await?;
         let mut forked = EventSessionManager::new(self.store.clone());
         forked.branch = dst_branch.to_string();
+        // FA-140: `memory` is `None` here (a shared instance was rejected above).
         forked.memory = self.memory.clone();
-        // H-M1: a fork continues the same per-session memory wiring (factory
-        // and the lazily-created instances) so trunk/fork share each session's
-        // context, exactly as a single manager would.
+        // H-M1: a fork continues the same per-session memory *factory*; the
+        // lazily-created instances are keyed by `(session, branch)`, so the
+        // fork's entry is distinct from the trunk's (see below).
         forked.memory_factory = self.memory_factory.clone();
         forked.session_memories = self.session_memories.clone();
         forked.memory_input_key = self.memory_input_key.clone();
@@ -409,10 +459,118 @@ impl EventSessionManager {
         forked.checkpoint = self.checkpoint.clone();
         // F-09: trunk and fork need no explicit lock sharing — the striped
         // lock is store-scoped now, so both wrap the same store and serialize
-        // automatically. F-10: share the pending-memory marker so a fork (which
-        // shares the same per-session memory) dedups a retry exactly like trunk.
-        forked.pending_memory_turns = self.pending_memory_turns.clone();
+        // automatically. FA-06: the pending-memory marker is store-scoped too,
+        // so a fork (which shares the same per-session memory) dedups a retry
+        // exactly like trunk without any manager-to-manager copying.
+        //
+        // FA-140: build the fork's branch-scoped memory now, seeded from the
+        // forked log. Without this, the first `chat()` on the fork would look up
+        // `(session, dst_branch)` and create an empty factory instance (losing
+        // the branch's own prefix) or, before the keying fix, reuse the trunk's
+        // instance (cross-branch leakage).
+        if let Some(factory) = &self.memory_factory {
+            let memory = factory();
+            if let Err(error) = self
+                .seed_forked_memory(session_id, dst_branch, &memory)
+                .await
+            {
+                // FA-162: the destination log was already copied. Clear it before
+                // returning so the caller gets no half-created fork and a retry is
+                // not blocked by an orphan destination branch. If the destination
+                // pre-existed, leave it alone (the re-fork was idempotent).
+                if dst_was_empty {
+                    if let Err(rollback) = self.store.clear_branch(session_id, dst_branch).await {
+                        log::warn!(
+                            target: "lc_sessions::events::manager",
+                            "failed to roll back the destination branch {dst_branch} of session \
+                             {session_id} after a memory-seeding error: {rollback}"
+                        );
+                    }
+                }
+                return Err(error);
+            }
+            forked
+                .session_memories
+                .lock()
+                .await
+                .insert((session_id.to_string(), dst_branch.to_string()), memory);
+        }
         Ok(forked)
+    }
+
+    /// FA-140: fills a fork's fresh memory from the forked branch's log, so the
+    /// branch's model context starts with the history it inherited (and only
+    /// that history — turns beyond `until_id` were not copied by the fork).
+    ///
+    /// Seeding replays completed user/assistant turns through `save_context`,
+    /// the only generic write on [`BaseMemory`].
+    ///
+    /// FA-161: a compacted prefix is represented by `Snapshot` events, not by a
+    /// user/assistant pair, so it previously never reached the fork's memory —
+    /// the fork's model could not see the summary its event log still held. The
+    /// snapshot summaries are now seeded first, in event order, matching the
+    /// projection's ordering (summaries lead the retained dialogue).
+    ///
+    /// The summaries are joined into one block and stored through
+    /// [`BaseMemory::set_compacted_summary`], which keeps the inherited prefix
+    /// outside any window/trimming policy. A memory that cannot represent the
+    /// block returns `false`; the fork then fails closed instead of silently
+    /// handing the branch a model context that is missing its compacted
+    /// history (FA-140 residual).
+    async fn seed_forked_memory(
+        &self,
+        session_id: &str,
+        branch: &str,
+        memory: &Arc<Mutex<dyn BaseMemory>>,
+    ) -> Result<(), SessionError> {
+        let events = self.store.read(session_id, branch, None).await?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        let projection = project(&events)?;
+        let mut mem = memory.lock().await;
+        // FA-161: compacted summaries first (the projector already hoists them).
+        // FA-140 residual: the summary slot is one piece of state, so all
+        // summaries are joined in event order and stored once. A memory that
+        // cannot keep them outside its window (returns false) makes the fork
+        // fail closed: seeding only the retained turns would hand the branch a
+        // model context that silently dropped its inherited prefix.
+        let summaries: Vec<String> = projection
+            .messages
+            .iter()
+            .filter(|m| {
+                m.message_type == MessageType::System && m.content.starts_with("[context summary]")
+            })
+            .map(|m| m.content.clone())
+            .collect();
+        if !summaries.is_empty() && !mem.set_compacted_summary(summaries.join("\n")) {
+            return Err(SessionError::Memory(
+                "cannot seed the compacted history summary into the forked memory: the \
+                 memory type does not implement BaseMemory::set_compacted_summary, so the \
+                 branch would start without its inherited context"
+                    .to_string(),
+            ));
+        }
+        for turn in &projection.turns {
+            let input = turn.events.iter().find_map(|event| match &event.payload {
+                EventPayload::UserMessage { content } => Some(content.clone()),
+                _ => None,
+            });
+            let output = turn.events.iter().find_map(|event| match &event.payload {
+                EventPayload::AssistantMessage { content } => Some(content.clone()),
+                _ => None,
+            });
+            let (Some(input), Some(output)) = (input, output) else {
+                continue;
+            };
+            mem.save_context(
+                &HashMap::from([(self.memory_input_key.clone(), input)]),
+                &HashMap::from([(self.memory_output_key.clone(), output)]),
+            )
+            .await
+            .map_err(|e| SessionError::Memory(format!("failed to seed forked memory: {e}")))?;
+        }
+        Ok(())
     }
 
     /// Chats within a session: append user message → LLM → append reply →
@@ -450,22 +608,20 @@ impl EventSessionManager {
         // 1. Build the LLM context. H-M1: resolve this session's own memory
         // (per-session factory instance, or the legacy shared one).
         let session_memory = self.session_memory(session_id).await;
-        let pending_response = self
-            .pending_memory_turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(session_id)
-            .cloned();
-        if let Some((pending_branch, pending_input, _)) = &pending_response {
-            if pending_branch != &self.branch || pending_input != &user_message {
+        // FA-06: the pending marker is store-scoped, so a retry that reaches a
+        // different manager over the same store still sees the prior attempt's
+        // `(branch, input, output)` and does not re-run the model / memory save.
+        let pending_response = self.store.load_pending_memory_turn(session_id).await?;
+        if let Some(pending) = &pending_response {
+            if pending.branch != self.branch || pending.input != user_message {
                 return Err(SessionError::Memory(
                     "a previous turn is pending; retry the same input on its original branch first"
                         .into(),
                 ));
             }
         }
-        let content = if let Some((_, _, content)) = pending_response {
-            content
+        let content = if let Some(pending) = pending_response.clone() {
+            pending.output
         } else if let Some(memory) = &session_memory {
             let history_messages = {
                 let mem = memory.lock().await;
@@ -498,7 +654,11 @@ impl EventSessionManager {
 
         // Retain the response with the pending memory write until its event batch
         // commits, so a retry cannot generate and save a different answer.
-        let replay_key = (self.branch.clone(), user_message.clone(), content.clone());
+        let replay_key = PendingMemoryTurn {
+            branch: self.branch.clone(),
+            input: user_message.clone(),
+            output: content.clone(),
+        };
 
         // 2. Commit memory *before* the event-log appends (§3.2): memory save
         // is gated on the LLM succeeding, and the log turn is appended only
@@ -512,13 +672,7 @@ impl EventSessionManager {
             // F-10: if a prior attempt committed this exact turn to memory but
             // its log append failed, re-saving would register the sentence twice.
             // Detect that replay (same turn identity) and skip the redundant save.
-            let is_retry_after_failed_append = {
-                let pending = self
-                    .pending_memory_turns
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                pending.get(session_id) == Some(&replay_key)
-            };
+            let is_retry_after_failed_append = pending_response.as_ref() == Some(&replay_key);
             if !is_retry_after_failed_append {
                 let mut mem = memory.lock().await;
                 let inputs = HashMap::from([(self.memory_input_key.clone(), user_message.clone())]);
@@ -527,15 +681,23 @@ impl EventSessionManager {
                     .await
                     .map_err(|e| SessionError::Memory(format!("failed to save memory: {e}")))?;
             }
-            // Memory is committed for this turn. Record the pending marker
-            // synchronously, before any further await: if `next_id` fails or the
-            // task is cancelled before the log append, a retry must still skip
-            // the memory save (the log turn will be appended then). The append
-            // path clears it on success.
-            self.pending_memory_turns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session_id.to_string(), replay_key.clone());
+            // Memory is committed for this turn. Record the pending marker on
+            // the store before the log append: if `next_id` fails or the task is
+            // cancelled before the append, a retry (on this or another manager
+            // over the same store) must still skip the memory save. The append
+            // path clears it on success. With a file-backed store this await is
+            // the durable write; a failed marker write is logged rather than
+            // aborting, because the primary append may still succeed.
+            if let Err(error) = self
+                .store
+                .save_pending_memory_turn(session_id, &replay_key)
+                .await
+            {
+                log::warn!(
+                    target: "lc_sessions::events::manager",
+                    "failed to record the pending-memory marker for session {session_id}: {error}"
+                );
+            }
         }
 
         // 3. Persist the turn now that both the LLM and memory succeeded. The
@@ -570,10 +732,12 @@ impl EventSessionManager {
         self.store.append_batch(&pair).await?;
         // The log append succeeded — memory and log are reconciled for this
         // turn; drop any pending-memory marker (no-op on a normal first attempt).
-        self.pending_memory_turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(session_id);
+        if let Err(error) = self.store.clear_pending_memory_turn(session_id).await {
+            log::warn!(
+                target: "lc_sessions::events::manager",
+                "failed to clear the pending-memory marker for session {session_id}: {error}"
+            );
+        }
 
         // 4. Auto-compaction (deterministic snapshot, no LLM), shared with the
         // idle-session `gc()` path.
@@ -759,25 +923,34 @@ impl EventSessionManager {
         if next_id == 1 {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        self.append(
-            session_id,
-            turn_count,
-            EventPayload::ToolCall {
-                tool: tool.to_string(),
-                tool_input,
-                call_id: call_id.to_string(),
-            },
-        )
-        .await?;
-        self.append(
-            session_id,
-            turn_count,
-            EventPayload::ToolResult {
-                call_id: call_id.to_string(),
-                observation: observation.to_string(),
-            },
-        )
-        .await?;
+        // FA-09: commit the Call + Result pair as ONE atomic batch, matching
+        // `chat()`'s turn write. Two independent appends could leave a tool call
+        // without its result (append failure / cancellation between them), and a
+        // retry would then log a second call before the result.
+        let pair = vec![
+            SessionEvent::now(
+                next_id,
+                session_id,
+                turn_count,
+                self.branch.clone(),
+                EventPayload::ToolCall {
+                    tool: tool.to_string(),
+                    tool_input,
+                    call_id: call_id.to_string(),
+                },
+            ),
+            SessionEvent::now(
+                next_id + 1,
+                session_id,
+                turn_count,
+                self.branch.clone(),
+                EventPayload::ToolResult {
+                    call_id: call_id.to_string(),
+                    observation: observation.to_string(),
+                },
+            ),
+        ];
+        self.store.append_batch(&pair).await?;
         Ok(())
     }
 }
@@ -807,7 +980,18 @@ fn last_n_turns_messages(events: &[SessionEvent], n: usize) -> Result<Vec<Messag
     match boundary_turn {
         Some(first_kept) => {
             let first_kept_id = first_kept.events.first().map(|e| e.id).unwrap_or(0);
-            let mut out: Vec<Message> = Vec::new();
+            // FA-141: the compaction summary describes the oldest turns, so it
+            // must lead the windowed context (it is appended at the log tail).
+            let mut out: Vec<Message> = events
+                .iter()
+                .filter_map(|e| match &e.payload {
+                    EventPayload::Snapshot { summary, .. } => {
+                        // Context metadata, not user speech (same fix as the projector).
+                        Some(Message::system(format!("[context summary] {summary}")))
+                    }
+                    _ => None,
+                })
+                .collect();
             for e in events {
                 if e.id >= first_kept_id {
                     match &e.payload {
@@ -817,9 +1001,8 @@ fn last_n_turns_messages(events: &[SessionEvent], n: usize) -> Result<Vec<Messag
                         EventPayload::AssistantMessage { content } => {
                             out.push(Message::ai(content));
                         }
-                        EventPayload::Snapshot { summary, .. } => {
-                            // Context metadata, not user speech (same fix as the projector).
-                            out.push(Message::system(format!("[context summary] {summary}")));
+                        EventPayload::Snapshot { .. } => {
+                            // Already emitted at the front (FA-141).
                         }
                         // T2: the windowed path used to drop tool activity
                         // entirely, so a windowed replay made the model think
@@ -1384,6 +1567,262 @@ mod tests {
         assert_eq!(forked.history(&id).await.unwrap().len(), 4);
     }
 
+    // ---- FA-140: branch-scoped memory on fork ------------------------------
+
+    /// FA-140: a fork gets its own memory instance (keyed by `(session,
+    /// branch)`), seeded from the forked log. Trunk turns must never enter the
+    /// fork context and vice versa.
+    #[tokio::test]
+    async fn fork_gets_branch_scoped_memory_seeded_from_its_log() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let llm = MockLlm::new("回复");
+        let store = Arc::new(MemoryEventStore::new());
+        let creations = Arc::new(AtomicUsize::new(0));
+        let creations2 = creations.clone();
+        let mgr = EventSessionManager::new(store.clone()).with_memory_factory(move || {
+            creations2.fetch_add(1, Ordering::SeqCst);
+            Arc::new(Mutex::new(lc_memory::ConversationBufferMemory::new()))
+        });
+        let id = mgr.create_session().await.unwrap();
+        mgr.chat(&id, &llm, "主干问题".to_string()).await.unwrap();
+
+        let forked = mgr.fork_session(&id, "experiment", None).await.unwrap();
+        forked
+            .chat(&id, &llm, "分支问题".to_string())
+            .await
+            .unwrap();
+        mgr.chat(&id, &llm, "主干后续".to_string()).await.unwrap();
+
+        // Trunk (main) and fork (experiment) each created their own instance.
+        assert_eq!(
+            creations.load(Ordering::SeqCst),
+            2,
+            "the fork must not reuse the trunk's memory instance"
+        );
+
+        let received = llm.received().await;
+        assert_eq!(received.len(), 3);
+
+        // The fork's first turn starts from the forked history it inherited.
+        let fork_ctx: Vec<&str> = received[1].iter().map(|m| m.content.as_str()).collect();
+        assert!(
+            fork_ctx.iter().any(|c| c.contains("主干问题")),
+            "fork memory must be seeded from the forked log: {fork_ctx:?}"
+        );
+        assert!(fork_ctx.iter().any(|c| c.contains("分支问题")));
+
+        // The trunk never sees the fork-only turn.
+        let trunk_ctx: Vec<&str> = received[2].iter().map(|m| m.content.as_str()).collect();
+        assert!(
+            !trunk_ctx.iter().any(|c| c.contains("分支问题")),
+            "a fork turn must not leak into the trunk context: {trunk_ctx:?}"
+        );
+        assert!(trunk_ctx.iter().any(|c| c.contains("主干问题")));
+    }
+
+    /// FA-140: a fork cut at `until_id` seeds its memory only from the copied
+    /// prefix — trunk turns beyond the cut never reach the fork's context.
+    #[tokio::test]
+    async fn fork_until_id_does_not_see_trunk_turns_beyond_the_cut() {
+        let llm = MockLlm::new("回复");
+        let store = Arc::new(MemoryEventStore::new());
+        let mgr = EventSessionManager::new(store.clone()).with_memory_factory(|| {
+            Arc::new(Mutex::new(lc_memory::ConversationBufferMemory::new()))
+        });
+        let id = mgr.create_session().await.unwrap();
+        mgr.chat(&id, &llm, "第一轮".to_string()).await.unwrap();
+        mgr.chat(&id, &llm, "第二轮".to_string()).await.unwrap();
+
+        // Cut after the first turn's assistant reply (metadata=1, user=2, ai=3).
+        let events = store.read(&id, "main", None).await.unwrap();
+        let cut = events
+            .iter()
+            .find(|e| {
+                matches!(&e.payload, EventPayload::AssistantMessage { content } if content == "回复")
+            })
+            .map(|e| e.id)
+            .expect("the first turn's reply exists");
+
+        let forked = mgr
+            .fork_session(&id, "experiment", Some(cut))
+            .await
+            .unwrap();
+        forked
+            .chat(&id, &llm, "分支问题".to_string())
+            .await
+            .unwrap();
+
+        let received = llm.received().await;
+        let fork_ctx: Vec<&str> = received[2].iter().map(|m| m.content.as_str()).collect();
+        assert!(
+            fork_ctx.iter().any(|c| c.contains("第一轮")),
+            "the fork sees its copied prefix: {fork_ctx:?}"
+        );
+        assert!(
+            !fork_ctx.iter().any(|c| c.contains("第二轮")),
+            "the fork must not see trunk turns beyond until_id: {fork_ctx:?}"
+        );
+    }
+
+    /// FA-140: the legacy shared `with_memory` instance cannot be branch-scoped,
+    /// so forking such a session is rejected explicitly (and copies nothing).
+    #[tokio::test]
+    async fn fork_rejects_a_shared_memory_instance() {
+        let store = Arc::new(MemoryEventStore::new());
+        let mgr = EventSessionManager::new(store.clone())
+            .with_memory(Arc::new(Mutex::new(RecordingMemory::new(""))));
+        let id = mgr.create_session().await.unwrap();
+
+        let err = mgr
+            .fork_session(&id, "experiment", None)
+            .await
+            .err()
+            .expect("forking a shared-memory session must be rejected");
+        assert!(
+            matches!(err, SessionError::Memory(ref msg) if msg.contains("Unsupported")),
+            "got: {err:?}"
+        );
+        assert!(
+            store
+                .read(&id, "experiment", None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a rejected fork must not copy any events"
+        );
+    }
+
+    /// FA-161: a fork seeded after compaction must carry the `Snapshot` summary
+    /// into its memory. The event log always held the summary, but the fork's
+    /// model reads memory, not the projection, so skipping snapshots hid the
+    /// compacted history from it.
+    #[tokio::test]
+    async fn fork_memory_seeding_includes_compacted_summary() {
+        let llm = MockLlm::new("回复");
+        let store = Arc::new(MemoryEventStore::new());
+        let mgr = EventSessionManager::new(store.clone())
+            .with_auto_compaction(AutoCompaction::new(2).unwrap())
+            .with_memory_factory(|| {
+                Arc::new(Mutex::new(lc_memory::ConversationBufferMemory::new()))
+            });
+        let id = mgr.create_session().await.unwrap();
+        // 4 turns under a budget of 2 compacts turns 0-1 into a Snapshot.
+        for t in 0..4 {
+            mgr.chat(&id, &llm, format!("问题{t}")).await.unwrap();
+        }
+        let events = store.read(&id, "main", None).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::Snapshot { .. })),
+            "setup must produce a compaction snapshot"
+        );
+
+        let forked = mgr.fork_session(&id, "experiment", None).await.unwrap();
+        forked
+            .chat(&id, &llm, "分支问题".to_string())
+            .await
+            .unwrap();
+
+        let received = llm.received().await;
+        let fork_ctx: Vec<&str> = received
+            .last()
+            .unwrap()
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert!(
+            fork_ctx
+                .iter()
+                .any(|c| c.contains("[context summary]") && c.contains("问题0")),
+            "the fork's memory must include the compacted summary: {fork_ctx:?}"
+        );
+        assert!(
+            fork_ctx.iter().any(|c| c.contains("问题3")),
+            "the retained recent turns must still be seeded: {fork_ctx:?}"
+        );
+        assert!(fork_ctx.iter().any(|c| c.contains("分支问题")));
+    }
+
+    /// FA-140 residual: a memory that cannot keep the compacted summary must
+    /// make the fork fail closed. Seeding only the retained turns would leave
+    /// the branch's model without the prefix the event log says it inherited.
+    #[tokio::test]
+    async fn fork_fails_closed_when_memory_cannot_store_compacted_summary() {
+        let llm = MockLlm::new("回复");
+        let store = Arc::new(MemoryEventStore::new());
+        let mgr = EventSessionManager::new(store.clone())
+            .with_auto_compaction(AutoCompaction::new(2).unwrap())
+            .with_memory_factory(|| Arc::new(Mutex::new(RecordingMemory::new(""))));
+        let id = mgr.create_session().await.unwrap();
+        for t in 0..4 {
+            mgr.chat(&id, &llm, format!("问题{t}")).await.unwrap();
+        }
+
+        let err = mgr
+            .fork_session(&id, "experiment", None)
+            .await
+            .err()
+            .expect("a fork whose memory cannot store the summary must fail");
+        assert!(
+            matches!(err, SessionError::Memory(ref msg) if msg.contains("set_compacted_summary")),
+            "got: {err:?}"
+        );
+        assert!(
+            store
+                .read(&id, "experiment", None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the failed fork must roll back the copied destination branch"
+        );
+    }
+
+    /// FA-162: when memory seeding fails after the destination branch was copied,
+    /// the branch is rolled back. The caller gets an error and no half-created
+    /// fork, and a retry is not blocked by an orphan destination branch.
+    #[tokio::test]
+    async fn fork_rolls_back_destination_branch_when_memory_seeding_fails() {
+        let llm = MockLlm::new("回复");
+        let store = Arc::new(MemoryEventStore::new());
+        let id = EventSessionManager::new(store.clone())
+            .create_session()
+            .await
+            .unwrap();
+        EventSessionManager::new(store.clone())
+            .chat(&id, &llm, "问题".to_string())
+            .await
+            .unwrap();
+
+        let failing = EventSessionManager::new(store.clone())
+            .with_memory_factory(|| Arc::new(Mutex::new(FailingMemory)));
+        let err = failing
+            .fork_session(&id, "experiment", None)
+            .await
+            .err()
+            .expect("seeding failure must surface");
+        assert!(matches!(err, SessionError::Memory(_)), "got: {err:?}");
+        assert!(
+            store
+                .read(&id, "experiment", None)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the copied destination branch must be rolled back"
+        );
+
+        // A retry over the same store is not blocked by an orphan branch.
+        let retry = EventSessionManager::new(store.clone()).with_memory_factory(|| {
+            Arc::new(Mutex::new(lc_memory::ConversationBufferMemory::new()))
+        });
+        let forked = retry
+            .fork_session(&id, "experiment", None)
+            .await
+            .expect("retry after rollback must succeed");
+        assert_eq!(forked.history(&id).await.unwrap().len(), 2);
+    }
+
     /// chat on a nonexistent session errors like the deprecated manager.
     #[tokio::test]
     async fn chat_nonexistent_errors() {
@@ -1927,6 +2366,25 @@ mod tests {
         fn session_wide_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
             self.inner.session_wide_lock(session_id)
         }
+
+        // FA-06: forward the store-scoped pending-memory marker to the wrapped
+        // `MemoryEventStore`, so managers sharing this wrapper really share it.
+        async fn load_pending_memory_turn(
+            &self,
+            session_id: &str,
+        ) -> Result<Option<crate::events::store::PendingMemoryTurn>, SessionError> {
+            self.inner.load_pending_memory_turn(session_id).await
+        }
+        async fn save_pending_memory_turn(
+            &self,
+            session_id: &str,
+            turn: &crate::events::store::PendingMemoryTurn,
+        ) -> Result<(), SessionError> {
+            self.inner.save_pending_memory_turn(session_id, turn).await
+        }
+        async fn clear_pending_memory_turn(&self, session_id: &str) -> Result<(), SessionError> {
+            self.inner.clear_pending_memory_turn(session_id).await
+        }
     }
 
     /// M-s2 regression: chat() must persist the {user, assistant} turn as ONE
@@ -2048,6 +2506,40 @@ mod tests {
         );
     }
 
+    /// FA-141: the compaction Snapshot is appended at the log tail but summarizes
+    /// the *oldest* turns. The windowed context must place its summary before the
+    /// retained turns it precedes (chronological order, no mid-conversation
+    /// system message).
+    #[tokio::test]
+    async fn windowed_context_puts_the_summary_before_the_retained_turns() {
+        let llm = MockLlm::new("回复");
+        let store = Arc::new(MemoryEventStore::new());
+        let mgr = EventSessionManager::new(store.clone())
+            .with_auto_compaction(AutoCompaction::new(2).unwrap())
+            .with_max_context_turns(1);
+        let id = mgr.create_session().await.unwrap();
+        for t in 0..5 {
+            mgr.chat(&id, &llm, format!("问题{t}")).await.unwrap();
+        }
+
+        let received = llm.received().await;
+        let last = received.last().unwrap();
+        let contents: Vec<&str> = last.iter().map(|m| m.content.as_str()).collect();
+        assert!(
+            last[0].content.starts_with("[context summary]"),
+            "the summary must lead the window, got {contents:?}"
+        );
+        assert!(
+            contents.iter().any(|c| c.contains("问题3")),
+            "the retained recent turn follows the summary, got {contents:?}"
+        );
+        assert_eq!(
+            last.last().unwrap().content,
+            "问题4",
+            "the current user message is last, got {contents:?}"
+        );
+    }
+
     // ---- F-10: a failed log append + retry must not duplicate memory --------
 
     /// F-10: a store whose `append_batch` fails once (injected), then succeeds.
@@ -2131,6 +2623,25 @@ mod tests {
         fn session_wide_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
             self.inner.session_wide_lock(session_id)
         }
+
+        // FA-06: forward the store-scoped pending-memory marker to the wrapped
+        // `MemoryEventStore`, so managers sharing this wrapper really share it.
+        async fn load_pending_memory_turn(
+            &self,
+            session_id: &str,
+        ) -> Result<Option<crate::events::store::PendingMemoryTurn>, SessionError> {
+            self.inner.load_pending_memory_turn(session_id).await
+        }
+        async fn save_pending_memory_turn(
+            &self,
+            session_id: &str,
+            turn: &crate::events::store::PendingMemoryTurn,
+        ) -> Result<(), SessionError> {
+            self.inner.save_pending_memory_turn(session_id, turn).await
+        }
+        async fn clear_pending_memory_turn(&self, session_id: &str) -> Result<(), SessionError> {
+            self.inner.clear_pending_memory_turn(session_id).await
+        }
     }
 
     /// F-10 regression: when the durable log append fails after memory has
@@ -2144,7 +2655,11 @@ mod tests {
         let mgr = EventSessionManager::new(store.clone()).with_memory(rec.clone());
         let id = mgr.create_session().await.unwrap();
 
-        let fork = mgr.fork_session(&id, "other", None).await.unwrap();
+        // A second manager on a copied branch (what a fork manager is). FA-140
+        // rejects `fork_session` for a shared `with_memory` instance, so copy the
+        // branch at the store level; the pending-memory marker is store-scoped.
+        store.fork(&id, "main", "other", None).await.unwrap();
+        let fork = EventSessionManager::new(store.clone()).with_branch("other");
         // First attempt: memory commits, but the log append fails.
         store.fail_next_append_batch();
         let err = mgr.chat(&id, &llm, "question".to_string()).await;
@@ -2180,8 +2695,39 @@ mod tests {
         );
     }
 
-    // ---- F-09: store-scoped locks serialise independent managers ------------
+    /// FA-06: the pending-memory marker is store-scoped, so a retry sent to a
+    /// *different* manager over the same store dedupes the memory save too. The
+    /// historical manager-field marker would be invisible to `mgr_b`, which
+    /// would run the model and save the turn a second time.
+    #[tokio::test]
+    async fn retry_on_another_manager_dedupes_the_memory_turn() {
+        let llm = MockLlm::new("answer");
+        let store = Arc::new(FlakyStore::default());
+        let rec = Arc::new(Mutex::new(RecordingMemory::new("")));
+        let mgr_a = EventSessionManager::new(store.clone()).with_memory(rec.clone());
+        let id = mgr_a.create_session().await.unwrap();
+        let mgr_b = EventSessionManager::new(store.clone()).with_memory(rec.clone());
 
+        // Attempt on A: memory commits, log append fails.
+        store.fail_next_append_batch();
+        assert!(mgr_a.chat(&id, &llm, "question".to_string()).await.is_err());
+
+        // Retry the same turn on a *different* manager over the same store.
+        mgr_b
+            .chat(&id, &llm, "question".to_string())
+            .await
+            .expect("retry on another manager succeeds");
+
+        let saved = rec.lock().await.saved.lock().await.clone();
+        assert_eq!(
+            saved.len(),
+            1,
+            "a retry on another manager must not duplicate the memory turn"
+        );
+        assert_eq!(saved[0], ("question".into(), "answer".into()));
+    }
+
+    // ---- F-09: store-scoped locks serialise independent managers ------------
     /// F-09: two independently-constructed managers over the SAME store resolve
     /// to the same per-session lock, so holding one manager's lock blocks the
     /// other — they cannot race the same log and lose a turn. This is the

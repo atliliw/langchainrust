@@ -35,10 +35,12 @@ impl Runnable<String, String> for RagRunnable {
     async fn invoke(
         &self,
         input: String,
-        _config: Option<RunnableConfig>,
+        config: Option<RunnableConfig>,
     ) -> Result<String, LcelError> {
+        // FA-50: forward the caller's LCEL config (cancellation, callbacks,
+        // sampling overrides) into the pipeline instead of dropping it.
         self.pipeline
-            .query(&input)
+            .query_with_config(&input, config)
             .await
             .map_err(|e| LcelError::Other(format!("RAG query error: {}", e)))
     }
@@ -79,6 +81,36 @@ mod tests {
         assert!(
             err.to_string().contains("RAG query error"),
             "adapter must wrap pipeline errors: {err}"
+        );
+    }
+
+    /// FA-50: the adapter must pass the caller's config through — a cancelled
+    /// token stops the query before retrieval or the (unreachable) LLM call.
+    #[tokio::test]
+    async fn rag_runnable_forwards_cancellation_config() {
+        let config = OpenAIConfig::new("test_key").with_base_url("http://127.0.0.1:1/v1");
+        let pipeline = RAGPipelineBuilder::new()
+            .llm(OpenAIChat::new(config))
+            .retriever(BM25Retriever::new())
+            .retrieve_k(1)
+            .build()
+            .expect("a retriever-only pipeline builds with no LLM call");
+        let rag_runnable = RagRunnable::new(Arc::new(pipeline));
+
+        let token = lc_core::runnables::CancellationToken::new();
+        token.cancel();
+        let invoke_config = RunnableConfig {
+            cancellation_token: Some(token),
+            ..RunnableConfig::default()
+        };
+
+        let err = rag_runnable
+            .invoke("what is rust".to_string(), Some(invoke_config))
+            .await
+            .expect_err("a cancelled config must abort the query");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "adapter must forward cancellation: {err}"
         );
     }
 }

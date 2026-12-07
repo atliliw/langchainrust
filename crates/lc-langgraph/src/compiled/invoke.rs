@@ -395,8 +395,10 @@ impl<S: StateSchema> CompiledGraph<S> {
 
                 // Q6: branches share the main-path recursion budget so the limit
                 // cannot be bypassed by fanning out into deep sub-executions.
+                // FA-11: they also receive this run's caller config and its
+                // effective (caller-bounded) limit.
                 let branch_results = self
-                    .execute_parallel_branches(&targets, &state, recursion_count)
+                    .execute_parallel_branches(&targets, &state, recursion_count, &config, limit)
                     .await?;
                 for (name, inv) in branch_results {
                     parallel_branches.push(ParallelBranch {
@@ -499,7 +501,13 @@ impl<S: StateSchema> CompiledGraph<S> {
             // collapsing to the first branch via `find_next_node`.
             recursion_count += 1;
             let branch_results = self
-                .execute_parallel_branches(&targets, &state, recursion_count)
+                .execute_parallel_branches(
+                    &targets,
+                    &state,
+                    recursion_count,
+                    &NodeConfig::default(),
+                    self.recursion_limit,
+                )
                 .await?;
             let mut parallel_branches: Vec<ParallelBranch<S>> = Vec::new();
             for (name, inv) in branch_results {
@@ -622,7 +630,13 @@ impl<S: StateSchema> CompiledGraph<S> {
                 recursion_count += 1;
                 let mut parallel_branches: Vec<ParallelBranch<S>> = Vec::new();
                 let branch_results = self
-                    .execute_parallel_branches(&targets, &state, recursion_count)
+                    .execute_parallel_branches(
+                        &targets,
+                        &state,
+                        recursion_count,
+                        &NodeConfig::default(),
+                        self.recursion_limit,
+                    )
                     .await?;
                 for (name, inv) in branch_results {
                     parallel_branches.push(ParallelBranch {
@@ -690,7 +704,14 @@ impl<S: StateSchema> CompiledGraph<S> {
         start_node: String,
         input: S,
     ) -> GraphResult<GraphInvocation<S>> {
-        self.invoke_from_node_with_count(start_node, input, 0).await
+        self.invoke_from_node_with_count(
+            start_node,
+            input,
+            0,
+            &NodeConfig::default(),
+            self.recursion_limit,
+        )
+        .await
     }
 
     /// Like [`invoke_from_node`](Self::invoke_from_node), but continues from an
@@ -701,17 +722,25 @@ impl<S: StateSchema> CompiledGraph<S> {
     /// this with the main path's current count so their depth stays visible to
     /// the shared `recursion_limit` budget instead of restarting from zero.
     ///
+    /// FA-11: `config` (the caller's metadata/debug context) and `limit` (the
+    /// caller-bounded effective limit) are threaded through from the invoking
+    /// entry point, so static fan-out branches see the same context and budget
+    /// as runtime `Send` branches instead of silently falling back to defaults
+    /// and the graph's own looser limit.
+    ///
     /// AGENT-08 note: this path deliberately does **not** write pending-task
-    /// records. Fan-out branches run concurrently over one shared checkpointer
-    /// and a backend has a single pending slot per thread, so concurrent
-    /// branch saves would overwrite each other. The top-level `invoke` /
-    /// `invoke_with_execution` / `stream` loops (which are sequential per
-    /// thread) do record them.
+    /// records. It runs inside fan-out branches/forks without an invocation
+    /// `run_id` of its own; the top-level `invoke` / `invoke_with_execution` /
+    /// `stream` loops (which own a `run_id` and are sequential per thread) do
+    /// record them. (Pending records are keyed by `(thread, run_id)` since
+    /// FA-96, so concurrent runs no longer overwrite each other's slot.)
     pub(super) async fn invoke_from_node_with_count(
         &self,
         start_node: String,
         input: S,
         mut recursion_count: usize,
+        config: &NodeConfig,
+        limit: usize,
     ) -> GraphResult<GraphInvocation<S>> {
         let mut state = input;
         let mut current_node = start_node;
@@ -722,8 +751,8 @@ impl<S: StateSchema> CompiledGraph<S> {
                 break;
             }
 
-            if recursion_count >= self.recursion_limit {
-                return Err(GraphError::RecursionLimitReached(self.recursion_limit));
+            if recursion_count >= limit {
+                return Err(GraphError::RecursionLimitReached(limit));
             }
 
             if self.interrupt_before.contains(&current_node) {
@@ -737,7 +766,7 @@ impl<S: StateSchema> CompiledGraph<S> {
                     &state,
                     &current_node,
                     recursion_count,
-                    self.node_config(self.recursion_limit, &NodeConfig::default(), None),
+                    self.node_config(limit, config, None),
                 )
                 .await?;
 
@@ -775,6 +804,38 @@ impl<S: StateSchema> CompiledGraph<S> {
                 )));
             }
 
+            // FA-95: honor runtime `Send` routes on the from-node path too.
+            // Previously this loop only knew about static FanOut and ordinary
+            // edges, so a resumed/from-node/parallel-branch execution that
+            // reached a Send source skipped its dynamic branches (or fell
+            // through to ordinary edge resolution). Mirror the main `invoke`
+            // dispatch: route, execute every send, merge in declaration order,
+            // then continue at the join node.
+            if let Some((router, join)) = self.send_route(&current_node) {
+                recursion_count += 1;
+                let sends = router.routes(&state).await?;
+                if !sends.is_empty() {
+                    let results = self
+                        .execute_sends(&sends, &state, recursion_count, limit, config)
+                        .await?;
+                    for (index, (send, _)) in results.iter().enumerate() {
+                        let mut metadata = HashMap::new();
+                        metadata.insert("send_index".to_string(), serde_json::json!(index));
+                        metadata.insert("send_node".to_string(), serde_json::json!(send.node));
+                        steps.push(ExecutionStep::ParallelNode {
+                            branch: send.node.clone(),
+                            metadata,
+                        });
+                    }
+                    let base = state.clone();
+                    let branches: Vec<ParallelBranch<S>> =
+                        results.into_iter().map(|(_send, branch)| branch).collect();
+                    state = self.merge_parallel_states(&branches, &base)?;
+                }
+                current_node = join;
+                continue;
+            }
+
             // B4: honor FanOut on the from-node path (used by forks and parallel
             // branches), instead of collapsing to the first branch. Same handling
             // as `invoke`.
@@ -783,7 +844,7 @@ impl<S: StateSchema> CompiledGraph<S> {
                 recursion_count += 1;
                 let mut parallel_branches: Vec<ParallelBranch<S>> = Vec::new();
                 let branch_results = self
-                    .execute_parallel_branches(&targets, &state, recursion_count)
+                    .execute_parallel_branches(&targets, &state, recursion_count, config, limit)
                     .await?;
                 for (name, inv) in branch_results {
                     parallel_branches.push(ParallelBranch {

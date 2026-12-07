@@ -65,9 +65,16 @@ pub struct ComputerUseInput {
 /// Typed output from the computer-use tool.
 #[derive(Debug, serde::Serialize)]
 pub struct ComputerUseOutput {
-    /// The action that was executed.
+    /// The requested action.
+    ///
+    /// `AnthropicApi` mode only asks the model for a tool call and does not
+    /// execute it (FA-160); `Native` mode performs it through a screen backend.
     pub action: String,
-    /// Human-readable result message.
+    /// Result message.
+    ///
+    /// `AnthropicApi` mode returns a JSON object with `executed: false`, the
+    /// requested action, and the model's tool call. `Native` mode returns the
+    /// backend's result.
     pub result: String,
     /// Optional base64-encoded screenshot data (for `screenshot` action).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -211,6 +218,13 @@ impl ComputerUseTool {
     }
 
     /// Execute an action in AnthropicApi mode.
+    ///
+    /// Anthropic's API only *returns* a computer-use `tool_use` request; it
+    /// never performs the action. `AnthropicApi` mode has no screen backend,
+    /// so reporting the model reply as an executed action would be false
+    /// (FA-160). The returned result therefore explicitly says
+    /// `executed: false` and carries the requested action plus the model's
+    /// tool call; no screenshot is fabricated.
     pub(super) async fn execute_anthropic(
         &self,
         input: &ComputerUseInput,
@@ -223,30 +237,15 @@ impl ComputerUseTool {
 
         self.validate_input(input)?;
 
+        let requested_tool_input = self.build_tool_input(input)?;
         let body = self.build_anthropic_request(input)?;
         let response_text = self.call_anthropic_api(&body).await?;
 
-        let screenshot_base64 = if input.action == "screenshot" {
-            serde_json::from_str::<Value>(&response_text)
-                .ok()
-                .and_then(|v| {
-                    v.get("content")?.as_array()?.iter().find_map(|block| {
-                        if block.get("type")?.as_str()? == "image" {
-                            block.get("source")?.get("data")?.as_str().map(String::from)
-                        } else {
-                            None
-                        }
-                    })
-                })
-        } else {
-            None
-        };
-
-        Ok(ComputerUseOutput {
-            action: input.action.clone(),
-            result: response_text,
-            screenshot_base64,
-        })
+        Ok(anthropic_not_executed_output(
+            input,
+            &requested_tool_input,
+            &response_text,
+        ))
     }
 
     /// Validate the input for the given action.
@@ -315,5 +314,127 @@ impl ComputerUseTool {
         }
 
         Ok(())
+    }
+}
+
+/// Builds the explicit "not executed" result for `AnthropicApi` mode (FA-160).
+///
+/// The Messages API only produces a computer-use `tool_use` block; without a
+/// screen backend nothing runs. The result records the requested action, the
+/// model's tool call when present, and `executed: false` so a caller cannot
+/// mistake a plan for a performed action. `screenshot_base64` stays `None`
+/// because no screen was captured.
+fn anthropic_not_executed_output(
+    input: &ComputerUseInput,
+    requested_tool_input: &Value,
+    response_text: &str,
+) -> ComputerUseOutput {
+    let parsed: Option<Value> = serde_json::from_str(response_text).ok();
+    let model_tool_call = parsed.as_ref().and_then(|response| {
+        response
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|content| {
+                content
+                    .iter()
+                    .find(|block| {
+                        block.get("type").and_then(Value::as_str) == Some("tool_use")
+                            && block.get("name").and_then(Value::as_str) == Some("computer")
+                    })
+                    .cloned()
+            })
+    });
+    let stop_reason = parsed
+        .as_ref()
+        .and_then(|response| response.get("stop_reason"))
+        .cloned();
+
+    let mut result = serde_json::json!({
+        "executed": false,
+        "status": "not_executed",
+        "message": concat!(
+            "AnthropicApi mode only obtains a computer-use tool_use request from the model; ",
+            "no screen backend is attached, so the action was not performed. Use ",
+            "ComputerUseTool::new_native() or ComputerUseTool::new_with_backend() to execute ",
+            "actions on a screen."
+        ),
+        "requested_action": requested_tool_input,
+        "model_tool_call": model_tool_call,
+    });
+    if let Some(stop_reason) = stop_reason {
+        result["model_stop_reason"] = stop_reason;
+    }
+    if model_tool_call.is_none() {
+        // Preserve the raw reply when it does not parse into the tool_use
+        // shape, so the caller can see what the model actually returned.
+        result["model_response"] = Value::String(response_text.to_string());
+    }
+
+    ComputerUseOutput {
+        action: input.action.clone(),
+        result: result.to_string(),
+        screenshot_base64: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screenshot_input() -> ComputerUseInput {
+        ComputerUseInput {
+            action: "screenshot".to_string(),
+            coordinate: None,
+            text: None,
+            keys: None,
+            direction: None,
+            amount: None,
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn anthropic_reply_is_reported_as_not_executed_with_the_tool_call() {
+        let response = serde_json::json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "tool_use",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "computer",
+                "input": {"action": "screenshot"}
+            }]
+        })
+        .to_string();
+        let requested = serde_json::json!({"action": "screenshot"});
+
+        let output = anthropic_not_executed_output(&screenshot_input(), &requested, &response);
+        let result: Value = serde_json::from_str(&output.result).unwrap();
+
+        assert_eq!(output.action, "screenshot");
+        assert_eq!(result["executed"], serde_json::json!(false));
+        assert_eq!(result["status"], "not_executed");
+        assert_eq!(result["requested_action"], requested);
+        assert_eq!(result["model_tool_call"]["id"], "toolu_1");
+        assert_eq!(result["model_tool_call"]["input"]["action"], "screenshot");
+        assert_eq!(result["model_stop_reason"], "tool_use");
+        assert!(output.screenshot_base64.is_none());
+    }
+
+    #[test]
+    fn anthropic_reply_without_a_tool_call_keeps_the_raw_response() {
+        let output = anthropic_not_executed_output(
+            &screenshot_input(),
+            &serde_json::json!({"action": "screenshot"}),
+            "not json",
+        );
+        let result: Value = serde_json::from_str(&output.result).unwrap();
+
+        assert_eq!(result["executed"], serde_json::json!(false));
+        assert!(result["model_tool_call"].is_null());
+        assert_eq!(result["model_response"], "not json");
+        assert!(output.screenshot_base64.is_none());
     }
 }

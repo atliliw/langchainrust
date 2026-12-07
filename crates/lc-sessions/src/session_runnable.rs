@@ -62,10 +62,12 @@ where
     async fn invoke(
         &self,
         (session_id, user_message): (String, String),
-        _config: Option<RunnableConfig>,
+        config: Option<RunnableConfig>,
     ) -> Result<String, LcelError> {
+        // FA-121: forward the caller's config (cancellation, callbacks, sampling
+        // overrides) to the model instead of discarding it.
         self.manager
-            .chat(&session_id, self.llm.as_ref(), user_message)
+            .chat_with_config(&session_id, self.llm.as_ref(), user_message, config)
             .await
             .map_err(|e| LcelError::Chain(format!("session chat: {e}")))
     }
@@ -85,6 +87,7 @@ mod tests {
     struct MockChat {
         response: String,
         received: Arc<Mutex<Vec<Vec<Message>>>>,
+        configs: Arc<Mutex<Vec<Option<RunnableConfig>>>>,
     }
 
     impl MockChat {
@@ -92,11 +95,16 @@ mod tests {
             Self {
                 response: response.to_string(),
                 received: Arc::new(Mutex::new(Vec::new())),
+                configs: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
         async fn received(&self) -> Vec<Vec<Message>> {
             self.received.lock().await.clone()
+        }
+
+        async fn configs(&self) -> Vec<Option<RunnableConfig>> {
+            self.configs.lock().await.clone()
         }
     }
 
@@ -142,9 +150,10 @@ mod tests {
         async fn invoke(
             &self,
             input: Vec<Message>,
-            _config: Option<RunnableConfig>,
+            config: Option<RunnableConfig>,
         ) -> Result<LLMResult, Self::Error> {
             self.received.lock().await.push(input);
+            self.configs.lock().await.push(config);
             Ok(LLMResult {
                 content: self.response.clone(),
                 model: "mock".to_string(),
@@ -271,5 +280,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, "reply".len());
+    }
+
+    /// FA-121: the caller's `RunnableConfig` (sampling overrides, tags, ...) must
+    /// reach the model instead of being discarded by the session adapter.
+    #[tokio::test]
+    async fn session_runnable_forwards_invocation_config() {
+        let (manager, step, llm) = test_step();
+        let session_id = manager.create_session().await.unwrap();
+
+        let config = RunnableConfig {
+            temperature: Some(0.25),
+            max_tokens: Some(64),
+            tags: vec!["probe".to_string()],
+            ..RunnableConfig::default()
+        };
+        step.invoke((session_id, "hi".to_string()), Some(config))
+            .await
+            .unwrap();
+
+        let configs = llm.configs().await;
+        assert_eq!(configs.len(), 1);
+        let forwarded = configs[0]
+            .as_ref()
+            .expect("the invocation config must not be dropped");
+        assert_eq!(forwarded.temperature, Some(0.25));
+        assert_eq!(forwarded.max_tokens, Some(64));
+        assert_eq!(forwarded.tags, vec!["probe".to_string()]);
     }
 }

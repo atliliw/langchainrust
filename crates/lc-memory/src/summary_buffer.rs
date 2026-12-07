@@ -190,14 +190,24 @@ impl<M: BaseChatModel> ConversationSummaryBufferMemory<M> {
         self.counter.count_tokens(text) as usize
     }
 
-    /// Rebuild `chat_memory` to contain exactly the kept-window `kept`
-    /// messages, dropping bare Tool messages and AI messages that carry
-    /// `tool_calls` (their Tool results are gone — mirroring summary.rs H-M2).
-    /// Shared by the summary-success path and the §3.3 persistent-failure prune,
-    /// so both keep the buffer bounded to the window.
+    /// Rebuild `chat_memory` to contain exactly the kept-window `kept` messages.
+    ///
+    /// FA-82: `kept` is a contiguous, already-pruned suffix, so every assistant
+    /// `tool_calls` message in it is followed by its tool result(s). Keeping the whole
+    /// suffix preserves complete call/result pairs; the old rebuild dropped both, which
+    /// silently lost tool observations that the summary (covering only the removed
+    /// prefix) never captured. A leading `Tool` message can only be an orphan (its call
+    /// fell outside the suffix), so it is dropped defensively.
+    ///
+    /// Shared by the summary-success path and the §3.3 persistent-failure prune, so both
+    /// keep the buffer bounded to the window.
     fn retain_to_window(&mut self, kept: &[Message]) {
         self.chat_memory.clear();
-        for msg in kept {
+        let first_kept = kept
+            .iter()
+            .position(|msg| !matches!(msg.message_type, MessageType::Tool { .. }))
+            .unwrap_or(kept.len());
+        for msg in &kept[first_kept..] {
             // H-5: preserve each surviving message's `Message::id` (persistence
             // lineage) through the rebuild. The `add_*_message` helpers mint a
             // fresh id-less `Message`; on the next persistent save
@@ -206,12 +216,7 @@ impl<M: BaseChatModel> ConversationSummaryBufferMemory<M> {
             // the Mongo doc regrows on EVERY summary (violating M13). Cloning the
             // surviving message keeps its id, so the re-read snapshot dedups
             // against the remote by identity instead of being re-appended.
-            let keep = matches!(msg.message_type, MessageType::Human)
-                || (matches!(msg.message_type, MessageType::AI) && msg.tool_calls.is_none())
-                || matches!(msg.message_type, MessageType::System);
-            if keep {
-                self.chat_memory.add_message(msg.clone());
-            }
+            self.chat_memory.add_message(msg.clone());
         }
     }
 
@@ -304,6 +309,14 @@ where
         vec![&self.memory_key]
     }
 
+    fn input_key(&self) -> &str {
+        &self.input_key
+    }
+
+    fn output_key(&self) -> &str {
+        &self.output_key
+    }
+
     async fn load_memory_variables(
         &self,
         _inputs: &HashMap<String, String>,
@@ -312,7 +325,16 @@ where
 
         let buffer = self.buffer.clone();
         let messages = self.chat_memory.messages();
-        let pruned = self.prune_messages(messages);
+        // FA-79: while summarization is failing, the retained raw messages are the
+        // only copy of the not-yet-summarized history (the summary is stale). Pruning
+        // them to the token window hid everything below the window behind that stale
+        // summary, so those turns were absent from the model context until a retry
+        // happened to succeed. Expose them all until summarization recovers.
+        let pruned = if self.consecutive_summary_failures > 0 {
+            messages.to_vec()
+        } else {
+            self.prune_messages(messages)
+        };
 
         if self.return_messages {
             let mut all_messages = Vec::new();
@@ -354,6 +376,20 @@ where
         }
 
         Ok(result)
+    }
+
+    /// FA-140/FA-161: `buffer` holds the running summary, which is exactly the
+    /// slot an inherited compacted prefix belongs in. The pruned window still
+    /// renders after it, so the fork keeps both summary and recent turns.
+    /// Returns true.
+    fn set_compacted_summary(&mut self, summary: String) -> bool {
+        if self.buffer.is_empty() {
+            self.buffer = summary;
+        } else {
+            self.buffer.push('\n');
+            self.buffer.push_str(&summary);
+        }
+        true
     }
 
     async fn save_context(
@@ -750,5 +786,86 @@ mod tests {
         memory.save_context(&inputs, &outputs).await.unwrap();
         assert_eq!(memory.buffer().await, "summary-b");
         assert!(memory.last_summary_error().is_none());
+    }
+
+    /// FA-79: a transient summarization failure keeps the old messages for a retry.
+    /// Loading must not prune them away behind the stale summary — the model would lose
+    /// every turn below the token window until a retry succeeded.
+    #[tokio::test]
+    async fn failed_summary_keeps_unsummarized_turns_visible_on_load() {
+        let llm = MockLlm::new(vec![Err("summarizer down".to_string()); 10]);
+        let mut memory: ConversationSummaryBufferMemory<MockLlm> =
+            ConversationSummaryBufferMemory::new(llm, 10)
+                .with_counter(std::sync::Arc::new(CharRatioCounter::new(4)))
+                // Stay below the force-prune threshold so the retained backlog
+                // (the state under test) is not deliberately discarded.
+                .with_max_consecutive_summary_failures(10);
+
+        // Six messages of ~7 tokens each: the 10-token window would keep only the
+        // newest message, hiding the earlier turns that the failed summary never
+        // captured.
+        for (i, marker) in ["turn-one", "turn-two", "turn-three"].iter().enumerate() {
+            let content = format!("{marker}-padding-content-pad");
+            let inputs = HashMap::from([("input".to_string(), content.clone())]);
+            let outputs = HashMap::from([("output".to_string(), format!("{content}-{i}"))]);
+            memory.save_context(&inputs, &outputs).await.unwrap();
+        }
+
+        assert!(memory.last_summary_error().is_some());
+        // The raw messages are still retained for the next retry.
+        assert_eq!(memory.chat_memory().len(), 6);
+
+        let vars = memory.load_memory_variables(&HashMap::new()).await.unwrap();
+        let history = vars.get("history").unwrap().as_str().unwrap();
+        assert!(
+            history.contains("turn-one") && history.contains("turn-two"),
+            "unsummarized turns must remain visible while the summary retry is pending: {history:?}"
+        );
+    }
+
+    /// FA-82: pruning after a successful summary must not drop a retained assistant
+    /// tool call and its result when the summary only covers the removed prefix.
+    #[test]
+    fn retain_to_window_keeps_complete_tool_pairs() {
+        let llm = MockLlm::new(vec![]);
+        let mut memory: ConversationSummaryBufferMemory<MockLlm> =
+            ConversationSummaryBufferMemory::new(llm, 1000);
+
+        let call = Message::ai_with_tool_calls(
+            "",
+            vec![lc_shared::ToolCall::builder("c1")
+                .name("search")
+                .arguments("{}")
+                .build()],
+        );
+        let observation = Message::tool("c1", "tool observation");
+        let window = vec![
+            call,
+            observation,
+            Message::human("follow-up question"),
+            Message::ai("follow-up answer"),
+        ];
+
+        memory.retain_to_window(&window);
+
+        let rebuilt = memory.chat_memory().messages();
+        assert_eq!(
+            rebuilt.len(),
+            4,
+            "the complete retained tool pair must survive the summary rebuild"
+        );
+        assert!(
+            rebuilt
+                .iter()
+                .any(|m| matches!(m.message_type, MessageType::AI) && m.tool_calls.is_some()),
+            "the assistant tool call was dropped"
+        );
+        assert!(
+            rebuilt
+                .iter()
+                .any(|m| matches!(m.message_type, MessageType::Tool { .. })
+                    && m.content == "tool observation"),
+            "the tool result was dropped"
+        );
     }
 }

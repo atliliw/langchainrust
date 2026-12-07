@@ -49,12 +49,38 @@ const INSTRUCTIONS_PER_MS: u64 = 1_000;
 /// WASI errno we emit when a memory access or fd is invalid.
 const EIO_ERRNO: i32 = 5;
 
+/// WASI errno for an invalid argument (used when a write supplies too many iovecs).
+const EINVAL_ERRNO: i32 = 28;
+
+/// WASI errno for a request larger than the host capture limit ("file too big").
+const EFBIG_ERRNO: i32 = 22;
+
 /// Upper bound on bytes a single `fd_write` iovec may copy out of guest memory (F-05).
 ///
 /// Guarding only against the guest's declared memory size is not enough: wasm may declare a
 /// multi-GiB linear memory, so a capable guest could still ask the host to allocate ~4 GiB in
 /// one iovec. This absolute cap bounds that allocation regardless of the module's memory type.
 const MAX_FD_WRITE_BYTES: usize = 1 << 20; // 1 MiB per iovec
+
+/// Upper bound on the number of iovecs one `fd_write` call may supply (FA-131).
+///
+/// The host reads and copies each descriptor; without a bound the guest chooses how much
+/// host work one call performs.
+const MAX_FD_WRITE_IOVECS: usize = 1_024;
+
+/// Upper bound on the total bytes one `fd_write` call may copy out of guest memory (FA-131).
+///
+/// Bound the whole call, not just each iovec, so many valid descriptors cannot add up to an
+/// arbitrarily large host allocation.
+const MAX_FD_WRITE_TOTAL_BYTES: usize = 1 << 20; // 1 MiB per call
+
+/// Upper bound on the cumulative stdout + stderr captured during one run (FA-131).
+///
+/// Host-side copying and buffering are not charged as guest instructions, so a small guest
+/// that writes repeatedly inside its fuel budget must still not grow host memory without
+/// limit. Once the budget is exhausted `fd_write` fails with `EFBIG`; the run itself can
+/// still finish normally.
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 4 << 20; // 4 MiB combined per run
 
 /// Upper bound on bytes a single `random_get` call may produce (F-32).
 ///
@@ -118,6 +144,37 @@ fn is_out_of_fuel(e: &wasmi::Error) -> bool {
     s.contains("out of fuel") || s.contains("all fuel consumed")
 }
 
+/// Returns the WASI exit status when `error` is the trap raised by `proc_exit`.
+///
+/// WASI `proc_exit` is non-returning; the host surfaces it as an `i32` exit trap so no
+/// instruction after the call runs. That trap is a normal termination, not a failure
+/// (FA-132).
+fn guest_exit_status(error: &wasmi::Error) -> Option<i32> {
+    match error {
+        wasmi::Error::Trap(trap) => trap.i32_exit_status(),
+        _ => None,
+    }
+}
+
+/// Maps a trap from instantiation or execution onto the sandbox error surface.
+fn map_runtime_error(error: &wasmi::Error, timeout_ms: u64, context: &str) -> SandboxError {
+    if is_out_of_fuel(error) {
+        SandboxError::Timeout(timeout_ms)
+    } else {
+        SandboxError::Runtime(format!("{context}: {error}"))
+    }
+}
+
+/// Builds a [`RunResult`] from the captured host state.
+fn finish_run(state: WasiState, started_at: Instant) -> RunResult {
+    RunResult {
+        stdout: String::from_utf8_lossy(&state.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&state.stderr).into_owned(),
+        exit_code: state.exit_code,
+        execution_time_ms: started_at.elapsed().as_millis() as u64,
+    }
+}
+
 /// Read a `u32` (little-endian) from guest memory at `offset`, else a WASI errno.
 fn read_u32(mem: &wasmi::Memory, ctx: impl wasmi::AsContextMut, offset: usize) -> Result<u32, i32> {
     let mut b = [0u8; 4];
@@ -147,14 +204,22 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
             else {
                 return EIO_ERRNO;
             };
-            let mut bytes: Vec<u8> = Vec::new();
-            for i in 0..iovs_len {
-                let off = (iovs + i * 8) as usize;
+            // FA-131: bound the guest-supplied descriptor count before doing any work.
+            if iovs_len < 0 || iovs_len as usize > MAX_FD_WRITE_IOVECS {
+                return EINVAL_ERRNO;
+            }
+            let mem_size = mem.current_pages(&mut caller).to_bytes().unwrap_or(0);
+            let mut descriptors: Vec<(usize, usize)> = Vec::with_capacity(iovs_len as usize);
+            let mut total = 0usize;
+            for i in 0..iovs_len as usize {
+                // Compute with `usize` and saturate: a negative/huge `iovs` pointer must become
+                // an out-of-bounds read (EIO), not an i32 overflow or an invalid slice.
+                let off = (iovs as usize).saturating_add(i * 8);
                 let ptr = match read_u32(&mem, &mut caller, off) {
                     Ok(v) => v as usize,
                     Err(e) => return e,
                 };
-                let len = match read_u32(&mem, &mut caller, off + 4) {
+                let len = match read_u32(&mem, &mut caller, off.saturating_add(4)) {
                     Ok(v) => v as usize,
                     Err(e) => return e,
                 };
@@ -164,20 +229,48 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
                 // fuel only metered guest instructions, not this memcpy. Bound the request
                 // against the actual guest memory AND an absolute cap before allocating;
                 // an out-of-range length now returns an error instead of OOM-ing the host.
-                let mem_size = mem.current_pages(&mut caller).to_bytes().unwrap_or(0);
                 if len > MAX_FD_WRITE_BYTES || ptr.saturating_add(len) > mem_size {
                     return EIO_ERRNO;
                 }
-                let mut chunk = vec![0u8; len];
-                if mem.read(&mut caller, ptr, &mut chunk).is_err() {
+                // Bound the whole call as well: many valid iovecs must not add up to an
+                // unbounded host copy.
+                total = match total.checked_add(len) {
+                    Some(total) if total <= MAX_FD_WRITE_TOTAL_BYTES => total,
+                    _ => return EFBIG_ERRNO,
+                };
+                descriptors.push((ptr, len));
+            }
+
+            // Check the per-run capture budget before copying anything, so a call that cannot
+            // be stored does no host copy work at all.
+            if fd != 1 && fd != 2 {
+                // Only stdout/stderr are exposed; any other fd is a hard error.
+                return EIO_ERRNO;
+            }
+            let captured = match caller
+                .data()
+                .stdout
+                .len()
+                .checked_add(caller.data().stderr.len())
+            {
+                Some(captured) => captured,
+                None => return EFBIG_ERRNO,
+            };
+            if captured.saturating_add(total) > MAX_CAPTURED_OUTPUT_BYTES {
+                return EFBIG_ERRNO;
+            }
+
+            let mut bytes: Vec<u8> = Vec::with_capacity(total);
+            for (ptr, len) in descriptors {
+                let start = bytes.len();
+                bytes.resize(start + len, 0u8);
+                if mem.read(&mut caller, ptr, &mut bytes[start..]).is_err() {
                     return EIO_ERRNO;
                 }
-                bytes.extend_from_slice(&chunk);
             }
             match fd {
                 1 => caller.data_mut().stdout.extend_from_slice(&bytes),
                 2 => caller.data_mut().stderr.extend_from_slice(&bytes),
-                // Only stdout/stderr are exposed; any other fd is a hard error.
                 _ => return EIO_ERRNO,
             }
             let count = bytes.len() as u32;
@@ -199,13 +292,15 @@ fn register_wasi(linker: &mut wasmi::Linker<WasiState>) -> Result<(), wasmi::err
         |_: wasmi::Caller<'_, WasiState>, _fd: i32| -> i32 { 0 },
     )?;
 
-    // proc_exit(code): capture the exit code; the guest is expected to return afterwards
-    // (a well-formed `_start` ends right after calling it).
+    // proc_exit(code): WASI declares this non-returning. Record the code and trap with the
+    // classic i32 exit status so instructions after the call cannot execute and no later
+    // loop can turn an intended exit into a timeout (FA-132).
     linker.func_wrap(
         WASI_PV1,
         "proc_exit",
-        |mut caller: wasmi::Caller<'_, WasiState>, code: i32| {
+        |mut caller: wasmi::Caller<'_, WasiState>, code: i32| -> Result<(), wasmi::core::Trap> {
             caller.data_mut().exit_code = code;
+            Err(wasmi::core::Trap::i32_exit(code))
         },
     )?;
 
@@ -386,7 +481,7 @@ impl CodeSandbox for WasmSandbox {
             return Err(SandboxError::UnsupportedLanguage(language.to_string()));
         }
 
-        let start = Instant::now();
+        let started_at = Instant::now();
 
         // `wat` accepts both text (`(module ...)`) and already-binary wasm.
         let wasm_bytes = wat::parse_str(code)
@@ -395,23 +490,34 @@ impl CodeSandbox for WasmSandbox {
             .map_err(|e| SandboxError::Runtime(format!("wasm compile: {e}")))?;
 
         let mut store = wasmi::Store::new(&self.engine, WasiState::new());
-        let mut linker = wasmi::Linker::<WasiState>::new(&self.engine);
-        register_wasi(&mut linker).map_err(|e| SandboxError::Runtime(format!("wasi link: {e}")))?;
 
-        let instance = linker
-            .instantiate(&mut store, &module)
-            .map_err(|e| SandboxError::Runtime(format!("wasm instantiation: {e}")))?
-            .start(&mut store)
-            .map_err(|e| SandboxError::Runtime(format!("wasm start: {e}")))?;
-
-        // Deterministic execution budget derived from the caller's timeout. Fuel is consumed
-        // per instruction; exhausting it traps as out-of-fuel → SandboxError::Timeout.
+        // FA-138: grant the fuel budget before instantiation. wasmi runs the module's
+        // start section inside `InstancePre::start`, so allocating fuel afterwards left
+        // the start section with no budget (and unable to execute at all). The start
+        // section and `_start` now share one deterministic budget derived from `timeout_ms`.
         let fuel = timeout_ms
             .saturating_mul(INSTRUCTIONS_PER_MS)
             .max(INSTRUCTIONS_PER_MS);
         store
             .add_fuel(fuel)
             .map_err(|e| SandboxError::Runtime(format!("fuel budget: {e}")))?;
+
+        let mut linker = wasmi::Linker::<WasiState>::new(&self.engine);
+        register_wasi(&mut linker).map_err(|e| SandboxError::Runtime(format!("wasi link: {e}")))?;
+
+        let instance = match linker.instantiate(&mut store, &module) {
+            Ok(instance_pre) => match instance_pre.start(&mut store) {
+                Ok(instance) => instance,
+                Err(e) => {
+                    // A start section that calls `proc_exit` ends the run normally.
+                    if guest_exit_status(&e).is_some() {
+                        return Ok(finish_run(store.into_data(), started_at));
+                    }
+                    return Err(map_runtime_error(&e, timeout_ms, "wasm start"));
+                }
+            },
+            Err(e) => return Err(SandboxError::Runtime(format!("wasm instantiation: {e}"))),
+        };
 
         // Run the program's `_start`. Missing `_start` (a pure library) is not an error; use
         // the dynamic `Func` path so a `_start` that returns an errno still runs and we can
@@ -421,22 +527,14 @@ impl CodeSandbox for WasmSandbox {
             .and_then(wasmi::Extern::into_func)
         {
             if let Err(e) = start.call(&mut store, &[], &mut []) {
-                return if is_out_of_fuel(&e) {
-                    Err(SandboxError::Timeout(timeout_ms))
-                } else {
-                    Err(SandboxError::Runtime(format!("wasm runtime: {e}")))
-                };
+                // `proc_exit` traps on purpose and has already recorded the exit code.
+                if guest_exit_status(&e).is_none() {
+                    return Err(map_runtime_error(&e, timeout_ms, "wasm runtime"));
+                }
             }
         }
 
-        let execution_time_ms = start.elapsed().as_millis() as u64;
-        let state = store.into_data();
-        Ok(RunResult {
-            stdout: String::from_utf8_lossy(&state.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&state.stderr).into_owned(),
-            exit_code: state.exit_code,
-            execution_time_ms,
-        })
+        Ok(finish_run(store.into_data(), started_at))
     }
 }
 
@@ -520,6 +618,113 @@ mod tests {
             (func $_start
                 (call $random_get (i32.const 0) (i32.const 2147483647))
                 (drop)
+                (call $proc_exit (i32.const 0))
+            )
+            (export "_start" (func $_start))
+        )
+    "#;
+
+    /// FA-132: `proc_exit` is non-returning. Everything after the call must not run; without
+    /// the trap the host would continue and capture the "after exit" write.
+    const EXIT_THEN_WRITE_WAT: &str = r#"
+        (module
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (memory 1)
+            (data (i32.const 16) "after exit\n")
+            (export "memory" (memory 0))
+            (func $_start
+                (call $proc_exit (i32.const 7))
+                ;; Valid wasm that a correct host must never reach.
+                (i32.store (i32.const 0) (i32.const 16))
+                (i32.store (i32.const 4) (i32.const 11))
+                (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 32))
+                (drop)
+            )
+            (export "_start" (func $_start))
+        )
+    "#;
+
+    /// FA-132/FA-138: the module's start section exits before `_start` runs.
+    const START_SECTION_EXIT_WAT: &str = r#"
+        (module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (func $init (call $proc_exit (i32.const 3)))
+            (start $init)
+            (func $_start (call $proc_exit (i32.const 9)))
+            (export "_start" (func $_start))
+        )
+    "#;
+
+    /// FA-138: a start section that never terminates. It must consume the fuel budget and
+    /// surface as a timeout instead of running unbudgeted.
+    const START_SECTION_LOOP_WAT: &str = r#"
+        (module
+            (func $init (loop $l (br $l)))
+            (start $init)
+            (func $_start)
+            (export "_start" (func $_start))
+        )
+    "#;
+
+    /// FA-131: more iovecs than the host accepts (1025 > MAX_FD_WRITE_IOVECS).
+    const TOO_MANY_IOVECS_WAT: &str = r#"
+        (module
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (memory 1)
+            (export "memory" (memory 0))
+            (func $_start
+                (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1025) (i32.const 32))
+                (drop)
+                (call $proc_exit (i32.const 0))
+            )
+            (export "_start" (func $_start))
+        )
+    "#;
+
+    /// FA-131: two valid 1 MiB iovecs sum to 2 MiB, over the per-call total cap.
+    const OVERSIZED_IOVEC_TOTAL_WAT: &str = r#"
+        (module
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (memory 17)
+            (export "memory" (memory 0))
+            (func $_start
+                ;; Two descriptors both covering the same 1 MiB region.
+                (i32.store (i32.const 1048576) (i32.const 0))
+                (i32.store (i32.const 1048580) (i32.const 1048576))
+                (i32.store (i32.const 1048584) (i32.const 0))
+                (i32.store (i32.const 1048588) (i32.const 1048576))
+                (call $fd_write (i32.const 1) (i32.const 1048576) (i32.const 2) (i32.const 1048592))
+                (drop)
+                (call $proc_exit (i32.const 0))
+            )
+            (export "_start" (func $_start))
+        )
+    "#;
+
+    /// FA-131: four 1 MiB writes fill the 4 MiB per-run capture budget; the fifth is rejected,
+    /// so a guest cannot grow captured output without bound.
+    const EXCESSIVE_CAPTURED_OUTPUT_WAT: &str = r#"
+        (module
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (memory 17)
+            (export "memory" (memory 0))
+            (func $write_mib
+                (i32.store (i32.const 1048576) (i32.const 0))
+                (i32.store (i32.const 1048580) (i32.const 1048576))
+                (call $fd_write (i32.const 1) (i32.const 1048576) (i32.const 1) (i32.const 1048592))
+                (drop)
+            )
+            (func $_start
+                (call $write_mib)
+                (call $write_mib)
+                (call $write_mib)
+                (call $write_mib)
+                ;; The fifth write must be rejected with EFBIG and copy nothing.
+                (call $write_mib)
                 (call $proc_exit (i32.const 0))
             )
             (export "_start" (func $_start))
@@ -617,5 +822,79 @@ mod tests {
             run.execution_time_ms < 1_000,
             "oversized random_get was slow"
         );
+    }
+
+    /// FA-132: code after `proc_exit` must not execute, and the exit status must be preserved.
+    #[tokio::test]
+    async fn proc_exit_stops_guest_execution() {
+        let sandbox = WasmSandbox::new();
+        let run = sandbox
+            .run(EXIT_THEN_WRITE_WAT, Language::Wasm, 1_000)
+            .await
+            .expect("proc_exit is a normal termination");
+        assert_eq!(run.exit_code, 7);
+        assert_eq!(run.stdout, "", "instructions after proc_exit must not run");
+    }
+
+    /// FA-132: a start section that exits terminates the run before `_start`.
+    #[tokio::test]
+    async fn start_section_proc_exit_terminates_the_run() {
+        let sandbox = WasmSandbox::new();
+        let run = sandbox
+            .run(START_SECTION_EXIT_WAT, Language::Wasm, 1_000)
+            .await
+            .expect("start-section exit is a normal termination");
+        assert_eq!(
+            run.exit_code, 3,
+            "_start must not override the start section's exit"
+        );
+    }
+
+    /// FA-138: the start section runs with the run's fuel budget; an endless one times out.
+    #[tokio::test]
+    async fn start_section_loop_consumes_fuel_and_times_out() {
+        let sandbox = WasmSandbox::new();
+        let result = sandbox.run(START_SECTION_LOOP_WAT, Language::Wasm, 1).await;
+        match result {
+            Err(SandboxError::Timeout(ms)) => assert_eq!(ms, 1),
+            other => panic!("expected Timeout from the start section, got: {:?}", other),
+        }
+    }
+
+    /// FA-131: an oversized iovec count is rejected before the host loops over it.
+    #[tokio::test]
+    async fn too_many_iovecs_are_rejected() {
+        let sandbox = WasmSandbox::new();
+        let run = sandbox
+            .run(TOO_MANY_IOVECS_WAT, Language::Wasm, 1_000)
+            .await
+            .expect("module should run (host rejects the iovec count)");
+        assert_eq!(run.exit_code, 0);
+        assert_eq!(run.stdout, "");
+    }
+
+    /// FA-131: many valid iovecs may not add up past the per-call byte cap.
+    #[tokio::test]
+    async fn oversized_iovec_total_is_rejected() {
+        let sandbox = WasmSandbox::new();
+        let run = sandbox
+            .run(OVERSIZED_IOVEC_TOTAL_WAT, Language::Wasm, 1_000)
+            .await
+            .expect("module should run (host rejects the oversized total)");
+        assert_eq!(run.exit_code, 0);
+        assert_eq!(run.stdout, "");
+        assert!(run.execution_time_ms < 1_000, "oversized write was slow");
+    }
+
+    /// FA-131: cumulative stdout/stderr is capped per run; writes past the cap are rejected.
+    #[tokio::test]
+    async fn captured_output_is_capped_per_run() {
+        let sandbox = WasmSandbox::new();
+        let run = sandbox
+            .run(EXCESSIVE_CAPTURED_OUTPUT_WAT, Language::Wasm, 1_000)
+            .await
+            .expect("module should run (host rejects the over-budget write)");
+        assert_eq!(run.exit_code, 0);
+        assert_eq!(run.stdout.len(), MAX_CAPTURED_OUTPUT_BYTES);
     }
 }

@@ -35,6 +35,13 @@
 //! `tasks/send` idempotent: re-sending the same id returns the already
 //! created task instead of running the chain twice.
 //!
+//! **Scope of `message_id` idempotency (FA-65):** the table lives inside this
+//! `A2AServer` instance (and, for [`FileTaskStore`](crate::store::FileTaskStore),
+//! the task data in one directory). It does **not** coordinate with another
+//! independent A2A server. Reusing an id across fallback agents therefore only
+//! deduplicates when those agents share one durable idempotency authority; a
+//! client cannot assume exactly-once delivery across independent servers.
+//!
 //! # Task Persistence (P1-1)
 //!
 //! Tasks are stored through the [`TaskStore`] trait, defaulting to an
@@ -107,24 +114,48 @@ use execution::{
 use handlers::{forbidden, publish_status, task_details_response, task_not_found};
 use message::extract_message;
 
+/// Error surfaced by `task_scoped_stream` when the broadcast buffer lagged.
+///
+/// Falling behind used to be swallowed (`item.ok()?`), so the subscriber kept
+/// consuming a stream with silently missing task-state events. It is now an
+/// explicit item: the caller knows the sequence has a gap.
+#[cfg(feature = "axum")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TaskStreamError {
+    /// The subscriber fell behind and this many events were dropped.
+    #[error("task event stream lagged; {skipped} event(s) were dropped")]
+    Lagged {
+        /// Number of events the broadcast dropped before this error.
+        skipped: u64,
+    },
+}
+
+/// Boxed stream of task-scoped push notifications, with explicit lag errors.
+#[cfg(feature = "axum")]
+pub type TaskEventStream = std::pin::Pin<
+    Box<dyn tokio_stream::Stream<Item = Result<TaskPushNotification, TaskStreamError>> + Send>,
+>;
+
 /// Wraps a raw broadcast receiver as a stream narrowed to one task id
 /// (0.27.0 T2: multi-way concurrency protection).
 ///
 /// The process-global bus delivers every task's [`TaskPushNotification`] to
 /// every subscriber; this drops any event whose task id does not match
 /// `task_id`, so back-to-back tasks on the same bus surface to their own
-/// consumers independently (backpressure / lag are handled by dropping, with
-/// a lagged broadcast surfacing as an ended stream rather than cross-talk).
+/// consumers independently. A lagged broadcast is surfaced as
+/// [`TaskStreamError::Lagged`] instead of being silently skipped.
 #[cfg(feature = "axum")]
 fn task_scoped_stream(
     rx: broadcast::Receiver<TaskPushNotification>,
     task_id: String,
-) -> std::pin::Pin<Box<dyn tokio_stream::Stream<Item = TaskPushNotification> + Send>> {
+) -> TaskEventStream {
     use tokio_stream::StreamExt;
     Box::pin(
-        tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |item| {
-            let notification = item.ok()?;
-            (notification.id() == task_id.as_str()).then_some(notification)
+        tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |item| match item {
+            Ok(notification) => (notification.id() == task_id.as_str()).then_some(Ok(notification)),
+            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
+                Some(Err(TaskStreamError::Lagged { skipped }))
+            }
         }),
     )
 }
@@ -192,6 +223,11 @@ impl MessageIdTable {
 
     fn remove(&mut self, mid: &str) {
         self.map.remove(mid);
+        // Drop the insertion-order entry too. Leaving it behind grew `order`
+        // without bound for every aborted send.
+        if let Some(position) = self.order.iter().position(|stored| stored == mid) {
+            self.order.remove(position);
+        }
     }
 }
 
@@ -252,7 +288,8 @@ impl CancelSignal {
 /// Tasks are stored through the [`TaskStore`] trait so that `tasks/get` can
 /// retrieve them and `tasks/cancel` can transition their status. When the
 /// default in-memory store exceeds its capacity, the least recently updated
-/// task is evicted (LRU).
+/// **terminal** task is evicted (LRU); live/running tasks are never discarded
+/// and may cause temporary overflow (FA-69).
 pub struct A2AServer {
     /// The underlying chain/agent.
     chain: Arc<dyn BaseChain>,
@@ -266,6 +303,12 @@ pub struct A2AServer {
     /// by an in-flight request whose task has not been created yet; concurrent
     /// retries with the same id see it and are rejected instead of
     /// double-executing. The table is bounded (see [`MAX_MESSAGE_IDS`]).
+    ///
+    /// The table is **per server instance**: it neither persists nor
+    /// coordinates with another independent server, so the same `message_id`
+    /// deduplicates only against this server (FA-65). Clients must not treat a
+    /// reused id as exactly-once across fallback agents unless those agents
+    /// share a durable idempotency authority.
     message_ids: Arc<RwLock<MessageIdTable>>,
     /// Task ids currently being resumed by `tasks/send_continue`.
     ///
@@ -395,7 +438,11 @@ impl A2AServer {
         self
     }
 
-    /// Set the maximum number of tasks before LRU eviction.
+    /// Set the soft maximum number of tasks before LRU eviction.
+    ///
+    /// Only **terminal** tasks are evicted (FA-69): while every stored task is
+    /// still live, the store temporarily exceeds this cap rather than dropping
+    /// a running task whose worker may still persist a result.
     ///
     /// Replaces the store with a fresh in-memory store of the given capacity,
     /// discarding any tasks stored so far. Call this before sending tasks.
@@ -477,11 +524,7 @@ impl A2AServer {
     ///
     /// Returns `None` when streaming was not enabled with `with_streaming`.
     #[cfg(feature = "axum")]
-    pub fn subscribe_task(
-        &self,
-        task_id: impl Into<String>,
-    ) -> Option<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = TaskPushNotification> + Send>>>
-    {
+    pub fn subscribe_task(&self, task_id: impl Into<String>) -> Option<TaskEventStream> {
         self.event_bus
             .as_ref()
             .map(|tx| task_scoped_stream(tx.subscribe(), task_id.into()))
@@ -946,7 +989,12 @@ impl A2AServer {
                             "message id {mid} referenced task {task_id} that is no longer \
                              stored (evicted/expired); reclaiming the id"
                         );
-                        self.claim_message_id(mid).await
+                        // `claim_message_id` cannot reclaim here: it treats a
+                        // non-empty mapping as a finished send and returns the
+                        // stale task id again, so the caller aborts without
+                        // clearing the reservation and every retry re-runs the
+                        // chain. Replace the stale mapping with an in-flight one.
+                        self.reclaim_message_id(mid, &task_id).await
                     }
                 };
             }
@@ -962,6 +1010,35 @@ impl A2AServer {
         match guard.get(mid).cloned() {
             Some(task_id) if !task_id.is_empty() => Ok(Some(task_id)), // finished concurrently
             Some(_) => Err(()),                                        // claimed concurrently
+            None => {
+                guard.insert(mid.to_string(), String::new());
+                Ok(None)
+            }
+        }
+    }
+
+    /// Replaces a mapping that points at an evicted/expired task with a fresh
+    /// in-flight reservation, atomically.
+    ///
+    /// The stale mapping must still be the one observed by the caller: between
+    /// the read and this write another request may have finished a real task
+    /// for `mid`, in which case that result is returned instead of stealing it.
+    async fn reclaim_message_id(
+        &self,
+        mid: &str,
+        stale_task_id: &str,
+    ) -> Result<Option<String>, ()> {
+        let mut guard = self.message_ids.write().await;
+        match guard.get(mid).map(String::as_str) {
+            Some(current) if current == stale_task_id => {
+                guard.remove(mid);
+                guard.insert(mid.to_string(), String::new());
+                Ok(None)
+            }
+            // Another request is currently processing this id.
+            Some("") => Err(()),
+            // A concurrent send already rebound it to a live task.
+            Some(current) => Ok(Some(current.to_string())),
             None => {
                 guard.insert(mid.to_string(), String::new());
                 Ok(None)

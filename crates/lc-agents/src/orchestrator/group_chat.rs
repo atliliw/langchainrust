@@ -191,27 +191,98 @@ impl Default for GroupChatConfig {
     }
 }
 
+/// What one transcript line represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMessageKind {
+    /// A participant produced real output.
+    #[default]
+    Speak,
+    /// A worker failed; `content` is a [`worker_failure_content`] placeholder and
+    /// must not count as successful output.
+    Failure,
+    /// Terminal router decision; `content` is the final answer. Not a speaking
+    /// turn.
+    Finish,
+}
+
+impl GroupMessageKind {
+    fn is_speak(&self) -> bool {
+        matches!(self, Self::Speak)
+    }
+}
+
+/// Prefix of the placeholder produced by [`worker_failure_content`].
+const WORKER_FAILURE_PREFIX: &str = "[worker failed: ";
+
+/// Speaker reserved for the durable terminal ([`GroupMessageKind::Finish`])
+/// record. The leading NUL makes a collision with a real participant name
+/// practically impossible.
+const GROUP_CHAT_TERMINAL_SPEAKER: &str = "\u{0}group_chat:router";
+
 /// One line of the shared transcript.
 ///
 /// Serializable so durable stores ([`FileGroupChatTranscriptStore`], and any
 /// third-party [`GroupChatTranscriptStore`]) can persist it as JSONL.
 ///
 /// [`FileGroupChatTranscriptStore`]: super::FileGroupChatTranscriptStore
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupMessage {
     /// 1-based speaking round.
     pub round: usize,
     /// Participant name.
     pub speaker: String,
-    /// What the participant produced this round.
+    /// What the participant produced this round (or the final answer for a
+    /// terminal record).
     pub content: String,
+    /// Role of this line. Transcripts written before this field existed decode
+    /// as [`GroupMessageKind::Speak`], with legacy failure placeholders inferred
+    /// from their content.
+    #[serde(skip_serializing_if = "GroupMessageKind::is_speak")]
+    pub kind: GroupMessageKind,
+}
+
+impl<'de> Deserialize<'de> for GroupMessage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            round: usize,
+            speaker: String,
+            content: String,
+            #[serde(default)]
+            kind: Option<GroupMessageKind>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let kind = raw.kind.unwrap_or_else(|| {
+            // Older transcripts have no `kind`; their failure placeholders must
+            // still be distinguishable from real worker output so resume does
+            // not mistake a fully failed run for a productive one.
+            let is_legacy_failure =
+                raw.content.starts_with(WORKER_FAILURE_PREFIX) && raw.content.ends_with(']');
+            if is_legacy_failure {
+                GroupMessageKind::Failure
+            } else {
+                GroupMessageKind::Speak
+            }
+        });
+        Ok(Self {
+            round: raw.round,
+            speaker: raw.speaker,
+            content: raw.content,
+            kind,
+        })
+    }
 }
 
 /// Outcome of a full discussion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupChatResult {
     /// Final answer: the router's `FINISH` answer when it supplied one, otherwise
-    /// the last speaker's message.
+    /// the last successful speaker's message (failure placeholders are ignored).
     pub answer: String,
     /// Shared transcript in speaking order.
     pub transcript: Vec<GroupMessage>,
@@ -420,7 +491,7 @@ pub fn consensus_score(transcript: &[GroupMessage]) -> f32 {
 /// [`SpeakerSelector`] (keyword rules in particular, on `"[worker failed:"`) can
 /// see that the participant is unhealthy and route around it.
 pub fn worker_failure_content(speaker: &str, error: &dyn fmt::Display) -> String {
-    format!("[worker failed: {speaker}: {error}]")
+    format!("{WORKER_FAILURE_PREFIX}{speaker}: {error}]")
 }
 
 /// Internal outcome of one selection step.
@@ -541,21 +612,12 @@ impl GroupChat {
     ) -> Result<GroupChatResult, GroupChatError> {
         let objective = input.objective.clone();
         let max_rounds = self.config.max_rounds.max(1);
-        let mut transcript = self.load_transcript()?;
-        let start_round = transcript
-            .iter()
-            .map(|message| message.round)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let (mut transcript, terminal) = self.load_transcript()?;
 
-        // The previous run already used the whole round budget: report its
-        // transcript instead of silently starting over.
-        if start_round > max_rounds {
-            let answer = transcript
-                .last()
-                .map(|m| m.content.clone())
-                .ok_or(GroupChatError::MaxRoundsExceeded { rounds: 0 })?;
+        // A previously recorded FINISH is the run's terminal decision: return the
+        // same answer without running the router or any worker again.
+        if let Some(terminal) = terminal {
+            let answer = terminal.content;
             ctx.record_with(|| {
                 DecisionEvent::new(DecisionKind::Finish)
                     .orchestrator("GroupChat")
@@ -569,9 +631,44 @@ impl GroupChat {
             });
         }
 
-        // Degradation bookkeeping (unused when `fail_fast` is on).
+        let start_round = transcript
+            .iter()
+            .map(|message| message.round)
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        // The previous run already used the whole round budget: report its
+        // transcript instead of silently starting over.
+        if start_round > max_rounds {
+            let answer = transcript
+                .iter()
+                .rev()
+                .find(|message| message.kind == GroupMessageKind::Speak)
+                .map(|message| message.content.clone())
+                .ok_or(GroupChatError::MaxRoundsExceeded {
+                    rounds: transcript.len(),
+                })?;
+            ctx.record_with(|| {
+                DecisionEvent::new(DecisionKind::Finish)
+                    .orchestrator("GroupChat")
+                    .output_hash(content_hash(&answer))
+            })
+            .await;
+            return Ok(GroupChatResult {
+                answer,
+                rounds: transcript.len(),
+                transcript,
+            });
+        }
+
+        // Degradation bookkeeping (unused when `fail_fast` is on). Only a real
+        // speaking turn counts as output: failure placeholders and terminal
+        // records never do, so an all-workers-down resume still errors.
         let mut failed: HashSet<String> = HashSet::new();
-        let mut produced = !transcript.is_empty();
+        let mut produced = transcript
+            .iter()
+            .any(|message| message.kind == GroupMessageKind::Speak);
         let mut last_failure: Option<(String, usize, AgentError)> = None;
 
         for round in start_round..=max_rounds {
@@ -595,12 +692,24 @@ impl GroupChat {
                 SpeakerChoice::Finish { answer } => {
                     let answer = if answer.trim().is_empty() {
                         transcript
-                            .last()
+                            .iter()
+                            .rev()
+                            .find(|m| m.kind == GroupMessageKind::Speak)
                             .map(|m| m.content.clone())
                             .unwrap_or_default()
                     } else {
                         answer
                     };
+                    // Persist the terminal decision so a later resume returns the
+                    // same answer without speaking again. Older transcripts have
+                    // no such record and keep the previous resume behavior.
+                    let terminal = GroupMessage {
+                        round,
+                        speaker: GROUP_CHAT_TERMINAL_SPEAKER.to_string(),
+                        content: answer.clone(),
+                        kind: GroupMessageKind::Finish,
+                    };
+                    self.persist_message(&terminal)?;
                     ctx.record_with(|| {
                         DecisionEvent::new(DecisionKind::Finish)
                             .orchestrator("GroupChat")
@@ -637,6 +746,7 @@ impl GroupChat {
                         round,
                         speaker,
                         content,
+                        kind: GroupMessageKind::Speak,
                     };
                     speaker_ctx
                         .record_with(|| {
@@ -711,6 +821,7 @@ impl GroupChat {
                         round,
                         speaker: speaker.clone(),
                         content: worker_failure_content(&speaker, &source),
+                        kind: GroupMessageKind::Failure,
                     };
                     failed.insert(speaker);
                     last_failure = Some((message.speaker.clone(), round, source));
@@ -761,9 +872,13 @@ impl GroupChat {
         }
 
         let answer = transcript
-            .last()
-            .map(|m| m.content.clone())
-            .ok_or(GroupChatError::MaxRoundsExceeded { rounds: 0 })?;
+            .iter()
+            .rev()
+            .find(|message| message.kind == GroupMessageKind::Speak)
+            .map(|message| message.content.clone())
+            .ok_or(GroupChatError::MaxRoundsExceeded {
+                rounds: transcript.len(),
+            })?;
         ctx.record_with(|| {
             DecisionEvent::new(DecisionKind::Finish)
                 .orchestrator("GroupChat")
@@ -778,14 +893,26 @@ impl GroupChat {
     }
 
     /// Loads the durable transcript when a store is attached.
-    fn load_transcript(&self) -> Result<Vec<GroupMessage>, GroupChatError> {
+    ///
+    /// Returns the speaking transcript (including failure placeholders) and the
+    /// last terminal decision, when the stored run already finished.
+    fn load_transcript(&self) -> Result<(Vec<GroupMessage>, Option<GroupMessage>), GroupChatError> {
         let Some(store) = &self.transcript_store else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
-        let mut transcript = store.load(&self.run_id)?;
+        let mut loaded = store.load(&self.run_id)?;
         // Stable sort: messages within a round keep their recorded order.
-        transcript.sort_by_key(|message| message.round);
-        Ok(transcript)
+        loaded.sort_by_key(|message| message.round);
+        let terminal = loaded
+            .iter()
+            .rev()
+            .find(|message| message.kind == GroupMessageKind::Finish)
+            .cloned();
+        let transcript = loaded
+            .into_iter()
+            .filter(|message| message.kind != GroupMessageKind::Finish)
+            .collect();
+        Ok((transcript, terminal))
     }
 
     /// Appends one message to the durable transcript, if one is attached.
@@ -1445,6 +1572,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_with_only_failure_placeholders_still_returns_worker_failed() {
+        use crate::orchestrator::MemoryGroupChatTranscriptStore;
+
+        let store = Arc::new(MemoryGroupChatTranscriptStore::new());
+        store
+            .append(
+                "failed-run",
+                &GroupMessage {
+                    round: 1,
+                    speaker: "A".to_string(),
+                    content: worker_failure_content("A", &"boom"),
+                    kind: GroupMessageKind::Failure,
+                },
+            )
+            .unwrap();
+
+        let chat = GroupChat::new(
+            vec![
+                GroupParticipant::new("A", mock_fail("a")),
+                GroupParticipant::new("B", mock_fail("b")),
+            ],
+            config(3, SpeakerSelector::RoundRobin, Termination::MaxRounds),
+        )
+        .unwrap()
+        .with_transcript_store(store, "failed-run");
+
+        // The loaded placeholder is not real output, so once both workers fail
+        // again the all-workers-down guard must fire instead of returning the
+        // placeholder as an answer.
+        let err = chat
+            .run_detailed(AgentTask::new("goal"), &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, GroupChatError::WorkerFailed { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_finish_is_persisted_and_resumed_without_speaking() {
+        use crate::orchestrator::MemoryGroupChatTranscriptStore;
+
+        let store = Arc::new(MemoryGroupChatTranscriptStore::new());
+        let first = GroupChat::new(
+            four_participants(),
+            config(
+                5,
+                SpeakerSelector::Llm(router(r#"{"next":"FINISH","answer":"the final brief"}"#)),
+                Termination::ModeratorFinish,
+            ),
+        )
+        .unwrap()
+        .with_transcript_store(store.clone(), "finish-run");
+
+        let first_result = first
+            .run_detailed(AgentTask::new("goal"), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(first_result.answer, "the final brief");
+        assert!(first_result.transcript.is_empty());
+
+        let stored = store.load("finish-run").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].kind, GroupMessageKind::Finish);
+        assert_eq!(stored[0].content, "the final brief");
+
+        // This router would keep Planner speaking if the terminal record were
+        // ignored; the stored decision must win and no worker may run.
+        let second = GroupChat::new(
+            four_participants(),
+            config(
+                5,
+                SpeakerSelector::Llm(router(r#"{"next":"Planner"}"#)),
+                Termination::MaxRounds,
+            ),
+        )
+        .unwrap()
+        .with_transcript_store(store, "finish-run");
+
+        let second_result = second
+            .run_detailed(AgentTask::new("goal"), &ctx())
+            .await
+            .unwrap();
+        assert_eq!(second_result.answer, "the final brief");
+        assert!(second_result.transcript.is_empty());
+    }
+
+    #[tokio::test]
     async fn transcript_order() {
         let chat = GroupChat::new(
             vec![
@@ -1576,6 +1792,7 @@ mod tests {
             round: 1,
             speaker: "A".to_string(),
             content: "hello".to_string(),
+            kind: GroupMessageKind::Speak,
         }];
         assert_eq!(consensus_score(&one), 0.0);
 
@@ -1584,11 +1801,13 @@ mod tests {
                 round: 1,
                 speaker: "A".to_string(),
                 content: "Same   Answer".to_string(),
+                kind: GroupMessageKind::Speak,
             },
             GroupMessage {
                 round: 2,
                 speaker: "B".to_string(),
                 content: "same answer".to_string(),
+                kind: GroupMessageKind::Speak,
             },
         ];
         assert_eq!(consensus_score(&same), 1.0);
@@ -1598,11 +1817,13 @@ mod tests {
                 round: 1,
                 speaker: "A".to_string(),
                 content: "one".to_string(),
+                kind: GroupMessageKind::Speak,
             },
             GroupMessage {
                 round: 2,
                 speaker: "B".to_string(),
                 content: "two".to_string(),
+                kind: GroupMessageKind::Speak,
             },
         ];
         assert_eq!(consensus_score(&differ), 0.0);

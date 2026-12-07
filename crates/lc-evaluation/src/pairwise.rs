@@ -198,15 +198,19 @@ fn parse_pick(raw: &str) -> Option<Pick> {
     if has_tie_marker(&lower) {
         return Some(Pick::Tie);
     }
-    // "first"/"former" wordings: any phrasing, take the earliest occurrence position
+    // "first"/"former" wordings: any phrasing, take the earliest occurrence position.
+    // A standalone `a` / `b` is the verdict the judge was asked to emit, so it
+    // participates in the same earliest-position comparison.
     let first_pos = ["第一个", "first", "前者", "former"]
         .into_iter()
         .filter_map(|kw| lower.find(kw))
+        .chain(standalone_ab_positions(&lower).0)
         .min();
     // "second"/"latter" wordings
     let second_pos = ["第二个", "second", "后者", "latter"]
         .into_iter()
         .filter_map(|kw| lower.find(kw))
+        .chain(standalone_ab_positions(&lower).1)
         .min();
     match (first_pos, second_pos) {
         (Some(f), Some(s)) if f < s => Some(Pick::First),
@@ -215,6 +219,36 @@ fn parse_pick(raw: &str) -> Option<Pick> {
         (None, Some(_)) => Some(Pick::Second),
         (None, None) => None,
     }
+}
+
+/// Earliest positions of standalone ASCII `a` / `b` tokens in `lower`.
+///
+/// The text fallback judge may answer with the requested `a` / `b` verdict in
+/// plain text. Matching is word-boundary aware so letters inside words
+/// (`answer`) or compounds are not read as a verdict. Non-ASCII neighbours
+/// count as boundaries, so `答案a` is still recognized.
+fn standalone_ab_positions(lower: &str) -> (Option<usize>, Option<usize>) {
+    let bytes = lower.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut a_pos = None;
+    let mut b_pos = None;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte != b'a' && byte != b'b' {
+            continue;
+        }
+        if i > 0 && is_word(bytes[i - 1]) {
+            continue;
+        }
+        if i + 1 < bytes.len() && is_word(bytes[i + 1]) {
+            continue;
+        }
+        if byte == b'a' {
+            a_pos.get_or_insert(i);
+        } else {
+            b_pos.get_or_insert(i);
+        }
+    }
+    (a_pos, b_pos)
 }
 
 /// True when `lower` contains an un-negated tie marker. CJK markers ("平局", "一样")
@@ -428,6 +462,16 @@ mod tests {
         assert_ne!(parse_pick("not a tie at all"), Some(Pick::Tie));
         // a standalone english "tie" still reads as a tie.
         assert_eq!(parse_pick("it is a tie"), Some(Pick::Tie));
+        // FA-29: the text fallback may answer with the requested `a` / `b`
+        // verdict; standalone tokens are recognized (word-boundary aware).
+        assert_eq!(parse_pick("a"), Some(Pick::First));
+        assert_eq!(parse_pick("B"), Some(Pick::Second));
+        assert_eq!(parse_pick("The answer is B."), Some(Pick::Second));
+        assert_eq!(parse_pick("verdict: a"), Some(Pick::First));
+        assert_eq!(parse_pick("答案a"), Some(Pick::First));
+        // letters inside a word are not verdicts.
+        assert_eq!(parse_pick("answer"), None);
+        assert_eq!(parse_pick("both are fine"), None);
     }
 
     /// P0-1: models supporting bind_tools use structured output (verdict: a/b/tie).

@@ -12,6 +12,8 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::base::{BaseMemory, MemoryError};
 use super::semantic::LexicalScorer;
@@ -19,6 +21,27 @@ use lc_embeddings::Embeddings;
 use lc_vector_stores::{
     Document, FilterOp, MetadataFilter, SearchResult, VectorStore, VectorStoreError,
 };
+
+/// Metadata field carrying the kind of document (`"memory"` for conversation turns).
+const MEMORY_TYPE_FIELD: &str = "type";
+/// Value of [`MEMORY_TYPE_FIELD`] for conversation turns.
+const MEMORY_TYPE_VALUE: &str = "memory";
+/// FA-85: metadata field carrying the owning memory instance's namespace tag.
+const MEMORY_INSTANCE_FIELD: &str = "memory_instance";
+
+/// FA-85: process-local counter making generated instance ids unique even when two
+/// instances are created within the same clock tick.
+static NEXT_MEMORY_INSTANCE: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a namespace tag for one [`VectorStoreRetrieverMemory`] instance.
+fn new_instance_id() -> String {
+    let sequence = NEXT_MEMORY_INSTANCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("mem-{:x}-{:x}-{sequence:x}", std::process::id(), nanos)
+}
 
 /// Hybrid (vector + full-text) retrieval settings (T2).
 ///
@@ -57,21 +80,31 @@ impl HybridRetrieval {
     }
 }
 
-/// Whether a document was written by this memory (`type = memory`).
+/// Whether a document is a conversation turn written by this memory instance.
 ///
-/// Shared vector stores mix in other applications' documents; recall must not pull
-/// those into the conversation history.
-fn is_memory_document(document: &Document) -> bool {
+/// FA-85: shared vector stores can hold turns from several memories (separate users
+/// or conversations). Matching only `type = memory` let any instance recall any
+/// other instance's turns, so every record is tagged with the writer's instance id
+/// and recall requires both `type = memory` and that same tag.
+fn is_own_document(instance_id: &str, document: &Document) -> bool {
     document
         .metadata
-        .get("type")
-        .map(|t| t == "memory")
+        .get(MEMORY_TYPE_FIELD)
+        .map(|t| t == MEMORY_TYPE_VALUE)
         .unwrap_or(false)
+        && document
+            .metadata
+            .get(MEMORY_INSTANCE_FIELD)
+            .map(|tag| tag == instance_id)
+            .unwrap_or(false)
 }
 
-/// Backend-side filter selecting only this memory's own documents.
-fn memory_filter() -> MetadataFilter {
-    MetadataFilter::field("type", FilterOp::Eq, "memory")
+/// Backend-side filter selecting only this memory instance's own documents.
+fn memory_filter(instance_id: &str) -> MetadataFilter {
+    MetadataFilter::and(vec![
+        MetadataFilter::field(MEMORY_TYPE_FIELD, FilterOp::Eq, MEMORY_TYPE_VALUE),
+        MetadataFilter::field(MEMORY_INSTANCE_FIELD, FilterOp::Eq, instance_id),
+    ])
 }
 
 /// Hard cap on how many rows the fallback scan requests from a store that cannot
@@ -86,6 +119,15 @@ const MAX_MEMORY_FETCH: usize = 10_000;
 /// With [`with_hybrid_retrieval`](Self::with_hybrid_retrieval) the retrieval becomes
 /// hybrid: over-fetch by vector, then re-rank by fusing vector similarity with a
 /// full-text score (T2).
+///
+/// # Store isolation
+///
+/// Every saved turn is tagged with this instance's [`instance_id`](Self::instance_id)
+/// and recall filters on that tag, so multiple memories sharing one vector store
+/// cannot retrieve each other's turns. Records written by earlier versions carry no
+/// tag and are therefore not recalled; persist the id and pass it to
+/// [`with_instance_id`](Self::with_instance_id) to keep recalling a namespace across
+/// restarts.
 ///
 /// # Example
 /// ```ignore
@@ -116,6 +158,14 @@ pub struct VectorStoreRetrieverMemory<V, E> {
     /// P1-5 注意:这是**进程内语义**——重启后 `owned_ids` 为空,`clear()` 退化为
     /// 空操作,孤儿文档留在向量库。需跨重启清理时请直接操作向量库。
     owned_ids: Vec<String>,
+    /// FA-85: namespace tag written into / filtered from every record, so multiple
+    /// memories sharing one vector store cannot recall each other's turns.
+    ///
+    /// The tag is generated per instance. Records written by versions before this
+    /// tag existed carry only `type = memory` and are therefore **not** recalled;
+    /// [`with_instance_id`](Self::with_instance_id) lets a caller re-adopt a known
+    /// namespace (for example one persisted in application config).
+    instance_id: String,
     /// Optional hybrid (vector + full-text) re-ranking of the vector candidates.
     hybrid: Option<HybridRetrieval>,
 }
@@ -137,8 +187,25 @@ impl<V, E> VectorStoreRetrieverMemory<V, E> {
             memory_key: "history".to_string(),
             document_api: true,
             owned_ids: Vec::new(),
+            instance_id: new_instance_id(),
             hybrid: None,
         }
+    }
+
+    /// FA-85: reuse a specific instance namespace instead of a freshly generated one.
+    ///
+    /// Two memories sharing a vector store are isolated automatically; this setter is
+    /// for persisting the namespace in application config (so a restarted memory keeps
+    /// recalling its own earlier turns) or for deliberately sharing one logical
+    /// conversation between manager instances.
+    pub fn with_instance_id(mut self, instance_id: impl Into<String>) -> Self {
+        self.instance_id = instance_id.into();
+        self
+    }
+
+    /// FA-85: the namespace tag this memory writes and reads.
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     /// Set input key name
@@ -232,7 +299,7 @@ impl<V, E> VectorStoreRetrieverMemory<V, E> {
                 .map_err(|e| MemoryError::LoadError(e.to_string()))?;
             let memory_rows = results
                 .iter()
-                .filter(|r| is_memory_document(&r.document))
+                .filter(|r| is_own_document(&self.instance_id, &r.document))
                 .count();
             if memory_rows >= self.k {
                 return Ok(results);
@@ -270,6 +337,14 @@ where
         vec![&self.memory_key]
     }
 
+    fn input_key(&self) -> &str {
+        &self.input_key
+    }
+
+    fn output_key(&self) -> &str {
+        &self.output_key
+    }
+
     async fn load_memory_variables(
         &self,
         inputs: &HashMap<String, String>,
@@ -302,7 +377,7 @@ where
         // document ranked first).
         let results = match self
             .store
-            .similarity_search_with_filter(&q_emb, fetch, Some(&memory_filter()))
+            .similarity_search_with_filter(&q_emb, fetch, Some(&memory_filter(&self.instance_id)))
             .await
         {
             Ok(results) => results,
@@ -315,9 +390,11 @@ where
         // P1-5: `type` 元数据真正消费——只召回本记忆写入的文档(type=memory),
         // 共享向量库时避免把其他业务文档混进会话历史。后端过滤后这里仍保留
         // 本地过滤作为兜底(过滤不会放宽)。
+        // FA-85: also require this instance's namespace tag, so two memories sharing
+        // one store cannot retrieve each other's turns.
         let candidates: Vec<(f32, String)> = results
             .iter()
-            .filter(|r| is_memory_document(&r.document))
+            .filter(|r| is_own_document(&self.instance_id, &r.document))
             .map(|r| (r.score, r.document.content.clone()))
             .collect();
 
@@ -395,7 +472,9 @@ where
                 .map_err(|e| MemoryError::SaveError(e.to_string()))?
         };
 
-        let doc = Document::new(text).with_metadata("type", "memory");
+        let doc = Document::new(text)
+            .with_metadata(MEMORY_TYPE_FIELD, MEMORY_TYPE_VALUE)
+            .with_metadata(MEMORY_INSTANCE_FIELD, self.instance_id.as_str());
 
         let ids = self
             .store
@@ -453,6 +532,16 @@ mod tests {
 
     fn outputs(s: &str) -> HashMap<String, String> {
         HashMap::from([("output".to_string(), s.to_string())])
+    }
+
+    /// FA-85: the namespace tag used by tests that hand-build stored documents, so
+    /// they match a memory explicitly configured with the same instance id.
+    const TEST_INSTANCE: &str = "test-instance";
+
+    fn memory_doc(content: &str) -> Document {
+        Document::new(content)
+            .with_metadata(MEMORY_TYPE_FIELD, MEMORY_TYPE_VALUE)
+            .with_metadata(MEMORY_INSTANCE_FIELD, TEST_INSTANCE)
     }
 
     #[tokio::test]
@@ -587,19 +676,20 @@ mod tests {
                 score: 1.0,
             },
             SearchResult {
-                document: Document::new("first").with_metadata("type", "memory"),
+                document: memory_doc("first"),
                 score: 0.9,
             },
             SearchResult {
-                document: Document::new("second").with_metadata("type", "memory"),
+                document: memory_doc("second"),
                 score: 0.8,
             },
             SearchResult {
-                document: Document::new("third").with_metadata("type", "memory"),
+                document: memory_doc("third"),
                 score: 0.7,
             },
         ]);
-        let memory = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 2);
+        let memory = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 2)
+            .with_instance_id(TEST_INSTANCE);
         let vars = memory
             .load_memory_variables(&inputs("query"))
             .await
@@ -643,7 +733,7 @@ mod tests {
                 entries
                     .iter()
                     .map(|(score, content)| SearchResult {
-                        document: Document::new(*content).with_metadata("type", "memory"),
+                        document: memory_doc(content),
                         score: *score,
                     })
                     .collect(),
@@ -689,6 +779,7 @@ mod tests {
         k: usize,
     ) -> VectorStoreRetrieverMemory<ScriptedStore, MockEmbeddings> {
         VectorStoreRetrieverMemory::new(ScriptedStore::new(entries), MockEmbeddings::new(32), k)
+            .with_instance_id(TEST_INSTANCE)
     }
 
     fn segments(vars: &HashMap<String, Value>) -> Vec<String> {
@@ -794,11 +885,12 @@ mod tests {
                 score: 0.95,
             },
             SearchResult {
-                document: Document::new("an unrelated memory turn").with_metadata("type", "memory"),
+                document: memory_doc("an unrelated memory turn"),
                 score: 0.2,
             },
         ]);
         let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(32), 1)
+            .with_instance_id(TEST_INSTANCE)
             .with_lexical_weight(1.0);
         let vars = mem
             .load_memory_variables(&inputs("error code E4021"))
@@ -927,11 +1019,12 @@ mod tests {
                 score: 0.99,
             },
             SearchResult {
-                document: Document::new("memory second").with_metadata("type", "memory"),
+                document: memory_doc("memory second"),
                 score: 0.9,
             },
         ]);
-        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(32), 1);
+        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(32), 1)
+            .with_instance_id(TEST_INSTANCE);
         let vars = mem
             .load_memory_variables(&inputs("anything"))
             .await
@@ -949,11 +1042,12 @@ mod tests {
                 score: 1.0,
             },
             SearchResult {
-                document: Document::new("only memory").with_metadata("type", "memory"),
+                document: memory_doc("only memory"),
                 score: 0.9,
             },
         ]);
-        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 2);
+        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 2)
+            .with_instance_id(TEST_INSTANCE);
         let error = mem
             .search_memory_rows_with_cap(&[0.1, 0.2, 0.3, 0.4], 2, 2)
             .await
@@ -974,11 +1068,12 @@ mod tests {
                 score: 1.0,
             },
             SearchResult {
-                document: Document::new("only memory").with_metadata("type", "memory"),
+                document: memory_doc("only memory"),
                 score: 0.9,
             },
         ]);
-        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 5);
+        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 5)
+            .with_instance_id(TEST_INSTANCE);
         let results = mem
             .search_memory_rows_with_cap(&[0.1, 0.2, 0.3, 0.4], 5, 5)
             .await
@@ -1067,6 +1162,153 @@ mod tests {
         assert!(
             store.inner.get_all_documents().await.unwrap().is_empty(),
             "the retry must remove the document"
+        );
+    }
+
+    /// FA-85: records written before the per-instance namespace tag existed (`type =
+    /// memory` only) cannot be attributed to one memory, so they are intentionally not
+    /// recalled. `with_instance_id` lets callers re-adopt a namespace they control.
+    #[tokio::test]
+    async fn legacy_untagged_memory_documents_are_not_recalled() {
+        let store = ScriptedStore(vec![SearchResult {
+            document: Document::new("legacy turn").with_metadata("type", "memory"),
+            score: 1.0,
+        }]);
+        let mem = VectorStoreRetrieverMemory::new(store, MockEmbeddings::new(4), 1)
+            .with_instance_id(TEST_INSTANCE);
+
+        let vars = mem.load_memory_variables(&inputs("legacy")).await.unwrap();
+        assert_eq!(
+            vars["history"].as_str().unwrap(),
+            "",
+            "unattributed legacy records must not leak into a new instance"
+        );
+    }
+
+    /// FA-85: two memories sharing one vector store must be isolated by their
+    /// per-instance namespace tag — neither can recall the other's turns, and
+    /// `clear` removes only the instance's own records.
+    #[derive(Clone)]
+    struct SharedStore(Arc<InMemoryVectorStore>);
+
+    #[async_trait]
+    impl VectorStore for SharedStore {
+        async fn add_documents(
+            &self,
+            documents: Vec<Document>,
+            embeddings: Vec<Vec<f32>>,
+        ) -> Result<Vec<String>, VectorStoreError> {
+            self.0.add_documents(documents, embeddings).await
+        }
+        async fn similarity_search(
+            &self,
+            query_embedding: &[f32],
+            k: usize,
+        ) -> Result<Vec<SearchResult>, VectorStoreError> {
+            self.0.similarity_search(query_embedding, k).await
+        }
+        async fn similarity_search_with_filter(
+            &self,
+            query_embedding: &[f32],
+            k: usize,
+            filter: Option<&MetadataFilter>,
+        ) -> Result<Vec<SearchResult>, VectorStoreError> {
+            self.0
+                .similarity_search_with_filter(query_embedding, k, filter)
+                .await
+        }
+        async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
+            self.0.get_document(id).await
+        }
+        async fn get_embedding(&self, id: &str) -> Result<Option<Vec<f32>>, VectorStoreError> {
+            self.0.get_embedding(id).await
+        }
+        async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
+            self.0.delete_document(id).await
+        }
+        async fn count(&self) -> usize {
+            self.0.count().await
+        }
+        async fn clear(&self) -> Result<(), VectorStoreError> {
+            self.0.clear().await
+        }
+    }
+
+    #[tokio::test]
+    async fn instances_sharing_a_store_do_not_recall_each_others_turns() {
+        let shared = Arc::new(InMemoryVectorStore::new());
+        let mut a: VectorStoreRetrieverMemory<SharedStore, MockEmbeddings> =
+            VectorStoreRetrieverMemory::new(
+                SharedStore(shared.clone()),
+                MockEmbeddings::new(32),
+                5,
+            );
+        let mut b: VectorStoreRetrieverMemory<SharedStore, MockEmbeddings> =
+            VectorStoreRetrieverMemory::new(
+                SharedStore(shared.clone()),
+                MockEmbeddings::new(32),
+                5,
+            );
+
+        a.save_context(
+            &inputs("alpha secret of conversation a"),
+            &outputs("answer for a"),
+        )
+        .await
+        .unwrap();
+        b.save_context(
+            &inputs("beta secret of conversation b"),
+            &outputs("answer for b"),
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(a.instance_id(), b.instance_id());
+        assert_eq!(shared.count().await, 2);
+
+        let a_history = a
+            .load_memory_variables(&inputs("alpha secret of conversation a"))
+            .await
+            .unwrap()["history"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let b_history = b
+            .load_memory_variables(&inputs("beta secret of conversation b"))
+            .await
+            .unwrap()["history"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        assert!(a_history.contains("conversation a"));
+        assert!(
+            !a_history.contains("conversation b"),
+            "instance A recalled instance B's turn: {a_history}"
+        );
+        assert!(b_history.contains("conversation b"));
+        assert!(
+            !b_history.contains("conversation a"),
+            "instance B recalled instance A's turn: {b_history}"
+        );
+
+        // `owned_ids` covers this instance's records and nothing else.
+        a.clear().await.unwrap();
+        assert_eq!(
+            shared.count().await,
+            1,
+            "clear must remove only the clearing instance's records"
+        );
+        let b_history = b
+            .load_memory_variables(&inputs("beta secret of conversation b"))
+            .await
+            .unwrap()["history"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            b_history.contains("conversation b"),
+            "the other instance's records must survive clear: {b_history}"
         );
     }
 }

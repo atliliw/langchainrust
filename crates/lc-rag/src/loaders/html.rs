@@ -16,11 +16,13 @@ use lc_vector_stores::Document;
 /// H8/A5: default per-HTTP-request timeout — a hung target site must not block the loader forever.
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+// FA-143: HTML tag names are case-insensitive, so uppercase `<SCRIPT>` /
+// `<STYLE>` blocks must be removed too; `(?s)` keeps the body match multiline.
 static SCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<script.*?</script>").expect("static regex literal must compile")
+    Regex::new(r"(?is)<script.*?</script>").expect("static regex literal must compile")
 });
 static STYLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<style.*?</style>").expect("static regex literal must compile")
+    Regex::new(r"(?is)<style.*?</style>").expect("static regex literal must compile")
 });
 static TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<[^>]+>").expect("static regex literal must compile"));
@@ -119,6 +121,27 @@ mod tests {
         assert!(!text.contains("alert"));
         assert!(!text.contains("body{}"));
         assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn test_extract_text_removes_uppercase_and_multiline_scripts_and_styles() {
+        // FA-143: HTML tag names are case-insensitive and script/style bodies
+        // routinely span lines; neither should survive into indexed text.
+        let html = "<SCRIPT type=\"text/javascript\">\nvar secret = 'alert(1)';\n</SCRIPT>\
+                    <STYLE media=\"screen\">\nbody { color: red; }\n</STYLE>\
+                    <P>Visible</P>";
+        let text = HTMLLoader::extract_text(html);
+        assert!(text.contains("Visible"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("alert"), "{text}");
+        assert!(!text.contains("color"), "{text}");
+    }
+
+    #[test]
+    fn test_extract_text_removes_mixed_case_script() {
+        let html = "<ScRiPt>hidden()</sCrIpT><p>shown</p>";
+        let text = HTMLLoader::extract_text(html);
+        assert_eq!(text, "shown");
     }
 
     #[test]

@@ -340,9 +340,11 @@ impl<M: BaseChatModel, R: RetrieverTrait> CorrectiveRAGAgent<M, R> {
             filtered
         };
 
+        // FA-113: generation and the grounding check must use one truncated list.
+        let context_docs = graph.context_documents(&source_docs);
         let reasoning_section = graph::format_reasoning(&state.grade_reasoning);
         graph
-            .generate(&mut state, &source_docs, &reasoning_section)
+            .generate(&mut state, &context_docs, &reasoning_section, None)
             .await?;
 
         // Step 5: Hallucination check
@@ -352,7 +354,9 @@ impl<M: BaseChatModel, R: RetrieverTrait> CorrectiveRAGAgent<M, R> {
                 detail: Some("Checking answer grounding...".to_string()),
             });
 
-            let _ = graph.hallucination_check(&mut state, &source_docs).await;
+            let _ = graph
+                .hallucination_check(&mut state, &context_docs, None)
+                .await;
         }
 
         // Final answer

@@ -20,8 +20,25 @@ use std::sync::Arc;
 /// `inputs` key under which recalled facts are injected before planning.
 ///
 /// Prompt templates that want the memories surface them with a
-/// `{semantic_memory}` placeholder; runs without the hook leave the key unset.
+/// `{semantic_memory}` placeholder; the built-in function-calling and ReAct
+/// agents embed them automatically (see `delimited_memory_block`). Runs
+/// without the hook leave the key unset.
 pub(crate) const SEMANTIC_MEMORY_INPUT_KEY: &str = "semantic_memory";
+
+/// Opening delimiter for recalled facts embedded in a built-in agent prompt.
+const REMEMBERED_CONTEXT_OPEN: &str = "<remembered_context>";
+
+/// Closing delimiter for recalled facts embedded in a built-in agent prompt.
+const REMEMBERED_CONTEXT_CLOSE: &str = "</remembered_context>";
+
+/// Wraps a recalled-facts block in explicit delimiters.
+///
+/// The built-in function-calling and ReAct agents embed this in their
+/// system/context section so remembered facts are clearly separated from the
+/// user turn and from conversation history.
+pub(crate) fn delimited_memory_block(block: &str) -> String {
+    format!("{REMEMBERED_CONTEXT_OPEN}\n{block}\n{REMEMBERED_CONTEXT_CLOSE}")
+}
 
 /// Number of recalled facts injected per run.
 const DEFAULT_RECALL_K: usize = 5;

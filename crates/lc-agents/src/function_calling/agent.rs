@@ -4,6 +4,7 @@
 //! An agent that uses the LLM's native Function Calling, without text parsing.
 //! Supports any LLM provider that implements `BaseChatModel`.
 
+use crate::executor::{delimited_memory_block, SEMANTIC_MEMORY_INPUT_KEY};
 use crate::{AgentAction, AgentError, AgentFinish, AgentOutput, AgentStep, BaseAgent, ToolInput};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -447,10 +448,22 @@ impl FunctionCallingAgent {
     ) -> Result<Vec<Message>, AgentError> {
         let mut messages = Vec::new();
 
-        let system_content = self
+        let mut system_content = self
             .system_prompt
             .clone()
             .unwrap_or_else(|| "你是一个助手，可以使用工具回答问题。".to_string());
+
+        // FA-115: recalled semantic memory must reach the model. Embed it in the
+        // system message as a clearly delimited block so it is separate from the
+        // user turn and from conversation history (which is added below).
+        let memories = inputs
+            .get(SEMANTIC_MEMORY_INPUT_KEY)
+            .filter(|block| !block.is_empty());
+        if let Some(memories) = memories {
+            system_content.push_str("\n\n");
+            system_content.push_str(&delimited_memory_block(memories));
+        }
+
         messages.push(Message::system(&system_content));
 
         let default_input = String::new();
@@ -894,6 +907,57 @@ mod tests {
 
         assert_eq!(messages.len(), 4);
         assert!(messages[2].has_tool_calls());
+    }
+
+    /// FA-115: recalled semantic memory reaches the model through the system
+    /// message, clearly delimited, without displacing the user turn.
+    #[test]
+    fn test_build_messages_includes_semantic_memory() {
+        let config = create_test_config();
+        let llm = OpenAIChat::new(config);
+        let tools: Vec<Arc<dyn BaseTool>> = vec![Arc::new(Calculator::new())];
+        let agent = FunctionCallingAgent::new(llm, tools, None);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("input".to_string(), "how tall am I".to_string());
+        inputs.insert(
+            crate::executor::SEMANTIC_MEMORY_INPUT_KEY.to_string(),
+            "Relevant memories about the user:\n- prefers metric units".to_string(),
+        );
+
+        let messages = agent.build_messages(&inputs, &[]).unwrap();
+
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].content.contains("<remembered_context>"));
+        assert!(messages[0].content.contains("</remembered_context>"));
+        assert!(messages[0].content.contains("prefers metric units"));
+        // The user turn is unchanged: memory lives in the system context only.
+        assert_eq!(messages[1].content, "how tall am I");
+        assert!(!messages[1].content.contains("prefers metric units"));
+    }
+
+    /// FA-115 (JSON tool protocol): the rebuilt system prompt also carries the
+    /// recalled memories, so JSON-mode agents do not lose them.
+    #[test]
+    fn test_build_messages_json_mode_includes_semantic_memory() {
+        let config = create_test_config();
+        let llm = OpenAIChat::new(config);
+        let agent =
+            FunctionCallingAgent::new(llm, vec![], None).with_tool_mode(ToolCallingMode::Json);
+
+        let mut inputs = HashMap::new();
+        inputs.insert("input".to_string(), "go".to_string());
+        inputs.insert(
+            crate::executor::SEMANTIC_MEMORY_INPUT_KEY.to_string(),
+            "- the user's team is called Falcon".to_string(),
+        );
+
+        let messages = agent.build_messages(&inputs, &[]).unwrap();
+
+        assert!(messages[0].content.contains("<remembered_context>"));
+        assert!(messages[0].content.contains("Falcon"));
+        assert!(messages[0].content.contains("You can use these tools"));
+        assert_eq!(messages[1].content, "go");
     }
 
     /// B5 (design point 1): the ai-side `ToolCall.id` must pair with the tool-result

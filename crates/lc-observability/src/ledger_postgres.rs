@@ -103,9 +103,14 @@ impl RunLedger for PostgresLedger {
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {
             let payload: String = row.get(0);
-            if let Ok(event) = serde_json::from_str::<DecisionEvent>(&payload) {
-                events.push(event);
-            }
+            // See the SQLite/JSONL paths: an undecodable stored record is
+            // corruption and must fail the load instead of being skipped.
+            let event = serde_json::from_str::<DecisionEvent>(&payload).map_err(|error| {
+                LedgerError::Backend(format!(
+                    "corrupt ledger record in postgres for run '{run_id}': {error}"
+                ))
+            })?;
+            events.push(event);
         }
         Ok(events)
     }

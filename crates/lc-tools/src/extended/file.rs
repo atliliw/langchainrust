@@ -69,20 +69,48 @@ impl FileTool {
             }
         }
 
-        // Path escape check
-        let canon = target
-            .canonicalize()
-            .or_else(|_| {
-                let file_name = target.file_name().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty file name")
-                })?;
-                target
-                    .parent()
-                    .and_then(|p| p.canonicalize().ok())
-                    .map(|p| p.join(file_name))
-                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "parent"))
-            })
-            .map_err(|e| ToolError::InvalidInput(format!("invalid path: {}", e)))?;
+        // Path escape check. The target (or its parent) may not exist yet, so
+        // resolve the deepest EXISTING ancestor, then append the missing
+        // components and re-check the final path. Canonicalizing the deepest
+        // existing ancestor keeps symlink escapes outside the sandbox blocked,
+        // while allowing `write("new_dir/file.txt", ...)` to create the dirs.
+        let mut ancestor = target.as_path();
+        let mut missing: Vec<std::ffi::OsString> = Vec::new();
+        let canonical_ancestor = loop {
+            match ancestor.canonicalize() {
+                Ok(canonical) => break canonical,
+                Err(_) => {
+                    let name = ancestor.file_name().ok_or_else(|| {
+                        ToolError::InvalidInput("invalid path: unresolvable ancestor".to_string())
+                    })?;
+                    missing.push(name.to_os_string());
+                    ancestor = ancestor.parent().ok_or_else(|| {
+                        ToolError::InvalidInput("invalid path: unresolvable ancestor".to_string())
+                    })?;
+                }
+            }
+        };
+
+        if !canonical_ancestor.starts_with(&base) {
+            return Err(ToolError::InvalidInput(
+                "path escapes base_path sandbox".to_string(),
+            ));
+        }
+
+        let mut canon = canonical_ancestor;
+        // `missing` holds names from the leaf upwards; rebuild root-first.
+        for name in missing.iter().rev() {
+            // `file_name()` never yields `..`, but reject any unexpected
+            // traversal component defensively.
+            if name.as_os_str() == std::ffi::OsStr::new("..")
+                || name.as_os_str() == std::ffi::OsStr::new(".")
+            {
+                return Err(ToolError::InvalidInput(
+                    "path escapes base_path sandbox".to_string(),
+                ));
+            }
+            canon.push(name);
+        }
 
         if !canon.starts_with(&base) {
             return Err(ToolError::InvalidInput(
@@ -216,6 +244,24 @@ mod tests {
         tool.write("test.txt", "hello").await.unwrap();
         let content = tool.read("test.txt").await.unwrap();
         assert_eq!(content, "hello");
+    }
+
+    #[tokio::test]
+    async fn test_write_creates_missing_parent_directories() {
+        let (tool, _dir) = tool();
+        tool.write("new_dir/file.txt", "hello").await.unwrap();
+        assert_eq!(tool.read("new_dir/file.txt").await.unwrap(), "hello");
+
+        tool.write("a/b/c/deep.md", "nested").await.unwrap();
+        assert_eq!(tool.read("a/b/c/deep.md").await.unwrap(), "nested");
+    }
+
+    #[tokio::test]
+    async fn test_write_with_missing_parents_cannot_escape_sandbox() {
+        let (tool, _dir) = tool();
+        assert!(tool.write("../escape.txt", "x").await.is_err());
+        assert!(tool.write("new/../../escape.txt", "x").await.is_err());
+        assert!(tool.read("../escape.txt").await.is_err());
     }
 
     #[tokio::test]

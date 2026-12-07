@@ -21,10 +21,17 @@ pub struct ReliabilityReport {
     /// Fraction of pairs with a winner that survived order swap.
     pub agreement: f64,
     /// Cohen's κ on "A wins" (original vs position-corrected swapped).
-    /// `None` when the sample is empty or degenerate (all one label).
+    /// Computed only over pairs where neither round was an explicit
+    /// [`Verdict::Tie`]; `None` when that subset is empty or degenerate
+    /// (all one label).
     pub kappa: Option<f64>,
     /// Number of pairs that became a tie after order swap.
     pub ties: usize,
+    /// Number of pairs excluded from the binary kappa because at least one
+    /// judgment round was an explicit [`Verdict::Tie`]. A tie names no binary
+    /// winner, so scoring it as a label would distort chance-corrected
+    /// agreement; these pairs still count toward `n`, `ties` and `agreement`.
+    pub exclusions: usize,
 }
 
 /// Interprets a swapped-round verdict in the original A/B coordinate system.
@@ -90,16 +97,25 @@ pub fn reliability_report(original: &[Verdict], swapped: &[Verdict]) -> Reliabil
             agreement: 0.0,
             kappa: None,
             ties: 0,
+            exclusions: 0,
         };
     }
 
     let mut ties = 0usize;
+    let mut exclusions = 0usize;
     let mut a_original = Vec::with_capacity(original.len());
     let mut a_swapped = Vec::with_capacity(original.len());
 
     for (o, s) in original.iter().zip(swapped) {
         if order_swap_consistent(*o, *s) == Verdict::Tie {
             ties += 1;
+        }
+        // A `Tie` names no binary winner. Mapping it to `false` (the old
+        // behaviour) silently scored it as a B-winner and could inflate κ, so
+        // such pairs are excluded from the binary label vectors instead.
+        if matches!(o, Verdict::Tie) || matches!(s, Verdict::Tie) {
+            exclusions += 1;
+            continue;
         }
         a_original.push(matches!(o, Verdict::AWins));
         // Position-corrected: in the swapped round, B winning means A won.
@@ -112,6 +128,7 @@ pub fn reliability_report(original: &[Verdict], swapped: &[Verdict]) -> Reliabil
         agreement: (n - ties) as f64 / n as f64,
         kappa: cohen_kappa(&a_original, &a_swapped),
         ties,
+        exclusions,
     }
 }
 
@@ -188,14 +205,51 @@ mod tests {
         let report = reliability_report(&original, &swapped);
         assert_eq!(report.n, 3);
         assert_eq!(report.ties, 1);
+        assert_eq!(report.exclusions, 0);
         approx(report.agreement, 2.0 / 3.0);
         assert!(report.kappa.is_some());
+    }
+
+    #[test]
+    fn report_excludes_ties_from_binary_kappa() {
+        // Two explicit ties beside two genuine cross-round disagreements.
+        // Mapping ties to "B" (the old behaviour) would have raised κ from the
+        // true -1.0 to roughly -0.33, inflating apparent agreement.
+        let original = [Verdict::Tie, Verdict::Tie, Verdict::AWins, Verdict::BWins];
+        let swapped = [Verdict::Tie, Verdict::Tie, Verdict::AWins, Verdict::BWins];
+        let report = reliability_report(&original, &swapped);
+        assert_eq!(report.n, 4);
+        assert_eq!(report.exclusions, 2);
+        approx(report.kappa.unwrap(), -1.0);
+    }
+
+    #[test]
+    fn report_tie_in_one_round_only_is_excluded() {
+        // A swapped-round tie used to be converted to "original B wins", the
+        // exact tie-as-winner inflation this fix removes.
+        let original = [Verdict::AWins];
+        let swapped = [Verdict::Tie];
+        let report = reliability_report(&original, &swapped);
+        assert_eq!(report.exclusions, 1);
+        assert!(report.kappa.is_none());
+        approx(report.agreement, 0.0);
+    }
+
+    #[test]
+    fn report_all_ties_has_undefined_kappa() {
+        let original = [Verdict::Tie, Verdict::Tie];
+        let swapped = [Verdict::Tie, Verdict::Tie];
+        let report = reliability_report(&original, &swapped);
+        assert_eq!(report.n, 2);
+        assert_eq!(report.exclusions, 2);
+        assert!(report.kappa.is_none());
     }
 
     #[test]
     fn report_rejects_mismatched_lengths() {
         let report = reliability_report(&[Verdict::AWins], &[]);
         assert_eq!(report.n, 0);
+        assert_eq!(report.exclusions, 0);
         assert!(report.kappa.is_none());
     }
 }

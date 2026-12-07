@@ -177,6 +177,11 @@ impl MCPToolAdapter {
     /// allowed calls actually reach the Server.
     ///
     /// This is one of the three ways to satisfy the A16 fail-closed gate.
+    ///
+    /// Note: the sandbox's **egress allowlist is advisory** for a remote server —
+    /// the client cannot intercept the server process's own outbound traffic.
+    /// Only the tool ACL and parameter rules are actively enforced here; see
+    /// [`ServerSandbox`] for the isolation scope.
     pub fn with_sandbox(mut self, sandbox: Arc<ServerSandbox>) -> Self {
         self.policy = ToolExecutionPolicy::Sandboxed(sandbox);
         self

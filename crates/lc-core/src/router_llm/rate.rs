@@ -3,10 +3,10 @@
 //! Two independent limits are applied to every routed call:
 //!
 //! - **Request rate**: at most `requests_per_window` calls may start in any
-//!   sliding `window`. Admitted requests borrow a permit that is returned
-//!   exactly one window later (each permit is scheduled back with a timer
-//!   task), so a burst of `N` is accepted immediately and the next caller
-//!   queues until the oldest permit comes home.
+//!   sliding `window`. Admitted requests borrow a permit that is returned one
+//!   window after the request actually starts (after both admission
+//!   dimensions are held), so a long concurrency wait cannot consume the
+//!   window before the call begins.
 //! - **Concurrency**: at most `max_concurrent` calls may be in flight at once
 //!   (including the time the caller spends streaming the response, since the
 //!   router keeps the [`GatePermit`] alive inside the returned stream).
@@ -14,11 +14,15 @@
 //! When a limit is saturated, callers **queue** instead of being rejected:
 //! `tokio::sync::Semaphore` wakes waiters FIFO, which is exactly the queue
 //! fairness the router needs (the oldest blocked caller is admitted first).
-//! The queue is optionally bounded (`max_queue`) and each waiter waits at
-//! most `wait_timeout`; both produce a
+//! The queue is optionally bounded (`max_queue`) and covers callers waiting
+//! for either dimension; all waiters share one `wait_timeout` deadline. Both
+//! rejection kinds produce a
 //! [`RouterError::RateLimited`](super::RouterError::RateLimited) that the
 //! router treats like a model failure and uses to fall through to the next
 //! candidate model.
+//!
+//! Queue accounting is RAII-based, so a cancelled waiter releases its slot
+//! instead of leaking queue capacity forever.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -145,6 +149,22 @@ pub(super) struct ModelGate {
     /// Max wait for a free concurrency slot (same configured timeout as the
     /// rate queue, so a slot saturated by in-flight streams is skipped).
     wait_timeout: Duration,
+    /// Callers currently waiting for admission (either dimension).
+    queued: AtomicUsize,
+    /// Bounded admission queue (`0` = unbounded).
+    max_queue: usize,
+}
+
+/// RAII queue accounting: decrements on every exit path, including a cancelled
+/// future (the old `fetch_add`/`fetch_sub` pair leaked capacity on drop).
+struct QueueSlot<'a> {
+    queued: &'a AtomicUsize,
+}
+
+impl Drop for QueueSlot<'_> {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl ModelGate {
@@ -162,6 +182,8 @@ impl ModelGate {
             },
             concurrency: Arc::new(Semaphore::new(concurrency)),
             wait_timeout: config.wait_timeout,
+            queued: AtomicUsize::new(0),
+            max_queue: config.max_queue,
         })
     }
 
@@ -170,42 +192,132 @@ impl ModelGate {
     /// Rate admission happens **first** so the FIFO rate queue determines
     /// global order; the concurrency slot is taken afterwards and held in the
     /// returned guard until the call (and its streamed body) completes.
-    /// Either dimension parks at most `wait_timeout`, then the router skips
-    /// the slot.
+    ///
+    /// Both waits share ONE deadline, so total admission time never exceeds
+    /// `wait_timeout`. The bounded queue counts callers waiting for either
+    /// dimension and is released by RAII (cancellation-safe).
     pub(super) async fn acquire(&self, model: &str) -> Result<GatePermit, RouterError> {
-        if let Some(rate) = &self.rate {
-            rate.acquire(model).await?;
-        }
+        let _queue = self.enter_queue(model)?;
+        let started = tokio::time::Instant::now();
+        let deadline = started
+            .checked_add(self.wait_timeout)
+            .unwrap_or_else(|| started + Duration::from_secs(24 * 60 * 60));
+        let mut rate = match &self.rate {
+            Some(rate) => Some(rate.acquire(model, started, deadline).await?),
+            None => None,
+        };
         // An unlimited-configured semaphore cannot park or close; a bounded
-        // one waits up to the configured timeout so the caller can fall
-        // through to the next candidate instead of blocking indefinitely.
+        // one waits until the shared deadline so the caller can fall through
+        // to the next candidate instead of blocking indefinitely.
         let acquired =
-            tokio::time::timeout(self.wait_timeout, self.concurrency.clone().acquire_owned()).await;
-        let concurrency = match acquired {
-            Ok(Ok(permit)) => permit,
+            tokio::time::timeout_at(deadline, self.concurrency.clone().acquire_owned()).await;
+        match acquired {
+            Ok(Ok(concurrency)) => {
+                // The rate window starts when the request actually starts, not
+                // when the rate ticket was taken: otherwise a long concurrency
+                // wait can consume the whole window and the ticket is released
+                // too early, admitting a burst above the configured rate.
+                if let Some(rate) = rate.as_mut() {
+                    rate.start();
+                }
+                Ok(GatePermit {
+                    _concurrency: concurrency,
+                    _rate: rate,
+                })
+            }
             Ok(Err(_closed)) => {
-                return Err(RouterError::Internal(
+                if let Some(rate) = rate {
+                    rate.cancel();
+                }
+                Err(RouterError::Internal(
                     "router concurrency semaphore closed unexpectedly".to_string(),
-                ));
+                ))
             }
             Err(_elapsed) => {
-                return Err(RouterError::RateLimited {
+                if let Some(rate) = rate {
+                    rate.cancel();
+                }
+                Err(RouterError::RateLimited {
                     model: model.to_string(),
                     reason: RateLimitReason::Timeout {
-                        waited: self.wait_timeout,
+                        waited: started.elapsed(),
                     },
-                });
+                })
             }
+        }
+    }
+
+    /// Enters the bounded admission queue, returning an RAII slot. The slot is
+    /// decremented even if the caller's future is cancelled.
+    fn enter_queue(&self, model: &str) -> Result<QueueSlot<'_>, RouterError> {
+        let previous = self.queued.fetch_add(1, Ordering::AcqRel);
+        let slot = QueueSlot {
+            queued: &self.queued,
         };
-        Ok(GatePermit {
-            _concurrency: concurrency,
-        })
+        if self.max_queue > 0 && previous >= self.max_queue {
+            // Drop the slot before returning: this request never waits.
+            drop(slot);
+            return Err(RouterError::RateLimited {
+                model: model.to_string(),
+                reason: RateLimitReason::QueueFull {
+                    max_queue: self.max_queue,
+                },
+            });
+        }
+        Ok(slot)
     }
 }
 
 /// Held while one call is in flight; dropping it frees the concurrency slot.
 pub(super) struct GatePermit {
     _concurrency: OwnedSemaphorePermit,
+    _rate: Option<RatePermit>,
+}
+
+/// One rate-window slot. The window starts when the request starts (both
+/// admission dimensions acquired); a timer returns the permit one window
+/// later, independently of how long the request itself runs. If the call is
+/// cancelled before it starts, the permit is released immediately.
+struct RatePermit {
+    permit: Option<OwnedSemaphorePermit>,
+    window: Duration,
+    started: bool,
+}
+
+impl RatePermit {
+    /// Marks the moment the request actually starts and schedules the permit
+    /// return for one window later.
+    fn start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let Some(permit) = self.permit.take() else {
+            return;
+        };
+        // Return the permit one window after the request starts. Outside a
+        // Tokio runtime there is no timer to hold it, so release it immediately.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let window = self.window;
+            handle.spawn(async move {
+                tokio::time::sleep(window).await;
+                drop(permit);
+            });
+        }
+    }
+
+    /// Releases the slot now, for a call that will not execute.
+    fn cancel(mut self) {
+        self.permit = None;
+    }
+}
+
+impl Drop for RatePermit {
+    fn drop(&mut self) {
+        // Started: the timer task owns the permit. Not started: this drops the
+        // unused permit immediately.
+        self.permit = None;
+    }
 }
 
 impl std::fmt::Debug for GatePermit {
@@ -214,15 +326,12 @@ impl std::fmt::Debug for GatePermit {
     }
 }
 
-/// Sliding-window request-rate gate with a bounded FIFO wait queue.
+/// Sliding-window request-rate gate.
 struct RateGate {
-    /// One permit per admissible call; returned `window` after acquisition.
+    /// One permit per admissible call; returned `window` after the request
+    /// actually starts.
     semaphore: Arc<Semaphore>,
     window: Duration,
-    /// Callers currently trying to acquire (waiting or about to be admitted).
-    queued: AtomicUsize,
-    max_queue: usize,
-    wait_timeout: Duration,
 }
 
 impl RateGate {
@@ -230,30 +339,18 @@ impl RateGate {
         Self {
             semaphore: Arc::new(Semaphore::new(config.requests_per_window)),
             window: config.window,
-            queued: AtomicUsize::new(0),
-            max_queue: config.max_queue,
-            wait_timeout: config.wait_timeout,
         }
     }
 
-    async fn acquire(&self, model: &str) -> Result<(), RouterError> {
-        // Queue accounting brackets only the wait: a call that already holds
-        // a rate permit must not consume queue capacity.
-        let position = self.queued.fetch_add(1, Ordering::AcqRel);
-        if self.max_queue > 0 && position >= self.max_queue {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-            return Err(RouterError::RateLimited {
-                model: model.to_string(),
-                reason: RateLimitReason::QueueFull {
-                    max_queue: self.max_queue,
-                },
-            });
-        }
-
+    /// Waits for a rate slot until the shared admission `deadline`.
+    async fn acquire(
+        &self,
+        model: &str,
+        started: tokio::time::Instant,
+        deadline: tokio::time::Instant,
+    ) -> Result<RatePermit, RouterError> {
         let acquired =
-            tokio::time::timeout(self.wait_timeout, self.semaphore.clone().acquire_owned()).await;
-        self.queued.fetch_sub(1, Ordering::AcqRel);
-
+            tokio::time::timeout_at(deadline, self.semaphore.clone().acquire_owned()).await;
         let permit = match acquired {
             Ok(Ok(permit)) => permit,
             Ok(Err(_closed)) => {
@@ -265,21 +362,19 @@ impl RateGate {
                 return Err(RouterError::RateLimited {
                     model: model.to_string(),
                     reason: RateLimitReason::Timeout {
-                        waited: self.wait_timeout,
+                        waited: started.elapsed(),
                     },
                 });
             }
         };
 
-        // Return the permit exactly one window after this acquisition: the
-        // semaphore itself is the sliding-window log, and its FIFO wake order
-        // is the admission queue.
-        let window = self.window;
-        tokio::spawn(async move {
-            tokio::time::sleep(window).await;
-            drop(permit);
-        });
-        Ok(())
+        // The window starts in `start()`, once the concurrency slot is also
+        // held (i.e. when the request really starts).
+        Ok(RatePermit {
+            permit: Some(permit),
+            window: self.window,
+            started: false,
+        })
     }
 }
 
@@ -428,5 +523,152 @@ mod tests {
         // caller may wait more than one window).
         assert_eq!(rl2.window(), Duration::from_secs(30));
         assert_eq!(rl2.wait_timeout(), Duration::from_secs(30));
+    }
+
+    /// A cancelled waiter must release its queue slot; otherwise a later
+    /// request is permanently rejected as `QueueFull`.
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_waiter_releases_queue_capacity() {
+        let rl = ModelRateLimit::per_minute(1).with_max_queue(1);
+        let g = gate(&rl);
+        let p0 = g.acquire("m").await.unwrap();
+
+        let g1 = g.clone();
+        let waiter = tokio::spawn(async move { g1.acquire("m").await });
+        // Let it park in the queue (previous == 0, so it is admitted to wait).
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        waiter.abort();
+        let _ = waiter.await;
+
+        // If the aborted future leaked its queue slot, this next caller sees
+        // previous == 1 and is rejected instead of parking.
+        let g2 = g.clone();
+        let second = tokio::spawn(async move { g2.acquire("m").await });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(
+            !second.is_finished(),
+            "a fresh waiter must be able to enter the freed queue slot"
+        );
+
+        // Release the held rate permit at the end of its window; the waiter is
+        // then admitted normally.
+        drop(p0);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(second.await.unwrap().is_ok());
+    }
+
+    /// `max_queue` must also bound callers waiting only for a concurrency
+    /// slot (rate dimension disabled).
+    #[tokio::test(start_paused = true)]
+    async fn max_queue_bounds_concurrency_only_waits() {
+        let rl = ModelRateLimit::per_minute(0)
+            .with_max_concurrent(1)
+            .with_max_queue(1);
+        let g = gate(&rl);
+        let p0 = g.acquire("m").await.unwrap();
+
+        let g1 = g.clone();
+        let waiter = tokio::spawn(async move { g1.acquire("m").await });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let err = g.acquire("m").await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RouterError::RateLimited {
+                    reason: RateLimitReason::QueueFull { max_queue: 1 },
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+
+        waiter.abort();
+        let _ = waiter.await;
+        drop(p0);
+    }
+
+    /// Both admission waits share one deadline: total wait never approaches
+    /// `2 * wait_timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn rate_and_concurrency_share_one_deadline() {
+        // rate 2 / 1s, concurrency 1, wait_timeout 2s.
+        // t=0    p0 holds rate#1 + concurrency; p1 takes rate#2 and waits for
+        //        concurrency; B waits for a rate permit.
+        // t=0.5  p0 ends -> concurrency goes to p1; p0's rate#1 returns at t=1s.
+        // t=1    B gets rate#1, then waits for concurrency still held by p1.
+        //        B must time out at t=2 (its own deadline), not at t=3.
+        let rl = ModelRateLimit::per_second(2)
+            .with_window(Duration::from_secs(1))
+            .with_max_concurrent(1)
+            .with_wait_timeout(Duration::from_secs(2));
+        let g = gate(&rl);
+        let p0 = g.acquire("m").await.unwrap();
+
+        let g1 = g.clone();
+        let p1 = tokio::spawn(async move { g1.acquire("m").await });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let g2 = g.clone();
+        let b = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            (started, g2.acquire("m").await)
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(p0);
+        // Let p1 take the concurrency slot before B's rate permit returns.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let (started, result) = b.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert!(
+            matches!(
+                result,
+                Err(RouterError::RateLimited {
+                    reason: RateLimitReason::Timeout { .. },
+                    ..
+                })
+            ),
+            "got {result:?}"
+        );
+
+        p1.abort();
+        let _ = p1.await;
+    }
+
+    /// The rate window starts when the request actually starts. A ticket taken
+    /// early but held behind a concurrency slot must not expire before the
+    /// call begins (which would admit the next request too early).
+    #[tokio::test(start_paused = true)]
+    async fn rate_window_starts_when_the_request_starts() {
+        let rl = ModelRateLimit::per_second(1)
+            .with_window(Duration::from_millis(100))
+            .with_max_concurrent(1)
+            .with_wait_timeout(Duration::from_secs(1));
+        let g = gate(&rl);
+        let p0 = g.acquire("m").await.unwrap();
+
+        // The rate permit returns at t=100ms and this waiter takes it, then
+        // blocks on concurrency held by p0 until t=150ms.
+        let g1 = g.clone();
+        let first = tokio::spawn(async move { g1.acquire("m").await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(p0);
+        assert!(first.await.unwrap().is_ok());
+
+        // Its window must run from t=150ms, so the next caller waits the full
+        // 100ms (old behavior: the ticket had already expired and this would
+        // complete almost immediately).
+        let started = tokio::time::Instant::now();
+        let _second = g.acquire("m").await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
     }
 }

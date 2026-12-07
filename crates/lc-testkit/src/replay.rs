@@ -42,7 +42,8 @@ pub enum ReplayStrategy {
     /// **element-wise exactly equal** to `exchange.messages`, comparing each `Message` field.
     /// Which fields participate is configurable via [`ExactMatchFilter`] (aliased here as
     /// [`ReplayProvider::with_exact_filter`] / [`ReplayProvider::ignore_ids`]) — by default
-    /// *every* field, including `id` / `name` / `additional_kwargs` / `tool_calls`.
+    /// *every* field, including `id` / `name` / `additional_kwargs` / `tool_calls` and the
+    /// ordered multimodal `content_parts` (text/media order and values).
     ///
     /// Under parallel out-of-order traffic each request exactly gets its own response; a recording
     /// with no match returns an explicit [`TestkitError::ReplayNoMatch`] (with a closest-match
@@ -252,6 +253,13 @@ fn message_diff_fields(a: &Message, b: &Message, filter: ExactMatchFilter) -> Ve
     let mut diff = Vec::new();
     if a.content != b.content {
         diff.push("content".into());
+    }
+    // FA-73: ordered multimodal blocks are part of the signature. Two messages with identical
+    // legacy fields but different `content_parts` (distinct media or a different text/media
+    // order) are different requests; comparing only the legacy fields would let exact replay
+    // hand them another exchange's response and hide multimodal regressions.
+    if a.content_parts != b.content_parts {
+        diff.push("content_parts".into());
     }
     if a.images != b.images {
         diff.push("images".into());
@@ -483,12 +491,16 @@ impl BaseChatModel for ReplayProvider {
         // streamed agent sees the replayed tool request the same way the real
         // provider produced it. Extract before the partial field moves below.
         let tool_calls = response.tool_calls;
+        // FA-75: a recorded non-streaming response may carry a terminal reason
+        // (`length`, `tool_calls`, ...); emit it on the replayed chunk so consumers
+        // reproduce truncation/termination behavior instead of seeing `None`.
+        let finish_reason = response.finish_reason;
         let stream = futures_util::stream::iter(vec![Ok(StreamChunk {
             thinking_content: None,
             text: response.content,
             token_usage: response.token_usage,
             tool_calls,
-            finish_reason: None,
+            finish_reason,
         })]);
         Ok(Box::pin(stream))
     }
@@ -893,6 +905,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(with_tool.content, "with tool");
+    }
+
+    /// FA-73: ordered `content_parts` are part of the exact signature. Same legacy `content`
+    /// and media values but a different text/media order must not match another recording.
+    #[tokio::test]
+    async fn exact_strategy_distinguishes_ordered_content_parts() {
+        use lc_schema::{ContentPart, ImageContent};
+
+        let image = || ContentPart::Image {
+            image: ImageContent::from_url("https://example.com/a.png"),
+        };
+        let text = || ContentPart::Text {
+            text: "q".to_string(),
+        };
+        let text_then_image = Message::human("q").with_content_parts(vec![text(), image()]);
+        let image_then_text = Message::human("q").with_content_parts(vec![image(), text()]);
+
+        let provider = ReplayProvider::from_exchanges(vec![
+            exchange_with_messages(vec![text_then_image.clone()], "text-first"),
+            exchange_with_messages(vec![image_then_text.clone()], "image-first"),
+        ])
+        .with_strategy(ReplayStrategy::Exact);
+
+        let a = provider.chat(vec![image_then_text], None).await.unwrap();
+        let b = provider.chat(vec![text_then_image], None).await.unwrap();
+        assert_eq!(a.content, "image-first");
+        assert_eq!(b.content, "text-first");
+        assert!(provider.is_empty(), "两种顺序应各自精确消耗一条录播");
+    }
+
+    /// FA-73: a `content_parts`-only difference is named in the no-match diagnostic.
+    #[tokio::test]
+    async fn exact_strategy_reports_content_parts_divergence() {
+        use lc_schema::ContentPart;
+
+        let recorded = Message::human("q").with_content_parts(vec![ContentPart::Text {
+            text: "a".to_string(),
+        }]);
+        let provider =
+            ReplayProvider::from_exchanges(vec![exchange_with_messages(vec![recorded], "pong")])
+                .with_strategy(ReplayStrategy::Exact);
+
+        let request = Message::human("q").with_content_parts(vec![ContentPart::Text {
+            text: "b".to_string(),
+        }]);
+        let err = provider.chat(vec![request], None).await.unwrap_err();
+        let TestkitError::ReplayNoMatch { closest, .. } = err else {
+            panic!("expected ReplayNoMatch");
+        };
+        let MessageDiff::FieldsDiffer { at, fields } = closest.unwrap().divergence else {
+            panic!("应报字段差异");
+        };
+        assert_eq!(at, 0);
+        assert_eq!(fields, vec!["content_parts".to_string()]);
+    }
+
+    /// FA-75: replay streaming forwards the recorded terminal `finish_reason`.
+    #[tokio::test]
+    async fn stream_chat_preserves_recorded_finish_reason() {
+        use futures_util::StreamExt;
+
+        let mut response = exchange("truncated").response;
+        response.finish_reason = Some("length".to_string());
+        let provider = ReplayProvider::single(response);
+
+        let mut stream = provider
+            .stream_chat(vec![Message::human("q")], None)
+            .await
+            .unwrap();
+        let chunk = stream.next().await.expect("应有一个终块").unwrap();
+        assert_eq!(chunk.text, "truncated");
+        assert_eq!(chunk.finish_reason.as_deref(), Some("length"));
+        assert!(stream.next().await.is_none(), "回放应只有一个终块");
     }
 
     /// A recording line with an empty-named tool call must be rejected at load time (it could

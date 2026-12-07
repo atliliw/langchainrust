@@ -509,6 +509,84 @@ async fn handle_tasks_list_paginates_with_limit_and_cursor() {
     );
 }
 
+/// FA-08: if the cursor task disappeared between pages, pagination must still
+/// advance past the cursor key instead of resetting to the first page. Task ids
+/// are sorted and unique, so the next page starts at the first id > cursor.
+#[tokio::test]
+async fn handle_tasks_list_cursor_survives_cursor_task_removal() {
+    let server = echo_server();
+    for id in ["cursor-a", "cursor-b", "cursor-c"] {
+        server
+            .store
+            .upsert(StoredTask::new(A2ATask::new(
+                id.to_string(),
+                A2AMessage::user("hi"),
+            )))
+            .await
+            .unwrap();
+    }
+    // The page-1 cursor task vanishes (expiry / deletion) before page 2.
+    server.store.delete("cursor-b").await.unwrap();
+
+    let resp = server
+        .handle_a2a_request(A2ARequest::new(
+            21,
+            "tasks/list",
+            Some(json!({ "limit": 10, "cursor": "cursor-b" })),
+        ))
+        .await;
+    assert!(!resp.is_error());
+    let result = resp.result.unwrap();
+    let ids: Vec<&str> = result["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["cursor-c"],
+        "must continue strictly after the cursor key, not restart at page 0"
+    );
+    assert_eq!(result["hasMore"].as_bool(), Some(false));
+}
+
+/// FA-08: the keyset position respects the active filter — a cursor that is
+/// invisible under the current owner filter still positions after its key.
+#[tokio::test]
+async fn handle_tasks_list_cursor_position_respects_filter() {
+    let server = echo_server();
+    let mut tasks = Vec::new();
+    for (id, owner) in [("f-a", "alice"), ("f-b", "bob"), ("f-c", "alice")] {
+        tasks.push(A2ATask::new(id.to_string(), A2AMessage::user("hi")).with_owner(owner));
+    }
+    for task in tasks {
+        server.store.upsert(StoredTask::new(task)).await.unwrap();
+    }
+
+    // Caller alice with a cursor on bob's (invisible) task: page starts at
+    // "f-c" (first visible id > "f-b"), not at page 0 ("f-a").
+    let resp = server
+        .handle_a2a_request(
+            A2ARequest::new(
+                22,
+                "tasks/list",
+                Some(json!({ "limit": 10, "cursor": "f-b" })),
+            )
+            .with_owner("alice"),
+        )
+        .await;
+    assert!(!resp.is_error());
+    let result = resp.result.unwrap();
+    let ids: Vec<&str> = result["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["f-c"]);
+}
+
 #[tokio::test]
 async fn handle_unknown_method() {
     let server = echo_server();
@@ -1043,9 +1121,12 @@ async fn with_store_custom_backend() {
     let server = echo_server().with_store(Arc::new(store));
 
     let first = send_task_id(&server, "one").await;
+    // FA-69: only a terminal task is evictable, so let the first task finish
+    // before inserting the second into a capacity-1 store.
+    wait_for_status(&server, &first, "completed").await;
     let second = send_task_id(&server, "two").await;
 
-    // Capacity 1: the first task was evicted, the second survives.
+    // Capacity 1: the terminal first task was evicted, the second survives.
     let gone = server
         .handle_a2a_request(A2ARequest::get_task(2, &first))
         .await;
@@ -1199,8 +1280,8 @@ async fn task_scoped_stream_multiplexes_per_task() {
     drop(tx);
 
     // Stream "a" sees only its own events (2), never t-b's.
-    let a1 = a.next().await.expect("first t-a event");
-    let a2 = a.next().await.expect("second t-a event");
+    let a1 = a.next().await.expect("first t-a event").expect("ok");
+    let a2 = a.next().await.expect("second t-a event").expect("ok");
     assert_eq!(a1.id(), "t-a");
     assert_eq!(a2.id(), "t-a");
     assert!(
@@ -1209,12 +1290,37 @@ async fn task_scoped_stream_multiplexes_per_task() {
     );
 
     // Stream "b" sees only its t-b event, never t-a's.
-    let b1 = b.next().await.expect("t-b event");
+    let b1 = b.next().await.expect("t-b event").expect("ok");
     assert_eq!(b1.id(), "t-b");
     assert!(
         b.next().await.is_none(),
         "t-b stream must not see t-a events"
     );
+}
+
+/// A lagged broadcast is reported as an explicit item instead of vanishing.
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn task_scoped_stream_reports_broadcast_lag() {
+    use tokio_stream::StreamExt;
+
+    let (tx, _sink) = broadcast::channel(1);
+    let mut stream = task_scoped_stream(tx.subscribe(), "t-a".to_string());
+
+    // Two writes into a one-slot buffer before polling: the receiver lags by one.
+    tx.send(TaskPushNotification::status("t-a", TaskStatus::Working))
+        .unwrap();
+    tx.send(TaskPushNotification::status("t-a", TaskStatus::Completed))
+        .unwrap();
+
+    let first = stream.next().await.expect("a lag item");
+    assert!(
+        matches!(first, Err(TaskStreamError::Lagged { skipped: 1 })),
+        "expected an explicit Lagged error, got {first:?}"
+    );
+    // The stream continues with the retained event rather than ending silently.
+    let retained = stream.next().await.expect("retained event");
+    assert!(retained.is_ok());
 }
 
 #[tokio::test]
@@ -1715,6 +1821,104 @@ async fn cancel_terminates_in_flight_execution() {
         finishes.load(Ordering::SeqCst),
         0,
         "a cancelled invocation must never complete after being dropped"
+    );
+}
+
+/// A chain that records whether it was ever invoked.
+struct CountingChain(Arc<std::sync::atomic::AtomicUsize>);
+
+#[async_trait::async_trait]
+impl BaseChain for CountingChain {
+    fn input_keys(&self) -> Vec<&str> {
+        vec!["input"]
+    }
+
+    fn output_keys(&self) -> Vec<&str> {
+        vec!["output"]
+    }
+
+    async fn invoke(&self, _inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut result = HashMap::new();
+        result.insert("output".to_string(), Value::String("ran".to_string()));
+        Ok(result)
+    }
+
+    fn name(&self) -> &str {
+        "counting"
+    }
+}
+
+/// FA-07: a cancel that lands before the worker starts (task already terminal)
+/// must prevent the chain from running at all — cancellation cannot be reduced
+/// to a status flip.
+#[tokio::test]
+async fn run_task_skips_chain_when_task_already_cancelled() {
+    let store: Arc<dyn TaskStore> = Arc::new(InMemoryTaskStore::new());
+    let mut task = A2ATask::new("already-cancelled".to_string(), A2AMessage::user("hi"));
+    task.status = TaskStatus::Cancelled;
+    store.upsert(StoredTask::new(task)).await.unwrap();
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    run_task(
+        &store,
+        Arc::new(CountingChain(calls.clone())),
+        "already-cancelled",
+        vec![A2AMessage::user("hi")],
+        None,
+        Arc::new(CancelSignal::new()),
+    )
+    .await;
+
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an already-cancelled task must not invoke the chain"
+    );
+    assert_eq!(
+        store
+            .get("already-cancelled")
+            .await
+            .unwrap()
+            .unwrap()
+            .task
+            .status,
+        TaskStatus::Cancelled,
+        "the terminal status must be preserved"
+    );
+}
+
+/// FA-07: a cancellation signal that fired before the worker reached its
+/// `select!` (possible when the handle is registered early) must also prevent
+/// invocation.
+#[tokio::test]
+async fn run_task_skips_chain_when_cancel_signal_prefired() {
+    let store: Arc<dyn TaskStore> = Arc::new(InMemoryTaskStore::new());
+    store
+        .upsert(StoredTask::new(A2ATask::new(
+            "prefired".to_string(),
+            A2AMessage::user("hi"),
+        )))
+        .await
+        .unwrap();
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancel = Arc::new(CancelSignal::new());
+    cancel.cancel(); // signal before the worker starts
+    run_task(
+        &store,
+        Arc::new(CountingChain(calls.clone())),
+        "prefired",
+        vec![A2AMessage::user("hi")],
+        None,
+        cancel,
+    )
+    .await;
+
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a pre-fired cancellation must not invoke the chain"
     );
 }
 

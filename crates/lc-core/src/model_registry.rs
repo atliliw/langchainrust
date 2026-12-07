@@ -688,7 +688,15 @@ impl ModelRegistry {
 
     /// Serializes the registry to the enveloped catalog JSON.
     pub fn to_json(&self) -> Result<String, CostError> {
-        let models: Vec<&ModelInfo> = self.models.values().map(AsRef::as_ref).collect();
+        // `models` is a HashMap, so iteration order is not stable across runs
+        // or map resizes. Sort for a deterministic catalog (diffable output,
+        // stable snapshots and tests).
+        let mut models: Vec<&ModelInfo> = self.models.values().map(AsRef::as_ref).collect();
+        models.sort_by(|left, right| {
+            left.provider
+                .cmp(&right.provider)
+                .then_with(|| left.id.cmp(&right.id))
+        });
         Ok(serde_json::json!({ "version": 1, "models": models }).to_string())
     }
 

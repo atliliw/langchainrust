@@ -13,11 +13,14 @@
 //! `HOLD_BACK_CHARS` (48) characters are withheld until enough following text proves an
 //! identifier is not still being written (e.g. a bank card number arriving in two chunks).
 //! The buffered tail is released by [`StreamingOutputGuardrail::flush`] at end of stream.
-//! Because the buffer lives on the rail instance, use one rail instance per guarded stream
-//! (a [`GuardrailsConfig`](crate::GuardrailsConfig) is consumed by `GuardedAgent::new`).
+//! Because the buffer lives on the rail instance, [`GuardedAgent`] forks a fresh
+//! instance per `invoke_stream` (via [`StreamingOutputGuardrail::fork_stream_state`]),
+//! so concurrent guarded streams never share one hold-back buffer.
+//!
+//! [`GuardedAgent`]: crate::GuardedAgent
 
 use std::borrow::Cow;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use regex::{Captures, Regex};
@@ -359,6 +362,18 @@ impl StreamingOutputGuardrail for PiiRedactionGuardrail {
     fn reset(&self) {
         PiiRedactionGuardrail::reset(self);
     }
+
+    /// Each guarded stream gets its own hold-back buffer: concurrent streams on
+    /// the same (or a shared) rail instance must never append to, flush, or
+    /// reset one another's buffer.
+    fn fork_stream_state(&self) -> Option<Arc<dyn StreamingOutputGuardrail>> {
+        Some(Arc::new(Self {
+            enabled: self.enabled.clone(),
+            hold_back: self.hold_back,
+            stream_raw: Mutex::new(String::new()),
+            stream_released: Mutex::new(0),
+        }))
+    }
 }
 
 /// K1: returns how many chars at `text`'s tail could still be part of an unfinished PII
@@ -367,11 +382,19 @@ impl StreamingOutputGuardrail for PiiRedactionGuardrail {
 /// - **Numeric** (card / national id / phone / ipv4): swallows `[0-9 .\-+]` (digits plus the
 ///   identifier-internal separators — space, hyphen, dot, plus), and counts only when the run
 ///   contains at least one digit (a pure separator/space tail should not hold back output).
-/// - **Email**: swallows the email charset (`A-Za-z0-9._%+\-@`) and counts only when an `@`
-///   was seen (a digit/letter run without `@` cannot be an in-progress email).
+/// - **Email**: swallows the whole trailing email charset (`A-Za-z0-9._%+\-@`). It does **not**
+///   require an `@`: until a word boundary arrives, that tail may still be the local part of
+///   an address whose `@` is in a later chunk. FA-120: a local part longer than the fixed
+///   hold-back window used to be released before the `@` arrived and could never be retracted.
+///   Holding the whole run covers the 64-character maximum valid local part (and any longer
+///   prefix the redaction regex would still match).
 ///
 /// Take the max of both. It runs on the **already-redacted** text: a finished identifier is
 /// already a `[REDACTED_*]` label, so it never over-holds for a still-whole identifier.
+///
+/// Because of this hold-back, chars are never released from inside a potential identifier, so
+/// the `stream_released` cursor (indexed into the redacted stream) stays aligned even when a
+/// completed match makes the redacted text shorter than the raw text.
 fn pending_hold(text: &str) -> usize {
     let mut hold = 0usize;
 
@@ -392,22 +415,17 @@ fn pending_hold(text: &str) -> usize {
         hold = hold.max(digit_run);
     }
 
-    // email tail: email charset, but only if an '@' was seen (and at least one char left of it).
+    // email tail: the whole trailing run of the email charset — a possible local part before
+    // an `@` arrives, or the whole address once it has.
     let mut email_run = 0;
-    let mut seen_at = false;
     for c in text.chars().rev() {
-        if c == '@' {
-            seen_at = true;
-            email_run += 1;
-        } else if matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '%' | '+' | '-') {
+        if matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '%' | '+' | '-' | '@') {
             email_run += 1;
         } else {
             break;
         }
     }
-    if seen_at && email_run >= 2 {
-        hold = hold.max(email_run);
-    }
+    hold = hold.max(email_run);
 
     hold
 }
@@ -605,6 +623,77 @@ mod tests {
             emitted.push_str(&tail);
         }
         assert_eq!(emitted, "call [REDACTED_PHONE] thanks");
+    }
+
+    /// FA-120: a long email local part must be withheld *before* its `@` arrives.
+    /// The fixed hold-back is smaller than the local part, so without an email-prefix
+    /// state the prefix would be released and could never be retracted once the
+    /// address is recognised. The whole local part must stay buffered.
+    #[tokio::test]
+    async fn streaming_holds_long_email_local_part_before_at() {
+        let rail = PiiRedactionGuardrail::new().with_hold_back(4);
+        let local = "a".repeat(60);
+        let mut emitted = String::new();
+        // Feed the local part in small pieces with an early "@" only at the end.
+        for piece in local.as_bytes().chunks(10) {
+            let token = std::str::from_utf8(piece).unwrap();
+            let ctx = ChunkContext {
+                token,
+                window: token,
+                full: token,
+            };
+            match rail.validate_chunk(&ctx).await {
+                ChunkAction::Pass => emitted.push_str(token),
+                ChunkAction::Replace(delta) => emitted.push_str(&delta),
+                ChunkAction::Block { .. } => panic!("unexpected block"),
+            }
+            assert!(
+                !emitted.contains('a'),
+                "raw local-part prefix leaked before '@': {emitted:?}"
+            );
+        }
+        for token in ["@example.com", " thanks"] {
+            let ctx = ChunkContext {
+                token,
+                window: token,
+                full: token,
+            };
+            match rail.validate_chunk(&ctx).await {
+                ChunkAction::Pass => emitted.push_str(token),
+                ChunkAction::Replace(delta) => emitted.push_str(&delta),
+                ChunkAction::Block { .. } => panic!("unexpected block"),
+            }
+        }
+        if let Some(tail) = rail.flush().await.into_text() {
+            emitted.push_str(&tail);
+        }
+        assert_eq!(emitted, "[REDACTED_EMAIL] thanks");
+    }
+
+    /// FA-120: a long address shrinks to its label when recognized; the release cursor
+    /// (indexed into the redacted stream) must stay aligned and release every following
+    /// character exactly once.
+    #[tokio::test]
+    async fn streaming_long_email_shrink_keeps_cursor_aligned() {
+        let rail = PiiRedactionGuardrail::new().with_hold_back(4);
+        let local = "b".repeat(64);
+        let mut emitted = String::new();
+        for token in [local.as_str(), "@example.org", " tail", " end"] {
+            let ctx = ChunkContext {
+                token,
+                window: token,
+                full: token,
+            };
+            match rail.validate_chunk(&ctx).await {
+                ChunkAction::Pass => emitted.push_str(token),
+                ChunkAction::Replace(delta) => emitted.push_str(&delta),
+                ChunkAction::Block { .. } => panic!("unexpected block"),
+            }
+        }
+        if let Some(tail) = rail.flush().await.into_text() {
+            emitted.push_str(&tail);
+        }
+        assert_eq!(emitted, "[REDACTED_EMAIL] tail end");
     }
 
     #[tokio::test]

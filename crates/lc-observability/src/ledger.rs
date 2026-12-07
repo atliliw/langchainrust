@@ -94,16 +94,34 @@ async fn read_events(path: &Path) -> Result<Vec<DecisionEvent>, LedgerError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(LedgerError::Io(format!("read {}: {error}", path.display()))),
     };
+    // Only a torn *final* line (no terminating newline) may be skipped. A
+    // complete record that fails to parse is corruption; silently dropping it
+    // made callers believe the ledger was complete when an event was missing.
+    //
+    // Decide from THIS snapshot of the bytes, not by re-reading the file: a
+    // concurrent append between the two reads could add the newline after we
+    // captured the torn tail, turning a recoverable tail into a false
+    // "corrupt record" error.
+    let complete_tail = bytes.is_empty() || bytes.last() == Some(&b'\n');
 
     let mut events = Vec::new();
-    for line in bytes.split(|byte| *byte == b'\n') {
+    let mut lines = bytes.split(|byte| *byte == b'\n').peekable();
+    while let Some(line) = lines.next() {
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        // A half-written trailing line or an unknown future schema is skipped
-        // rather than failing the whole run.
-        if let Ok(event) = serde_json::from_slice::<DecisionEvent>(line) {
-            events.push(event);
+        match serde_json::from_slice::<DecisionEvent>(line) {
+            Ok(event) => events.push(event),
+            Err(error) => {
+                let is_last = lines.peek().is_none();
+                if is_last && !complete_tail {
+                    continue;
+                }
+                return Err(LedgerError::Backend(format!(
+                    "corrupt ledger record in {}: {error}",
+                    path.display()
+                )));
+            }
         }
     }
     Ok(events)
@@ -129,6 +147,19 @@ async fn ends_with_newline(path: &Path) -> Result<bool, LedgerError> {
         .await
         .map_err(|error| LedgerError::Io(format!("read {}: {error}", path.display())))?;
     Ok(last[0] == b'\n')
+}
+
+/// Reads the final bytes after the last newline (the unterminated tail).
+async fn read_unterminated_tail(path: &Path) -> Result<Vec<u8>, LedgerError> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|error| LedgerError::Io(format!("read {}: {error}", path.display())))?;
+    let start = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    Ok(bytes[start..].to_vec())
 }
 
 /// Cross-process lock backed by an OS advisory record lock (`flock` on Unix,
@@ -269,19 +300,48 @@ impl RunLedger for JsonLinesLedger {
             .map_err(|error| LedgerError::Serialization(error.to_string()))?;
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(&path)
             .await
             .map_err(|error| LedgerError::Io(format!("open {}: {error}", path.display())))?;
 
         let mut appended = line.len() as u64 + 1;
+        let mut base_size = on_disk_size;
         // Repair a half-written trailing line before appending the next record.
+        // Keep a complete JSON event that merely lacks its newline; DROP a torn
+        // fragment instead of terminating it — otherwise the next load would see
+        // a newline-terminated corrupt record and (correctly) fail the run.
         if !ends_with_newline(&path).await? {
-            file.write_all(b"\n")
-                .await
-                .map_err(|error| LedgerError::Io(format!("write {}: {error}", path.display())))?;
-            appended += 1;
+            let tail = read_unterminated_tail(&path).await?;
+            if serde_json::from_slice::<DecisionEvent>(&tail).is_ok() {
+                // The handle was opened with its cursor at offset zero. Seek to EOF
+                // first: otherwise the terminator overwrites the first byte of the
+                // complete record instead of appending after it.
+                file.seek(std::io::SeekFrom::End(0))
+                    .await
+                    .map_err(|error| {
+                        LedgerError::Io(format!("seek {}: {error}", path.display()))
+                    })?;
+                file.write_all(b"\n").await.map_err(|error| {
+                    LedgerError::Io(format!("write {}: {error}", path.display()))
+                })?;
+                appended += 1;
+            } else {
+                file.set_len(base_size - tail.len() as u64)
+                    .await
+                    .map_err(|error| {
+                        LedgerError::Io(format!("truncate torn tail {}: {error}", path.display()))
+                    })?;
+                base_size -= tail.len() as u64;
+            }
         }
+        // Explicit end-of-file seek: the handle is not in append mode (so
+        // `set_len` works on Windows too), and the repair step may have moved it.
+        file.seek(std::io::SeekFrom::End(0))
+            .await
+            .map_err(|error| LedgerError::Io(format!("seek {}: {error}", path.display())))?;
         file.write_all(line.as_bytes())
             .await
             .map_err(|error| LedgerError::Io(format!("write {}: {error}", path.display())))?;
@@ -298,7 +358,7 @@ impl RunLedger for JsonLinesLedger {
         state.seen.insert(key);
         state
             .run_sizes
-            .insert(run_id.to_string(), on_disk_size + appended);
+            .insert(run_id.to_string(), base_size + appended);
         Ok(())
     }
 
@@ -365,6 +425,27 @@ mod tests {
         }
     }
 
+    /// A complete final record lacking its newline must be terminated without
+    /// overwriting its first byte (the repair handle starts at offset zero).
+    #[tokio::test]
+    async fn complete_trailing_record_without_newline_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run-1.jsonl");
+        let first = serde_json::to_vec(&event("run-1", 1)).unwrap();
+        tokio::fs::write(&path, &first).await.unwrap();
+
+        let ledger = JsonLinesLedger::new(dir.path()).await.unwrap();
+        ledger.append(&event("run-1", 2)).await.unwrap();
+
+        let events = ledger.load("run-1").await.unwrap();
+        assert_eq!(
+            events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let raw = tokio::fs::read_to_string(&path).await.unwrap();
+        assert_eq!(raw.lines().count(), 2, "raw ledger was corrupted: {raw:?}");
+    }
+
     #[tokio::test]
     async fn skips_a_half_written_trailing_line() {
         let dir = tempfile::tempdir().unwrap();
@@ -379,6 +460,20 @@ mod tests {
         let events = ledger.load("run-1").await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].seq, 2);
+    }
+
+    /// A COMPLETE (newline-terminated) corrupt record is corruption, not a
+    /// recoverable torn tail: the load must fail instead of returning a ledger
+    /// that silently lacks an event.
+    #[tokio::test]
+    async fn corrupt_complete_record_fails_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run-1.jsonl");
+        tokio::fs::write(&path, "not-json\n").await.unwrap();
+
+        let ledger = JsonLinesLedger::new(dir.path()).await.unwrap();
+        let error = ledger.load("run-1").await.unwrap_err();
+        assert!(matches!(error, LedgerError::Backend(_)), "{error:?}");
     }
 }
 

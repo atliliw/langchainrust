@@ -16,16 +16,19 @@
 //! - **Durable writes.** The file is written to a temp file in the same
 //!   directory and `rename`d over the target, so a reader never observes a
 //!   half-written catalog. Writers additionally serialize on a `<file>.lock`
-//!   file (created with `create_new`, removed on drop) and re-read the on-disk
-//!   state while holding it, so concurrent `register` calls merge instead of
-//!   losing each other's entries.
+//!   file held through an OS advisory lock (`flock` on Unix, `LockFileEx` on
+//!   Windows), and re-read the on-disk state while holding it, so concurrent
+//!   `register` calls merge instead of losing each other's entries. The OS
+//!   releases the lock when the holder exits, so a crashed writer cannot leave
+//!   a lock that blocks later runs.
 //! - **Deterministic bytes.** Entries live in a [`BTreeMap`], so the JSON key
 //!   order is stable across runs and machines (a `HashMap` would make the file
 //!   churn on every rewrite and defeat diffing).
 //! - **Offline first.** [`LocalOnlyFetcher`] never touches the network; a host
 //!   with the model files already on disk registers metadata only. The
 //!   `local-candle` feature adds an `hf-hub`-backed fetcher for real downloads.
-//! - **No new dependencies**: `serde_json` (already a dependency) plus `std`.
+//! - **Minimal dependencies**: `serde_json`, `std`, and `fs4` for the OS
+//!   advisory lock (already used elsewhere in the workspace).
 //!
 //! The catalog is deliberately *not* a model loader. It answers "where is the
 //! model named X, and is it intact?" — the backend constructors
@@ -303,7 +306,28 @@ impl PrefetchReport {
 struct CatalogFile {
     version: u32,
     entries: BTreeMap<String, ModelEntry>,
+    /// Monotonic revision of this snapshot. Every register/unregister/prefetch
+    /// bumps it (see FA-158 follow-up); readers use it for optimistic merges.
+    #[serde(default)]
+    revision: u64,
+    /// Revision at which each entry was last written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revisions: BTreeMap<String, u64>,
+    /// Tombstones for entries removed by `unregister`, keyed by name and
+    /// scored with the deleting revision. A stale `save` from an instance
+    /// opened before the deletion must not resurrect the entry. Old files
+    /// default to empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deleted: BTreeMap<String, u64>,
 }
+
+/// `(entries, entry revisions, tombstones, snapshot revision)`.
+type CatalogDocument = (
+    BTreeMap<String, ModelEntry>,
+    BTreeMap<String, u64>,
+    BTreeMap<String, u64>,
+    u64,
+);
 
 /// A persistent `name → local model` directory backed by a JSON file.
 ///
@@ -315,6 +339,12 @@ struct CatalogFile {
 pub struct ModelCatalog {
     path: PathBuf,
     entries: BTreeMap<String, ModelEntry>,
+    /// Revision at which each in-memory entry was last persisted.
+    revisions: BTreeMap<String, u64>,
+    /// Deletions observed in the file (name → deleting revision).
+    deleted: BTreeMap<String, u64>,
+    /// Revision of this instance's snapshot.
+    revision: u64,
 }
 
 impl ModelCatalog {
@@ -325,8 +355,14 @@ impl ModelCatalog {
     /// as "empty", which would drop every registration on the floor.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, EmbeddingError> {
         let path = path.into();
-        let entries = Self::read_from(&path)?;
-        Ok(Self { path, entries })
+        let (entries, revisions, deleted, revision) = Self::read_document(&path)?;
+        Ok(Self {
+            path,
+            entries,
+            revisions,
+            deleted,
+            revision,
+        })
     }
 
     /// Default catalog location: [`CATALOG_PATH_ENV`] when set, otherwise
@@ -417,7 +453,13 @@ impl ModelCatalog {
         validate(&entry)?;
         let _lock = FileLock::acquire(&self.path, LOCK_TIMEOUT)?;
         self.reload_locked()?;
-        self.entries.insert(entry.name.clone(), entry);
+        let name = entry.name.clone();
+        let next = self.revision.saturating_add(1).max(1);
+        self.revision = next;
+        self.entries.insert(name.clone(), entry);
+        self.revisions.insert(name.clone(), next);
+        // Re-registration is newer than any tombstone.
+        self.deleted.remove(&name);
         self.write_atomically()
     }
 
@@ -429,6 +471,13 @@ impl ModelCatalog {
         if self.entries.remove(name).is_none() {
             return Ok(false);
         }
+        // FA-158 follow-up: record the deletion at a strictly newer revision so
+        // an older instance's `save` cannot resurrect this entry. Revisions are
+        // monotonic (no second-granularity tie).
+        let next = self.revision.saturating_add(1).max(1);
+        self.revision = next;
+        self.revisions.remove(name);
+        self.deleted.insert(name.to_string(), next);
         self.write_atomically()?;
         Ok(true)
     }
@@ -488,9 +537,15 @@ impl ModelCatalog {
         let _lock = FileLock::acquire(&self.path, LOCK_TIMEOUT)?;
         self.reload_locked()?;
         let mut registered = Vec::with_capacity(resolved.len());
+        let next = self.revision.saturating_add(1).max(1);
+        self.revision = next;
         for entry in resolved {
-            registered.push(entry.name.clone());
-            self.entries.insert(entry.name.clone(), entry);
+            let name = entry.name.clone();
+            registered.push(name.clone());
+            self.entries.insert(name.clone(), entry);
+            self.revisions.insert(name.clone(), next);
+            // A fresh registration supersedes any prior deletion.
+            self.deleted.remove(&name);
         }
         self.write_atomically()?;
         Ok(PrefetchReport {
@@ -506,23 +561,67 @@ impl ModelCatalog {
     }
 
     /// Persists the current in-memory state (atomic write under the lock).
-    pub fn save(&self) -> Result<(), EmbeddingError> {
+    ///
+    /// FA-156: the file is re-read under the lock and merged with this instance's
+    /// entries before writing, so a catalog instance that was opened earlier cannot
+    /// overwrite registrations another instance persisted in the meantime. On a
+    /// name collision the in-memory entry wins.
+    ///
+    /// FA-158 follow-up: deletions are persisted as tombstones. A stale instance
+    /// that still holds a since-deleted entry does not resurrect it; a newer
+    /// registration clears the tombstone.
+    pub fn save(&mut self) -> Result<(), EmbeddingError> {
         let _lock = FileLock::acquire(&self.path, LOCK_TIMEOUT)?;
-        self.write_atomically()
+        let (mut merged, mut revisions, deleted, file_revision) = Self::read_document(&self.path)?;
+        for (name, entry) in &self.entries {
+            let memory_revision = self.revisions.get(name).copied().unwrap_or(0);
+            // Deleted after this instance last wrote the entry → do not revive.
+            if deleted
+                .get(name)
+                .is_some_and(|deleted_at| *deleted_at > memory_revision)
+            {
+                continue;
+            }
+            // Another instance wrote a newer revision → keep the disk value.
+            if revisions
+                .get(name)
+                .is_some_and(|disk_revision| *disk_revision > memory_revision)
+            {
+                continue;
+            }
+            merged.insert(name.clone(), entry.clone());
+            revisions.insert(name.clone(), memory_revision);
+        }
+        let revision = self.revision.max(file_revision);
+        Self::write_entries_atomically(&self.path, &merged, &revisions, &deleted, revision)?;
+        // Adopt the merged view so repeated saves and later mutations compare
+        // against the latest revisions.
+        self.entries = merged;
+        self.revisions = revisions;
+        self.deleted = deleted;
+        self.revision = revision;
+        Ok(())
     }
 
     /// Re-reads the file assuming the caller already holds the lock.
     fn reload_locked(&mut self) -> Result<(), EmbeddingError> {
-        self.entries = Self::read_from(&self.path)?;
+        let (entries, revisions, deleted, revision) = Self::read_document(&self.path)?;
+        self.entries = entries;
+        self.revisions = revisions;
+        self.deleted = deleted;
+        self.revision = revision;
         Ok(())
     }
 
     /// Reads and validates a catalog file; a missing file is an empty catalog.
-    fn read_from(path: &Path) -> Result<BTreeMap<String, ModelEntry>, EmbeddingError> {
+    ///
+    /// Returns `(entries, revisions, tombstones, revision)` so writers preserve
+    /// concurrent deletions and newer registrations.
+    fn read_document(path: &Path) -> Result<CatalogDocument, EmbeddingError> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new());
+                return Ok((BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), 0));
             }
             Err(e) => {
                 return Err(EmbeddingError::Config(format!(
@@ -532,7 +631,7 @@ impl ModelCatalog {
             }
         };
         if bytes.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok((BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), 0));
         }
         let file: CatalogFile = serde_json::from_slice(&bytes).map_err(|e| {
             EmbeddingError::Config(format!(
@@ -548,13 +647,31 @@ impl ModelCatalog {
                 file.version
             )));
         }
-        Ok(file.entries)
+        Ok((file.entries, file.revisions, file.deleted, file.revision))
     }
 
     /// Writes the catalog through a temp file + rename (atomic on both
     /// Windows and Unix), so readers never see a partial document.
     fn write_atomically(&self) -> Result<(), EmbeddingError> {
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Self::write_entries_atomically(
+            &self.path,
+            &self.entries,
+            &self.revisions,
+            &self.deleted,
+            self.revision,
+        )
+    }
+
+    /// Serializes `entries` + revisions/tombstones and swaps them into `path`
+    /// atomically.
+    fn write_entries_atomically(
+        path: &Path,
+        entries: &BTreeMap<String, ModelEntry>,
+        revisions: &BTreeMap<String, u64>,
+        deleted: &BTreeMap<String, u64>,
+        revision: u64,
+    ) -> Result<(), EmbeddingError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| {
                 EmbeddingError::Config(format!(
                     "failed to create model catalog directory '{}': {e}",
@@ -564,16 +681,17 @@ impl ModelCatalog {
         }
         let document = CatalogFile {
             version: CATALOG_FORMAT_VERSION,
-            entries: self.entries.clone(),
+            entries: entries.clone(),
+            revision,
+            revisions: revisions.clone(),
+            deleted: deleted.clone(),
         };
         let json = serde_json::to_vec_pretty(&document).map_err(|e| {
             EmbeddingError::Config(format!("failed to serialize model catalog: {e}"))
         })?;
 
         let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .path
-            .with_extension(format!("tmp-{}-{seq}", std::process::id()));
+        let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
         fs::write(&tmp, &json).map_err(|e| {
             EmbeddingError::Config(format!(
                 "failed to write model catalog temp file '{}': {e}",
@@ -583,11 +701,11 @@ impl ModelCatalog {
         // `fs::rename` replaces an existing destination on Unix (rename(2)) and
         // on Windows (MoveFileEx with MOVEFILE_REPLACE_EXISTING), which is what
         // makes the swap atomic for readers.
-        fs::rename(&tmp, &self.path).map_err(|e| {
+        fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             EmbeddingError::Config(format!(
                 "failed to commit model catalog '{}': {e}",
-                self.path.display()
+                path.display()
             ))
         })
     }
@@ -609,25 +727,51 @@ fn validate(entry: &ModelEntry) -> Result<(), EmbeddingError> {
     Ok(())
 }
 
-/// Exclusive lock over a catalog file, implemented with a `<file>.lock` sibling
-/// created via `create_new` (the OS guarantees only one creator wins) and
-/// removed on drop.
+/// Exclusive lock over a catalog file, implemented as an OS advisory lock on a
+/// `<file>.lock` sibling (`flock` on Unix, `LockFileEx` on Windows).
+///
+/// The lock is owned by the open file handle for as long as this value lives and
+/// is released by the OS when the handle closes — including process termination.
+/// A crashed writer therefore cannot leave a lock that blocks later writers. The
+/// sibling file itself is intentionally left in place: unlinking it while another
+/// process may hold or be waiting on the same inode would allow two writers to lock
+/// different inodes for the same catalog.
 struct FileLock {
-    path: PathBuf,
+    file: fs::File,
 }
 
 impl FileLock {
     fn acquire(target: &Path, timeout: Duration) -> Result<Self, EmbeddingError> {
+        // FA-157: the lock file is a sibling of the catalog, so its directory must
+        // exist before the lock can be opened. `write_atomically` creates the parent
+        // only after the lock is already held; ensure it here as well so a fresh
+        // `~/.lc/models` catalog works on first registration.
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                EmbeddingError::Config(format!(
+                    "failed to create model catalog directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
         let path = target.with_extension("lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| {
+                EmbeddingError::Config(format!(
+                    "failed to open model catalog lock '{}': {e}",
+                    path.display()
+                ))
+            })?;
         let deadline = Instant::now() + timeout;
         loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self { path }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match fs4::FileExt::try_lock(&file) {
+                Ok(()) => return Ok(Self { file }),
+                Err(fs4::TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(EmbeddingError::Config(format!(
                             "timed out waiting for the model catalog lock '{}' after {:?}",
@@ -637,9 +781,9 @@ impl FileLock {
                     }
                     std::thread::sleep(LOCK_POLL);
                 }
-                Err(e) => {
+                Err(fs4::TryLockError::Error(e)) => {
                     return Err(EmbeddingError::Config(format!(
-                        "failed to create model catalog lock '{}': {e}",
+                        "failed to lock model catalog '{}': {e}",
                         path.display()
                     )));
                 }
@@ -650,7 +794,9 @@ impl FileLock {
 
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Closing the handle releases the OS lock anyway; unlock explicitly so the
+        // release happens before the field is dropped.
+        let _ = fs4::FileExt::unlock(&self.file);
     }
 }
 
@@ -916,11 +1062,132 @@ mod tests {
             let entry = catalog.resolve(&format!("m{i}")).unwrap();
             assert_eq!(entry.dimension, 768);
         }
-        // The lock file is released.
-        assert!(
-            !path.with_extension("lock").exists(),
-            "lock removed on drop"
+        // The OS lock is released on drop (the sibling lock file may remain; with
+        // advisory locks it is just an inode, not an indicator of ownership).
+        let lock = FileLock::acquire(&path, std::time::Duration::from_secs(1))
+            .expect("lock released on drop");
+        drop(lock);
+    }
+
+    /// FA-156: `save` must not clobber entries a concurrent instance registered
+    /// after this instance was opened.
+    #[test]
+    fn save_merges_entries_registered_by_another_instance() {
+        let tmp = TempDir::new("save-merge");
+        let path = tmp.path().join("models.json");
+        let dir_a = ready_dir(tmp.path(), "a", ModelLayout::Onnx);
+        let dir_b = ready_dir(tmp.path(), "b", ModelLayout::Onnx);
+
+        let mut stale = ModelCatalog::open(&path).unwrap();
+        stale
+            .register(ModelEntry::new("a", &dir_a, ModelLayout::Onnx, 768))
+            .unwrap();
+
+        // A second handle loads {a}, then registers {b}; `stale` still only knows
+        // about {a}.
+        let mut fresh = ModelCatalog::open(&path).unwrap();
+        fresh
+            .register(ModelEntry::new("b", &dir_b, ModelLayout::Onnx, 768))
+            .unwrap();
+
+        stale.save().unwrap();
+
+        let reopened = ModelCatalog::open(&path).unwrap();
+        assert_eq!(
+            reopened.len(),
+            2,
+            "a stale save must merge, not overwrite, concurrent registrations"
         );
+        assert!(reopened.get("a").is_some());
+        assert!(reopened.get("b").is_some());
+    }
+
+    /// FA-158 follow-up: an older instance that still holds an entry another
+    /// instance deleted must not write it back on `save`.
+    #[test]
+    fn stale_save_does_not_resurrect_a_deleted_entry() {
+        let tmp = TempDir::new("save-delete");
+        let path = tmp.path().join("models.json");
+        let dir = ready_dir(tmp.path(), "a", ModelLayout::Onnx);
+
+        let mut stale = ModelCatalog::open(&path).unwrap();
+        stale
+            .register(ModelEntry::new("a", &dir, ModelLayout::Onnx, 768))
+            .unwrap();
+
+        let mut deleter = ModelCatalog::open(&path).unwrap();
+        assert!(deleter.unregister("a").unwrap());
+
+        stale.save().unwrap();
+        assert!(
+            ModelCatalog::open(&path).unwrap().is_empty(),
+            "a stale save must not resurrect a deleted entry"
+        );
+    }
+
+    /// A newer on-disk registration is not rolled back by an older snapshot.
+    #[test]
+    fn stale_save_keeps_a_newer_registration() {
+        let tmp = TempDir::new("save-newer");
+        let path = tmp.path().join("models.json");
+        let old_dir = ready_dir(tmp.path(), "old", ModelLayout::Onnx);
+        let new_dir = ready_dir(tmp.path(), "new", ModelLayout::Onnx);
+
+        let mut stale = ModelCatalog::open(&path).unwrap();
+        let mut old = ModelEntry::new("a", &old_dir, ModelLayout::Onnx, 768);
+        old.registered_at = 1_000;
+        stale.register(old).unwrap();
+
+        let mut fresh = ModelCatalog::open(&path).unwrap();
+        assert!(fresh.unregister("a").unwrap());
+        let mut new = ModelEntry::new("a", &new_dir, ModelLayout::Onnx, 1024);
+        new.registered_at = 2_000;
+        fresh.register(new).unwrap();
+
+        stale.save().unwrap();
+        let reopened = ModelCatalog::open(&path).unwrap();
+        let entry = reopened.get("a").unwrap();
+        assert_eq!(entry.dimension, 1024, "newer registration must win");
+        assert_eq!(entry.dir, new_dir);
+    }
+
+    /// FA-157: the default `~/.lc/models` directory does not exist on a fresh
+    /// installation; the lock must not be created before its parent directory.
+    #[test]
+    fn register_creates_a_missing_catalog_directory() {
+        let tmp = TempDir::new("fresh-dir");
+        let path = tmp.path().join("fresh").join("nested").join("catalog.json");
+        assert!(
+            !path.parent().unwrap().exists(),
+            "precondition: no directory"
+        );
+        let dir = ready_dir(tmp.path(), "m", ModelLayout::CandleBert);
+
+        let mut catalog = ModelCatalog::open(&path).unwrap();
+        catalog
+            .register(ModelEntry::new("m", &dir, ModelLayout::CandleBert, 384))
+            .unwrap();
+
+        assert!(path.is_file(), "catalog written into the created directory");
+        assert_eq!(ModelCatalog::open(&path).unwrap().len(), 1);
+    }
+
+    /// FA-158: the old `create_new` lock left a file behind when its holder was
+    /// killed, blocking every later writer. The advisory lock ignores such a file
+    /// because no process holds an OS lock on it.
+    #[test]
+    fn stale_lock_file_from_a_crashed_writer_does_not_block() {
+        let tmp = TempDir::new("stale-lock");
+        let path = tmp.path().join("models.json");
+        let dir = ready_dir(tmp.path(), "m", ModelLayout::Onnx);
+        fs::write(path.with_extension("lock"), b"left by a dead writer").unwrap();
+
+        let mut catalog = ModelCatalog::open(&path).unwrap();
+        catalog
+            .register(ModelEntry::new("m", &dir, ModelLayout::Onnx, 768))
+            .expect("a leftover lock file must not block a live writer");
+
+        assert_eq!(ModelCatalog::open(&path).unwrap().len(), 1);
     }
 
     #[test]

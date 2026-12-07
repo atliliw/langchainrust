@@ -481,6 +481,36 @@ impl LocalInner {
         Ok(rows)
     }
 
+    /// Computes the token-level selection mask: keep a position iff the attention
+    /// mask is set, it is not a special token, and its tokenizer offset is a valid
+    /// non-empty byte span inside `text`.
+    ///
+    /// `tokenizers::Encoding::get_offsets` returns **byte** offsets into the
+    /// original text, not character indices. Validating them here (and reusing the
+    /// same `keep` sequence for both row extraction and span construction) keeps
+    /// the vector rows and their spans aligned even for multibyte UTF-8 texts.
+    fn token_keep_mask(
+        mask: &[i64],
+        special: &[u32],
+        offsets: &[(usize, usize)],
+        text: &str,
+        seq: usize,
+    ) -> Vec<bool> {
+        (0..seq)
+            .map(|s| {
+                let attended = mask.get(s).copied().unwrap_or(0) == 1;
+                let not_special = special.get(s).copied().unwrap_or(1) == 0;
+                let valid_byte_span = offsets.get(s).is_some_and(|&(start, end)| {
+                    start < end
+                        && end <= text.len()
+                        && text.is_char_boundary(start)
+                        && text.is_char_boundary(end)
+                });
+                attended && not_special && valid_byte_span
+            })
+            .collect()
+    }
+
     /// Token-level extraction for one text: encode → run → per-token rows →
     /// byte spans → L2-normalize (0.21.0 S5.2).
     ///
@@ -495,29 +525,45 @@ impl LocalInner {
         let (shape_vec, data, mask_rows, fed_seq_len) = self.run_tensors(&encodings)?;
 
         let encoding = encodings.first().ok_or(EmbeddingError::EmptyInput)?;
-        // tokenizers offsets are char positions of the original text.
+        // `tokenizers` returns BYTE offsets into the original text. Do not feed
+        // them to a char-index helper: doing so shifts/skips spans for multibyte
+        // UTF-8 and misaligns them with the vector rows.
         let offsets: Vec<(usize, usize)> = encoding.get_offsets().to_vec();
         // `get_special_tokens_mask` is u32 (1 = special).
         let special: Vec<u32> = encoding.get_special_tokens_mask().to_vec();
         let mask = mask_rows.first().ok_or(EmbeddingError::EmptyInput)?;
 
-        // One keep-sequence drives both the row selection and the offset filter.
-        let seq = fed_seq_len.min(offsets.len());
-        let keep: Vec<bool> = (0..seq)
-            .map(|s| {
-                mask.get(s).copied().unwrap_or(0) == 1 && special.get(s).copied().unwrap_or(1) == 0
-            })
-            .collect();
-        let real_offsets: Vec<(usize, usize)> =
-            (0..seq).filter(|&s| keep[s]).map(|s| offsets[s]).collect();
+        // One keep-sequence drives both the row selection and the span list. Cap
+        // it at the output sequence length as well, so positions the tensor path
+        // drops (when the model output is shorter than the fed input) are also
+        // dropped here — otherwise the zip below would pair the wrong token.
+        let out_seq = shape_vec.get(1).copied().unwrap_or(0);
+        let seq = fed_seq_len.min(offsets.len()).min(out_seq);
+        let keep = Self::token_keep_mask(mask, &special, &offsets, text, seq);
 
         let rows = Self::token_rows_from_3d(&shape_vec, &data, &keep, fed_seq_len)?;
+        // `keep` only admits valid byte spans, so every kept position contributes
+        // exactly one offset and one row — no filtering may happen in between.
+        debug_assert_eq!(
+            keep.iter().filter(|&&k| k).count(),
+            rows.len(),
+            "token rows and spans must stay aligned"
+        );
 
-        let byte_spans = crate::char_spans_to_byte_spans(text, &real_offsets);
         let mut out = Vec::with_capacity(rows.len());
-        for (span, mut vector) in byte_spans.into_iter().zip(rows) {
+        for ((start, end), mut vector) in offsets
+            .iter()
+            .enumerate()
+            .take(keep.len())
+            .filter(|(s, _)| keep[*s])
+            .map(|(_, offset)| *offset)
+            .zip(rows)
+        {
             crate::l2_normalize(&mut vector);
-            out.push(crate::TokenEmbedding { span, vector });
+            out.push(crate::TokenEmbedding {
+                span: crate::TokenSpan::new(start, end),
+                vector,
+            });
         }
         Ok(out)
     }

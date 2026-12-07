@@ -94,6 +94,13 @@ impl SseFrame {
     }
 }
 
+/// Minimum heartbeat interval accepted by [`SseOptions`].
+///
+/// `tokio::time::interval` panics on a zero period, and a sub-millisecond
+/// keep-alive would spin the framing task. Zero (or anything shorter) is
+/// therefore clamped to this safe nonzero value (FA-111).
+const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Options for [`agent_sse_frames`].
 #[derive(Debug, Clone, Default)]
 pub struct SseOptions {
@@ -101,6 +108,9 @@ pub struct SseOptions {
     pub resume_from: Option<u64>,
     /// When set, emit a `: keep-alive` comment whenever no event arrives for
     /// this long.
+    ///
+    /// Zero is clamped to a safe nonzero minimum (10 ms) so the framing task
+    /// can never panic on a zero `tokio::time::interval`.
     pub heartbeat: Option<Duration>,
     /// When set, the first content frame carries an SSE `retry:` hint.
     pub retry: Option<Duration>,
@@ -114,8 +124,11 @@ impl SseOptions {
     }
 
     /// Emits keep-alive comments on idle connections at the given interval.
+    ///
+    /// FA-111: a zero (or sub-millisecond) interval is clamped to the
+    /// shortest safe nonzero tick (10 ms).
     pub fn with_heartbeat(mut self, interval: Duration) -> Self {
-        self.heartbeat = Some(interval);
+        self.heartbeat = Some(interval.max(MIN_HEARTBEAT_INTERVAL));
         self
     }
 
@@ -248,10 +261,11 @@ where
         let mut retry_hint = options.retry;
 
         // The interval's first tick is immediate — burn it so the heartbeat
-        // measures idle time rather than firing at stream start.
+        // measures idle time rather than firing at stream start. FA-111: clamp
+        // a zero/custom-field interval so `interval()` can never panic.
         let mut ticker = match options.heartbeat {
             Some(interval) => {
-                let mut interval = tokio::time::interval(interval);
+                let mut interval = tokio::time::interval(interval.max(MIN_HEARTBEAT_INTERVAL));
                 interval.tick().await;
                 Some(interval)
             }
@@ -809,6 +823,46 @@ mod tests {
                 "tick {expected}"
             );
         }
+    }
+
+    /// FA-111: `with_heartbeat(Duration::ZERO)` must never reach
+    /// `tokio::time::interval` unclamped.
+    #[test]
+    fn zero_heartbeat_via_builder_is_clamped() {
+        let options = SseOptions::default().with_heartbeat(Duration::ZERO);
+        assert_eq!(options.heartbeat, Some(MIN_HEARTBEAT_INTERVAL));
+    }
+
+    /// FA-111: the heartbeat field is public, so a direct zero assignment must
+    /// also be clamped by the framer instead of panicking the spawned task.
+    #[tokio::test]
+    async fn zero_heartbeat_field_is_clamped_and_does_not_panic() {
+        let options = SseOptions {
+            heartbeat: Some(Duration::ZERO),
+            ..Default::default()
+        };
+
+        let frames: Vec<SseFrame> = agent_sse_frames(stream::iter(sample_events()), options)
+            .collect()
+            .await;
+
+        // A panic in the framing task would drop the channel and yield no
+        // frames; the run must still deliver all content plus `done`.
+        // Comments (an on-time heartbeat at the clamped interval) are noise for
+        // this assertion.
+        let content_frames = frames
+            .iter()
+            .filter(|frame| matches!(frame, SseFrame::Event { .. }))
+            .count();
+        assert_eq!(content_frames, 6);
+        assert!(matches!(
+            frames.last(),
+            Some(SseFrame::Event {
+                id: None,
+                event: "done",
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

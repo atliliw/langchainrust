@@ -423,9 +423,10 @@ impl<P: AgenticPlanner> AgenticRetriever<P> {
             let best_score = results.iter().map(|r| r.score).reduce(f32::max);
             merge_dedup(&mut accumulated, results);
 
-            if accumulated.is_empty() {
-                // Nothing retrieved at all: there is no evidence to judge and no
-                // snippet to refine against, so stop rather than burn LLM calls.
+            if hits == 0 {
+                // The CURRENT round produced nothing: there is no evidence to
+                // judge and no snippet to refine against. Earlier rounds' hits do
+                // not change that — the documented NoHits stop applies per round.
                 trace.push(AgenticRound {
                     round,
                     query: round_query,
@@ -659,10 +660,7 @@ impl AgenticPlanner for HeuristicPlanner {
         evidence: &[SearchResult],
         _round: usize,
     ) -> Result<RetrievalPlan, AgenticError> {
-        // `evidence` arrives best-first but carries no scores; the heuristic judge
-        // therefore scores on presence of evidence and defers the threshold to the
-        // caller-supplied `min_score` via the round's own score (see
-        // `IterativeRetriever` for the score-carrying variant).
+        // `evidence` arrives best-first and carries relevance scores.
         if evidence.is_empty() {
             return Ok(RetrievalPlan {
                 sufficient: false,
@@ -670,14 +668,32 @@ impl AgenticPlanner for HeuristicPlanner {
                 reasoning: Some("no evidence yet".to_string()),
             });
         }
+        // Evidence carries relevance scores (best-first). The planner's
+        // documented contract is "sufficient when the best evidence scores >=
+        // min_score"; the old check ignored `score` entirely, so with the
+        // default `min_score = 0.5` it never converged and re-issued the same
+        // query until `max_rounds` even for a perfect hit.
+        let best_score = evidence
+            .iter()
+            .map(|result| result.score)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if best_score >= self.min_score {
+            return Ok(RetrievalPlan {
+                sufficient: true,
+                next_query: None,
+                reasoning: Some(format!(
+                    "best evidence score {best_score:.3} >= min_score {}",
+                    self.min_score
+                )),
+            });
+        }
         let docs: Vec<Document> = evidence.iter().map(|r| r.document.clone()).collect();
         let refined = refine_query(query, &docs);
-        let sufficient = refined == query.trim() && self.min_score <= 0.0;
         Ok(RetrievalPlan {
-            sufficient,
-            next_query: (!sufficient).then_some(refined),
+            sufficient: false,
+            next_query: Some(refined),
             reasoning: Some(format!(
-                "heuristic refinement (min_score = {})",
+                "heuristic refinement (best score {best_score:.3} < min_score {})",
                 self.min_score
             )),
         })
@@ -820,6 +836,59 @@ mod tests {
         let out = retriever.retrieve("query", 4).await.unwrap();
         assert!(out.documents.is_empty());
         assert_eq!(out.rounds, 1, "empty round must stop, not loop forever");
+    }
+
+    struct AlwaysRefinePlanner {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl AgenticPlanner for AlwaysRefinePlanner {
+        async fn plan(
+            &self,
+            _query: &str,
+            _evidence: &[SearchResult],
+            _round: usize,
+        ) -> Result<RetrievalPlan, AgenticError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(RetrievalPlan {
+                sufficient: false,
+                next_query: Some("refined query".to_string()),
+                reasoning: None,
+            })
+        }
+    }
+
+    /// A hit in round 1 followed by an EMPTY refined round must terminate with
+    /// NoHits: the documented condition is per-round, not "accumulated is empty".
+    #[tokio::test]
+    async fn empty_refined_round_stops_even_after_earlier_hits() {
+        let inner_calls = Arc::new(AtomicUsize::new(0));
+        let inner_calls_clone = inner_calls.clone();
+        let planner_calls = Arc::new(AtomicUsize::new(0));
+        let inner = FakeRetriever::new(Box::new(move |_query, _k| {
+            if inner_calls_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![hit("first-round hit", "d1", 0.1)]
+            } else {
+                Vec::new()
+            }
+        }));
+        let retriever = AgenticRetriever::new(
+            Arc::new(inner),
+            AlwaysRefinePlanner {
+                calls: planner_calls.clone(),
+            },
+        );
+        let out = retriever.retrieve("query", 4).await.unwrap();
+        assert_eq!(out.rounds, 2);
+        assert_eq!(
+            planner_calls.load(Ordering::SeqCst),
+            1,
+            "the empty round must stop before the planner is called again"
+        );
+        assert!(matches!(out.termination, AgenticTermination::NoHits));
+        // Earlier rounds' hits are still returned.
+        assert!(out.documents.iter().any(|d| d.id.as_deref() == Some("d1")));
     }
 
     /// `refine_query` is deterministic and folds the original query + first hit

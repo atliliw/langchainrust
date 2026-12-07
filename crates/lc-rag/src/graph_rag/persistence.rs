@@ -182,8 +182,44 @@ impl Neo4jGraphPersistence {
             )));
         }
         serde_json::from_str(&text)
-            .map_err(|e| GraphRAGError::PersistenceError(format!("Neo4j JSON parse: {e}")))
+            .map(|response: Value| {
+                // FA-49: Neo4j reports statement failures inside an HTTP 200
+                // body via a nonempty `errors` array; treating it as success
+                // would claim a save/load that never happened.
+                let errors = transactional_errors(&response);
+                if errors.is_empty() {
+                    Ok(response)
+                } else {
+                    Err(GraphRAGError::PersistenceError(format!(
+                        "Neo4j transactional error(s): {}",
+                        errors.join("; ")
+                    )))
+                }
+            })
+            .map_err(|e| GraphRAGError::PersistenceError(format!("Neo4j JSON parse: {e}")))?
     }
+}
+
+/// Extracts human-readable messages from a Neo4j transactional response's
+/// `errors` array (empty when the transaction succeeded).
+fn transactional_errors(response: &Value) -> Vec<String> {
+    response
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|errors| {
+            errors
+                .iter()
+                .map(|error| {
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| error.get("code").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .unwrap_or_else(|| error.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Extracts the snapshot string from a Neo4j transactional response.
@@ -375,6 +411,27 @@ mod tests {
             Some("{\"entities\":{}}")
         );
         assert_eq!(parse_neo4j_snapshot(&json!({"results":[]})), None);
+    }
+
+    /// FA-49: a nonempty transactional `errors` array must be surfaced as an
+    /// error even though the HTTP status was 2xx.
+    #[test]
+    fn neo4j_transactional_errors_are_reported() {
+        let ok = json!({
+            "results": [],
+            "errors": []
+        });
+        assert!(transactional_errors(&ok).is_empty());
+
+        let failed = json!({
+            "results": [],
+            "errors": [{
+                "code": "Neo.ClientError.Statement.SyntaxError",
+                "message": "Invalid input"
+            }]
+        });
+        let errors = transactional_errors(&failed);
+        assert_eq!(errors, vec!["Invalid input".to_string()]);
     }
 
     #[test]

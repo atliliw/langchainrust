@@ -79,6 +79,13 @@ impl ToolNamespace {
     /// - under [`Prefix`](ToolConflict::Prefix), same-named tools are each exposed with their own prefix,
     ///   without interfering.
     ///
+    /// Registration is **transactional**: every name and conflict is validated
+    /// before anything is inserted, so a rejected batch leaves the namespace
+    /// completely unchanged. This is what lets an ordinary `sync` retry succeed
+    /// after the caller resolves the conflict that failed a previous batch (a
+    /// partially-inserted first tool would otherwise make every retry fail with
+    /// "already registered").
+    ///
     /// Returns the namespacing result, from which the caller can construct
     /// [`MCPToolAdapter::namespaced`](crate::MCPToolAdapter::namespaced).
     pub fn register(
@@ -87,17 +94,25 @@ impl ToolNamespace {
         tools: impl IntoIterator<Item = MCPToolDefinition>,
         conflict: ToolConflict,
     ) -> Result<Vec<NamespacedTool>, MCPError> {
-        let mut out = Vec::new();
+        // Phase 1: validate the whole batch against the existing index AND
+        // against the batch itself (duplicate fully-qualified names and, under
+        // Reject, duplicate original names) without mutating anything.
+        let mut pending: Vec<NamespacedTool> = Vec::new();
+        let mut batch_full_names: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut batch_orig_names: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for tool in tools {
             let full_name = Self::qualify(server, &tool.name);
-            if self.index.contains_key(&full_name) {
+            if self.index.contains_key(&full_name) || !batch_full_names.insert(full_name.clone()) {
                 return Err(MCPError::new(
                     -1,
                     format!("tool '{full_name}' is already registered"),
                 ));
             }
             if conflict == ToolConflict::Reject
-                && self.index.values().any(|(_, orig)| orig == &tool.name)
+                && (self.index.values().any(|(_, orig)| orig == &tool.name)
+                    || !batch_orig_names.insert(tool.name.clone()))
             {
                 return Err(MCPError::new(
                     -1,
@@ -107,15 +122,40 @@ impl ToolNamespace {
                     ),
                 ));
             }
-            self.index
-                .insert(full_name.clone(), (server.to_string(), tool.name.clone()));
-            out.push(NamespacedTool {
+            pending.push(NamespacedTool {
                 full_name,
                 server: server.to_string(),
                 definition: tool,
             });
         }
-        Ok(out)
+
+        // Phase 2: commit. The namespace is unchanged on any error above.
+        for nt in &pending {
+            self.index.insert(
+                nt.full_name.clone(),
+                (nt.server.clone(), nt.definition.name.clone()),
+            );
+        }
+        Ok(pending)
+    }
+
+    /// Removes every registration belonging to `server`, returning the removed
+    /// fully-qualified names (sorted for deterministic callers).
+    ///
+    /// Used when a server is reaped/re-registered: stale namespace entries must
+    /// not keep routing to a server whose tool set may have changed.
+    pub fn remove_server(&mut self, server: &str) -> Vec<String> {
+        let mut removed: Vec<String> = self
+            .index
+            .iter()
+            .filter(|(_, (s, _))| s == server)
+            .map(|(full, _)| full.clone())
+            .collect();
+        removed.sort();
+        for full in &removed {
+            self.index.remove(full);
+        }
+        removed
     }
 
     /// Looks an external full name back up as `(server, original tool name)`; returns `None` if not registered.
@@ -248,6 +288,81 @@ mod tests {
             .unwrap();
         assert_eq!(ns.len(), 3);
         assert_eq!(ns.resolve("server_b:search"), Some(("server_b", "search")));
+    }
+
+    /// FA-04: a batch that fails on a *later* tool must not leave the earlier
+    /// tools inserted. The namespace is validated up front, so a sync retry
+    /// after the caller resolves the conflict succeeds.
+    #[test]
+    fn test_register_is_transactional_on_late_reject_conflict() {
+        let mut ns = ToolNamespace::new();
+        ns.register("server_a", [tool("read")], ToolConflict::Reject)
+            .unwrap();
+
+        // `fresh` is fine but `read` conflicts with server_a; nothing may land.
+        let err = ns
+            .register(
+                "server_b",
+                [tool("fresh"), tool("read")],
+                ToolConflict::Reject,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{}", err);
+        assert_eq!(ns.len(), 1, "the namespace must be unchanged");
+        assert!(
+            ns.resolve("server_b:fresh").is_none(),
+            "the earlier tool of the failed batch must not be partially registered"
+        );
+
+        // An ordinary retry with the conflict resolved now succeeds.
+        let out = ns
+            .register("server_b", [tool("fresh")], ToolConflict::Reject)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(ns.len(), 2);
+    }
+
+    /// FA-04: a duplicate fully-qualified name *inside one batch* is rejected
+    /// before any insertion, leaving the namespace empty.
+    #[test]
+    fn test_register_duplicate_full_name_within_batch_is_transactional() {
+        let mut ns = ToolNamespace::new();
+        let err = ns
+            .register("s", [tool("a"), tool("a")], ToolConflict::Prefix)
+            .unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{}", err);
+        assert!(ns.is_empty(), "a failed batch must insert nothing");
+    }
+
+    /// FA-04: a batch conflicting only with an existing full name also leaves
+    /// earlier batch entries uninserted.
+    #[test]
+    fn test_register_is_transactional_on_late_duplicate_full_name() {
+        let mut ns = ToolNamespace::new();
+        ns.register("s", [tool("existing")], ToolConflict::Prefix)
+            .unwrap();
+        let err = ns
+            .register("s", [tool("new"), tool("existing")], ToolConflict::Prefix)
+            .unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{}", err);
+        assert_eq!(ns.len(), 1);
+        assert!(ns.resolve("s:new").is_none());
+    }
+
+    /// FA-44: `remove_server` drops every entry of one server and leaves the
+    /// others untouched, returning the removed full names.
+    #[test]
+    fn test_remove_server_clears_only_that_server() {
+        let mut ns = ToolNamespace::new();
+        ns.register("a", [tool("x"), tool("y")], ToolConflict::Prefix)
+            .unwrap();
+        ns.register("b", [tool("x")], ToolConflict::Prefix).unwrap();
+
+        let removed = ns.remove_server("a");
+        assert_eq!(removed, vec!["a:x".to_string(), "a:y".to_string()]);
+        assert_eq!(ns.len(), 1);
+        assert_eq!(ns.resolve("b:x"), Some(("b", "x")));
+        assert!(ns.resolve("a:x").is_none());
     }
 
     /// Re-registering the same `full_name` errors under any policy.

@@ -75,6 +75,13 @@ pub trait SessionStore: Send + Sync {
     /// Drops a session.
     async fn clear(&self, session_id: &str) -> Result<(), SessionError>;
 
+    /// Marks a session as used by an in-flight request. A store that evicts at
+    /// capacity must not drop it: the request still needs to append its turn.
+    async fn begin_request(&self, _session_id: &str) {}
+
+    /// Releases the in-flight mark taken by [`begin_request`](Self::begin_request).
+    async fn end_request(&self, _session_id: &str) {}
+
     /// Number of stored sessions (for metrics).
     async fn count(&self) -> usize;
 }
@@ -97,6 +104,9 @@ pub struct MemorySessionStore {
     sessions: RwLock<HashMap<String, Vec<Message>>>,
     /// Insertion order for eviction (oldest first). Kept only for live sessions.
     order: RwLock<VecDeque<String>>,
+    /// Sessions with an in-flight request, keyed by request count. Eviction
+    /// skips them so a slow request does not lose its history.
+    active: RwLock<HashMap<String, usize>>,
     max_messages: usize,
     max_sessions: usize,
 }
@@ -116,6 +126,7 @@ impl MemorySessionStore {
         Self {
             sessions: RwLock::new(HashMap::new()),
             order: RwLock::new(VecDeque::new()),
+            active: RwLock::new(HashMap::new()),
             max_messages,
             max_sessions: DEFAULT_MAX_SESSIONS,
         }
@@ -149,20 +160,31 @@ impl SessionStore for MemorySessionStore {
     ) -> Result<(), SessionError> {
         validate_session_id(session_id)?;
 
-        // Evict the oldest session before inserting a new one.
+        // Evict the oldest **idle** session before inserting a new one. A
+        // session with an in-flight request must survive: evicting it drops the
+        // history its request already read, and the append then recreates it
+        // with only the new turn.
+        let active = self.active.read().await;
         let mut order = self.order.write().await;
         let is_new = !self.sessions.read().await.contains_key(session_id);
         if is_new {
             while order.len() >= self.max_sessions {
-                let Some(oldest) = order.pop_front() else {
-                    break;
+                let Some(position) = order.iter().position(|id| !active.contains_key(id)) else {
+                    return Err(SessionError::Backend(format!(
+                        "session capacity reached ({}); no idle session is evictable",
+                        self.max_sessions
+                    )));
                 };
+                let oldest = order
+                    .remove(position)
+                    .expect("position was found in the same order deque");
                 self.sessions.write().await.remove(&oldest);
             }
         }
         order.retain(|id| id != session_id);
         order.push_back(session_id.to_string());
         drop(order);
+        drop(active);
 
         let mut sessions = self.sessions.write().await;
         let messages = sessions.entry(session_id.to_string()).or_default();
@@ -178,6 +200,25 @@ impl SessionStore for MemorySessionStore {
         Ok(())
     }
 
+    async fn begin_request(&self, session_id: &str) {
+        *self
+            .active
+            .write()
+            .await
+            .entry(session_id.to_string())
+            .or_insert(0) += 1;
+    }
+
+    async fn end_request(&self, session_id: &str) {
+        let mut active = self.active.write().await;
+        if let Some(count) = active.get_mut(session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(session_id);
+            }
+        }
+    }
+
     async fn clear(&self, session_id: &str) -> Result<(), SessionError> {
         validate_session_id(session_id)?;
         // Same lock order as `append_turn` (order -> sessions) to avoid a
@@ -185,6 +226,7 @@ impl SessionStore for MemorySessionStore {
         let mut order = self.order.write().await;
         order.retain(|id| id != session_id);
         self.sessions.write().await.remove(session_id);
+        self.active.write().await.remove(session_id);
         Ok(())
     }
 

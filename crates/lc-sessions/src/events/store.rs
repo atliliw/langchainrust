@@ -12,6 +12,23 @@ use std::sync::Arc;
 use super::model::SessionEvent;
 use crate::store::SessionError;
 
+/// FA-06 / F-10: marker for one chat turn whose memory save already landed but
+/// whose event-log append has not been acknowledged yet.
+///
+/// It lives on the store (not the manager) so two managers over the same store
+/// share retry dedupe. The identity is `(branch, input, output)`: a retry that
+/// reproduces the same turn skips the redundant memory save. Process-restart
+/// survival depends on the store (see [`EventStore::load_pending_memory_turn`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingMemoryTurn {
+    /// Branch the in-flight turn belongs to.
+    pub branch: String,
+    /// The user input of the turn.
+    pub input: String,
+    /// The assistant output already saved to memory.
+    pub output: String,
+}
+
 /// Append-only event storage. Keys are `(session_id, branch, id)`.
 #[async_trait]
 pub trait EventStore: Send + Sync {
@@ -32,7 +49,45 @@ pub trait EventStore: Send + Sync {
 
     /// Appends a batch (atomicity per store implementation; the in-memory
     /// store is atomic under its lock).
+    ///
+    /// FA-22: the file-backed implementation writes a multi-event batch as one
+    /// JSONL line so a torn write is ignored as a whole instead of exposing
+    /// only the first half of a turn.
     async fn append_batch(&self, events: &[SessionEvent]) -> Result<(), SessionError>;
+
+    /// FA-06 / F-10: reads the pending-memory marker for `session_id`.
+    ///
+    /// The marker is set after a turn's memory save and cleared once the event
+    /// batch commits. Hosting it on the store (rather than a manager field)
+    /// means independently-constructed managers over the same store share the
+    /// dedupe decision instead of each saving the same retried turn to memory.
+    ///
+    /// The default returns `None` (third-party stores keep the historical
+    /// behavior: retry dedupe is manager-local/absent). [`MemoryEventStore`]
+    /// shares it across managers in this process; [`super::FileEventStore`]
+    /// persists it to disk so it also survives a process restart.
+    async fn load_pending_memory_turn(
+        &self,
+        _session_id: &str,
+    ) -> Result<Option<PendingMemoryTurn>, SessionError> {
+        Ok(None)
+    }
+
+    /// FA-06 / F-10: records the pending-memory marker. The default is a no-op.
+    async fn save_pending_memory_turn(
+        &self,
+        _session_id: &str,
+        _turn: &PendingMemoryTurn,
+    ) -> Result<(), SessionError> {
+        Ok(())
+    }
+
+    /// FA-06 / F-10: clears the pending-memory marker (the event batch
+    /// committed). The default is a no-op; implementations treat absence as
+    /// success.
+    async fn clear_pending_memory_turn(&self, _session_id: &str) -> Result<(), SessionError> {
+        Ok(())
+    }
 
     /// Reads events of one branch with `id > after`, id-ascending.
     /// `after = None` reads from the beginning.
@@ -89,6 +144,18 @@ pub trait EventStore: Send + Sync {
         before_id: u64,
     ) -> Result<(), SessionError>;
 
+    /// FA-162: deletes every event on one branch, leaving other branches (and
+    /// the session's pending-memory marker) untouched. Used to roll back a
+    /// fork whose destination branch was copied but whose memory seeding failed,
+    /// so a retry is not blocked by an orphan destination.
+    ///
+    /// The default routes through [`EventStore::delete_before`] with
+    /// `u64::MAX`, which is a no-op for an already-empty branch. Stores with a
+    /// cheaper range-delete can override it.
+    async fn clear_branch(&self, session_id: &str, branch: &str) -> Result<(), SessionError> {
+        self.delete_before(session_id, branch, u64::MAX).await
+    }
+
     /// F-09: returns the striped lock that serializes one manager's
     /// `chat()`/`record_tool_use()` sequence for a `(session_id, branch)` log.
     ///
@@ -135,6 +202,10 @@ pub struct MemoryEventStore {
     /// Whole-session locks (branch-independent): delete/fork exclude in-flight
     /// turns on every branch, while chats hold their branch lock.
     session_wide_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// FA-06 / F-10: pending-memory markers shared by every manager over this
+    /// store (the historical manager-local map could not dedupe a retry sent to
+    /// a different manager instance).
+    pending_memory_turns: std::sync::Mutex<HashMap<String, PendingMemoryTurn>>,
 }
 
 impl MemoryEventStore {
@@ -144,6 +215,7 @@ impl MemoryEventStore {
             events: tokio::sync::Mutex::new(BTreeMap::new()),
             session_locks: std::sync::Mutex::new(HashMap::new()),
             session_wide_locks: std::sync::Mutex::new(HashMap::new()),
+            pending_memory_turns: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -293,6 +365,56 @@ impl EventStore for MemoryEventStore {
         for k in keys {
             events.remove(&k);
         }
+        // Session teardown also drops its striped locks; the maps otherwise
+        // grew one entry per session for the lifetime of the process.
+        {
+            let mut locks = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|(session, _), _| session.as_str() != session_id);
+        }
+        {
+            let mut wide = self
+                .session_wide_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            wide.remove(session_id);
+        }
+        // FA-06: the pending-memory marker must not outlive the session.
+        self.pending_memory_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        Ok(())
+    }
+
+    async fn load_pending_memory_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<PendingMemoryTurn>, SessionError> {
+        Ok(self
+            .pending_memory_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .cloned())
+    }
+
+    async fn save_pending_memory_turn(
+        &self,
+        session_id: &str,
+        turn: &PendingMemoryTurn,
+    ) -> Result<(), SessionError> {
+        self.pending_memory_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), turn.clone());
+        Ok(())
+    }
+
+    async fn clear_pending_memory_turn(&self, session_id: &str) -> Result<(), SessionError> {
+        self.pending_memory_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
         Ok(())
     }
 

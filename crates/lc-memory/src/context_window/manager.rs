@@ -23,6 +23,12 @@ pub const DEFAULT_SUMMARY_RESERVE_RATIO: f64 = 0.25;
 /// the budget, otherwise a large summary would squeeze out the live conversation.
 const MAX_SUMMARY_RESERVE_RATIO: f64 = 0.5;
 
+/// FA-80: how many times a measured summary may push the recent-window boundary
+/// further back before the whole conversation is folded into one final summary.
+/// Each rebuild re-summarizes the extended prefix, so the messages between the old
+/// and new boundaries are never dropped unsummarized.
+const MAX_SUMMARY_REBUILDS: usize = 3;
+
 /// Drop leading `Tool` messages from a kept window.
 ///
 /// A window that opens on a tool result whose matching assistant `tool_calls`
@@ -36,6 +42,24 @@ fn strip_leading_tool(mut messages: Vec<Message>) -> Vec<Message> {
         messages.remove(0);
     }
     messages
+}
+
+/// Advance a summarize/keep boundary past leading `Tool` messages.
+///
+/// A boundary that lands on a tool result would otherwise force the result to be
+/// stripped from the retained window while its observation is not in the summary.
+/// Moving the boundary forward folds those results into the summary instead, so no
+/// turn is lost and the retained window never opens on an orphan tool message.
+fn advance_past_leading_tool(messages: &[Message], mut start: usize) -> usize {
+    while start < messages.len()
+        && matches!(
+            messages[start].message_type,
+            lc_schema::MessageType::Tool { .. }
+        )
+    {
+        start += 1;
+    }
+    start
 }
 
 /// Context window manager for fitting messages within a token budget.
@@ -400,35 +424,74 @@ impl<M: BaseChatModel> ContextWindow<M> {
             return self.truncate(all);
         };
 
-        let mut to_keep = strip_leading_tool(other_messages[keep_from..].to_vec());
-
         if keep_from == 0 {
             // Everything fits next to the reservation — nothing to summarize.
+            let to_keep = strip_leading_tool(other_messages);
             let mut result = system_messages;
             result.extend(to_keep);
             return Ok(result);
         }
 
         // Step 2: generate the summary and measure it for real.
-        let summary_message = self
-            .generate_summary(&other_messages[..keep_from], llm, summary_prompt)
+        //
+        // FA-80: the summary must cover every message the final window excludes.
+        // A measured summary bigger than the reservation moves the window start
+        // later; the messages between the old and new boundaries are folded into a
+        // regenerated summary instead of being dropped without ever being summarized.
+        let mut summarized_until = advance_past_leading_tool(&other_messages, keep_from);
+        let mut summary_message = self
+            .generate_summary(&other_messages[..summarized_until], llm, summary_prompt)
             .await?;
-        let measured = self.message_cost(&summary_message);
+        let mut measured = self.message_cost(&summary_message);
 
-        if measured > reserve {
+        let mut rebuilds = 0usize;
+        while measured > reserve && rebuilds < MAX_SUMMARY_REBUILDS {
             // The real summary is bigger than reserved, so fewer recent messages
             // fit. Re-derive the window from the MEASURED count; if the summary
             // plus the system messages alone already exceed the budget, there is
             // nothing left to trade away and truncation is the only honest answer.
             let Some(rebuilt) = self.split_for(&msg_cost, system_cost, measured) else {
-                let mut all = system_messages;
-                all.extend(other_messages);
+                let mut all = system_messages.clone();
+                all.extend(other_messages.iter().cloned());
                 return self.truncate(all);
             };
-            if rebuilt > keep_from {
-                to_keep = strip_leading_tool(other_messages[rebuilt..].to_vec());
+            let rebuilt = advance_past_leading_tool(&other_messages, rebuilt);
+            if rebuilt <= summarized_until {
+                // Stable boundary: the summary already covers everything the
+                // retained window excludes.
+                break;
+            }
+            summarized_until = rebuilt;
+            summary_message = self
+                .generate_summary(&other_messages[..summarized_until], llm, summary_prompt)
+                .await?;
+            measured = self.message_cost(&summary_message);
+            rebuilds += 1;
+        }
+
+        if measured > reserve {
+            match self.split_for(&msg_cost, system_cost, measured) {
+                Some(rebuilt) => {
+                    let rebuilt = advance_past_leading_tool(&other_messages, rebuilt);
+                    if rebuilt > summarized_until {
+                        // Rebuild budget exhausted but the boundary still moves:
+                        // fold the whole conversation into one final summary so no
+                        // turn is silently dropped.
+                        summarized_until = other_messages.len();
+                        summary_message = self
+                            .generate_summary(&other_messages, llm, summary_prompt)
+                            .await?;
+                    }
+                }
+                None => {
+                    let mut all = system_messages.clone();
+                    all.extend(other_messages.iter().cloned());
+                    return self.truncate(all);
+                }
             }
         }
+
+        let to_keep = strip_leading_tool(other_messages[summarized_until..].to_vec());
 
         // Assemble: system + summary + recent window. The system messages are cloned
         // rather than moved so the fallback below can still rebuild the original
@@ -447,6 +510,16 @@ impl<M: BaseChatModel> ContextWindow<M> {
         // System message and blow the budget — the very hole this change closes.
         while candidate.len() > tail_start
             && self.counter.count_messages(&candidate) as usize > self.max_tokens
+        {
+            candidate.remove(tail_start);
+        }
+        // Never leave the retained window opening on an orphan tool result after the
+        // trim (its matching assistant call was removed with the older messages).
+        while candidate.len() > tail_start
+            && matches!(
+                candidate[tail_start].message_type,
+                lc_schema::MessageType::Tool { .. }
+            )
         {
             candidate.remove(tail_start);
         }

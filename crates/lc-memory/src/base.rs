@@ -36,6 +36,38 @@ pub trait BaseMemory: Send + Sync {
     /// Returns all variable keys stored in memory.
     fn memory_variables(&self) -> Vec<&str>;
 
+    /// Input key this memory reads from the `inputs` map of `save_context`.
+    ///
+    /// Chains address memory by the memory's own keys, not by the chain's
+    /// input/output map keys. Concrete memories whose key is configurable
+    /// (e.g. `ConversationBufferMemory`) override this; the default matches
+    /// the historical `"input"` contract.
+    fn input_key(&self) -> &str {
+        "input"
+    }
+
+    /// Output key this memory reads from the `outputs` map of `save_context`.
+    ///
+    /// See [`BaseMemory::input_key`].
+    fn output_key(&self) -> &str {
+        "output"
+    }
+
+    /// Stores a summary of compacted/older history outside the normal window,
+    /// so it survives window or size trimming.
+    ///
+    /// Returns `true` when the memory supports a persistent summary slot.
+    /// The default returns `false`, and callers that must not lose the summary
+    /// (session forks) treat that as an error rather than falling back to a
+    /// normal turn, which trimming could evict.
+    ///
+    /// Callers pass all inherited summaries joined in replay order. An
+    /// implementation with a single slot may replace or append; a fresh memory
+    /// has no prior summary, so replacing is sufficient for forks.
+    fn set_compacted_summary(&mut self, _summary: String) -> bool {
+        false
+    }
+
     /// Load memory variables
     ///
     /// # Arguments

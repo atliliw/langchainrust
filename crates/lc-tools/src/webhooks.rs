@@ -11,6 +11,27 @@ use serde::Deserialize;
 use crate::ssrf::{guarded_post_json, read_body_bounded};
 use lc_core::tools::{BaseTool, Tool, ToolError};
 
+/// Renders a webhook URL for diagnostics without leaking its secret path.
+///
+/// Webhook URLs are bearer-like secrets: anyone holding the full URL can post
+/// to the endpoint. Debug output therefore keeps only the scheme and host
+/// (dropping userinfo) and replaces the path, query and fragment with
+/// `<redacted>`. Anything that does not look like an absolute URL is fully
+/// redacted.
+fn redacted_webhook_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return "<redacted>".to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    // Basic-auth userinfo could itself be a credential; keep only the host.
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{}://{}/<redacted>", &url[..scheme_end], host)
+}
+
 /// Input for [`SlackWebhookTool`].
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SlackWebhookInput {
@@ -19,9 +40,16 @@ pub struct SlackWebhookInput {
 }
 
 /// Posts messages to a Slack incoming webhook.
-#[derive(Debug)]
 pub struct SlackWebhookTool {
     url: String,
+}
+
+impl std::fmt::Debug for SlackWebhookTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackWebhookTool")
+            .field("url", &redacted_webhook_url(&self.url))
+            .finish()
+    }
 }
 
 impl SlackWebhookTool {
@@ -86,9 +114,16 @@ pub struct DiscordWebhookInput {
 }
 
 /// Posts messages to a Discord webhook.
-#[derive(Debug)]
 pub struct DiscordWebhookTool {
     url: String,
+}
+
+impl std::fmt::Debug for DiscordWebhookTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscordWebhookTool")
+            .field("url", &redacted_webhook_url(&self.url))
+            .finish()
+    }
 }
 
 impl DiscordWebhookTool {
@@ -179,5 +214,44 @@ mod tests {
     fn bodies_match_each_provider() {
         assert_eq!(serde_json::json!({"text": "hi"})["text"], "hi");
         assert_eq!(serde_json::json!({"content": "hi"})["content"], "hi");
+    }
+
+    /// FA-117: Debug must never expose the bearer-like secret path.
+    #[test]
+    fn webhook_debug_redacts_secret_path() {
+        let slack = SlackWebhookTool::new(
+            "https://hooks.slack.com/services/T00000000/B00000000/SUPERSECRETTOKEN",
+        );
+        let slack_debug = format!("{slack:?}");
+        assert!(slack_debug.contains("SlackWebhookTool"));
+        assert!(slack_debug.contains("hooks.slack.com"));
+        assert!(slack_debug.contains("<redacted>"));
+        assert!(!slack_debug.contains("SUPERSECRETTOKEN"), "{slack_debug}");
+        assert!(!slack_debug.contains("/services/"), "{slack_debug}");
+
+        let discord =
+            DiscordWebhookTool::new("https://discord.com/api/webhooks/123456/TOKENABCDEF");
+        let discord_debug = format!("{discord:?}");
+        assert!(discord_debug.contains("DiscordWebhookTool"));
+        assert!(discord_debug.contains("discord.com"));
+        assert!(discord_debug.contains("<redacted>"));
+        assert!(!discord_debug.contains("TOKENABCDEF"), "{discord_debug}");
+        assert!(!discord_debug.contains("/api/webhooks/"), "{discord_debug}");
+    }
+
+    /// FA-117: credentials in userinfo are dropped along with the path, and
+    /// malformed values are fully redacted instead of echoed.
+    #[test]
+    fn webhook_debug_drops_userinfo_and_redacts_malformed() {
+        let tool = SlackWebhookTool::new("https://user:password@hooks.slack.com/services/x");
+        let debug = format!("{tool:?}");
+        assert!(debug.contains("hooks.slack.com"));
+        assert!(!debug.contains("password"), "{debug}");
+        assert!(!debug.contains("user:"), "{debug}");
+
+        let malformed = DiscordWebhookTool::new("not a webhook url/TOKEN");
+        let malformed_debug = format!("{malformed:?}");
+        assert!(malformed_debug.contains("<redacted>"));
+        assert!(!malformed_debug.contains("TOKEN"), "{malformed_debug}");
     }
 }

@@ -925,6 +925,10 @@ impl AnthropicChat {
             // server error, timeout), the text streamed so far is a truncated prefix;
             // track the marker and error after the loop instead of completing silently.
             let mut saw_message_stop = false;
+            // `message_start` carries the prompt-side usage; `message_delta`
+            // only reports output tokens. Keep the former and merge the two so
+            // streaming usage has real prompt tokens.
+            let mut start_usage: Option<super::types::AnthropicUsage> = None;
             loop {
                 let next = if let Some(token) = cancel.as_ref() {
                     tokio::select! {
@@ -984,10 +988,32 @@ impl AnthropicChat {
                                             .await;
                                         return;
                                     }
+                                    if event.type_field == "message_start" {
+                                        // Prompt-side usage (input + cache
+                                        // breakdown) arrives here, not on the
+                                        // terminal `message_delta`.
+                                        if let Some(usage) =
+                                            event.message.and_then(|message| message.usage)
+                                        {
+                                            start_usage = Some(usage);
+                                        }
+                                        continue;
+                                    }
                                     if event.type_field == "message_stop" {
                                         // A12: the canonical terminal event for an
                                         // Anthropic SSE stream.
                                         saw_message_stop = true;
+                                        // If no `message_delta` usage arrived, do not
+                                        // lose the prompt-side usage captured at start.
+                                        if let Some(usage) = start_usage.take() {
+                                            if tx
+                                                .send(Ok(AnthropicStreamToken::Usage(usage)))
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
                                         continue;
                                     }
                                     if event.type_field == "message_delta" {
@@ -1008,7 +1034,17 @@ impl AnthropicChat {
                                                 return;
                                             }
                                         }
-                                        if let Some(usage) = event.usage {
+                                        if let Some(mut usage) = event.usage {
+                                            // `message_delta` only reports output
+                                            // tokens; restore the prompt-side counts
+                                            // captured at `message_start`.
+                                            if let Some(start) = start_usage.take() {
+                                                usage.input_tokens = start.input_tokens;
+                                                usage.cache_creation_input_tokens =
+                                                    start.cache_creation_input_tokens;
+                                                usage.cache_read_input_tokens =
+                                                    start.cache_read_input_tokens;
+                                            }
                                             // B1 statistic: cache breakdown on the streaming path
                                             // (also exposed on `AnthropicUsage` itself).
                                             log::info!(
@@ -1111,15 +1147,17 @@ impl AnthropicChat {
                                         continue;
                                     }
                                 } else {
-                                    // 0.20.0 P3: a malformed SSE datum no longer vanishes
-                                    // silently — log it and skip this token (matching the
-                                    // OpenAI streaming path). One bad datum does not kill the
-                                    // stream, but a stream truncated by failures is not left
-                                    // unexplained.
-                                    log::error!(
-                                        "Failed to parse Anthropic streaming SSE event (skipping this token): {}",
-                                        data
-                                    );
+                                    // A malformed SSE datum is not skippable: later
+                                    // events could include `message_stop`, making a
+                                    // truncated reply look complete. Surface it and
+                                    // terminate the stream.
+                                    let _ = tx
+                                        .send(Err(AnthropicError::StreamInterrupted(format!(
+                                            "unparseable streaming event: {}",
+                                            data.chars().take(200).collect::<String>()
+                                        ))))
+                                        .await;
+                                    return;
                                 }
                             }
                         }

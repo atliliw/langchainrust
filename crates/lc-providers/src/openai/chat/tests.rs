@@ -884,6 +884,41 @@ mod tests_b7_multimodal {
     }
 
     #[test]
+    fn ordered_content_parts_keep_part_order() {
+        use lc_schema::ContentPart;
+
+        // `content_parts` are authoritative for human messages: text parts and
+        // media must keep the caller's exact order in the wire blocks.
+        let msg = Message::human("legacy text ignored").with_content_parts(vec![
+            ContentPart::Text {
+                text: "first".to_string(),
+            },
+            ContentPart::Image {
+                image: ImageContent::from_url("https://example.com/i.png"),
+            },
+            ContentPart::Text {
+                text: "second".to_string(),
+            },
+        ]);
+        let value = OpenAIChat::message_to_openai_format(&msg);
+        let blocks = value["content"]
+            .as_array()
+            .expect("content_parts must serialize as blocks");
+
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(
+            blocks[0],
+            serde_json::json!({"type": "text", "text": "first"})
+        );
+        assert_eq!(blocks[1]["type"], "image_url");
+        assert_eq!(blocks[1]["image_url"]["url"], "https://example.com/i.png");
+        assert_eq!(
+            blocks[2],
+            serde_json::json!({"type": "text", "text": "second"})
+        );
+    }
+
+    #[test]
     fn plain_text_user_stays_a_string() {
         let value = OpenAIChat::message_to_openai_format(&Message::human("just text"));
         assert_eq!(value["role"], "user");

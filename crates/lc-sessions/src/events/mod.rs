@@ -23,4 +23,4 @@ pub use file_store::FileEventStore;
 pub use manager::{AutoCompaction, EventSessionManager};
 pub use model::{EventPayload, SessionEvent, Turn};
 pub use replay::{age_bounded_turns, merge_projections, project, to_session, ProjectedSession};
-pub use store::{EventStore, MemoryEventStore};
+pub use store::{EventStore, MemoryEventStore, PendingMemoryTurn};

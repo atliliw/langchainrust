@@ -21,7 +21,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Suffix counter making temp file names unique within the process.
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 type RootLockMap = HashMap<(PathBuf, bool), Weak<Mutex<()>>>;
 
@@ -192,19 +196,59 @@ impl FileMemoryStore {
         Ok(self.root.join(format!("{name}.md")))
     }
 
+    /// A unique temp path in the store root (same filesystem, so rename/link is
+    /// atomic).
+    fn temp_path(&self, path: &Path) -> PathBuf {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "memory.md".to_string());
+        self.root.join(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    /// Replaces `path` atomically: write a sibling temp file, then rename over
+    /// the target. A reader (or a crash) sees either the old or the new
+    /// content, never a truncated file.
+    fn write_atomic(&self, path: &Path, content: &str) -> Result<(), FileMemoryError> {
+        let tmp = self.temp_path(path);
+        fs::write(&tmp, content).map_err(map_io(&tmp))?;
+        match fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(source) => {
+                let _ = fs::remove_file(&tmp);
+                Err(map_io(path)(source))
+            }
+        }
+    }
+
     /// Creates a new memory. Fails if a memory with the same name already exists.
     pub fn create(&self, name: &str, content: &str) -> Result<(), FileMemoryError> {
         let _g = self.lock();
         let path = self.path_for(name)?;
-        if path.exists() {
-            return Err(FileMemoryError::AlreadyExists(name.to_string()));
+        let tmp = self.temp_path(&path);
+        fs::write(&tmp, content).map_err(map_io(&tmp))?;
+        // `hard_link` publishes only when the destination does not exist, so
+        // even a cross-process create race cannot clobber an existing memory.
+        let published = fs::hard_link(&tmp, &path);
+        let _ = fs::remove_file(&tmp);
+        match published {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(FileMemoryError::AlreadyExists(name.to_string()))
+            }
+            Err(source) => Err(map_io(&path)(source)),
         }
-        fs::write(&path, content).map_err(map_io(&path))?;
-        Ok(())
     }
 
     /// Returns the full content of a memory.
     pub fn view(&self, name: &str) -> Result<String, FileMemoryError> {
+        // Writers publish with rename, but take the lock anyway so an in-process
+        // `append` (which writes in place) cannot be observed mid-write.
+        let _g = self.lock();
         let path = self.path_for(name)?;
         if !path.exists() {
             return Err(FileMemoryError::NotFound(name.to_string()));
@@ -219,8 +263,7 @@ impl FileMemoryStore {
     pub fn write(&self, name: &str, content: &str) -> Result<(), FileMemoryError> {
         let _g = self.lock();
         let path = self.path_for(name)?;
-        fs::write(&path, content).map_err(map_io(&path))?;
-        Ok(())
+        self.write_atomic(&path, content)
     }
 
     /// Appends `content` to an existing memory.
@@ -254,8 +297,7 @@ impl FileMemoryStore {
         }
         // one-shot replace (no `replace_all`): the caller observes exactly one edit.
         let replaced = content.replacen(old, new, 1);
-        fs::write(&path, replaced).map_err(map_io(&path))?;
-        Ok(())
+        self.write_atomic(&path, &replaced)
     }
 
     /// Renames a memory to a new validated name.

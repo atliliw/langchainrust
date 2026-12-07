@@ -33,6 +33,11 @@ pub struct ProjectedSession {
     pub last_id: u64,
 }
 
+/// Marker `project` puts in front of a compacted-prefix summary. Kept as one
+/// constant so the projector and [`merge_projections`] agree on which messages
+/// are summaries that must lead the retained dialogue (FA-163).
+const CONTEXT_SUMMARY_PREFIX: &str = "[context summary] ";
+
 /// How much of a tool observation is echoed into the replayed context.
 ///
 /// Same budget as [`summarize_turns`]: enough to recognize what the tool
@@ -90,6 +95,13 @@ pub(crate) fn tool_context_message(payload: &EventPayload) -> Option<lc_schema::
 ///   and closes the current turn, so the next user message opens a new one.
 /// - `ToolResult` pairs forward with nothing at projection time; pairing is
 ///   asserted by [`assert_no_orphan_tool_results`].
+///
+/// FA-141: a `Snapshot` summarizes the *oldest* turns, but compaction appends it
+/// at the tail of the log. Its summary messages are therefore emitted before all
+/// of the retained live turns, restoring the chronological relationship in the
+/// projected model context and keeping system messages at the front instead of
+/// mid-conversation. (With repeated compactions the summaries keep their own
+/// event order: older summaries first.)
 pub fn project(events: &[SessionEvent]) -> Result<ProjectedSession, SessionError> {
     let session_id = events
         .first()
@@ -101,7 +113,16 @@ pub fn project(events: &[SessionEvent]) -> Result<ProjectedSession, SessionError
         .unwrap_or_else(|| "main".to_string());
 
     let mut turns: Vec<Turn> = Vec::new();
-    let mut messages: Vec<lc_schema::Message> = Vec::new();
+    // FA-141: summaries of compacted prefixes lead the message view.
+    let mut messages: Vec<lc_schema::Message> = events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::Snapshot { summary, .. } => Some(lc_schema::Message::system(format!(
+                "{CONTEXT_SUMMARY_PREFIX}{summary}"
+            ))),
+            _ => None,
+        })
+        .collect();
     let mut last_id = 0u64;
 
     // Ensure a turn exists to receive the next event.
@@ -149,15 +170,11 @@ pub fn project(events: &[SessionEvent]) -> Result<ProjectedSession, SessionError
                     messages.push(msg);
                 }
             }
-            EventPayload::Snapshot { summary, .. } => {
-                // A snapshot replaces the prefix: emit it as a synthetic
-                // system message (0.22.0 audit fix: it is context metadata,
-                // not user speech — injecting it as `human` made the model
-                // answer the summary) and force the next user message into a
-                // new turn.
-                messages.push(lc_schema::Message::system(format!(
-                    "[context summary] {summary}"
-                )));
+            EventPayload::Snapshot { .. } => {
+                // A snapshot replaces the prefix: its synthetic system message was
+                // already emitted at the front of `messages` (FA-141), so only the
+                // turn bookkeeping remains here. Forcing the next user message into
+                // a new turn preserves the summary/turn boundary.
                 turns.push(Turn {
                     index: turn_index,
                     events: vec![e.clone()],
@@ -297,20 +314,74 @@ pub fn age_bounded_turns(
 /// result is identical to projecting the whole log at once — the invariant the
 /// tests assert — because a tail turn that shares `base`'s last turn index is
 /// *extended* rather than appended, exactly as [`project`] merges same-index
-/// events into one turn.
+/// events into one turn. A tail turn that opens a new turn (its first event is a
+/// user message or a compaction `Snapshot`) is appended instead: [`project`]
+/// always starts a distinct turn for those, even when the index repeats.
+///
+/// FA-163: message order is preserved too. [`project`] hoists **every** `Snapshot`
+/// summary to the front of the message view, so a tail containing a compaction
+/// snapshot opens with summary messages. Appending the tail wholesale would put
+/// that summary after `base`'s retained dialogue — unlike a full replay. The
+/// tail's leading summaries are therefore inserted directly after `base`'s own
+/// leading summaries, before the retained dialogue.
 ///
 /// The tail must not be empty: [`project`] rejects an empty event list, so a caller
 /// with nothing to replay should keep `base` unchanged instead of calling this.
 pub fn merge_projections(mut base: ProjectedSession, tail: ProjectedSession) -> ProjectedSession {
     for turn in tail.turns {
-        match base.turns.last_mut() {
-            Some(last) if last.index == turn.index => last.events.extend(turn.events),
-            _ => base.turns.push(turn),
+        let extends_previous = !turn_opens_new_turn(&turn)
+            && base
+                .turns
+                .last()
+                .is_some_and(|last| last.index == turn.index);
+        if extends_previous {
+            // INVARIANT: the check above proved the last turn exists.
+            base.turns
+                .last_mut()
+                .expect("the turn to extend exists")
+                .events
+                .extend(turn.events);
+        } else {
+            base.turns.push(turn);
         }
     }
-    base.messages.extend(tail.messages);
+    // FA-163: keep the full-replay ordering invariant (summaries before the
+    // retained dialogue that follows them).
+    let mut tail_messages = tail.messages;
+    let tail_summaries = tail_messages
+        .iter()
+        .take_while(|message| is_context_summary(message))
+        .count();
+    let base_summaries = base
+        .messages
+        .iter()
+        .take_while(|message| is_context_summary(message))
+        .count();
+    let summary_messages: Vec<lc_schema::Message> = tail_messages.drain(..tail_summaries).collect();
+    // Reassemble: base summaries, tail summaries, base dialogue, tail dialogue.
+    let base_dialogue = base.messages.split_off(base_summaries);
+    base.messages.extend(summary_messages);
+    base.messages.extend(base_dialogue);
+    base.messages.extend(tail_messages);
     base.last_id = base.last_id.max(tail.last_id);
     base
+}
+
+/// Whether a projected message is a compacted-prefix summary that [`project`]
+/// hoists to the front of the message view.
+fn is_context_summary(message: &lc_schema::Message) -> bool {
+    message.message_type == lc_schema::MessageType::System
+        && message.content.starts_with(CONTEXT_SUMMARY_PREFIX)
+}
+
+/// Whether [`project`] always starts a distinct turn for this turn's first
+/// event (a user message or a compaction `Snapshot`), rather than extending the
+/// turn that precedes it — even if the `turn_index` repeats.
+fn turn_opens_new_turn(turn: &Turn) -> bool {
+    matches!(
+        turn.events.first().map(|event| &event.payload),
+        Some(EventPayload::UserMessage { .. } | EventPayload::Snapshot { .. })
+    )
 }
 
 /// Deterministic summary of dropped turns: "user: … / ai: …" per turn,
@@ -491,6 +562,42 @@ mod tests {
         let last = p.turns.last().unwrap();
         assert_eq!(last.index, 2);
         assert_eq!(last.user_message(), Some("新问题"));
+    }
+
+    /// FA-141: compaction appends the Snapshot at the log tail, but its summary
+    /// covers the oldest turns. The projection must emit it before the retained
+    /// recent turns, not after them.
+    #[test]
+    fn fa141_snapshot_summary_precedes_the_retained_turns() {
+        let events = vec![
+            user(1, 2, "新问题"),
+            ai(2, 2, "新回答"),
+            SessionEvent::now(
+                3,
+                "s1",
+                2,
+                "main",
+                EventPayload::Snapshot {
+                    summary: "旧摘要".into(),
+                    compacted_turns: 2,
+                },
+            ),
+        ];
+        let p = project(&events).unwrap();
+
+        assert_eq!(
+            p.messages[0].message_type,
+            lc_schema::MessageType::System,
+            "the summary must lead the message view"
+        );
+        assert_eq!(p.messages[0].content, "[context summary] 旧摘要");
+        assert_eq!(p.messages[1].content, "新问题");
+        assert_eq!(p.messages[2].content, "新回答");
+        // Turn bookkeeping is unchanged: the snapshot still closes a turn.
+        assert!(p.turns.iter().any(|t| matches!(
+            t.events.first().map(|e| &e.payload),
+            Some(EventPayload::Snapshot { .. })
+        )));
     }
 
     /// T6 turn_completeness: paired tool call/result → 0 orphans; an
@@ -807,5 +914,82 @@ mod tests {
         assert_eq!(merged.turns[0].index, 0);
         assert_eq!(merged.turns[1].index, 1);
         assert_eq!(merged.turns[1].events.len(), 1);
+    }
+
+    fn snapshot(id: u64, turn: u64, summary: &str) -> SessionEvent {
+        SessionEvent::now(
+            id,
+            "s1",
+            turn,
+            "main",
+            EventPayload::Snapshot {
+                summary: summary.into(),
+                compacted_turns: 1,
+            },
+        )
+    }
+
+    /// FA-163 regression: a checkpoint base plus a tail whose post-base events
+    /// include a compaction snapshot must merge into exactly the full replay.
+    /// `project` hoists the snapshot summary to the front, so appending the tail
+    /// wholesale used to place it after the retained dialogue.
+    #[test]
+    fn fa163_merge_places_tail_summary_before_retained_dialogue() {
+        let full = vec![
+            user(1, 0, "旧问题"),
+            ai(2, 0, "旧回答"),
+            user(3, 1, "保留问题"),
+            ai(4, 1, "保留回答"),
+            snapshot(5, 1, "旧摘要"),
+            user(6, 2, "新问题"),
+            ai(7, 2, "新回答"),
+        ];
+        // The checkpoint covers the pre-compaction prefix; the tail holds the
+        // compaction snapshot and the turns appended after it.
+        let merged = merge_projections(project(&full[..4]).unwrap(), project(&full[4..]).unwrap());
+
+        assert_eq!(
+            merged,
+            project(&full).unwrap(),
+            "merge must equal the full projection"
+        );
+        assert!(
+            is_context_summary(&merged.messages[0]),
+            "the tail's summary must lead the message view"
+        );
+        assert_eq!(merged.messages[0].content, "[context summary] 旧摘要");
+        assert_eq!(merged.messages[1].content, "旧问题");
+        assert_eq!(merged.messages.last().unwrap().content, "新回答");
+    }
+
+    /// FA-163: with summaries on both sides of the checkpoint split, the merged
+    /// view keeps them together, in event order, ahead of all dialogue.
+    #[test]
+    fn fa163_merge_orders_summaries_from_base_and_tail() {
+        let full = vec![
+            snapshot(1, 0, "第一段摘要"),
+            user(2, 1, "旧问题"),
+            ai(3, 1, "旧回答"),
+            snapshot(4, 1, "第二段摘要"),
+            user(5, 2, "新问题"),
+            ai(6, 2, "新回答"),
+        ];
+        let merged = merge_projections(project(&full[..4]).unwrap(), project(&full[4..]).unwrap());
+
+        assert_eq!(merged, project(&full).unwrap());
+        let summary_contents: Vec<&str> = merged
+            .messages
+            .iter()
+            .take_while(|m| is_context_summary(m))
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(
+            summary_contents,
+            vec![
+                "[context summary] 第一段摘要",
+                "[context summary] 第二段摘要"
+            ],
+            "both summaries must lead, in event order"
+        );
     }
 }

@@ -9,7 +9,7 @@ use crate::template_parser::{
 use crate::validation::{dedup_in_order, diff_variables, VariableDiff};
 use async_trait::async_trait;
 use lc_core::runnables::{LcelError, Runnable, RunnableConfig};
-use lc_schema::{Message, MessageType};
+use lc_schema::{ContentPart, Message, MessageType};
 use std::collections::HashMap;
 
 /// Role name used in error messages and `Display`, so the two cannot drift.
@@ -117,6 +117,10 @@ impl ChatPromptInput {
 pub struct ChatPromptTemplate {
     messages: Vec<Message>,
     segments: Vec<Vec<TemplateSegment>>,
+    /// Parallel to each message's `content_parts`: one segment list per part
+    /// (empty for non-text parts). Text parts are rendered in place so ordered
+    /// content parts receive the same variable substitution as `content`.
+    part_segments: Vec<Vec<Vec<TemplateSegment>>>,
     /// Parallel to `messages`: `Some(name)` marks a message placeholder.
     placeholders: Vec<Option<String>>,
     /// Variables pre-filled by [`partial`](Self::partial).
@@ -157,6 +161,20 @@ impl ChatPromptTemplate {
             .iter()
             .map(|template| parse_template(&template.message.content))
             .collect();
+        let part_segments = templates
+            .iter()
+            .map(|template| {
+                template
+                    .message
+                    .content_parts
+                    .iter()
+                    .map(|part| match part {
+                        ContentPart::Text { text } => parse_template(text),
+                        _ => Vec::new(),
+                    })
+                    .collect()
+            })
+            .collect();
         let placeholders = templates
             .iter()
             .map(|template| template.placeholder.clone())
@@ -168,6 +186,7 @@ impl ChatPromptTemplate {
         Self {
             messages,
             segments,
+            part_segments,
             placeholders,
             defaults: HashMap::new(),
         }
@@ -183,6 +202,7 @@ impl ChatPromptTemplate {
         let placeholder = MessageTemplate::placeholder(name);
         self.messages.push(placeholder.message.clone());
         self.segments.push(Vec::new());
+        self.part_segments.push(Vec::new());
         self.placeholders.push(placeholder.placeholder);
         self
     }
@@ -198,6 +218,7 @@ impl ChatPromptTemplate {
         ChatPromptTemplate {
             messages: self.messages.clone(),
             segments: self.segments.clone(),
+            part_segments: self.part_segments.clone(),
             placeholders: self.placeholders.clone(),
             defaults,
         }
@@ -227,6 +248,41 @@ impl ChatPromptTemplate {
         self.format_with(variables)
     }
 
+    /// Renders one concrete message: its `content` and every ordered text
+    /// `content_parts` entry, in place, so the two representations cannot
+    /// diverge.
+    fn render_message<V: crate::template_parser::TemplateVars>(
+        index: usize,
+        msg: &Message,
+        segments: &[TemplateSegment],
+        part_segments: &[Vec<TemplateSegment>],
+        variables: &V,
+    ) -> Result<Message, PromptsError> {
+        let role = role_name(&msg.message_type);
+        let content =
+            format_template_vars(&msg.content, segments, variables).map_err(|source| {
+                PromptsError::MessageFormat {
+                    index,
+                    role,
+                    source: Box::new(source),
+                }
+            })?;
+        let mut formatted = msg.clone();
+        formatted.content = content;
+        for (part, part_segment) in formatted.content_parts.iter_mut().zip(part_segments) {
+            if let ContentPart::Text { text } = part {
+                *text = format_template_vars(text, part_segment, variables).map_err(|source| {
+                    PromptsError::MessageFormat {
+                        index,
+                        role,
+                        source: Box::new(source),
+                    }
+                })?;
+            }
+        }
+        Ok(formatted)
+    }
+
     /// Formats from any [`TemplateVars`] source (borrowed or owned), so the
     /// `Runnable::invoke` path — which holds an owned `HashMap<String, String>` —
     /// need not build an intermediate `HashMap<&str, &str>` per call.
@@ -240,10 +296,11 @@ impl ChatPromptTemplate {
             fallback: &self.defaults,
         };
         let mut out = Vec::with_capacity(self.messages.len());
-        for (index, ((msg, segments), placeholder)) in self
+        for (index, (((msg, segments), part_segments), placeholder)) in self
             .messages
             .iter()
             .zip(&self.segments)
+            .zip(&self.part_segments)
             .zip(&self.placeholders)
             .enumerate()
         {
@@ -254,17 +311,13 @@ impl ChatPromptTemplate {
             // position as fields, instead of being flattened into a
             // `MissingVariable` whose payload was a prose sentence rather
             // than a variable name.
-            let content =
-                format_template_vars(&msg.content, segments, &layered).map_err(|source| {
-                    PromptsError::MessageFormat {
-                        index,
-                        role: role_name(&msg.message_type),
-                        source: Box::new(source),
-                    }
-                })?;
-            let mut formatted = msg.clone();
-            formatted.content = content;
-            out.push(formatted);
+            out.push(Self::render_message(
+                index,
+                msg,
+                segments,
+                part_segments,
+                &layered,
+            )?);
         }
         Ok(out)
     }
@@ -289,10 +342,11 @@ impl ChatPromptTemplate {
             fallback: &self.defaults,
         };
         let mut out = Vec::with_capacity(self.messages.len());
-        for (index, ((msg, segments), placeholder)) in self
+        for (index, (((msg, segments), part_segments), placeholder)) in self
             .messages
             .iter()
             .zip(&self.segments)
+            .zip(&self.part_segments)
             .zip(&self.placeholders)
             .enumerate()
         {
@@ -302,17 +356,13 @@ impl ChatPromptTemplate {
                 }
                 continue;
             }
-            let content =
-                format_template_vars(&msg.content, segments, &layered).map_err(|source| {
-                    PromptsError::MessageFormat {
-                        index,
-                        role: role_name(&msg.message_type),
-                        source: Box::new(source),
-                    }
-                })?;
-            let mut formatted = msg.clone();
-            formatted.content = content;
-            out.push(formatted);
+            out.push(Self::render_message(
+                index,
+                msg,
+                segments,
+                part_segments,
+                &layered,
+            )?);
         }
         Ok(out)
     }
@@ -327,8 +377,11 @@ impl ChatPromptTemplate {
     /// The variable-name list (deduplicated, in message-then-appearance order)
     pub fn variables(&self) -> Vec<String> {
         let mut all = Vec::new();
-        for segments in &self.segments {
+        for (segments, part_segments) in self.segments.iter().zip(&self.part_segments) {
             all.extend(template_variables(segments));
+            for part in part_segments {
+                all.extend(template_variables(part));
+            }
         }
         dedup_in_order(&all)
     }
@@ -397,8 +450,13 @@ impl ChatPromptTemplate {
     /// # Errors
     /// Returns an error describing the first malformed placeholder, if any
     pub fn validate(&self) -> Result<(), PromptsError> {
-        for msg in &self.messages {
+        for (msg, part_segments) in self.messages.iter().zip(&self.part_segments) {
             validate_template(&msg.content)?;
+            for (part, _) in msg.content_parts.iter().zip(part_segments) {
+                if let ContentPart::Text { text } = part {
+                    validate_template(text)?;
+                }
+            }
         }
         Ok(())
     }
@@ -563,6 +621,67 @@ mod tests {
 
         let messages = template.format(&vars).unwrap();
         assert_eq!(messages[0].content, "请输出 JSON: {\"key\": \"v\"}");
+    }
+
+    #[test]
+    fn test_content_parts_variables_are_discovered_and_substituted_in_order() {
+        let msg = Message::human("{intro}").with_content_parts(vec![
+            ContentPart::Text {
+                text: "Hello {name},".to_string(),
+            },
+            ContentPart::Image {
+                image: lc_schema::ImageContent::from_url("https://example.com/i.png"),
+            },
+            ContentPart::Text {
+                text: "{question}".to_string(),
+            },
+        ]);
+        let template = ChatPromptTemplate::new(vec![msg]);
+
+        // Discovery covers content first, then ordered text parts.
+        assert_eq!(template.variables(), ["intro", "name", "question"]);
+
+        let mut vars = HashMap::new();
+        vars.insert("intro", "Preamble");
+        vars.insert("name", "Alice");
+        vars.insert("question", "How are you?");
+        let messages = template.format(&vars).unwrap();
+
+        assert_eq!(messages[0].content, "Preamble");
+        assert_eq!(messages[0].content_parts.len(), 3);
+        assert!(matches!(
+            &messages[0].content_parts[0],
+            ContentPart::Text { text } if text == "Hello Alice,"
+        ));
+        assert!(matches!(
+            &messages[0].content_parts[1],
+            ContentPart::Image { .. }
+        ));
+        assert!(matches!(
+            &messages[0].content_parts[2],
+            ContentPart::Text { text } if text == "How are you?"
+        ));
+    }
+
+    #[test]
+    fn test_missing_variable_in_content_part_is_located() {
+        let msg = Message::human("plain").with_content_parts(vec![ContentPart::Text {
+            text: "{day}".to_string(),
+        }]);
+        let template = ChatPromptTemplate::new(vec![msg]);
+
+        match template.format(&HashMap::new()).unwrap_err() {
+            PromptsError::MessageFormat {
+                index,
+                role,
+                source,
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(role, "Human");
+                assert!(matches!(*source, PromptsError::MissingVariable(ref v) if v == "day"));
+            }
+            other => panic!("expected MessageFormat, got {other:?}"),
+        }
     }
 
     #[test]

@@ -18,7 +18,11 @@
 //! * [`BatchExporter::replay`] re-sends buffered batches oldest-first and stops
 //!   at the first failure, leaving the remaining batches queued so FIFO order
 //!   survives a partial recovery.
+//! * A partial batch is also drained by a background interval timer started on
+//!   the first [`BatchExporter::record`] (when a Tokio runtime is active), so
+//!   an idle exporter does not strand its tail waiting for another call.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -186,6 +190,15 @@ pub enum FlushOutcome {
     },
 }
 
+/// Mutable delivery state shared between the exporter and its background
+/// interval timer.
+struct BatchState {
+    pending: Vec<ExportEvent>,
+    /// When the last delivery was attempted; a partial batch older than
+    /// `flush_interval` is no longer held back.
+    last_flush_at: Instant,
+}
+
 /// Accumulates events and delivers them in batches through a [`BatchSink`].
 ///
 /// See the module docs for the delivery contract.
@@ -196,10 +209,13 @@ pub struct BatchExporter {
     batch_size: usize,
     /// Maximum age of a partial batch before it is sent anyway.
     flush_interval: Duration,
-    /// When the last delivery was attempted; a partial batch older than
-    /// `flush_interval` is no longer held back.
-    last_flush_at: Mutex<Instant>,
-    pending: Mutex<Vec<ExportEvent>>,
+    state: Arc<Mutex<BatchState>>,
+    /// Set once the background interval timer has been spawned.
+    timer_started: AtomicBool,
+    /// Signals the timer task to exit when the exporter is dropped.
+    timer_stop: Arc<AtomicBool>,
+    /// Wakes the timer task so it can observe `timer_stop` immediately.
+    timer_wake: Arc<tokio::sync::Notify>,
 }
 
 impl BatchExporter {
@@ -216,8 +232,13 @@ impl BatchExporter {
             policy,
             batch_size: batch_size.max(1),
             flush_interval: DEFAULT_FLUSH_INTERVAL,
-            last_flush_at: Mutex::new(Instant::now()),
-            pending: Mutex::new(Vec::new()),
+            state: Arc::new(Mutex::new(BatchState {
+                pending: Vec::new(),
+                last_flush_at: Instant::now(),
+            })),
+            timer_started: AtomicBool::new(false),
+            timer_stop: Arc::new(AtomicBool::new(false)),
+            timer_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -248,7 +269,11 @@ impl BatchExporter {
 
     /// Events currently waiting in the in-memory batch.
     pub fn pending_len(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .len()
     }
 
     /// Batches currently parked on the on-disk edge buffer.
@@ -263,22 +288,91 @@ impl BatchExporter {
     /// the flush interval. The time check keeps a low-traffic exporter from
     /// holding its tail indefinitely (the caller is expected to flush on
     /// `true`).
+    ///
+    /// This also starts the background interval timer on first use, so an idle
+    /// partial batch is delivered even when no further `record`/`flush` call
+    /// ever arrives.
     pub fn record(&self, event: ExportEvent) -> bool {
         let full = {
-            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            pending.push(event);
-            pending.len() >= self.batch_size
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.pending.push(event);
+            state.pending.len() >= self.batch_size
         };
-        // Drop the pending lock before touching `last_flush_at`: `flush` takes
-        // them in the opposite order, so holding both would deadlock.
+        self.ensure_timer();
         full || self.flush_due()
+    }
+
+    /// Spawn the interval timer once, when a Tokio runtime is available.
+    ///
+    /// The timer only exists to drain a below-`batch_size` batch that no later
+    /// `record`/`flush` call would otherwise touch. A full batch still flushes
+    /// through `enqueue`/`trace_flush_callback` as before.
+    fn ensure_timer(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // Construction/recording outside a runtime: a later record from a
+            // runtime thread will start the timer instead.
+            return;
+        };
+        // Claim the spawn exactly once; two concurrent `record` calls must not
+        // start two timers.
+        if self
+            .timer_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let sink = Arc::clone(&self.sink);
+        let buffer = Arc::clone(&self.buffer);
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.timer_stop);
+        let wake = Arc::clone(&self.timer_wake);
+        let policy = self.policy;
+        let batch_size = self.batch_size;
+        let flush_interval = self.flush_interval;
+
+        runtime.spawn(async move {
+            // `tokio::time::interval` panics on a zero period; a zero interval
+            // means "flush immediately", so a 1ms wake-up is close enough.
+            let period = if flush_interval.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                flush_interval
+            };
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = wake.notified() => {}
+                }
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match flush_state(
+                    sink.as_ref(),
+                    buffer.as_ref(),
+                    policy,
+                    batch_size,
+                    flush_interval,
+                    &state,
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(err) => log::warn!("scheduled export flush failed: {err}"),
+                }
+            }
+        });
     }
 
     /// Whether a partial batch has outlived the flush interval.
     fn flush_due(&self) -> bool {
-        self.last_flush_at
+        self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .last_flush_at
             .elapsed()
             >= self.flush_interval
     }
@@ -314,43 +408,15 @@ impl BatchExporter {
     /// A still-failing delivery is parked on the edge buffer and reported as
     /// [`FlushOutcome::Buffered`]; only a local buffer failure is an `Err`.
     pub async fn flush(&self) -> Result<FlushOutcome, ExportError> {
-        let queued = self.pending_len();
-        if queued == 0 {
-            return Ok(FlushOutcome::Empty);
-        }
-        if queued < self.batch_size && !self.flush_due() {
-            return Ok(FlushOutcome::Pending { queued });
-        }
-        *self.last_flush_at.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-        let batch = self.take_pending();
-        let events = batch.len();
-        match self.deliver(&batch).await {
-            Ok(()) => Ok(FlushOutcome::Sent(events)),
-            Err(err @ ExportError::Fatal(_)) => {
-                // A contract error (bad key, bad payload) will never succeed on
-                // replay either, so parking it would wedge the queue head.
-                log::error!(
-                    "export to {} rejected {events} event(s) permanently: {err}; dropping the batch",
-                    self.sink.name()
-                );
-                Ok(FlushOutcome::Dropped {
-                    events,
-                    error: err.to_string(),
-                })
-            }
-            Err(err) => {
-                self.buffer.push(&batch)?;
-                log::warn!(
-                    "export to {} failed ({err}); parked {events} event(s) in {}",
-                    self.sink.name(),
-                    self.buffer.dir().display()
-                );
-                Ok(FlushOutcome::Buffered {
-                    events,
-                    error: err.to_string(),
-                })
-            }
-        }
+        flush_state(
+            self.sink.as_ref(),
+            self.buffer.as_ref(),
+            self.policy,
+            self.batch_size,
+            self.flush_interval,
+            &self.state,
+        )
+        .await
     }
 
     /// Re-send parked batches oldest-first.
@@ -387,11 +453,6 @@ impl BatchExporter {
     /// Deliver one batch with bounded retry/backoff.
     async fn deliver(&self, batch: &[ExportEvent]) -> Result<(), ExportError> {
         deliver_batch(self.sink.as_ref(), self.policy, batch).await
-    }
-
-    /// Take the pending events, leaving the in-memory batch empty.
-    fn take_pending(&self) -> Vec<ExportEvent> {
-        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Build a synchronous trace-flush callback that feeds this exporter.
@@ -449,9 +510,15 @@ impl Drop for BatchExporter {
     /// can be driven asynchronously, so the events are left unexported and the
     /// loss is logged rather than panicking from `drop`.
     fn drop(&mut self) {
-        let pending = match self.pending.get_mut() {
-            Ok(p) => std::mem::take(p),
-            Err(poisoned) => std::mem::take(poisoned.into_inner()),
+        // Ask the interval timer to stop, and wake it so it does not linger for
+        // another period. `notify_one` also stores a permit if the task is
+        // between iterations, so the stop is observed on its next poll.
+        self.timer_stop.store(true, Ordering::Release);
+        self.timer_wake.notify_one();
+
+        let pending = match self.state.lock() {
+            Ok(mut state) => std::mem::take(&mut state.pending),
+            Err(poisoned) => std::mem::take(&mut poisoned.into_inner().pending),
         };
         if pending.is_empty() {
             return;
@@ -494,6 +561,84 @@ impl Drop for BatchExporter {
                 }
             }
         });
+    }
+}
+
+/// Deliver the shared pending batch when it is full or aged out.
+///
+/// Shared by [`BatchExporter::flush`] and the background interval timer, so
+/// both paths make the same decision and cannot double-deliver: the batch is
+/// removed under the state lock, and whichever caller takes an empty batch
+/// reports [`FlushOutcome::Empty`] instead of sending it again.
+async fn flush_state(
+    sink: &dyn BatchSink,
+    buffer: &EdgeBuffer,
+    policy: RetryPolicy,
+    batch_size: usize,
+    flush_interval: Duration,
+    state: &Mutex<BatchState>,
+) -> Result<FlushOutcome, ExportError> {
+    let batch = {
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        let queued = state.pending.len();
+        if queued == 0 {
+            return Ok(FlushOutcome::Empty);
+        }
+        let due = state.last_flush_at.elapsed() >= flush_interval;
+        if queued < batch_size && !due {
+            return Ok(FlushOutcome::Pending { queued });
+        }
+        state.last_flush_at = Instant::now();
+        std::mem::take(&mut state.pending)
+    };
+    // Another flusher may have taken the batch between the check and the take.
+    if batch.is_empty() {
+        return Ok(FlushOutcome::Empty);
+    }
+
+    let events = batch.len();
+    match deliver_batch(sink, policy, &batch).await {
+        Ok(()) => Ok(FlushOutcome::Sent(events)),
+        Err(err @ ExportError::Fatal(_)) => {
+            // A contract error (bad key, bad payload) will never succeed on
+            // replay either, so parking it would wedge the queue head.
+            log::error!(
+                "export to {} rejected {events} event(s) permanently: {err}; dropping the batch",
+                sink.name()
+            );
+            Ok(FlushOutcome::Dropped {
+                events,
+                error: err.to_string(),
+            })
+        }
+        Err(err) => {
+            if let Err(buffer_err) = buffer.push(&batch) {
+                // The sink failed and the disk queue is unwritable: put the
+                // events back in front of anything recorded while this batch
+                // was in flight, so a later flush can retry them in order.
+                {
+                    let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut restored = batch;
+                    restored.append(&mut state.pending);
+                    state.pending = restored;
+                }
+                log::error!(
+                    "export to {} failed ({err}) and {events} event(s) could not be parked \
+                     ({buffer_err}); restored them to the in-memory batch",
+                    sink.name()
+                );
+                return Err(buffer_err);
+            }
+            log::warn!(
+                "export to {} failed ({err}); parked {events} event(s) in {}",
+                sink.name(),
+                buffer.dir().display()
+            );
+            Ok(FlushOutcome::Buffered {
+                events,
+                error: err.to_string(),
+            })
+        }
     }
 }
 
@@ -858,8 +1003,98 @@ mod tests {
         );
 
         tokio::time::sleep(Duration::from_millis(25)).await;
-        assert_eq!(exporter.flush().await.unwrap(), FlushOutcome::Sent(1));
+        // The background timer may already have delivered the aged batch; an
+        // explicit flush then reports Empty. Either way it is sent exactly once.
+        let outcome = exporter.flush().await.unwrap();
+        assert!(
+            matches!(outcome, FlushOutcome::Sent(1) | FlushOutcome::Empty),
+            "got {outcome:?}"
+        );
         assert_eq!(sink.batches().len(), 1, "the aged partial batch was sent");
+    }
+
+    #[tokio::test]
+    async fn background_timer_flushes_an_idle_partial_batch_once() {
+        // FA-17: with no further record/enqueue/flush call, a below-size batch
+        // must still be delivered after the flush interval.
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::new(vec![]);
+        let buffer = Arc::new(EdgeBuffer::open(dir.path(), 16).unwrap());
+        let exporter = Arc::new(
+            BatchExporter::new(
+                Arc::clone(&sink) as Arc<dyn BatchSink>,
+                buffer,
+                8,
+                RetryPolicy::new(1, 0),
+            )
+            .with_flush_interval(Duration::from_millis(20)),
+        );
+
+        // Only `record` — no `enqueue` or explicit `flush` follows.
+        exporter.record(event("a"));
+        assert!(sink.batches().is_empty(), "partial batch is held initially");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            sink.batches().len(),
+            1,
+            "the timer delivered the idle batch"
+        );
+        assert_eq!(exporter.pending_len(), 0);
+
+        // Another period must not re-send an empty batch.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sink.batches().len(), 1, "no double flush");
+    }
+
+    #[tokio::test]
+    async fn a_failed_buffer_write_restores_the_pending_batch() {
+        // FA-20: sink delivery failed AND the disk queue was unwritable; the
+        // events must return to memory so a later flush can retry them.
+        let dir = tempfile::tempdir().unwrap();
+        let buffer_dir = dir.path().join("buffer");
+        let buffer = EdgeBuffer::open(buffer_dir.as_path(), 16).unwrap();
+        // Removing the directory makes `EdgeBuffer::push`'s file write fail.
+        std::fs::remove_dir_all(&buffer_dir).unwrap();
+
+        let sink = RecordingSink::new(vec![ExportError::Retryable("down".into())]);
+        let state = Mutex::new(BatchState {
+            pending: vec![event("a")],
+            last_flush_at: Instant::now(),
+        });
+
+        let outcome = flush_state(
+            sink.as_ref(),
+            &buffer,
+            RetryPolicy::new(1, 0),
+            1,
+            Duration::from_secs(3600),
+            &state,
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(ExportError::Io(_))),
+            "got {outcome:?}"
+        );
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.pending.len(), 1, "the batch was restored");
+            assert_eq!(state.pending[0].id, "a");
+        }
+
+        // The sink has recovered: the restored batch is deliverable.
+        let outcome = flush_state(
+            sink.as_ref(),
+            &buffer,
+            RetryPolicy::new(1, 0),
+            1,
+            Duration::from_secs(3600),
+            &state,
+        )
+        .await;
+        assert_eq!(outcome, Ok(FlushOutcome::Sent(1)));
+        assert_eq!(sink.batches().len(), 1);
+        assert_eq!(state.lock().unwrap().pending.len(), 0);
     }
 
     #[tokio::test]

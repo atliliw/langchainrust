@@ -164,6 +164,12 @@ pub(crate) fn budget_cost_gate(
 /// on a pre-incremented "attempted" count with `> limit`, so a batch whose *attempt*
 /// count crossed the cap but whose executed share stayed within it (denied / not-found
 /// slots) was wrongly stopped before anything ran.
+///
+/// FA-31: this is a **pre-launch** gate. `ToolGate::execute_many` applies it
+/// before spawning a parallel batch (constraining the batch to the remaining
+/// slots) and only re-checks after a result while another member is still
+/// outstanding — so a result that reaches the cap exactly is not reported as a
+/// spurious overrun when no further tool remains to start.
 pub(crate) fn budget_tool_gate(
     budget: Option<&BudgetConfig>,
     metrics: &AgentMetrics,

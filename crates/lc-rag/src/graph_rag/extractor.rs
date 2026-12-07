@@ -143,7 +143,7 @@ pub async fn extract<M: BaseChatModel>(
     max_relations: usize,
 ) -> Result<ExtractionResult, super::GraphRAGError> {
     let prompt = extraction_prompt(text, max_entities, max_relations);
-    extract_with_retry(llm, text, prompt).await
+    extract_with_retry(llm, text, max_entities, max_relations, prompt).await
 }
 
 fn extraction_prompt(text: &str, max_entities: usize, max_relations: usize) -> String {
@@ -158,6 +158,26 @@ fn extraction_prompt(text: &str, max_entities: usize, max_relations: usize) -> S
     template
         .format(&vars)
         .unwrap_or_else(|_| EXTRACTION_PROMPT.to_string())
+}
+
+/// Builds the gleaning prompt from the fully interpolated extraction prompt,
+/// the document text/limits, and what has already been extracted.
+///
+/// FA-52: the previous prompt embedded the raw `EXTRACTION_PROMPT`, leaving
+/// `{text}` / `{max_entities}` / `{max_relations}` as literals, so the model
+/// gleaned without seeing the source of the configured limits.
+fn gleaning_prompt(
+    text: &str,
+    max_entities: usize,
+    max_relations: usize,
+    existing: &serde_json::Value,
+) -> String {
+    let base = extraction_prompt(text, max_entities, max_relations);
+    format!(
+        "{base}\n\nAlready extracted (do not repeat):\n{existing}\n\n\
+         Read the text again and return ONLY additional entities/relations that were missed. \
+         Use the same JSON schema; return empty arrays if nothing is missing."
+    )
 }
 
 /// Extracts, then asks the model `gleaning_rounds` times for anything it missed.
@@ -184,15 +204,9 @@ pub async fn extract_with_gleaning<M: BaseChatModel>(
                 "type": relation.relation_type, "description": relation.description,
             })).collect::<Vec<_>>(),
         });
-        let prompt = format!(
-            "{EXTRACTION_PROMPT}
-
-Already extracted (do not repeat):
-{existing}
-
-             Read the text again and return ONLY additional entities/relations that were missed.              Use the same JSON schema; return empty arrays if nothing is missing.",
-        );
-        let Ok(extra) = extract_with_retry(llm, text, prompt).await else {
+        let prompt = gleaning_prompt(text, max_entities, max_relations, &existing);
+        let Ok(extra) = extract_with_retry(llm, text, max_entities, max_relations, prompt).await
+        else {
             break;
         };
         if merge_extractions(&mut result, extra) == 0 {
@@ -247,6 +261,8 @@ pub fn merge_extractions(target: &mut ExtractionResult, extra: ExtractionResult)
 async fn extract_with_retry<M: BaseChatModel>(
     llm: &M,
     original_text: &str,
+    max_entities: usize,
+    max_relations: usize,
     prompt: String,
 ) -> Result<ExtractionResult, super::GraphRAGError> {
     const MAX_RETRIES: usize = 2;
@@ -269,8 +285,9 @@ async fn extract_with_retry<M: BaseChatModel>(
             current_prompt = format!(
                 "上次的输出不是合法 JSON,无法解析。请重新从下面文本提取实体与关系,\
                  只返回一个 JSON 对象(键为 entities 与 relations),不要包含任何解释、\
-                 编号、引号或代码块。\n\n文本:\n{}\n\n上次输出(无效):\n{}\n\n只输出 JSON 对象:",
-                original_text, result.content
+                 编号、引号或代码块。最多提取 {max_entities} 个实体、{max_relations} 个关系。\
+                 \n\n文本:\n{original_text}\n\n上次输出(无效):\n{}\n\n只输出 JSON 对象:",
+                result.content
             );
         }
     }
@@ -474,5 +491,22 @@ mod gleaning_tests {
         assert_eq!(merge_extractions(&mut base, extra), 1);
         assert_eq!(base.entities.len(), 2);
         assert_eq!(base.relations.len(), 1);
+    }
+
+    /// FA-52: the gleaning prompt must be interpolated with the source text and
+    /// limits; no literal template markers may reach the model.
+    #[test]
+    fn gleaning_prompt_embeds_text_and_limits() {
+        let existing = serde_json::json!({"entities": [], "relations": []});
+        let prompt = gleaning_prompt("Rust powers Tokio.", 7, 5, &existing);
+        assert!(prompt.contains("Rust powers Tokio."));
+        assert!(
+            prompt.contains("Extract at most 7 entities and 5 relations."),
+            "limits were not interpolated: {prompt}"
+        );
+        assert!(!prompt.contains("{text}"));
+        assert!(!prompt.contains("{max_entities}"));
+        assert!(!prompt.contains("{max_relations}"));
+        assert!(prompt.contains("Already extracted"));
     }
 }

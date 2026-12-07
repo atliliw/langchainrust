@@ -160,6 +160,19 @@ pub(crate) async fn run_task(
 ) {
     // submitted / input-required -> working
     if let Some(mut stored) = read_with_retry(store, task_id).await {
+        // FA-07: a cancel can land between task persistence and the worker
+        // starting. The state-transition guard alone is not enough — it merely
+        // skips the Working write and then still invokes the chain. A terminal
+        // status observed here means the cancellation (or a concurrent finish)
+        // already won, so the chain must not run at all: no side effects after
+        // a successful cancel.
+        if stored.task.status.is_terminal() {
+            tracing::debug!(
+                status = %stored.task.status,
+                "task already terminal before the worker started; skipping the chain"
+            );
+            return;
+        }
         if stored.task.status.can_transition_to(&TaskStatus::Working) {
             stored.task.status = TaskStatus::Working;
             stored.touch();
@@ -170,6 +183,13 @@ pub(crate) async fn run_task(
                 publish_status(&event_bus, task_id, TaskStatus::Working, None);
             }
         }
+    }
+    // FA-07: the cancellation handle is registered before the task becomes
+    // observable, so a signal that fired before this worker reached here is
+    // visible as a pre-set flag (not a lost notification).
+    if cancel.is_cancelled() {
+        tracing::debug!("cancellation signalled before the chain started; skipping the chain");
+        return;
     }
 
     let input = build_chain_input_from_history(&history, chain.as_ref());
@@ -188,7 +208,7 @@ pub(crate) async fn run_task(
     };
     match outcome {
         Ok(result) => {
-            let output = extract_output(&result);
+            let output = extract_output(&result, &chain.output_keys());
             if let Some(mut stored) = read_with_retry(store, task_id).await {
                 if stored.task.status.can_transition_to(&TaskStatus::Completed) {
                     stored.task.status = TaskStatus::Completed;
@@ -205,6 +225,15 @@ pub(crate) async fn run_task(
                         publish_artifact(&event_bus, task_id, A2AArtifact::text(task_id, output));
                     }
                 }
+            } else {
+                // FA-69: the store never evicts a running task now, but a TTL
+                // sweep or an external delete can still remove it. Surface the
+                // lost write instead of silently discarding a side-effecting
+                // chain's result.
+                tracing::error!(
+                    task_id,
+                    "task vanished before its successful result could be persisted; the outcome is lost"
+                );
             }
         }
         Err(e) => {
@@ -248,6 +277,13 @@ pub(crate) async fn run_task(
                         );
                     }
                 }
+            } else {
+                // FA-69: same diagnostic as the success path — a vanished task
+                // silently loses the chain failure (and any side effects).
+                tracing::error!(
+                    task_id,
+                    "task vanished before its failure could be persisted; the chain error is lost"
+                );
             }
         }
     }
@@ -268,15 +304,31 @@ pub(crate) async fn run_workflow(
     chains: Vec<Arc<dyn BaseChain>>,
     task_id: &str,
     event_bus: Option<Arc<broadcast::Sender<TaskPushNotification>>>,
+    cancel: Arc<CancelSignal>,
 ) {
     let mut results: Vec<(String, String)> = Vec::new();
     let mut failure: Option<(String, String)> = None; // (step_id, message)
+    let mut cancelled = false;
     for (step, chain) in steps.iter().zip(chains.iter()) {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
         let span = tracing::debug_span!("run_workflow.step", step_id = %step.id);
         let input = build_chain_input(&step.message.content, chain.as_ref());
-        match chain.invoke(input).instrument(span).await {
+        // Mirror `run_task`: a cancel while the step is in flight drops the
+        // chain future instead of letting every remaining step run.
+        let step_result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            result = chain.invoke(input).instrument(span) => result,
+        };
+        match step_result {
             Ok(result) => {
-                let output = extract_output(&result);
+                let output = extract_output(&result, &chain.output_keys());
                 tracing::debug!(step_id = %step.id, "workflow step completed");
                 // B2 (0.26.0): aggregate as an ordered `Vec<(step_id, output)>`
                 // keyed by execution index, NOT a serde_json::Map — with
@@ -291,6 +343,12 @@ pub(crate) async fn run_workflow(
                 break;
             }
         }
+    }
+    // `tasks/cancel` already CAS-transitioned the task; do not write a
+    // completion/failure over it.
+    if cancelled {
+        tracing::debug!("workflow cancelled before completion");
+        return;
     }
 
     let aggregated = results

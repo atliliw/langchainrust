@@ -33,6 +33,65 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+/// Keeps a claimed approval's lease fresh for as long as the resumed run is in
+/// flight. Aborted automatically on drop (normal return, error return, panic).
+///
+/// When the claim is reclaimed by another process (or can no longer be
+/// renewed), the shared [`CancellationToken`] is cancelled so the resumed loop
+/// stops before starting more side effects instead of running alongside the
+/// new owner.
+struct ClaimHeartbeat(Option<tokio::task::JoinHandle<()>>);
+
+impl ClaimHeartbeat {
+    fn start(
+        store: Arc<dyn ResumeStore>,
+        token: Option<String>,
+        lease: lc_core::runnables::CancellationToken,
+    ) -> Self {
+        let (Some(interval), Some(token)) = (store.claim_renew_interval(), token) else {
+            return Self(None);
+        };
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match store.renew_claim(Some(&token)).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::warn!(
+                            target: "lc_agents::resume",
+                            "approval claim was reclaimed by another process; cancelling the resumed run"
+                        );
+                        lease.cancel();
+                        break;
+                    }
+                    Err(error) => {
+                        // Fail closed: a lease we cannot renew may be reclaimed
+                        // by another process, so continuing risks two executors.
+                        log::warn!(
+                            target: "lc_agents::resume",
+                            "failed to renew the approval claim: {error}; cancelling the resumed run"
+                        );
+                        lease.cancel();
+                        break;
+                    }
+                }
+            }
+        });
+        Self(Some(handle))
+    }
+}
+
+impl Drop for ClaimHeartbeat {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// A18: builds the per-round [`RunnableConfig`] handed to
 /// [`BaseAgent::plan`]/[`BaseAgent::plan_stream`] for one agent run.
 ///
@@ -136,6 +195,10 @@ pub struct AgentExecutor {
     pub(crate) run_checkpointer: Option<Arc<dyn super::run_checkpoint::RunCheckpointer>>,
     /// Logical conversation thread key for [`run_checkpointer`](Self::run_checkpointer).
     pub(crate) thread_id: Option<String>,
+    /// Threads whose last run in THIS process completed successfully. Even when
+    /// both the persisted completion marker and the checkpoint clear fail, a
+    /// later invocation on the same executor must not resume the stale run.
+    pub(crate) completed_threads: Arc<Mutex<HashSet<String>>>,
 
     /// Maximum messages accepted by `invoke_messages` / `stream_messages`.
     pub(crate) max_chat_messages: usize,
@@ -290,6 +353,7 @@ impl AgentExecutor {
             compaction: None,
             run_checkpointer: None,
             thread_id: None,
+            completed_threads: Arc::new(Mutex::new(HashSet::new())),
             resume_store: None,
             metrics_sink: None,
             cost_tracker: None,
@@ -769,6 +833,29 @@ impl AgentExecutor {
         }
     }
 
+    /// Clears the persisted run checkpoint for this executor's thread.
+    ///
+    /// A checkpoint that cannot be loaded makes [`invoke`](Self::invoke) fail
+    /// closed: replaying steps that already ran side-effecting tools is worse
+    /// than refusing to run. This is the explicit recovery path — call it when
+    /// the operator accepts restarting the thread from scratch (for example
+    /// after a schema change or a corrupt checkpoint file).
+    ///
+    /// Returns `Ok(false)` when no checkpointer/thread is configured.
+    pub async fn clear_run_checkpoint(&self) -> Result<bool, AgentError> {
+        match (&self.run_checkpointer, &self.thread_id) {
+            (Some(checkpointer), Some(thread)) => {
+                checkpointer.clear(thread).await.map_err(|error| {
+                    AgentError::Resume(format!(
+                        "failed to clear run checkpoint for thread '{thread}': {error}"
+                    ))
+                })?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Reads the currently pending approval checkpoint (cross-process resume).
     ///
     /// Returns `Ok(None)` when no [`ResumeStore`] is configured or the store is empty.
@@ -820,19 +907,20 @@ impl AgentExecutor {
             return Ok(None);
         };
 
+        // The claim's mtime is the cross-process lease. Without a heartbeat a
+        // resumed run longer than `claim_ttl` looks abandoned and a second
+        // process can reclaim and execute it again.
+        //
+        // The lease-loss token is cancelled by the heartbeat if another process
+        // reclaims this approval, and the loop checks it between iterations.
+        let lease = lc_core::runnables::CancellationToken::new();
+        let _claim_heartbeat =
+            ClaimHeartbeat::start(Arc::clone(store), claim_token.clone(), lease.clone());
+        let pending_snapshot = pending.clone();
+
         // B5: a resumed tool keeps the id it was approved with (uuid or provider id),
         // so the observability / pairing stays consistent across the crash. When the
         // checkpoint carries no id, the executor stamps a fresh one on execution.
-        let action = AgentAction {
-            tool: pending.tool_name.clone(),
-            tool_input: ToolInput::Object {
-                value: pending.arguments.clone(),
-            },
-            log: String::new(),
-            tool_call_id: Some(pending.tool_id.clone()),
-            server_executed: false,
-        };
-
         let mut root_run = RunTree::new(
             "AgentExecutor",
             RunType::Chain,
@@ -861,87 +949,216 @@ impl AgentExecutor {
             ..Default::default()
         };
 
-        // Execute the pending tool (inject the given decision; do not re-run the
-        // approval handler). If the journal already recorded this tool id as
-        // completed, reuse its observation instead of executing twice.
-        let journal_key = scoped_journal_key(pending.trace_id.as_deref(), &pending.tool_id);
-        let completed = if let Some(key) = &journal_key {
-            store
-                .completed_observation(key)
-                .await
-                .map_err(|e| AgentError::Resume(e.to_string()))?
+        let (loop_inputs, loop_steps, loop_iteration) = if pending.skip_tool {
+            // The approval already executed in an earlier attempt; `steps`
+            // contains it (plus every tool completed before the failure), so a
+            // retry continues straight from the recorded progress.
+            (
+                pending.inputs.clone(),
+                pending.steps.clone(),
+                pending.iteration,
+            )
         } else {
-            None
-        };
-        let (observation, executed) = if let Some(encoded) = completed {
-            let recorded: JournalObservation = serde_json::from_str(&encoded)
-                .map_err(|e| AgentError::Resume(format!("invalid completion journal: {e}")))?;
-            (recorded.observation, recorded.executed)
-        } else {
-            if let Some(key) = &journal_key {
+            let action = AgentAction {
+                tool: pending.tool_name.clone(),
+                tool_input: ToolInput::Object {
+                    value: pending.arguments.clone(),
+                },
+                log: String::new(),
+                tool_call_id: Some(pending.tool_id.clone()),
+                server_executed: false,
+            };
+
+            // Execute the pending tool (inject the given decision; do not re-run the
+            // approval handler). If the journal already recorded this tool id as
+            // completed, reuse its observation instead of executing twice.
+            let journal_key = scoped_journal_key(pending.trace_id.as_deref(), &pending.tool_id);
+            let completed = if let Some(key) = &journal_key {
                 store
-                    .mark_started(key)
+                    .completed_observation(key)
                     .await
-                    .map_err(|e| AgentError::Resume(e.to_string()))?;
-            }
-            let (observation, executed) = match self
-                .execute_tool_inner(&action, &root_run, None, Some(decision))
-                .await
-            {
-                Ok(result) => result,
-                Err(error) => {
+                    .map_err(|e| AgentError::Resume(e.to_string()))?
+            } else {
+                None
+            };
+            let (observation, executed) = if let Some(encoded) = completed {
+                let recorded: JournalObservation = serde_json::from_str(&encoded)
+                    .map_err(|e| AgentError::Resume(format!("invalid completion journal: {e}")))?;
+                (recorded.observation, recorded.executed)
+            } else {
+                if let Some(key) = &journal_key {
                     store
-                        .release_claim()
+                        .mark_started(key)
                         .await
                         .map_err(|e| AgentError::Resume(e.to_string()))?;
-                    return Err(error);
                 }
-            };
-            if let Some(key) = &journal_key {
-                let recorded = JournalObservation {
-                    observation: observation.clone(),
-                    executed,
-                };
-                let encoded = serde_json::to_string(&recorded)
-                    .map_err(|e| AgentError::Resume(e.to_string()))?;
-                store
-                    .mark_completed(key, &encoded)
+                let (observation, executed) = match self
+                    .execute_tool_inner(&action, &root_run, None, Some(decision))
                     .await
-                    .map_err(|e| AgentError::Resume(e.to_string()))?;
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        // The approved tool itself failed before the loop started;
+                        // no later tool ran, so releasing the claim is safe and
+                        // lets the caller retry (at-least-once for this tool).
+                        store
+                            .release_claim_owned(claim_token.as_deref())
+                            .await
+                            .map_err(|e| AgentError::Resume(e.to_string()))?;
+                        return Err(error);
+                    }
+                };
+                if let Some(key) = &journal_key {
+                    let recorded = JournalObservation {
+                        observation: observation.clone(),
+                        executed,
+                    };
+                    let encoded = serde_json::to_string(&recorded)
+                        .map_err(|e| AgentError::Resume(e.to_string()))?;
+                    store
+                        .mark_completed(key, &encoded)
+                        .await
+                        .map_err(|e| AgentError::Resume(e.to_string()))?;
+                }
+                (observation, executed)
+            };
+
+            // Align the resumed tool against actual execution, mirroring the loop's
+            // `is_non_execution_observation` check (agent_loop.rs): a request that was
+            // never run (Deny / ToolNotFound / hook skip / rule-of-two) must not consume
+            // `max_tool_calls`, so the count stays at the checkpoint's executed-only
+            // value; a tool that *did* run counts as one more.
+            if executed {
+                metrics.tool_calls += 1;
             }
-            (observation, executed)
+
+            let mut steps = pending.steps.clone();
+            steps.push(AgentStep::new(action, observation));
+            (pending.inputs.clone(), steps, pending.iteration + 1)
         };
-        // A completed-journal resume skips execution entirely; clear its claim too.
-        store
-            .finish_pending_owned(claim_token.as_deref())
-            .await
-            .map_err(|e| AgentError::Resume(e.to_string()))?;
-
-        // Align the resumed tool against actual execution, mirroring the loop's
-        // `is_non_execution_observation` check (agent_loop.rs): a request that was
-        // never run (Deny / ToolNotFound / hook skip / rule-of-two) must not consume
-        // `max_tool_calls`, so the count stays at the checkpoint's executed-only
-        // value; a tool that *did* run counts as one more.
-        if executed {
-            metrics.tool_calls += 1;
-        }
-
-        let mut steps = pending.steps;
-        steps.push(AgentStep::new(action, observation));
 
         // A18: resumed rounds observe the same callbacks / trace linkage.
         let plan_config = build_plan_config(&self.callbacks, &root_run);
 
         let result = self
             .run_agent_loop_from(
-                pending.inputs,
-                steps,
-                pending.iteration + 1,
+                loop_inputs,
+                loop_steps,
+                loop_iteration,
                 &mut root_run,
                 &mut metrics,
                 plan_config.as_ref(),
+                Some(&lease),
             )
             .await;
+
+        // Retire the approval claim only on success. On failure, fold any
+        // durable post-approval progress back into the approval before
+        // releasing it: otherwise a retry re-enters the loop from the original
+        // steps and replays tools that already ran.
+        if lease.is_cancelled() {
+            // Another process owns the approval now. Do not finish, release,
+            // update, or recreate any claim file: touching the store here could
+            // delete the new owner's claim or publish a duplicate pending entry.
+            log::warn!(
+                target: "lc_agents::resume",
+                "approval lease was lost; leaving the resume store untouched"
+            );
+        } else if result.is_ok() {
+            if let Err(error) = store.finish_pending_owned(claim_token.as_deref()).await {
+                log::warn!(
+                    target: "lc_agents::resume",
+                    "failed to finish the approval claim after a successful resume: {error}"
+                );
+            }
+        } else {
+            let progress = match (&self.run_checkpointer, &self.thread_id) {
+                (Some(checkpointer), Some(thread)) => match checkpointer.load(thread).await {
+                    Ok(state) => state,
+                    Err(error) => {
+                        log::warn!(
+                            target: "lc_agents::resume",
+                            "failed to read post-approval progress from thread '{thread}': {error}"
+                        );
+                        None
+                    }
+                },
+                _ => None,
+            };
+            let advance = progress.filter(|state| {
+                !state.completed
+                    && (state.iteration > pending_snapshot.iteration
+                        || (pending_snapshot.skip_tool
+                            && state.iteration == pending_snapshot.iteration))
+            });
+            match advance {
+                Some(state) => {
+                    let updated = PendingApproval {
+                        steps: state.steps,
+                        iteration: state.iteration,
+                        tool_calls_consumed: state.tool_calls,
+                        tokens_consumed: state.tokens,
+                        skip_tool: true,
+                        ..pending_snapshot.clone()
+                    };
+                    match store.update_claim(claim_token.as_deref(), &updated).await {
+                        Ok(()) => {
+                            if let Err(error) =
+                                store.release_claim_owned(claim_token.as_deref()).await
+                            {
+                                log::warn!(
+                                    target: "lc_agents::resume",
+                                    "failed to release the approval claim after a failed resume: {error}"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            // Without a durable progress record, releasing would
+                            // let a retry replay already-executed tools. Keep the
+                            // claim *and* make the fail-closed state durable:
+                            // the claim TTL alone would let a later process
+                            // reclaim it and replay the tool.
+                            log::warn!(
+                                target: "lc_agents::resume",
+                                "keeping the approval claim: post-approval progress could not be recorded: {error}"
+                            );
+                            let reason =
+                                format!("post-approval progress could not be recorded: {error}");
+                            if let Err(block_error) =
+                                store.block_claim(claim_token.as_deref(), &reason).await
+                            {
+                                log::warn!(
+                                    target: "lc_agents::resume",
+                                    "could not persist the fail-closed claim marker: {block_error}"
+                                );
+                            }
+                        }
+                    }
+                }
+                None => {
+                    log::warn!(
+                        target: "lc_agents::resume",
+                        "resumed run failed without durable post-approval progress; keeping the \
+                         approval claim to avoid replaying already-executed tools"
+                    );
+                    // Block the claim so TTL expiry cannot turn the temporary
+                    // retention into a silent replay. `clear_pending` (or
+                    // `finish_pending_owned`) is the operator path that lifts it.
+                    if let Err(block_error) = store
+                        .block_claim(
+                            claim_token.as_deref(),
+                            "resumed run failed without durable post-approval progress",
+                        )
+                        .await
+                    {
+                        log::warn!(
+                            target: "lc_agents::resume",
+                            "could not persist the fail-closed claim marker: {block_error}"
+                        );
+                    }
+                }
+            }
+        }
 
         metrics.duration = started.elapsed();
         metrics.log_summary();
@@ -949,9 +1166,37 @@ impl AgentExecutor {
             *guard = Some(metrics.clone());
         }
         self.export_metrics(&metrics).await;
-        if result.is_ok() {
+        if result.is_ok() && !lease.is_cancelled() {
             if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
-                let _ = checkpointer.clear(thread).await;
+                // In-process completion record: valid even when the two disk
+                // operations below both fail.
+                if let Ok(mut threads) = self.completed_threads.lock() {
+                    threads.insert(thread.clone());
+                }
+                // Same completion marker as the invoke path: if the clear fails,
+                // the next run must not resume this finished run's state.
+                let finished = super::run_checkpoint::AgentRunState {
+                    inputs: HashMap::new(),
+                    steps: Vec::new(),
+                    iteration: 0,
+                    tool_calls: metrics.tool_calls,
+                    tokens: metrics.total_tokens,
+                    completed: true,
+                };
+                if let Err(error) = checkpointer.save(thread, &finished).await {
+                    log::warn!(
+                        target: "lc_agents::checkpoint",
+                        "failed to mark run checkpoint completed for thread '{thread}': {error}"
+                    );
+                }
+                // A failed clear no longer risks replaying the run: the marker
+                // above is authoritative. Keep the answer.
+                if let Err(error) = checkpointer.clear(thread).await {
+                    log::warn!(
+                        target: "lc_agents::checkpoint",
+                        "failed to clear run checkpoint for thread '{thread}': {error}"
+                    );
+                }
             }
         }
         result.map(Some)
@@ -1373,6 +1618,7 @@ impl AgentExecutor {
             compaction: self.compaction.clone(),
             run_checkpointer: self.run_checkpointer.clone(),
             thread_id: self.thread_id.clone(),
+            completed_threads: self.completed_threads.clone(),
             resume_store: self.resume_store.clone(),
             metrics_sink: self.metrics_sink.clone(),
             cost_tracker: self.cost_tracker.clone(),

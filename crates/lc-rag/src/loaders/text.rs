@@ -71,11 +71,13 @@ impl DocumentLoader for TextLoader {
         let content = super::bounded_read_utf8(&self.path, super::MAX_LOCAL_FILE_BYTES).await?;
 
         if self.split_by_line {
-            // Split by line
-            let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
-            let documents = lines
-                .iter()
+            // FA-37: enumerate the physical source lines before filtering blank
+            // ones, so `line_number` matches the file (and agrees with
+            // `load_stream`, which counts every line it reads).
+            let documents = content
+                .lines()
                 .enumerate()
+                .filter(|(_, line)| !line.trim().is_empty())
                 .map(|(idx, line)| {
                     let mut doc = Document::new(line.to_string());
                     doc = doc.with_metadata("source".to_string(), self.path.display().to_string());
@@ -303,5 +305,36 @@ mod tests {
         assert!(result.is_ok());
         let docs = result.unwrap();
         assert_eq!(docs.len(), 2); // empty lines are skipped
+    }
+
+    /// FA-37: `line_number` is the physical source line, blank lines included,
+    /// and line-split `load` agrees with streaming `load_stream`.
+    #[tokio::test]
+    async fn test_text_loader_line_numbers_count_physical_lines() {
+        use futures_util::StreamExt;
+
+        let mut temp_file = NamedTempFile::new().unwrap();
+        writeln!(temp_file, "Line 1").unwrap();
+        writeln!(temp_file).unwrap();
+        writeln!(temp_file, "   ").unwrap();
+        writeln!(temp_file, "Line 2").unwrap();
+
+        let loader = TextLoader::new_with_line_split(temp_file.path());
+        let docs = loader.load().await.unwrap();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(
+            docs[1].metadata.get("line_number"),
+            Some(&serde_json::Value::String("4".to_string())),
+            "second content line is physical line 4"
+        );
+
+        let stream = loader.load_stream().await.unwrap();
+        let streamed: Vec<_> = stream.collect().await;
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(
+            streamed[1].as_ref().unwrap().metadata.get("line_number"),
+            Some(&serde_json::Value::String("4".to_string())),
+            "streaming line numbers must agree with line-split loading"
+        );
     }
 }

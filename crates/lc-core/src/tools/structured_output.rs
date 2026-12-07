@@ -14,17 +14,29 @@ pub struct StructuredOutput<T> {
 }
 
 /// Strips a markdown code fence (```json ... ```), returning the inner text.
+///
+/// Handles both the multi-line form (language tag on the opening line) and the
+/// single-line form ```` ```json {...}``` ````. The old implementation only
+/// looked for a newline after the opening fence and, on a single-line fence,
+/// sliced at the first "```" (offset 0) and returned an empty string.
 fn strip_code_fence(content: &str) -> &str {
-    if !content.starts_with("```") {
+    let content = content.trim();
+    let Some(rest) = content.strip_prefix("```") else {
         return content;
-    }
-    let after_fence = match content.find('\n') {
-        Some(newline_pos) => &content[newline_pos + 1..],
-        None => content,
     };
-    match after_fence.find("```") {
-        Some(end_pos) => after_fence[..end_pos].trim(),
-        None => after_fence.trim(),
+    // A payload may start immediately (` ```{...}`); otherwise the opening
+    // line carries a language tag that ends at the first whitespace.
+    let body = if rest.starts_with(['{', '[', '"']) {
+        rest
+    } else {
+        match rest.find(['\n', '\r', ' ', '\t']) {
+            Some(position) => rest[position..].trim_start(),
+            None => rest,
+        }
+    };
+    match body.find("```") {
+        Some(end_pos) => body[..end_pos].trim(),
+        None => body.trim(),
     }
 }
 

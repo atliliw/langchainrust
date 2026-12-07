@@ -161,7 +161,13 @@ impl Runnable<LLMResult, serde_json::Value> for JsonOutputParser {
                     Ok(result) => {
                         buffer.push_str(&result.content);
                         match self.parse(&buffer).await {
-                            Ok(value) => yield Ok(value),
+                            Ok(value) => {
+                                // A successful parse clears the stale failure; otherwise a
+                                // later partial failure followed by a success still ended
+                                // the stream with an Err.
+                                last_error = None;
+                                yield Ok(value);
+                            }
                             Err(error) => last_error = Some(error),
                         }
                     }

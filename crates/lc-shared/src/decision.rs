@@ -38,7 +38,18 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Upper bound on runs tracked by the process-wide sequence allocator.
+const MAX_TRACKED_RUNS: usize = 4_096;
+/// A run idle for longer than this may be forgotten once the registry is full.
+const TRACKED_RUN_IDLE_TTL: Duration = Duration::from_secs(3_600);
+
+#[derive(Clone, Copy)]
+struct SequenceSlot {
+    next: u64,
+    last_used: Instant,
+}
 
 /// Allocates the next decision sequence for a run, process-wide.
 ///
@@ -50,15 +61,42 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// `floor` is the highest sequence already persisted for the run; it keeps the
 /// allocator ahead of events written by an earlier process or a resumed run.
+///
+/// The registry is bounded: idle runs are reaped once it reaches
+/// `MAX_TRACKED_RUNS`, and the oldest entries are evicted if every tracked
+/// run is still recent. Eviction only affects callers that have been idle for
+/// a long time; an active run's slot is never reaped.
 pub fn allocate_sequence(run_id: &str, floor: u64) -> u64 {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    static REGISTRY: OnceLock<Mutex<HashMap<String, SequenceSlot>>> = OnceLock::new();
     let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
     let mut registry = registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let slot = registry.entry(run_id.to_string()).or_insert(floor);
-    let next = (*slot).max(floor).saturating_add(1);
-    *slot = next;
+
+    if registry.len() >= MAX_TRACKED_RUNS {
+        let now = Instant::now();
+        registry.retain(|_, slot| now.duration_since(slot.last_used) < TRACKED_RUN_IDLE_TTL);
+        if registry.len() >= MAX_TRACKED_RUNS {
+            let mut by_age: Vec<(String, Instant)> = registry
+                .iter()
+                .map(|(run, slot)| (run.clone(), slot.last_used))
+                .collect();
+            by_age.sort_by_key(|(_, last_used)| *last_used);
+            let excess = registry.len() - MAX_TRACKED_RUNS + 1;
+            for (run, _) in by_age.into_iter().take(excess) {
+                registry.remove(&run);
+            }
+        }
+    }
+
+    let now = Instant::now();
+    let slot = registry.entry(run_id.to_string()).or_insert(SequenceSlot {
+        next: floor,
+        last_used: now,
+    });
+    let next = slot.next.max(floor).saturating_add(1);
+    slot.next = next;
+    slot.last_used = now;
     next
 }
 

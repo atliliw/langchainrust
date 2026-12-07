@@ -91,6 +91,9 @@ struct ScriptedModel {
     calls: Arc<AtomicUsize>,
     delay: Duration,
     fail: bool,
+    /// Returns a successful stream whose FIRST item is an error, modelling a
+    /// provider that fails before producing any output.
+    fail_first_chunk: bool,
     usage: Option<TokenUsage>,
 }
 
@@ -101,12 +104,18 @@ impl ScriptedModel {
             calls: Arc::new(AtomicUsize::new(0)),
             delay: Duration::from_millis(delay_ms),
             fail: false,
+            fail_first_chunk: false,
             usage: None,
         }
     }
 
     fn failing(mut self) -> Self {
         self.fail = true;
+        self
+    }
+
+    fn failing_first_stream_chunk(mut self) -> Self {
+        self.fail_first_chunk = true;
         self
     }
 
@@ -198,6 +207,11 @@ impl BaseChatModel for ScriptedModel {
         let name = self.name;
         if self.fail {
             return Err(ScriptError(name));
+        }
+        if self.fail_first_chunk {
+            return Ok(Box::pin(async_stream::stream! {
+                yield Err(ScriptError(name));
+            }));
         }
         Ok(Box::pin(async_stream::stream! {
             tokio::time::sleep(delay).await;
@@ -338,6 +352,25 @@ fn candidate_order_input_directed_invalid_index_falls_back() {
         RoutingStrategy::InputDirected(Arc::new(|_| 99)),
     );
     assert_eq!(r.candidate_order("hi"), vec![0, 1]);
+}
+
+/// `InputDirected` receives the latest human turn, not the system prompt.
+#[test]
+fn input_directed_routes_on_the_latest_human_message() {
+    let messages = vec![
+        Message::system("SYSTEM PROMPT"),
+        Message::human("first question"),
+        Message::ai("answer"),
+        Message::human("needs x"),
+    ];
+    assert_eq!(RouterLLM::first_text(&messages), "needs x");
+    // No human turn: the last non-system message is the best available text.
+    assert_eq!(
+        RouterLLM::first_text(&[Message::system("S"), Message::ai("A")]),
+        "A"
+    );
+    // Only a system prompt: fall back to it rather than an empty string.
+    assert_eq!(RouterLLM::first_text(&[Message::system("S")]), "S");
 }
 
 #[test]
@@ -553,6 +586,77 @@ async fn concurrency_slot_is_held_for_whole_stream_and_fallback_serves() {
     assert_eq!(primary.call_count(), 1);
 }
 
+/// A provider that errors on the very first stream event has produced nothing;
+/// the router must fall back instead of surfacing the error immediately.
+#[tokio::test(start_paused = true)]
+async fn stream_error_before_first_chunk_falls_back() {
+    let primary = ScriptedModel::new("primary", 1).failing_first_stream_chunk();
+    let fallback = ScriptedModel::new("fallback", 1);
+    let router = RouterLLM::new(RoutingStrategy::Fallback)
+        .with_model(primary.clone())
+        .with_model(fallback.clone());
+
+    let mut stream = router
+        .stream_chat(vec![Message::human("hi")], None)
+        .await
+        .unwrap();
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        text.push_str(&item.unwrap().text);
+    }
+
+    assert_eq!(text, "hello world");
+    assert_eq!(
+        primary.call_count(),
+        1,
+        "the failing model was attempted once"
+    );
+    assert_eq!(fallback.call_count(), 1, "the fallback produced the stream");
+}
+
+/// A request admitted after another one spent the budget must re-check the
+/// breaker; otherwise a queued call overruns the limit.
+#[tokio::test(start_paused = true)]
+async fn budget_is_rechecked_after_queue_admission() {
+    // 1000/1000 at 0.01/0.04 per 1K = 0.05 USD per call; limit exactly 0.05.
+    let primary = ScriptedModel::new("primary", 10).with_usage(1000, 1000);
+    let fallback = ScriptedModel::new("fallback", 1);
+    let limit = ModelRateLimit::per_minute(0)
+        .with_max_concurrent(1)
+        .with_wait_timeout(Duration::from_secs(10));
+    let budget = Arc::new(RouterBudget::with_cost_limit(0.05));
+    let router = Arc::new(
+        RouterLLM::new(RoutingStrategy::Fallback)
+            .with_model_rate_limited(primary.clone(), limit)
+            .with_last_price(ModelPrice::new(0.01, 0.04))
+            .with_model(fallback.clone())
+            .with_budget(budget),
+    );
+
+    // A enters first (budget still empty), holds the concurrency slot and
+    // spends the entire budget.
+    let router_a = router.clone();
+    let a = tokio::spawn(async move { invoke(&router_a).await });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // B prechecks (budget empty), then queues behind A.
+    let router_b = router.clone();
+    let b = tokio::spawn(async move { invoke(&router_b).await });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    let a = a.await.unwrap().unwrap();
+    let b = b.await.unwrap().unwrap();
+    assert_eq!(a.content, "primary-reply");
+    assert_eq!(
+        b.content, "fallback-reply",
+        "queued call must not overrun the budget"
+    );
+    assert_eq!(primary.call_count(), 1, "primary called only once");
+    assert_eq!(fallback.call_count(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Budget circuit breaker
 // ---------------------------------------------------------------------------
@@ -699,4 +803,43 @@ async fn observed_call_latencies_reorder_least_latency_routing() {
     assert_eq!(r3.content, "fast2-reply");
     assert_eq!(fast2.call_count(), 2);
     assert_eq!(slow2.call_count(), 1, "slow slot must not be retried first");
+}
+
+// ---------------------------------------------------------------------------
+// Streamed usage accounting
+// ---------------------------------------------------------------------------
+
+/// A delta-style provider that reports `completion_tokens = 1` on every chunk
+/// must record one token per chunk, not zero from the second chunk on.
+#[test]
+fn repeated_equal_usage_reports_are_recorded_as_deltas() {
+    let step = (0usize, 1usize, 1usize);
+    let mut tracker = StreamUsageTracker::default();
+    assert_eq!(tracker.observe(step), (0, 1, 1));
+    assert_eq!(tracker.observe(step), (0, 1, 1));
+    assert_eq!(tracker.observe(step), (0, 1, 1));
+    assert_eq!(tracker.mode, UsageMode::Delta);
+}
+
+/// Cumulative reports record only the increment over the previous report, and
+/// repeated cumulative totals after an increase are ignored.
+#[test]
+fn cumulative_usage_reports_record_only_the_increment() {
+    let mut tracker = StreamUsageTracker::default();
+    assert_eq!(tracker.observe((10, 5, 15)), (10, 5, 15));
+    assert_eq!(tracker.observe((12, 9, 21)), (2, 4, 6));
+    assert_eq!(tracker.mode, UsageMode::Cumulative);
+    // Repeating the accepted cumulative total is not another delta.
+    assert_eq!(tracker.observe((12, 9, 21)), (0, 0, 0));
+}
+
+/// A decrease before the style is known is read as a delta report and records
+/// the report in full.
+#[test]
+fn decreasing_usage_report_latches_delta() {
+    let mut tracker = StreamUsageTracker::default();
+    assert_eq!(tracker.observe((10, 5, 15)), (10, 5, 15));
+    assert_eq!(tracker.observe((1, 2, 3)), (1, 2, 3));
+    assert_eq!(tracker.mode, UsageMode::Delta);
+    assert_eq!(tracker.observe((1, 2, 3)), (1, 2, 3));
 }

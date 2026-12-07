@@ -12,11 +12,14 @@ use crate::ssrf::{guarded_get, read_body_bounded, MAX_FETCH_BYTES};
 use lc_core::tools::{BaseTool, Tool, ToolError, ToolRiskProfile};
 
 static SCRIPT_REGEX: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"<script[^>]*>.*?</script>").expect("static regex literal must compile")
+    // `(?s)` makes `.` match newlines: script bodies commonly span many lines,
+    // and without it the element is never matched and its source reaches the
+    // extracted text.
+    Regex::new(r"(?s)<script[^>]*>.*?</script>").expect("static regex literal must compile")
 });
 
 static STYLE_REGEX: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"<style[^>]*>.*?</style>").expect("static regex literal must compile")
+    Regex::new(r"(?s)<style[^>]*>.*?</style>").expect("static regex literal must compile")
 });
 
 static TAG_REGEX: std::sync::LazyLock<Regex> =
@@ -123,6 +126,12 @@ pub struct URLFetchOutput {
 
     /// Extra details
     pub details: Option<String>,
+}
+
+/// Removes `<script>` / `<style>` elements (bodies may span lines).
+fn strip_script_style(html: &str) -> String {
+    let without_scripts = SCRIPT_REGEX.replace_all(html, "");
+    STYLE_REGEX.replace_all(&without_scripts, "").into_owned()
 }
 
 /// Web page fetching tool
@@ -235,8 +244,7 @@ impl URLFetchTool {
         let fetch_result = self.fetch_url(url, Some(100000), None).await?;
         let html = &fetch_result.result;
 
-        let html = SCRIPT_REGEX.replace_all(html, "");
-        let html = STYLE_REGEX.replace_all(&html, "");
+        let html = strip_script_style(html);
 
         let text = TAG_REGEX.replace_all(&html, "");
 
@@ -612,5 +620,34 @@ mod tests {
         assert_eq!(tool.name(), "url_fetch");
         assert!(tool.description().contains("fetch"));
         assert!(BaseTool::args_schema(&tool).is_some());
+    }
+
+    /// FA-28: script/style bodies almost always span lines; `.` must match
+    /// newlines so the whole element is removed instead of leaking source.
+    #[test]
+    fn multiline_scripts_and_styles_are_stripped() {
+        let html = r#"<html><head>
+<style>
+body { color: red; }
+</style>
+<script type="text/javascript">
+var leaked = "script source";
+alert(leaked);
+</script>
+</head><body><p>Visible text</p></body></html>"#;
+
+        let stripped = strip_script_style(html);
+        assert!(
+            !stripped.contains("color: red"),
+            "style survived: {stripped}"
+        );
+        assert!(
+            !stripped.contains("script source"),
+            "script survived: {stripped}"
+        );
+
+        let text = TAG_REGEX.replace_all(&stripped, "");
+        let clean = WHITESPACE_REGEX.replace_all(&text, " ").trim().to_string();
+        assert!(clean.contains("Visible text"), "got: {clean}");
     }
 }

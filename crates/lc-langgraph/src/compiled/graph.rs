@@ -437,6 +437,8 @@ impl<S: StateSchema> CompiledGraph<S> {
             continue_at_node.into(),
             base_state,
             snapshot.recursion_count,
+            &crate::node::NodeConfig::default(),
+            self.recursion_limit,
         )
         .await
     }
@@ -448,19 +450,20 @@ impl<S: StateSchema> CompiledGraph<S> {
     /// H7: resume prefers the exact checkpoint that was stamped in the interrupt
     /// payload (`__checkpoint_id`) over `last()`, so a newer save written on some
     /// other path since the interrupt cannot silently drive the resume.
+    ///
+    /// FA-24: when a stamped `checkpoint_id` is supplied but cannot be resolved
+    /// (pruned, refused as another graph's territory, or a backend lookup error),
+    /// this returns `None` instead of degrading to the latest checkpoint. The
+    /// latest save may belong to a different run/state; applying the human's
+    /// decision to it would be wrong. Only the explicit `None` argument — the
+    /// documented legacy/subgraph path — reads `last()`.
     pub async fn create_resume_execution(
         &self,
         interrupted_node: &str,
         checkpoint_id: Option<&str>,
     ) -> Option<GraphExecution<S>> {
         let (state, recursion_count) = match checkpoint_id {
-            Some(id) => match self.resolve_checkpoint_by_id(id).await {
-                Some(res) => res,
-                // H7: the stamped checkpoint may already have been pruned /
-                // garbage-collected; degrade gracefully to the latest snapshot
-                // rather than failing the resume outright.
-                None => self.last_checkpoint_state().await?,
-            },
+            Some(id) => self.resolve_checkpoint_by_id(id).await?,
             None => self.last_checkpoint_state().await?,
         };
         let current = interrupted_node
@@ -485,7 +488,9 @@ impl<S: StateSchema> CompiledGraph<S> {
     /// here (H-8, 0.28 audit) returned the wrong thread's checkpoint for
     /// thread-bound durable backends (sqlite/postgres/redis), silently
     /// corrupting the resume. Falls back to the default thread for records
-    /// with no lineage. Returns `None` when the id is unknown/pruned.
+    /// with no lineage. Returns `None` when the id is unknown/pruned or when the
+    /// backend lookup fails; callers must NOT substitute the latest checkpoint
+    /// for a stamped id (see [`create_resume_execution`](Self::create_resume_execution)).
     async fn resolve_checkpoint_by_id(&self, checkpoint_id: &str) -> Option<(S, usize)> {
         let guard = self.checkpointer_locked().await.ok()?;
         let thread = guard
@@ -559,10 +564,14 @@ impl<S: StateSchema> CompiledGraph<S> {
     /// H7: unlike [`resume_with_value`](Self::resume_with_value) — which always
     /// falls back to the *last* checkpoint — this prefers the exact save the
     /// interrupt targeted (`__checkpoint_id`), so a newer checkpoint written by
-    /// some other path since the interrupt cannot drive the wrong resume. Resumes
-    /// gracefully to the latest snapshot only if the stamped checkpoint was
-    /// pruned. `payload` is the payload of the [`GraphError::DynamicInterrupt`]
-    /// the caller caught; `value` is the human's decision fed back into the node.
+    /// some other path since the interrupt cannot drive the wrong resume.
+    ///
+    /// FA-24: if the stamped checkpoint cannot be resolved (pruned, refused, or
+    /// a backend lookup error) the resume fails with [`GraphError::ResumeError`]
+    /// rather than silently using the latest snapshot, which may belong to an
+    /// unrelated run. `payload` is the payload of the
+    /// [`GraphError::DynamicInterrupt`] the caller caught; `value` is the human's
+    /// decision fed back into the node.
     pub async fn resume_from_interrupt(
         &self,
         interrupted_node: &str,
@@ -589,10 +598,13 @@ impl<S: StateSchema> CompiledGraph<S> {
             .create_resume_execution(interrupted_node, checkpoint_id)
             .await
             .ok_or_else(|| {
-                GraphError::ResumeError(format!(
-                    "cannot resume '{}': no checkpoint to resume from (attach a checkpointer)",
-                    interrupted_node
-                ))
+                let detail = match checkpoint_id {
+                    Some(id) => format!(
+                        "stamped checkpoint '{id}' could not be resolved (pruned, refused, or lookup failed); refusing to resume from an unrelated latest checkpoint"
+                    ),
+                    None => "no checkpoint to resume from (attach a checkpointer)".to_string(),
+                };
+                GraphError::ResumeError(format!("cannot resume '{interrupted_node}': {detail}"))
             })?;
         execution.pending_interrupt = Some(PendingInterrupt {
             id: interrupted_node.to_string(),

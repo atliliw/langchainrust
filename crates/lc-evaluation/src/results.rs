@@ -268,17 +268,30 @@ fn find_number_after_keyword(raw: &str, keyword: &str) -> Option<f64> {
     let lower_raw = raw.to_lowercase();
     let lower_kw = keyword.to_lowercase();
     let idx = lower_raw.find(lower_kw.as_str())?;
-    first_number(&raw[idx + lower_kw.len()..])
+    // Search the LOWERCASED remainder: reusing this offset on `raw` can slice
+    // past the original when case mapping changes byte length (e.g. `İ`), and a
+    // number is ASCII so the lowercase form is equivalent.
+    first_number(&lower_raw[idx + lower_kw.len()..])
 }
 
 fn first_number(s: &str) -> Option<f64> {
+    // Locate the first number-ish character, then include an immediately
+    // preceding sign. The old scanner skipped '-' entirely, so "-3" parsed as 3.
+    let (first_idx, _) = s
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit() || *c == '.')?;
+    let mut start = first_idx;
+    if let Some((off, c)) = s[..first_idx].char_indices().next_back() {
+        if c == '-' || c == '+' {
+            start = off;
+        }
+    }
+
     let mut buf = String::new();
-    let mut started = false;
-    for c in s.chars() {
-        if c.is_ascii_digit() || c == '.' {
-            started = true;
+    for c in s[start..].chars() {
+        if c.is_ascii_digit() || c == '.' || (buf.is_empty() && (c == '-' || c == '+')) {
             buf.push(c);
-        } else if started {
+        } else {
             break;
         }
     }
@@ -286,7 +299,10 @@ fn first_number(s: &str) -> Option<f64> {
         return None;
     }
     buf.parse::<f64>().ok().or_else(|| {
-        let int_part: String = buf.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let int_part: String = buf
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+')
+            .collect();
         int_part.parse::<f64>().ok()
     })
 }
@@ -354,5 +370,16 @@ mod tests {
         assert!((parse_score(r#"{"score":7.5}"#, 10).unwrap() - 0.75).abs() < 1e-9);
         assert!((parse_score(r#"{"score":12}"#, 10).unwrap() - 1.0).abs() < 1e-9);
         assert!(parse_score("no number here", 10).is_none());
+    }
+
+    /// The sign of a textual score must be honored, and Unicode case expansion
+    /// before the keyword must not shift the byte offset into a panic.
+    #[test]
+    fn test_parse_score_sign_and_unicode_prefix() {
+        // "-3" used to parse as +3; now it normalizes to 0 (the floor).
+        assert_eq!(parse_score("score: -3", 10), Some(0.0));
+        // `İ` lowercases to more bytes than the original; offsets from the
+        // lowercased copy used to overrun the source.
+        assert_eq!(parse_score("İ score: 5", 10), Some(0.5));
     }
 }

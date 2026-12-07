@@ -147,8 +147,17 @@ pub type RunnableEventStream<'a, O, E> =
     Pin<Box<dyn Stream<Item = Result<RunnableEvent<O>, E>> + Send + 'a>>;
 
 /// Bridges callback events into a `RunnableEvent` channel.
+///
+/// FA-105: the channel is unbounded on purpose. `astream_events` awaits the
+/// wrapped runnable's `stream` setup *before* it starts polling this receiver,
+/// so a bounded channel would deadlock as soon as the wrapped runnable emits
+/// more lifecycle events during setup than the channel can hold: the producer
+/// blocks on capacity while the consumer is not yet draining. An unbounded
+/// channel keeps delivery non-blocking; the event count is intrinsically
+/// bounded by the wrapped run, and the receiver still drains everything (in
+/// order) before the terminal `ChainEnd`.
 struct EventCollector<O, E> {
-    tx: tokio::sync::mpsc::Sender<Result<RunnableEvent<O>, E>>,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<RunnableEvent<O>, E>>,
     _marker: PhantomData<fn() -> (O, E)>,
 }
 
@@ -158,7 +167,8 @@ where
     E: Send + 'static,
 {
     async fn send(&self, event: RunnableEvent<O>) {
-        let _ = self.tx.send(Ok(event)).await;
+        // Non-blocking: see the type-level note above.
+        let _ = self.tx.send(Ok(event));
     }
 }
 
@@ -555,8 +565,10 @@ pub trait Runnable<Input: Send + Sync + 'static, Output: Send + Sync + 'static>:
         Self: Sized,
     {
         let mut config = config.unwrap_or_default();
+        // FA-105: unbounded, because callback delivery can outpace (or precede)
+        // the receiver polling during `stream` setup — see `EventCollector`.
         let (tx, mut rx) =
-            tokio::sync::mpsc::channel::<Result<RunnableEvent<Output>, Self::Error>>(128);
+            tokio::sync::mpsc::unbounded_channel::<Result<RunnableEvent<Output>, Self::Error>>();
         let collector = Arc::new(EventCollector::<Output, Self::Error> {
             tx: tx.clone(),
             _marker: PhantomData,
@@ -918,5 +930,69 @@ mod tests {
         assert!(kinds.contains(&"llm_start"), "{kinds:?}");
         assert!(kinds.contains(&"llm_end"), "{kinds:?}");
         assert!(kinds.contains(&"output"), "{kinds:?}");
+    }
+
+    /// A runnable that emits far more callback events during `stream` setup than
+    /// the old bounded event channel (128) could hold.
+    struct FloodingRunnable;
+
+    #[async_trait]
+    impl Runnable<String, String> for FloodingRunnable {
+        type Error = std::convert::Infallible;
+
+        async fn invoke(
+            &self,
+            input: String,
+            _config: Option<RunnableConfig>,
+        ) -> Result<String, Self::Error> {
+            Ok(input)
+        }
+
+        async fn stream(
+            &self,
+            input: String,
+            config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<String, Self::Error>> + Send>>, Self::Error>
+        {
+            if let Some(callbacks) = config.as_ref().and_then(|c| c.callbacks.clone()) {
+                let run = RunTree::new("flood", RunType::Chain, serde_json::json!({}));
+                for index in 0..200 {
+                    let inputs = serde_json::json!({ "index": index });
+                    for handler in callbacks.handlers() {
+                        handler.on_chain_start(&run, &inputs).await;
+                    }
+                }
+            }
+            Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(input) },
+            )))
+        }
+    }
+
+    /// FA-105: >128 callback events emitted while `stream` setup is still being
+    /// awaited used to deadlock the bounded bridge channel (the producer blocked
+    /// on capacity, the consumer had not begun polling `rx`). The unbounded
+    /// channel must deliver all of them and still terminate with `ChainEnd`.
+    #[tokio::test]
+    async fn astream_events_delivers_setup_events_beyond_old_channel_capacity() {
+        use std::time::Duration;
+
+        let drain = async {
+            let mut events = FloodingRunnable.astream_events("hi".to_string(), None);
+            let mut count = 0usize;
+            while let Some(event) = events.next().await {
+                event.unwrap();
+                count += 1;
+            }
+            count
+        };
+        let count = tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("astream_events deadlocked during wrapped-runnable stream setup");
+        // 200 setup events + ChainStart + Output + ChainEnd.
+        assert!(
+            count >= 200,
+            "expected all setup events to be delivered, got {count}"
+        );
     }
 }

@@ -47,6 +47,10 @@ pub struct ConversationBufferMemory {
 
     /// Whether to return message objects
     return_messages: bool,
+
+    /// FA-140/FA-161: summary of compacted history inherited by a session fork.
+    /// Kept separately so `clear` can drop it with the rest of the state.
+    compacted_summary: Option<String>,
 }
 
 impl ConversationBufferMemory {
@@ -58,6 +62,7 @@ impl ConversationBufferMemory {
             output_key: "output".to_string(),
             memory_key: "history".to_string(),
             return_messages: false,
+            compacted_summary: None,
         }
     }
 
@@ -137,6 +142,14 @@ impl BaseMemory for ConversationBufferMemory {
         vec![&self.memory_key]
     }
 
+    fn input_key(&self) -> &str {
+        &self.input_key
+    }
+
+    fn output_key(&self) -> &str {
+        &self.output_key
+    }
+
     async fn load_memory_variables(
         &self,
         _inputs: &HashMap<String, String>,
@@ -148,21 +161,39 @@ impl BaseMemory for ConversationBufferMemory {
             // 0.25.0 D6 (M-me5): a message that fails JSON serialization is a
             // real defect — propagate instead of silently injecting Null and
             // dropping context on the floor.
-            let messages: Vec<Value> = self
-                .buffer_as_messages()
-                .iter()
-                .map(serialize_message_to_prompt)
-                .collect::<Result<Vec<_>, MemoryError>>()?;
+            let mut messages: Vec<Value> = Vec::new();
+            if let Some(summary) = &self.compacted_summary {
+                messages.push(serialize_message_to_prompt(&Message::system(
+                    summary.clone(),
+                ))?);
+            }
+            messages.extend(
+                self.buffer_as_messages()
+                    .iter()
+                    .map(serialize_message_to_prompt)
+                    .collect::<Result<Vec<_>, MemoryError>>()?,
+            );
             result.insert(self.memory_key.clone(), Value::Array(messages));
         } else {
             // Return string
-            result.insert(
-                self.memory_key.clone(),
-                Value::String(self.buffer_as_string()),
-            );
+            let history = self.buffer_as_string();
+            let history = match &self.compacted_summary {
+                Some(summary) if history.is_empty() => format!("System: {summary}"),
+                Some(summary) => format!("System: {summary}\n{history}"),
+                None => history,
+            };
+            result.insert(self.memory_key.clone(), Value::String(history));
         }
 
         Ok(result)
+    }
+
+    /// FA-140/FA-161: the buffer never trims, but keeping the inherited summary
+    /// in its own slot preserves the distinction between compacted and live
+    /// turns and lets `clear` reset both. Returns true (supported).
+    fn set_compacted_summary(&mut self, summary: String) -> bool {
+        self.compacted_summary = Some(summary);
+        true
     }
 
     async fn save_context(
@@ -189,6 +220,7 @@ impl BaseMemory for ConversationBufferMemory {
 
     async fn clear(&mut self) -> Result<(), MemoryError> {
         self.chat_memory.clear();
+        self.compacted_summary = None;
         Ok(())
     }
 }
@@ -196,6 +228,34 @@ impl BaseMemory for ConversationBufferMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FA-140/FA-161: the inherited summary is part of memory output, leads the
+    /// live turns, and is dropped by `clear`.
+    #[tokio::test]
+    async fn compacted_summary_renders_first_and_clears_with_memory() {
+        let mut memory = ConversationBufferMemory::new();
+        assert!(memory.set_compacted_summary("[context summary] old".to_string()));
+
+        let inputs = HashMap::from([("input".to_string(), "new question".to_string())]);
+        let outputs = HashMap::from([("output".to_string(), "new answer".to_string())]);
+        memory.save_context(&inputs, &outputs).await.unwrap();
+
+        let vars = memory.load_memory_variables(&HashMap::new()).await.unwrap();
+        let history = vars.get("history").unwrap().as_str().unwrap();
+        assert!(
+            history.starts_with("System: [context summary] old"),
+            "the inherited summary must lead the live history: {history:?}"
+        );
+        assert!(history.contains("Human: new question"));
+
+        memory.clear().await.unwrap();
+        let vars = memory.load_memory_variables(&HashMap::new()).await.unwrap();
+        assert_eq!(
+            vars.get("history").unwrap().as_str().unwrap(),
+            "",
+            "clear must also drop the inherited summary"
+        );
+    }
 
     #[tokio::test]
     async fn test_conversation_buffer_memory() {

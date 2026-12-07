@@ -173,7 +173,12 @@ impl ConversationChain {
     /// (e.g. `VectorStoreRetrieverMemory`) can use it as the retrieval query.
     async fn load_history(&self, input: &str) -> Result<Vec<Message>, ChainError> {
         let memory = self.memory.lock().await;
-        let inputs = HashMap::from([(self.input_key.clone(), input.to_string())]);
+        // FA-122: address the memory with its own configured key. The chain's
+        // `input_key` only names the invoke-input map entry; public setters must
+        // not desynchronise it from the memory (e.g. the default buffer's
+        // `"input"`).
+        let memory_key = memory.input_key().to_string();
+        let inputs = HashMap::from([(memory_key, input.to_string())]);
         let vars = memory
             .load_memory_variables(&inputs)
             .await
@@ -185,8 +190,14 @@ impl ConversationChain {
     async fn save_context(&self, input: &str, output: &str) -> Result<(), ChainError> {
         let mut memory = self.memory.lock().await;
 
-        let inputs = HashMap::from([(self.input_key.clone(), input.to_string())]);
-        let outputs = HashMap::from([(self.output_key.clone(), output.to_string())]);
+        // FA-122: use the memory's own configured keys. `with_input_key` /
+        // `with_output_key` change only the chain's invoke/output map keys; they
+        // must not make `save_context` address the memory with keys it does not
+        // recognise (which failed with `Missing input key`).
+        let input_key = memory.input_key().to_string();
+        let output_key = memory.output_key().to_string();
+        let inputs = HashMap::from([(input_key, input.to_string())]);
+        let outputs = HashMap::from([(output_key, output.to_string())]);
 
         memory
             .save_context(&inputs, &outputs)
@@ -277,14 +288,16 @@ impl ConversationChain {
             .map_err(|e| ChainError::StreamError(format!("LLM stream failed: {}", e)))?;
 
         let memory = self.memory.clone();
-        let input_key = self.input_key.clone();
-        let output_key = self.output_key.clone();
         let input_str = input.to_string();
 
         // P1-4: queue tokens through an unbounded channel instead of `try_lock`
         // on a shared mutex. The map closure's sync sender never drops a token,
         // so the memory write sees the full output rather than a truncated one.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        // A token stream that fails mid-flight leaves only a prefix; that prefix
+        // must not be persisted as a complete turn.
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed_for_stream = failed.clone();
 
         let stream = llm_stream.map(move |result| match result {
             Ok(chunk) => {
@@ -294,10 +307,13 @@ impl ConversationChain {
                     is_final: false,
                 })
             }
-            Err(e) => Err(ChainError::StreamError(format!(
-                "Stream token error: {}",
-                e
-            ))),
+            Err(e) => {
+                failed_for_stream.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(ChainError::StreamError(format!(
+                    "Stream token error: {}",
+                    e
+                )))
+            }
         });
 
         let finalizer_stream = async move {
@@ -309,23 +325,35 @@ impl ConversationChain {
                 output.push_str(&token);
             }
 
+            if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                // Do not save a partial answer, and do not emit the terminal
+                // success marker that would make it look complete.
+                return Err(ChainError::StreamError(
+                    "stream failed; partial output was not saved to memory".to_string(),
+                ));
+            }
+
             if !output.is_empty() {
                 let mut mem = memory.lock().await;
-                let ctx_inputs = HashMap::from([(input_key.clone(), input_str.clone())]);
-                let ctx_outputs = HashMap::from([(output_key.clone(), output)]);
-                if let Err(e) = mem.save_context(&ctx_inputs, &ctx_outputs).await {
-                    log::error!("[ConversationChain] failed to save context: {}", e);
-                }
+                // FA-122: save under the memory's own keys (see `save_context`),
+                // so stream finalization survives input/output key setters.
+                let mem_input_key = mem.input_key().to_string();
+                let mem_output_key = mem.output_key().to_string();
+                let ctx_inputs = HashMap::from([(mem_input_key, input_str.clone())]);
+                let ctx_outputs = HashMap::from([(mem_output_key, output)]);
+                mem.save_context(&ctx_inputs, &ctx_outputs)
+                    .await
+                    .map_err(|e| {
+                        ChainError::ExecutionError(format!("failed to save context: {e}"))
+                    })?;
             }
-        };
-
-        let final_stream = stream.chain(futures_util::stream::once(async move {
-            finalizer_stream.await;
             Ok(StreamToken {
                 token: String::new(),
                 is_final: true,
             })
-        }));
+        };
+
+        let final_stream = stream.chain(futures_util::stream::once(finalizer_stream));
 
         Ok(Box::pin(final_stream))
     }
@@ -503,5 +531,121 @@ impl ConversationChainBuilder {
         }
 
         chain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use futures_util::{Stream, StreamExt};
+    use lc_core::language_models::{LLMResult, StreamChunk};
+    use lc_core::runnables::RunnableConfig;
+    use lc_core::{BaseLanguageModel, Runnable};
+    use std::pin::Pin;
+
+    struct MockLLM;
+
+    #[async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for MockLLM {
+        type Error = ProviderError;
+        async fn invoke(
+            &self,
+            _input: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            Ok(LLMResult {
+                content: "hello world".to_string(),
+                model: "mock".to_string(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for MockLLM {
+        fn model_name(&self) -> &str {
+            "mock"
+        }
+        fn get_num_tokens(&self, t: &str) -> usize {
+            t.len()
+        }
+        fn with_temperature(self, _: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _: usize) -> Self {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl BaseChatModel for MockLLM {
+        async fn chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            Ok(LLMResult {
+                content: "hello world".to_string(),
+                model: "mock".to_string(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: None,
+            })
+        }
+
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
+        {
+            let tokens = [
+                Ok(StreamChunk::new("hello")),
+                Ok(StreamChunk::new(" world")),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(tokens)))
+        }
+    }
+
+    /// FA-122: changing the chain's input/output key through the public setters
+    /// must not make the default buffer memory reject the saved turn, on either
+    /// the invoke or the streaming-finalization path.
+    #[tokio::test]
+    async fn key_setters_do_not_break_default_memory() {
+        let chain = ConversationChain::new(MockLLM, ConversationBufferMemory::new())
+            .with_input_key("q")
+            .with_output_key("a");
+
+        // Invoke path.
+        let answer = chain.predict("hi").await.expect("invoke must save");
+        assert_eq!(answer, "hello world");
+
+        // Streaming finalization path.
+        let mut stream = chain
+            .stream(HashMap::from([(
+                "q".to_string(),
+                Value::String("again".to_string()),
+            )]))
+            .await
+            .expect("stream must start");
+        let mut saw_final = false;
+        while let Some(item) = stream.next().await {
+            let token = item.expect("stream finalization must save");
+            saw_final |= token.is_final;
+        }
+        assert!(saw_final);
+
+        // Both turns were persisted under the memory's own keys.
+        let memory = chain.memory().clone();
+        let mem = memory.lock().await;
+        let vars = mem.load_memory_variables(&HashMap::new()).await.unwrap();
+        let messages = crate::base::variables_to_messages(&vars);
+        assert!(messages.iter().any(|m| m.content.contains("hi")));
+        assert!(messages.iter().any(|m| m.content.contains("hello world")));
     }
 }

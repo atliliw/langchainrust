@@ -230,10 +230,6 @@ impl GuardedAgent {
         use futures_util::StreamExt;
 
         self.runner.validate_input(&input).await?;
-        // K2: reset stateful streaming rails once per stream so hold-back buffers from a prior
-        // stream cannot leak into (or double-consume) this one. The runner clones below share
-        // the same Arc'd rail instances, so resetting here clears them for every phase.
-        self.runner.reset_streaming();
 
         let inner = self.inner.clone();
         let raw_stream = inner
@@ -241,18 +237,27 @@ impl GuardedAgent {
             .await
             .map_err(|e| GuardrailError::AgentError(e.to_string()))?;
 
-        // each phase holds its own runner clone to avoid borrowing `self` into the returned stream.
-        let mut phase2_runner = self.runner.clone();
+        // Each invocation gets its own stateful streaming rails, so two guarded
+        // streams active at the same time never share (or reset) one buffer.
+        // Phase one and phase two clone the same forked runner: their `Arc`
+        // rails are identical, so `flush_stream` sees phase one's buffered data.
+        let stream_runner = self.runner.fork_for_stream();
+        let mut phase2_runner = stream_runner.clone();
         // phase-one state (sliding-window tail, violation-accumulating runner, accumulated output) is shared across chunks.
         // `then`'s closure is FnMut: each invocation clones an Arc and moves it into the async block,
         // while the state itself stays in the Arc, persisting across chunks.
         let tail = Arc::new(tokio::sync::Mutex::new(String::new()));
-        let phase1_runner = Arc::new(tokio::sync::Mutex::new(self.runner.clone()));
+        let phase1_runner = Arc::new(tokio::sync::Mutex::new(stream_runner));
+        // Set as soon as phase one emits an inner-stream error or a guardrail
+        // block. The finalizer must then stay silent: it may neither flush a
+        // buffered tail after a block nor emit a successful end marker.
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // raw model output (every raw token, pre-rewrite): the `full` view for whole-document rails.
         let raw_full = Arc::new(tokio::sync::Mutex::new(String::new()));
         // released output (post-rewrite): concatenating emitted chunks; re-validated by phase two.
         let released = Arc::new(tokio::sync::Mutex::new(String::new()));
         let finalize_released = released.clone();
+        let finalize_failed = failed.clone();
         const TAIL_WINDOW: usize = 24;
 
         let phase1 = raw_stream.then(move |item| {
@@ -260,8 +265,15 @@ impl GuardedAgent {
             let runner = phase1_runner.clone();
             let raw_full = raw_full.clone();
             let released = released.clone();
+            let failed = failed.clone();
             async move {
-                let chunk = item.map_err(|e| GuardrailError::AgentError(e.to_string()))?;
+                let chunk = match item {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Err(GuardrailError::AgentError(e.to_string()));
+                    }
+                };
                 let token = chunk.token;
                 // sliding-window probe (`window`) + full raw candidate (`full`), built before any
                 // rewrite so every rail in the chain sees the same raw model output.
@@ -286,6 +298,7 @@ impl GuardedAgent {
                         // The detecting rail's own reason travels to the caller: it is the only
                         // description of what was wrong, and a generic message here would throw
                         // away the one piece of feedback the caller can act on.
+                        failed.store(true, std::sync::atomic::Ordering::SeqCst);
                         let partial = released.lock().await.clone();
                         return Err(GuardrailError::Blocked {
                             reason,
@@ -321,6 +334,12 @@ impl GuardedAgent {
         // chunks followed by one empty-token end marker.
         let finalize = futures_util::stream::once(async move {
             let mut steps: Vec<Result<GuardableChunk, GuardrailError>> = Vec::new();
+            // Phase one already delivered an inner-stream error or a block. Do
+            // not flush buffered output (releasing it after a block would leak
+            // what the guardrail withheld) and do not emit a success marker.
+            if finalize_failed.load(std::sync::atomic::Ordering::SeqCst) {
+                return steps;
+            }
             for text in phase2_runner.flush_stream().await {
                 finalize_released.lock().await.push_str(&text);
                 steps.push(Ok(GuardableChunk {
@@ -775,5 +794,154 @@ mod tests {
         assert!(!g.violations().is_empty());
         g.clear_violations();
         assert!(g.violations().is_empty());
+    }
+
+    async fn drain(
+        stream: &mut Pin<Box<dyn Stream<Item = Result<GuardableChunk, GuardrailError>> + Send>>,
+    ) -> (String, usize) {
+        use futures_util::StreamExt;
+        let mut text = String::new();
+        let mut finals = 0;
+        while let Some(item) = stream.next().await {
+            if let Ok(chunk) = item {
+                if chunk.is_final {
+                    finals += 1;
+                }
+                text.push_str(&chunk.token);
+            }
+        }
+        (text, finals)
+    }
+
+    /// FA-40: two concurrently active streams must not share (or reset) one
+    /// hold-back buffer. Stream 1 is left mid-flight while stream 2 runs to
+    /// completion; stream 1 must still redact its own split phone number.
+    #[tokio::test]
+    async fn concurrent_streams_do_not_share_redaction_state() {
+        use futures_util::StreamExt;
+        let chain: Arc<dyn BaseChain> = Arc::new(ScriptedChain {
+            tokens: vec!["call ", "138", "1234", "5678", " end"],
+        });
+        let rail = Arc::new(
+            PiiRedactionGuardrail::new()
+                .only([PiiKind::Phone])
+                .with_hold_back(4),
+        );
+        let config =
+            GuardrailsConfig::new().with_streaming(rail as Arc<dyn StreamingOutputGuardrail>);
+        let mut g = GuardedAgent::from_chain(chain, config);
+
+        let mut first = g.invoke_stream("q".to_string()).await.unwrap();
+        // Start stream 1 and consume one chunk, leaving its buffer active.
+        let _ = first.next().await;
+
+        let mut second = g.invoke_stream("q".to_string()).await.unwrap();
+        let (second_text, second_finals) = drain(&mut second).await;
+        let (first_text, first_finals) = drain(&mut first).await;
+
+        assert_eq!(second_text, "call [REDACTED_PHONE] end");
+        assert_eq!(second_finals, 1);
+        assert_eq!(
+            first_text, "call [REDACTED_PHONE] end",
+            "the second stream disturbed the first stream's hold-back buffer"
+        );
+        assert_eq!(first_finals, 1);
+        assert!(!first_text.contains("13812345678"));
+        assert!(!second_text.contains("13812345678"));
+    }
+
+    /// Chain whose inner stream fails after emitting one token.
+    struct FailingChain;
+    #[async_trait]
+    impl BaseChain for FailingChain {
+        fn input_keys(&self) -> Vec<&str> {
+            vec!["input"]
+        }
+        fn output_keys(&self) -> Vec<&str> {
+            vec!["output"]
+        }
+        async fn invoke(&self, _inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
+            Ok(HashMap::new())
+        }
+        async fn stream(&self, _inputs: HashMap<String, Value>) -> Result<ChainStream, ChainError> {
+            let tokens: Vec<Result<StreamToken, ChainError>> = vec![
+                Ok(StreamToken {
+                    token: "partial ".to_string(),
+                    is_final: false,
+                }),
+                Err(ChainError::StreamError("boom".to_string())),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(tokens)))
+        }
+    }
+
+    /// FA-41: an inner-stream error must not be followed by a successful
+    /// end-of-stream marker.
+    #[tokio::test]
+    async fn inner_stream_error_is_not_followed_by_a_success_marker() {
+        use futures_util::StreamExt;
+        let chain: Arc<dyn BaseChain> = Arc::new(FailingChain);
+        let mut g = GuardedAgent::from_chain(chain, GuardrailsConfig::new());
+        let mut stream = g.invoke_stream("q".to_string()).await.unwrap();
+
+        let mut items = Vec::new();
+        while let Some(item) = stream.next().await {
+            items.push(item);
+        }
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, Err(GuardrailError::AgentError(_)))),
+            "inner stream error must surface"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Ok(chunk) if chunk.is_final)),
+            "a success marker followed an inner-stream error"
+        );
+        let text: String = items
+            .iter()
+            .filter_map(|item| item.as_ref().ok())
+            .map(|chunk| chunk.token.as_str())
+            .collect();
+        assert_eq!(text, "partial ");
+    }
+
+    /// FA-41: a blocked chunk must suppress both the final marker and the
+    /// flush of buffered (withheld) output.
+    #[tokio::test]
+    async fn blocked_chunk_suppresses_flush_and_success_marker() {
+        use futures_util::StreamExt;
+        let chain: Arc<dyn BaseChain> = Arc::new(TokenChain);
+        let pii = Arc::new(PiiRedactionGuardrail::new().with_hold_back(48));
+        let config = GuardrailsConfig::new()
+            .with_streaming(pii as Arc<dyn StreamingOutputGuardrail>)
+            .with_streaming(Arc::new(BlockOnWorld) as Arc<dyn StreamingOutputGuardrail>);
+        let mut g = GuardedAgent::from_chain(chain, config);
+        let mut stream = g.invoke_stream("q".to_string()).await.unwrap();
+
+        let mut items = Vec::new();
+        while let Some(item) = stream.next().await {
+            items.push(item);
+        }
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, Err(GuardrailError::Blocked { .. }))));
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Ok(chunk) if chunk.is_final)),
+            "a success marker followed a guardrail block"
+        );
+        let text: String = items
+            .iter()
+            .filter_map(|item| item.as_ref().ok())
+            .map(|chunk| chunk.token.as_str())
+            .collect();
+        assert!(
+            text.is_empty(),
+            "buffered output was flushed after a block: {text:?}"
+        );
     }
 }

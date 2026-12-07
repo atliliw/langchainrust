@@ -381,6 +381,11 @@ impl VectorStore for FileVectorStore {
             .await
     }
 
+    fn upsert_is_in_place(&self) -> bool {
+        // The batch is applied to a clone of the map and swapped atomically.
+        true
+    }
+
     async fn upsert_documents_in_namespace(
         &self,
         documents: Vec<Document>,

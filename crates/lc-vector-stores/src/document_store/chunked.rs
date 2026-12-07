@@ -264,6 +264,9 @@ impl InMemoryChunkedDocumentStore {
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
+        // FA-139: store the generated id on the parent document itself.
+        let document = super::store::with_id(document, &parent_id);
+
         {
             let mut parents = lock_error(self.parent_docs.write())?;
             parents.insert(parent_id.clone(), document.clone());
@@ -315,6 +318,9 @@ impl ChunkedDocumentStoreTrait for InMemoryChunkedDocumentStore {
             .id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        // FA-139: the stored parent must carry the id returned to the caller.
+        let document = super::store::with_id(document, &parent_id);
 
         {
             let mut parents = lock_error(self.parent_docs.write())?;
@@ -468,6 +474,9 @@ impl ChunkedDocumentStoreTrait for InMemoryChunkedDocumentStore {
             .id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        // FA-139: the stored parent must carry the id returned to the caller.
+        let document = super::store::with_id(document, &parent_id);
 
         {
             let mut parents = lock_error(self.parent_docs.write())?;

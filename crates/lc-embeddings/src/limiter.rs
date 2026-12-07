@@ -9,9 +9,11 @@
 //! A token bucket is both a concurrency cap and a rate limit in one primitive:
 //!
 //! - **capacity** — how many tokens the bucket starts full; the largest burst of
-//!   requests allowed through back-to-back. Because each in-flight request consumes
-//!   a token that only comes back via refill, this also bounds concurrent in-flight
-//!   requests (the "并发" half).
+//!   requests allowed through back-to-back. It is *also* the concurrency cap:
+//!   [`TokenBucket::acquire`] returns a [`TokenPermit`] that holds one of
+//!   `capacity` semaphore slots, and callers must keep that guard alive until the
+//!   request finishes. At most `capacity` requests are therefore in flight at once,
+//!   no matter how much time has elapsed for refill (the "并发" half).
 //! - **refill_per_sec** — how many tokens the bucket replenishes per second; the
 //!   sustained steady-state request rate. A `0.0` refill is burst-only: exactly
 //!   `capacity` requests ever pass.
@@ -25,7 +27,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// Error returned by [`TokenBucket::acquire`].
@@ -37,6 +39,23 @@ pub enum TokenBucketError {
     /// otherwise hang the caller, since no timeout is armed here).
     #[error("token-bucket exhausted: burst-only bucket has no tokens left")]
     Exhausted,
+    /// The bucket's internal concurrency semaphore was closed. This
+    /// implementation never closes it, so the variant only guards against a
+    /// panic if that invariant is ever broken.
+    #[error("token-bucket concurrency semaphore closed")]
+    Closed,
+}
+
+/// RAII permit returned by [`TokenBucket::acquire`].
+///
+/// It owns one concurrency slot from the bucket's semaphore. Keep it alive until
+/// the paced request has actually finished; dropping it releases the slot and lets
+/// the next waiter become in-flight. Dropping the permit does **not** refund the
+/// rate token consumed at admission — the next request still has to wait for a
+/// refill (if the burst grant is spent).
+#[must_use = "hold this permit until the request finishes, or the concurrency cap is not enforced"]
+pub struct TokenPermit {
+    _slot: OwnedSemaphorePermit,
 }
 
 /// Lazy token bucket used to pace embedding HTTP requests.
@@ -53,6 +72,9 @@ struct TokenBucketInner {
     capacity: f64,
     /// Tokens replenished per second; `0.0` = burst-only.
     refill_per_sec: f64,
+    /// Concurrency slots, one per in-flight request. Held via [`TokenPermit`]
+    /// until the caller drops it, independently of token refill.
+    slots: Arc<Semaphore>,
     state: Mutex<State>,
 }
 
@@ -76,6 +98,7 @@ impl TokenBucket {
             inner: Arc::new(TokenBucketInner {
                 capacity: capacity as f64,
                 refill_per_sec: refill_per_sec.max(0.0),
+                slots: Arc::new(Semaphore::new(capacity)),
                 state: Mutex::new(State {
                     stored: capacity as f64,
                     last: Instant::now(),
@@ -84,14 +107,39 @@ impl TokenBucket {
         }
     }
 
-    /// Wait until a token is available, then consume one.
+    /// Wait until an in-flight slot and a token are both available, then return a
+    /// guard that must be held for the duration of the request.
+    ///
+    /// Two independent bounds are enforced:
+    ///
+    /// 1. **Concurrency** — the returned [`TokenPermit`] owns one of `capacity`
+    ///    semaphore slots. A request that finishes (drops its permit) admits the
+    ///    next waiter; a slow request keeps its slot for as long as it runs. This
+    ///    holds even when time-based refill has replenished tokens, so more than
+    ///    `capacity` requests can never be in flight.
+    /// 2. **Rate / burst** — a token is consumed from the lazy bucket on entry.
     ///
     /// Refill is computed lazily from elapsed time on entry. If a token is ready the
     /// call returns immediately; otherwise it sleeps for exactly the time the next
     /// token needs to refill. F-01: a burst-only bucket (`refill_per_sec == 0.0`)
     /// that has exhausted its one-time grant returns `TokenBucketError::Exhausted`
     /// immediately instead of spinning forever — a deficit it can never close.
-    pub async fn acquire(&self) -> Result<(), TokenBucketError> {
+    pub async fn acquire(&self) -> Result<TokenPermit, TokenBucketError> {
+        // Take the rate/burst token first so a burst-only bucket still fails fast
+        // with `Exhausted` instead of waiting for an in-flight request to finish.
+        self.take_rate_token().await?;
+        // Then reserve the in-flight slot. The owned permit is returned to the
+        // caller and held until the request finishes, which is what bounds
+        // concurrency independently of time-based refill.
+        let slot = Arc::clone(&self.inner.slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| TokenBucketError::Closed)?;
+        Ok(TokenPermit { _slot: slot })
+    }
+
+    /// Waits for and consumes one rate/burst token.
+    async fn take_rate_token(&self) -> Result<(), TokenBucketError> {
         loop {
             let wait = {
                 let mut st = self.inner.state.lock().await;
@@ -140,9 +188,10 @@ mod tests {
     #[tokio::test]
     async fn starts_full_and_serves_up_to_capacity() {
         let b = TokenBucket::new(3, 0.0);
-        b.acquire().await.expect("1st acquires within capacity");
-        b.acquire().await.expect("2nd acquires within capacity");
-        b.acquire().await.expect("3rd consumes the last token");
+        let p1 = b.acquire().await.expect("1st acquires within capacity");
+        let p2 = b.acquire().await.expect("2nd acquires within capacity");
+        let p3 = b.acquire().await.expect("3rd consumes the last token");
+        drop((p1, p2, p3));
     }
 
     /// Beyond `capacity` the acquire fails fast with `TokenBucketError::Exhausted`
@@ -162,7 +211,7 @@ mod tests {
         let mut exhausted = 0;
         for h in handles {
             match h.await.expect("acquire task should not panic") {
-                Ok(()) => granted += 1,
+                Ok(_) => granted += 1,
                 Err(_) => exhausted += 1,
             }
         }
@@ -179,12 +228,13 @@ mod tests {
     #[tokio::test]
     async fn burst_only_exhausted_fails_immediately() {
         let b = TokenBucket::new(1, 0.0);
-        b.acquire()
-            .await
-            .expect("first acquire consumes the lone token");
-        assert_eq!(
-            b.acquire().await,
-            Err(TokenBucketError::Exhausted),
+        drop(
+            b.acquire()
+                .await
+                .expect("first acquire consumes the lone token"),
+        );
+        assert!(
+            matches!(b.acquire().await, Err(TokenBucketError::Exhausted)),
             "second acquire must fail immediately, not wait forever"
         );
     }
@@ -197,9 +247,9 @@ mod tests {
         // ~20ms refill rather than hanging (which would fail via the runtime's
         // test timeout).
         let b = TokenBucket::new(1, 50.0);
-        b.acquire().await.expect("consume the initial token");
+        drop(b.acquire().await.expect("consume the initial token"));
         for _ in 0..3 {
-            b.acquire().await.expect("refill must keep admitting");
+            drop(b.acquire().await.expect("refill must keep admitting"));
         }
     }
 
@@ -210,7 +260,28 @@ mod tests {
         // capacity 1, huge refill: after a long idle the stored cap still
         // admits exactly one immediate token, not an unbounded backlog.
         let b = TokenBucket::new(1, 100_000.0);
-        b.acquire().await.expect("consumes cap token");
+        let _permit = b.acquire().await.expect("consumes cap token");
+    }
+
+    /// FA-148: concurrency is bounded by held permits, not by time-based refill.
+    /// A fast refill replenishes the token while the only slot is still in use, so
+    /// a second acquisition must stay parked until the first permit is dropped.
+    #[tokio::test]
+    async fn permit_bounds_in_flight_requests_even_with_refill() {
+        let b = Arc::new(TokenBucket::new(1, 1_000.0));
+        let first = b.acquire().await.expect("initial token");
+
+        let blocked = tokio::time::timeout(Duration::from_millis(50), b.acquire()).await;
+        assert!(
+            blocked.is_err(),
+            "the concurrency slot must stay reserved while the first permit is alive"
+        );
+
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_millis(500), b.acquire())
+            .await
+            .expect("dropping the permit must admit the next acquire");
+        drop(second.expect("refill provides the next token"));
     }
 
     /// `new` rejects a zero capacity (which could never admit anything).
@@ -235,7 +306,7 @@ mod tests {
         let mut exhausted = 0;
         for h in handles {
             match h.await.expect("acquire task should not panic") {
-                Ok(()) => granted += 1,
+                Ok(_) => granted += 1,
                 Err(_) => exhausted += 1,
             }
         }

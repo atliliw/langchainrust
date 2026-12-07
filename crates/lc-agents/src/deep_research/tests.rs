@@ -348,6 +348,35 @@ fn test_parse_gap_queries_uncovered_gap_fallback() {
     assert!(queries.contains(&"AI regulation".to_string()));
 }
 
+/// FA-114: a mapped gap with an empty `queries` array must not be marked
+/// covered; the fallback query built from the gap text must be generated.
+#[test]
+fn test_parse_gap_queries_empty_queries_uses_fallback() {
+    let content = r#"[{"gap": "Regulatory frameworks", "queries": []}]"#;
+    let gaps = vec!["Regulatory frameworks".to_string()];
+    let queries = parse_gap_queries(content, &gaps).unwrap();
+    assert_eq!(queries, vec!["Regulatory frameworks".to_string()]);
+}
+
+/// FA-114: an all-blank `queries` array is not usable evidence of coverage.
+#[test]
+fn test_parse_gap_queries_blank_queries_use_fallback() {
+    let content = r#"[{"gap": "Cost analysis", "queries": ["", "   "]}]"#;
+    let gaps = vec!["Cost analysis".to_string()];
+    let queries = parse_gap_queries(content, &gaps).unwrap();
+    assert_eq!(queries, vec!["Cost analysis".to_string()]);
+}
+
+/// A mapping with at least one usable query covers its gap; blank entries are
+/// dropped instead of being researched as empty queries.
+#[test]
+fn test_parse_gap_queries_ignores_blank_entries_but_keeps_gap_covered() {
+    let content = r#"[{"gap": "Regulatory frameworks", "queries": ["", "  ", "AI regulation"]}]"#;
+    let gaps = vec!["Regulatory frameworks".to_string()];
+    let queries = parse_gap_queries(content, &gaps).unwrap();
+    assert_eq!(queries, vec!["AI regulation".to_string()]);
+}
+
 #[test]
 fn test_parse_gap_queries_invalid_json() {
     let content = "not json";

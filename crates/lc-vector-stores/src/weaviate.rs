@@ -38,8 +38,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    encode_path_segment, namespaced_storage_key, validate_namespace, Document, SearchResult,
-    VectorStore, VectorStoreError,
+    encode_path_segment, namespaced_storage_key, validate_document_id, validate_namespace,
+    Document, SearchResult, VectorStore, VectorStoreError,
 };
 
 /// Reserved Weaviate property carrying a document's namespace.
@@ -55,7 +55,7 @@ const METADATA_PROPERTY: &str = "metadata";
 const DOC_ID_PROPERTY: &str = "doc_id";
 
 /// Weaviate connection and class configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WeaviateConfig {
     /// Base URL of the Weaviate instance, e.g. `http://localhost:8080`.
     pub url: String,
@@ -68,6 +68,23 @@ pub struct WeaviateConfig {
     pub headers: Vec<(String, String)>,
     /// Vector dimension.
     pub dims: usize,
+}
+
+impl std::fmt::Debug for WeaviateConfig {
+    /// FA-134: neither the API key nor default header values (which often
+    /// carry an `Authorization` credential) are printed. Header names are kept
+    /// so the configuration remains diagnosable.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_names: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        let headers = format!("{header_names:?} (values redacted)");
+        f.debug_struct("WeaviateConfig")
+            .field("url", &self.url)
+            .field("class", &self.class)
+            .field("api_key", &crate::redacted_secret(self.api_key.is_some()))
+            .field("headers", &headers)
+            .field("dims", &self.dims)
+            .finish()
+    }
 }
 
 impl WeaviateConfig {
@@ -629,6 +646,13 @@ impl WeaviateVectorStore {
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
             })
             .collect();
+        for (document, id) in documents.iter().zip(&ids) {
+            if document.id.is_some() {
+                // Without this, a default-namespace id containing U+001F could
+                // hash to the same backend object as another tenant's key.
+                validate_document_id(id)?;
+            }
+        }
         if documents.is_empty() {
             return Ok(ids);
         }
@@ -703,6 +727,25 @@ impl VectorStore for WeaviateVectorStore {
                 "document count and embedding count mismatch".to_string(),
             ));
         }
+        // Validate the batch (ids + dimensions) BEFORE deleting the old
+        // objects: Weaviate's create-by-id fails on an existing id, so the old
+        // strategy deleted first and a wrong-dimension batch then left the
+        // tenant with neither version.
+        let ids: Vec<String> = documents
+            .iter()
+            .map(|document| {
+                document
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+            })
+            .collect();
+        for (document, id) in documents.iter().zip(&ids) {
+            if document.id.is_some() {
+                validate_document_id(id)?;
+            }
+        }
+        Self::build_batch_body(&self.config, &documents, &embeddings, &ids, namespace)?;
         // Weaviate create-by-id fails when the object already exists, so an
         // idempotent write deletes the previous objects first (the same
         // strategy as the trait's default `upsert_documents`).
@@ -982,6 +1025,19 @@ mod tests {
 
     fn document(id: &str, content: &str) -> Document {
         Document::new(content).with_id(id)
+    }
+
+    /// FA-134: config debug output redacts the API key and header values.
+    #[test]
+    fn config_debug_redacts_api_key_and_header_values() {
+        let config = WeaviateConfig::new("http://localhost:8080", "LcDocument", 3)
+            .with_api_key("weaviate-api-secret")
+            .with_header("Authorization", "Bearer header-secret");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("weaviate-api-secret"));
+        assert!(!debug.contains("header-secret"));
+        assert!(debug.contains("Authorization"));
+        assert!(debug.contains("<set>"));
     }
 
     #[test]

@@ -215,7 +215,6 @@ impl StatelessMcpClient {
     /// Sends one logical request (with MRTR loop). Public for gateways and
     /// tests; `call_tool` / `list_tools` / `discover` build on it.
     pub async fn send(&self, method: &str, params: Option<Value>) -> Result<Value, MCPError> {
-        self.check_rate_limit(method).await?;
         let mut meta = self.meta.clone();
         let mut params = params;
         // The MRTR state machine tracks the phase of this exchange (Pending →
@@ -228,6 +227,12 @@ impl StatelessMcpClient {
         let mut rt = MrtrRoundTrip::new();
         let mut round_trips = 0usize;
         loop {
+            // FA-30: the method rate limit applies to every network send, not
+            // once per logical request. An MRTR exchange resends the original
+            // request up to `max_round_trips` times; each of those is a real
+            // round trip and must consume its own slot, otherwise one admitted
+            // request can exceed the configured per-method limit.
+            self.check_rate_limit(method).await?;
             let req = MCPRequest::new_stateless(self.next_id(), method, params.clone(), meta);
             let resp = self.transport.post_jsonrpc(&req).await?;
             let result = resp.into_result()?;
@@ -312,15 +317,9 @@ impl StatelessMcpClient {
             .map_err(|e| MCPError::new(-1, format!("failed to parse skill body: {e}")))
     }
 
-    /// `tools/list` (uncached).
+    /// `tools/list` (uncached). Follows `nextCursor` across every page.
     pub async fn list_tools(&self) -> Result<Vec<MCPToolDefinition>, MCPError> {
-        let result = self.send("tools/list", None).await?;
-        let tools_value = result
-            .get("tools")
-            .ok_or_else(|| MCPError::new(-1, "tools/list response missing 'tools' field"))?;
-        let tools: Vec<MCPToolDefinition> = serde_json::from_value(tools_value.clone())
-            .map_err(|e| MCPError::new(-1, format!("failed to parse tool list: {e}")))?;
-        Ok(tools)
+        crate::tool_client::collect_all_tools(self).await
     }
 
     /// `tools/list` with cursor pagination (#79).
@@ -567,6 +566,28 @@ mod tests {
             server.request_count.load(Ordering::SeqCst),
             0,
             "rate-limited request must not reach the server"
+        );
+    }
+
+    /// FA-30: the method limiter is checked before EVERY network send,
+    /// including each MRTR resend. With a one-call window the initial send is
+    /// admitted and the resend is rejected without reaching the server.
+    #[tokio::test]
+    async fn mrtr_resends_consume_rate_limit_slots() {
+        let server = start_fake_stateless_server(StatelessMode::Mrtr).await;
+        let client = StatelessMcpClient::connect(&server.url)
+            .with_answer_provider(Arc::new(CannedAnswerProvider::new("yes")))
+            .with_method_rate_limiter(MethodRateLimiter::new(
+                1,
+                std::time::Duration::from_secs(60),
+            ));
+
+        let err = client.call_tool("echo", json!({})).await.unwrap_err();
+        assert_eq!(err.code, -32002, "resend must be rate-limited: {err}");
+        assert_eq!(
+            server.request_count.load(Ordering::SeqCst),
+            1,
+            "only the first send may reach the server; the MRTR resend is throttled"
         );
     }
 

@@ -188,17 +188,24 @@ impl SimpleMathTool {
         })
     }
 
-    fn gcd(&self, a: f64, b: f64) -> Result<MathOutput, ToolError> {
-        let a_int = a as i64;
-        let b_int = b as i64;
-
-        if a_int < 0 || b_int < 0 {
-            return Err(ToolError::InvalidInput(
-                "GCD operation requires positive integers".to_string(),
-            ));
+    /// Validates an integer-only tool input instead of silently truncating it.
+    ///
+    /// `a as i64` maps 2.9 to 2 and saturates out-of-range values, so the tool
+    /// returned a "successful" result that did not correspond to the input.
+    fn non_negative_integer(value: f64, operation: &str) -> Result<i64, ToolError> {
+        if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > i64::MAX as f64 {
+            return Err(ToolError::InvalidInput(format!(
+                "{operation} operation requires a non-negative integer, got {value}"
+            )));
         }
+        Ok(value as i64)
+    }
 
-        let result = self.compute_gcd(a_int.abs(), b_int.abs());
+    fn gcd(&self, a: f64, b: f64) -> Result<MathOutput, ToolError> {
+        let a_int = Self::non_negative_integer(a, "GCD")?;
+        let b_int = Self::non_negative_integer(b, "GCD")?;
+
+        let result = self.compute_gcd(a_int, b_int);
         Ok(MathOutput {
             result: result as f64,
             operation: "gcd".to_string(),
@@ -218,10 +225,10 @@ impl SimpleMathTool {
     }
 
     fn lcm(&self, a: f64, b: f64) -> Result<MathOutput, ToolError> {
-        let a_int = a as i64;
-        let b_int = b as i64;
+        let a_int = Self::non_negative_integer(a, "LCM")?;
+        let b_int = Self::non_negative_integer(b, "LCM")?;
 
-        if a_int <= 0 || b_int <= 0 {
+        if a_int == 0 || b_int == 0 {
             return Err(ToolError::InvalidInput(
                 "LCM operation requires positive integers".to_string(),
             ));
@@ -589,5 +596,34 @@ mod tests {
 
         assert!(result.contains("81"));
         assert!(result.contains("3^4"));
+    }
+
+    /// Decimal GCD/LCM inputs used to be silently truncated (`2.5 as i64 == 2`),
+    /// returning a result that did not correspond to the input.
+    #[tokio::test]
+    async fn test_gcd_lcm_reject_fractional_inputs() {
+        let tool = SimpleMathTool::new();
+
+        for operation in ["gcd", "lcm"] {
+            let input = MathInput {
+                operation: operation.to_string(),
+                value: Some(2.5),
+                value2: Some(1.0),
+                base: None,
+            };
+            assert!(
+                matches!(tool.invoke(input).await, Err(ToolError::InvalidInput(_))),
+                "{operation} must reject a fractional input"
+            );
+        }
+
+        // Integral inputs still work.
+        let input = MathInput {
+            operation: "gcd".to_string(),
+            value: Some(12.0),
+            value2: Some(8.0),
+            base: None,
+        };
+        assert_eq!(tool.invoke(input).await.unwrap().result, 4.0);
     }
 }

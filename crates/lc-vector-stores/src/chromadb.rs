@@ -616,6 +616,11 @@ impl VectorStore for ChromaDBVectorStore {
             .await
     }
 
+    fn upsert_is_in_place(&self) -> bool {
+        // Chroma's native `upsert` replaces by id without a delete window.
+        true
+    }
+
     async fn add_documents_in_namespace(
         &self,
         documents: Vec<Document>,

@@ -804,7 +804,7 @@ mod tests {
         std::thread::Builder::new()
             .name("span-eviction-cap".to_string())
             .stack_size(16 * 1024 * 1024)
-            .spawn(|| active_spans_evicts_oldest_unclosed_span_at_cap_body())
+            .spawn(active_spans_evicts_oldest_unclosed_span_at_cap_body)
             .expect("spawn eviction-test thread")
             .join()
             .expect("eviction-test body");

@@ -640,6 +640,13 @@ impl VectorStore for PGVectorStore {
                 )));
             }
         }
+        for document in &documents {
+            if let Some(id) = &document.id {
+                // Same guard as the namespaced write path: an id containing
+                // U+001F could forge the storage key of another tenant.
+                validate_document_id(id)?;
+            }
+        }
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         let mut ids = Vec::with_capacity(documents.len());
@@ -783,6 +790,11 @@ impl VectorStore for PGVectorStore {
         // trait default's delete-then-add window is unnecessary here.
         self.upsert_documents_in_namespace(documents, embeddings, "")
             .await
+    }
+
+    fn upsert_is_in_place(&self) -> bool {
+        // `INSERT … ON CONFLICT (id) DO UPDATE` replaces in one statement.
+        true
     }
 
     async fn upsert_documents_in_namespace(

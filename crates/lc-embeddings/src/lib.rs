@@ -48,7 +48,7 @@ pub use cohere::{
     COHERE_EMBED_MODEL,
 };
 pub use deepseek::{DeepSeekEmbeddings, DeepSeekEmbeddingsConfig, DEEPSEEK_EMBED_MODEL};
-pub use limiter::TokenBucket;
+pub use limiter::{TokenBucket, TokenPermit};
 pub use local::BagOfWordsEmbeddings;
 // As of 1.0, `LocalEmbeddings` is not available without the `local-embeddings` feature (the
 // old fallback alias was removed); users must explicitly choose — `BagOfWordsEmbeddings` or

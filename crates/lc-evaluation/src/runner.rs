@@ -173,7 +173,11 @@ impl EvalRunner {
         dataset: &Dataset,
         predictor: &dyn Predictor,
     ) -> Result<Report, EvalError> {
-        Self::warn_duplicate_names(&self.evaluators, &self.pairwise, &self.rag);
+        // FA-62: summary/rows/percentiles are all keyed by evaluator name, so a
+        // duplicate name would append to one sample list while overwriting a
+        // single per-example slot — the two views would describe different
+        // multisets. Reject the configuration before any prediction is made.
+        Self::validate_unique_names(&self.evaluators, &self.pairwise, &self.rag)?;
 
         // B9: resolve the run id once, tell the predictor, and carry it on the report so
         // evaluation output can be joined to traces/spans produced by the system under test.
@@ -313,29 +317,28 @@ impl EvalRunner {
         })
     }
 
-    /// P1-4: duplicate-named evaluators silently overwrite each other in the summary/report; at least `log::warn`.
-    fn warn_duplicate_names(
+    /// FA-62: evaluator names are the key of both `ExampleReport::scores` and
+    /// `Report::summary`; duplicates would make the summary count/mean describe a
+    /// different set of values than the per-example rows and percentiles. Reject
+    /// such a configuration up front with a clear error instead of warning and
+    /// producing an internally inconsistent report.
+    fn validate_unique_names(
         evaluators: &[Box<dyn Evaluator>],
         pairwise: &[Box<dyn PairwiseEvaluator>],
         rag: &[Box<dyn RagEvaluator>],
-    ) {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut push = |name: &str| {
-            if !seen.insert(name.to_string()) {
-                log::warn!(
-                    "EvalRunner: duplicate evaluator name '{name}', report data will be overwritten"
-                );
+    ) -> Result<(), EvalError> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for name in evaluators
+            .iter()
+            .map(|e| e.name())
+            .chain(pairwise.iter().map(|e| e.name()))
+            .chain(rag.iter().map(|e| e.name()))
+        {
+            if !seen.insert(name) {
+                return Err(EvalError::DuplicateEvaluatorName(name.to_string()));
             }
-        };
-        for ev in evaluators {
-            push(ev.name());
         }
-        for ev in pairwise {
-            push(ev.name());
-        }
-        for ev in rag {
-            push(ev.name());
-        }
+        Ok(())
     }
 }
 
@@ -574,6 +577,71 @@ mod tests {
         assert!(
             (usd - expected).abs() < 1e-12,
             "got {usd}, expected {expected}"
+        );
+    }
+
+    /// FA-62: duplicate evaluator names would make `summary` (which counts every
+    /// score) disagree with `per_example` (which keeps the last score per name).
+    /// The runner rejects the configuration before predicting anything.
+    #[tokio::test]
+    async fn duplicate_evaluator_names_are_rejected_up_front() {
+        struct NamedEvaluator(&'static str);
+        #[async_trait]
+        impl Evaluator for NamedEvaluator {
+            async fn eval(
+                &self,
+                _input: &str,
+                _prediction: &str,
+                _reference: &str,
+            ) -> Result<Score, EvalError> {
+                Ok(Score::new(1.0))
+            }
+            fn name(&self) -> &str {
+                self.0
+            }
+        }
+
+        struct NamedRag(&'static str);
+        #[async_trait]
+        impl RagEvaluator for NamedRag {
+            async fn eval_rag(
+                &self,
+                _input: &str,
+                _prediction: &str,
+                _contexts: &[String],
+                _reference: &str,
+            ) -> Result<Score, EvalError> {
+                Ok(Score::new(1.0))
+            }
+            fn name(&self) -> &str {
+                self.0
+            }
+        }
+
+        // duplicate within the pointwise evaluator list
+        let runner = EvalRunner::new(vec![
+            Box::new(NamedEvaluator("dup")),
+            Box::new(NamedEvaluator("dup")),
+        ]);
+        let err = runner
+            .run(&dataset2().await, &UnmeteredPredictor)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EvalError::DuplicateEvaluatorName(ref n) if n == "dup"),
+            "got {err:?}"
+        );
+
+        // duplicate across evaluator families is the same collision
+        let runner = EvalRunner::new(vec![Box::new(NamedEvaluator("shared"))])
+            .with_rag_evaluators(vec![Box::new(NamedRag("shared"))]);
+        let err = runner
+            .run(&dataset2().await, &UnmeteredPredictor)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EvalError::DuplicateEvaluatorName(ref n) if n == "shared"),
+            "got {err:?}"
         );
     }
 

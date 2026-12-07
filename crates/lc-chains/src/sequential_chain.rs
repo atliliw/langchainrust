@@ -378,9 +378,9 @@ impl SequentialChain {
             .await?;
 
         // L65: when memory is injected, wrap the last stream so the completed
-        // turn is saved once the token stream ends. A save failure at this
-        // point cannot fail the already-streamed run, so it is logged rather
-        // than silently dropped.
+        // turn is saved once the token stream ends. A failed stream must not
+        // save the partial answer, and a failed save is surfaced as a stream
+        // error instead of being logged and swallowed.
         if self.memory.is_some() {
             let memory = self.memory.clone();
             let out_key = self
@@ -389,30 +389,82 @@ impl SequentialChain {
                 .map(|k| (*k).to_string())
                 .unwrap_or_else(|| "output".to_string());
             let wrapped = futures_util::stream::unfold(
-                (last_stream, memory, inputs, out_key, String::new()),
-                |(mut inner, memory, save_inputs, out_key, mut acc)| async move {
+                (
+                    last_stream,
+                    memory,
+                    inputs,
+                    out_key,
+                    String::new(),
+                    false,
+                    false,
+                ),
+                |(mut inner, memory, save_inputs, out_key, mut acc, failed, done)| async move {
+                    if done {
+                        return None;
+                    }
                     match inner.next().await {
                         Some(Ok(token)) => {
                             acc.push_str(&token.token);
-                            Some((Ok(token), (inner, memory, save_inputs, out_key, acc)))
-                        }
-                        Some(Err(e)) => Some((Err(e), (inner, memory, save_inputs, out_key, acc))),
-                        None => {
-                            if let Some(memory) = memory {
-                                let mut mem = memory.lock().await;
-                                let mut outputs = HashMap::new();
-                                outputs.insert(out_key, Value::String(acc));
-                                if let Err(e) = mem
-                                    .save_context(
-                                        &Self::string_pairs(&save_inputs),
-                                        &Self::string_pairs(&outputs),
-                                    )
-                                    .await
-                                {
-                                    log::warn!(
-                                        "SequentialChain: failed to save context on stream end: {e}"
-                                    );
+                            if token.is_final {
+                                // A prior child error may be followed by a
+                                // success token marked `is_final` (e.g. a
+                                // provider flushing an empty terminal chunk).
+                                // Never commit the partial turn in that case:
+                                // surface an error instead of forwarding the
+                                // final token as a successful completion.
+                                if failed {
+                                    return Some((
+                                        Err(ChainError::ExecutionError(
+                                            "stream failed before the final token; partial turn not saved"
+                                                .to_string(),
+                                        )),
+                                        (inner, memory, save_inputs, out_key, acc, true, true),
+                                    ));
                                 }
+                                // Save NOW, before forwarding the final token:
+                                // a caller that stops consuming after seeing
+                                // `is_final` would otherwise never trigger the
+                                // end-of-stream save.
+                                if let Some(error) =
+                                    save_stream_context(&memory, &save_inputs, &out_key, &acc).await
+                                {
+                                    return Some((
+                                        Err(error),
+                                        (inner, memory, save_inputs, out_key, acc, true, true),
+                                    ));
+                                }
+                                return Some((
+                                    Ok(token),
+                                    (inner, memory, save_inputs, out_key, acc, failed, true),
+                                ));
+                            }
+                            Some((
+                                Ok(token),
+                                (inner, memory, save_inputs, out_key, acc, failed, done),
+                            ))
+                        }
+                        Some(Err(e)) => {
+                            // Remember the failure: a caller that keeps polling
+                            // to the end must not have the partial text saved.
+                            Some((
+                                Err(e),
+                                (inner, memory, save_inputs, out_key, acc, true, done),
+                            ))
+                        }
+                        None => {
+                            if failed {
+                                // Do not save a partial (or failed) answer.
+                                return None;
+                            }
+                            // Streams that end without an explicit final token
+                            // still save on the terminal poll.
+                            if let Some(error) =
+                                save_stream_context(&memory, &save_inputs, &out_key, &acc).await
+                            {
+                                return Some((
+                                    Err(error),
+                                    (inner, memory, save_inputs, out_key, acc, failed, true),
+                                ));
                             }
                             None
                         }
@@ -424,6 +476,27 @@ impl SequentialChain {
 
         Ok(last_stream)
     }
+}
+
+/// Saves the streamed turn to memory once. Returns the error to surface on the
+/// stream when the save fails.
+async fn save_stream_context(
+    memory: &Option<Arc<Mutex<dyn BaseMemory>>>,
+    inputs: &HashMap<String, Value>,
+    out_key: &str,
+    acc: &str,
+) -> Option<ChainError> {
+    let memory = memory.as_ref()?;
+    let mut mem = memory.lock().await;
+    let mut outputs = HashMap::new();
+    outputs.insert(out_key.to_string(), Value::String(acc.to_string()));
+    mem.save_context(
+        &SequentialChain::string_pairs(inputs),
+        &SequentialChain::string_pairs(&outputs),
+    )
+    .await
+    .err()
+    .map(|e| ChainError::ExecutionError(format!("failed to save context: {e}")))
 }
 
 impl Default for SequentialChain {
@@ -539,6 +612,7 @@ impl std::fmt::Debug for SequentialChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::StreamToken;
     use async_trait::async_trait;
     use futures_util::StreamExt;
     use serde_json::json;
@@ -588,6 +662,50 @@ mod tests {
         }
         async fn invoke(&self, _inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
             Err(ChainError::MissingInput("nested_key".to_string()))
+        }
+    }
+
+    /// A mock chain that reports an error and then still yields a final token,
+    /// mimicking providers that flush an empty terminal chunk after a failure.
+    struct ErrorThenFinalChain;
+
+    #[async_trait]
+    impl BaseChain for ErrorThenFinalChain {
+        fn input_keys(&self) -> Vec<&str> {
+            vec!["text"]
+        }
+        fn output_keys(&self) -> Vec<&str> {
+            vec!["answer"]
+        }
+        async fn invoke(&self, _inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
+            Ok(HashMap::new())
+        }
+        async fn stream(&self, _inputs: HashMap<String, Value>) -> Result<ChainStream, ChainError> {
+            self.raw_error_then_final_stream()
+        }
+        async fn stream_with_config(
+            &self,
+            _inputs: HashMap<String, Value>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<ChainStream, ChainError> {
+            // Bypass the default callback wrapper, which stops at the first
+            // `Err`: the sequential wrapper must see the final token that
+            // follows the error to exercise FA-01.
+            self.raw_error_then_final_stream()
+        }
+    }
+
+    impl ErrorThenFinalChain {
+        fn raw_error_then_final_stream(&self) -> Result<ChainStream, ChainError> {
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Err(ChainError::ExecutionError(
+                    "child stream failed".to_string(),
+                )),
+                Ok(StreamToken {
+                    token: "partial".to_string(),
+                    is_final: true,
+                }),
+            ])))
         }
     }
 
@@ -723,6 +841,97 @@ mod tests {
         let text: String = tokens.iter().map(|t| t.token.as_str()).collect();
         assert_eq!(text, "HELLO");
         assert!(tokens.last().unwrap().is_final);
+    }
+
+    /// Records every `save_context` call so tests can observe the streamed turn.
+    struct RecordingMemory {
+        saved: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    #[async_trait]
+    impl BaseMemory for RecordingMemory {
+        fn memory_variables(&self) -> Vec<&str> {
+            Vec::new()
+        }
+        async fn load_memory_variables(
+            &self,
+            _inputs: &HashMap<String, String>,
+        ) -> Result<HashMap<String, Value>, lc_memory::MemoryError> {
+            Ok(HashMap::new())
+        }
+        async fn save_context(
+            &mut self,
+            inputs: &HashMap<String, String>,
+            outputs: &HashMap<String, String>,
+        ) -> Result<(), lc_memory::MemoryError> {
+            let mut saved = self.saved.lock().await;
+            saved.extend(inputs.clone());
+            saved.extend(outputs.clone());
+            Ok(())
+        }
+        async fn clear(&mut self) -> Result<(), lc_memory::MemoryError> {
+            self.saved.lock().await.clear();
+            Ok(())
+        }
+    }
+
+    /// The turn must be saved while the final token is being produced, not on a
+    /// later poll: a consumer that stops at `is_final` never polls again.
+    #[tokio::test]
+    async fn stream_saves_context_before_forwarding_the_final_token() {
+        let saved = Arc::new(Mutex::new(HashMap::new()));
+        let chain = SequentialChain::new()
+            .with_memory(RecordingMemory {
+                saved: saved.clone(),
+            })
+            .add_chain(
+                Arc::new(EchoChain::new("text", "answer")),
+                vec!["text"],
+                vec!["answer"],
+            );
+        let inputs = HashMap::from([("text".to_string(), json!("hello"))]);
+
+        let mut stream = chain.stream(inputs).await.unwrap();
+        let token = stream.next().await.unwrap().unwrap();
+        assert!(token.is_final);
+        assert_eq!(token.token, "hello");
+        // Stop consuming immediately: the save must already have run.
+        drop(stream);
+
+        let saved = saved.lock().await;
+        assert_eq!(saved.get("answer").map(String::as_str), Some("hello"));
+    }
+
+    /// FA-01: a child stream that fails and *then* yields an `is_final` token
+    /// must not commit the partial turn or forward success. The final-token
+    /// branch surfaces an error instead, and memory stays untouched.
+    #[tokio::test]
+    async fn stream_failure_before_final_token_is_not_committed() {
+        let saved = Arc::new(Mutex::new(HashMap::new()));
+        let chain = SequentialChain::new()
+            .with_memory(RecordingMemory {
+                saved: saved.clone(),
+            })
+            .add_chain(Arc::new(ErrorThenFinalChain), vec!["text"], vec!["answer"]);
+        let inputs = HashMap::from([("text".to_string(), json!("hello"))]);
+
+        let mut stream = chain.stream(inputs).await.unwrap();
+
+        // First item: the child's own error.
+        assert!(stream.next().await.unwrap().is_err());
+        // Second item: the final token is rejected instead of being forwarded.
+        let second = stream.next().await.unwrap();
+        match second {
+            Err(ChainError::ExecutionError(msg)) => {
+                assert!(msg.contains("partial turn not saved"), "message: {msg}");
+            }
+            other => panic!("expected terminal ExecutionError, got {other:?}"),
+        }
+        // The stream is finished after the terminal error.
+        assert!(stream.next().await.is_none());
+
+        let saved = saved.lock().await;
+        assert!(saved.is_empty(), "failed turn must not be saved: {saved:?}");
     }
 
     /// P2-3: a last-step `output_mapping` referencing an output key the chain

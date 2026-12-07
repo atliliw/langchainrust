@@ -9,6 +9,33 @@ use crate::ssrf::{guarded_get, guarded_post_json, read_body_bounded, MAX_FETCH_B
 use lc_core::tools::{ToolError, ToolRiskProfile};
 use lc_core::BaseTool;
 
+/// Maximum characters of a failed response body embedded in the error message.
+const ERROR_BODY_PREVIEW_CHARS: usize = 512;
+
+/// Marker appended to a body that hit the fetch byte cap, so a truncated
+/// response is distinguishable from a complete one (the tool returns `String`).
+pub const TRUNCATION_MARKER: &str = "\n[truncated: response exceeded the fetch limit]";
+
+/// Converts a non-2xx response into an error instead of reporting the error
+/// page / rejected write as successful tool output.
+fn check_status(status: reqwest::StatusCode, url: &str, body: String) -> Result<String, ToolError> {
+    if status.is_success() {
+        return Ok(body);
+    }
+    let preview: String = body.chars().take(ERROR_BODY_PREVIEW_CHARS).collect();
+    Err(ToolError::ExecutionFailed(format!(
+        "HTTP {status} for {url}: {preview}"
+    )))
+}
+
+/// Appends [`TRUNCATION_MARKER`] when the bounded reader hit its cap.
+fn mark_truncated(mut body: String, truncated: bool) -> String {
+    if truncated {
+        body.push_str(TRUNCATION_MARKER);
+    }
+    body
+}
+
 /// HTTP request tool (GET/POST) with SSRF protection.
 pub struct HTTPTool {
     /// Per-request timeout handed to the per-request pinned client.
@@ -44,8 +71,10 @@ impl HTTPTool {
         // SSRF: guarded_get resolves once, validates every answer, pins the validated
         // IPs, then follows redirects manually with the same treatment per hop.
         let resp = guarded_get(url, !self.allow_private_ips, Some(self.timeout)).await?;
-        let (body, _) = read_body_bounded(resp, MAX_FETCH_BYTES).await?;
-        Ok(body)
+        let status = resp.status();
+        let (body, truncated) = read_body_bounded(resp, MAX_FETCH_BYTES).await?;
+        let body = check_status(status, url, body)?;
+        Ok(mark_truncated(body, truncated))
     }
 
     /// Sends a POST request with a JSON body (single hop, IP-pinned SSRF guard).
@@ -54,8 +83,11 @@ impl HTTPTool {
         // plus IP pinning still closes the DNS-rebinding window on this single hop.
         let resp =
             guarded_post_json(url, &body, !self.allow_private_ips, Some(self.timeout)).await?;
-        let (text, _) = read_body_bounded(resp, MAX_FETCH_BYTES).await?;
-        Ok(text)
+        let status = resp.status();
+        let (text, truncated) = read_body_bounded(resp, MAX_FETCH_BYTES).await?;
+        // An unfollowed 3xx is a failed write: surface it instead of Ok(body).
+        let text = check_status(status, url, text)?;
+        Ok(mark_truncated(text, truncated))
     }
 }
 
@@ -182,5 +214,58 @@ mod tests {
             .run(r#"{"url":"http://x","method":"put"}"#.to_string())
             .await;
         assert!(r.is_err());
+    }
+
+    /// Serves one fixed HTTP response on a loopback listener and returns its address.
+    async fn one_shot_server(response: String) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_get_returns_error_for_http_error_status() {
+        let addr = one_shot_server(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".to_string(),
+        )
+        .await;
+        let tool = HTTPTool::new().with_allow_private_ips(true);
+        let error = tool
+            .get(&format!("http://{addr}/missing"))
+            .await
+            .expect_err("404 must not be reported as successful output");
+        assert!(error.to_string().contains("404"), "got: {error}");
+    }
+
+    #[tokio::test]
+    async fn test_post_returns_error_for_unfollowed_redirect() {
+        let addr = one_shot_server(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/\r\nContent-Length: 0\r\n\r\n"
+                .to_string(),
+        )
+        .await;
+        let tool = HTTPTool::new().with_allow_private_ips(true);
+        let error = tool
+            .post(&format!("http://{addr}/write"), serde_json::json!({"x": 1}))
+            .await
+            .expect_err("an unfollowed POST redirect must not be reported as success");
+        assert!(error.to_string().contains("302"), "got: {error}");
+    }
+
+    #[test]
+    fn test_truncation_marker_distinguishes_truncated_bodies() {
+        assert_eq!(mark_truncated("complete".to_string(), false), "complete");
+        let truncated = mark_truncated("partial".to_string(), true);
+        assert!(truncated.starts_with("partial"));
+        assert!(truncated.contains(TRUNCATION_MARKER));
     }
 }

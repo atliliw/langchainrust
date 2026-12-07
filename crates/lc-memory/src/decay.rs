@@ -307,7 +307,20 @@ impl ForgettingMemory {
                 name: LEDGER.to_string(),
                 reason: format!("serialize ledger: {e}"),
             })?;
-        fs::write(path, raw)?;
+        // Write-then-rename: an interrupted in-place write used to leave a
+        // truncated JSON file that no later load could parse. A unique temp name
+        // keeps concurrent processes from sharing a partial file.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        {
+            use std::io::Write as _;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(raw.as_bytes())?;
+            file.sync_all()?;
+        }
+        if let Err(error) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
         Ok(())
     }
 

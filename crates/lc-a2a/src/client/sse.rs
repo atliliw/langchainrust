@@ -21,16 +21,16 @@ use super::A2AError;
 pub(crate) const DEFAULT_SSE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Hard cap on the buffered bytes of an SSE frame that has not yet been
-/// terminated by a blank line (`\n\n`) (F-02).
+/// terminated by a blank line (`\n\n` / `\r\n\r\n`) (F-02).
 ///
 /// `A2aSseParser::feed` accumulates incoming bytes in `buffer` and only
-/// consumes them once a `\n\n` terminator is seen. Without a cap, a peer that
-/// streams an endless `data:` line (or any bytes) and never emits a blank line
-/// grows the buffer without bound — a memory-exhaustion DoS. When the buffer
-/// would exceed this ceiling, the stream is treated as hostile: the buffer is
-/// dropped and an error is surfaced instead of an OOM. A single legitimate SSE
-/// frame is small (an A2A notification payload), so 1 MiB is far above any real
-/// frame while hard-bounding memory.
+/// consumes them once a blank-line terminator is seen. Without a cap, a peer
+/// that streams an endless `data:` line (or any bytes) and never emits a blank
+/// line grows the buffer without bound — a memory-exhaustion DoS. When the
+/// buffer would exceed this ceiling, the stream is treated as hostile: the
+/// buffer is dropped and an error is surfaced instead of an OOM. A single
+/// legitimate SSE frame is small (an A2A notification payload), so 1 MiB is far
+/// above any real frame while hard-bounding memory.
 const SSE_MAX_BUFFER_BYTES: usize = 1 << 20;
 
 /// First reconnect delay after a transport break (0.27.0 T3 #95).
@@ -91,6 +91,67 @@ pub(crate) struct SseReconnect {
     pub(crate) max_attempts: usize,
 }
 
+/// Incremental UTF-8 decoder for a byte stream delivered in arbitrary chunks
+/// (FA-67).
+///
+/// `String::from_utf8_lossy` on each network chunk corrupts a multibyte
+/// character split across a TCP/HTTP boundary because the incomplete prefix is
+/// replaced with U+FFFD before the rest arrives. This decoder retains the
+/// incomplete tail (at most three bytes) until the next chunk completes it.
+/// Genuinely invalid byte sequences are still replaced — only *incomplete*
+/// sequences are buffered.
+#[derive(Debug, Default)]
+struct Utf8ChunkDecoder {
+    /// Incomplete trailing multibyte sequence carried over from the last chunk.
+    tail: Vec<u8>,
+}
+
+impl Utf8ChunkDecoder {
+    /// Feed one chunk and return every complete UTF-8 sequence decoded from it
+    /// (plus any completed tail), leaving an incomplete sequence buffered.
+    fn push(&mut self, chunk: &[u8]) -> String {
+        let mut bytes = std::mem::take(&mut self.tail);
+        bytes.extend_from_slice(chunk);
+        let mut out = String::with_capacity(bytes.len());
+        let mut start = 0;
+        loop {
+            match std::str::from_utf8(&bytes[start..]) {
+                Ok(text) => {
+                    out.push_str(text);
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    // The prefix is known-valid UTF-8.
+                    out.push_str(
+                        std::str::from_utf8(&bytes[start..start + valid])
+                            .expect("valid_up_to must delimit valid UTF-8"),
+                    );
+                    match err.error_len() {
+                        // Invalid bytes: replace them lossily and keep going.
+                        Some(invalid) => {
+                            out.push('\u{FFFD}');
+                            start += valid + invalid;
+                        }
+                        // Incomplete sequence at the end: keep it for the next
+                        // chunk instead of lossily decoding it now.
+                        None => {
+                            self.tail = bytes[start + valid..].to_vec();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Drop any buffered partial sequence (a reconnect starts a fresh stream).
+    fn clear(&mut self) {
+        self.tail.clear();
+    }
+}
+
 /// A live SSE connection to an A2A server (P2-1).
 ///
 /// Consume it with [`A2ASseStream::next`], which yields one
@@ -99,6 +160,9 @@ pub(crate) struct SseReconnect {
 pub struct A2ASseStream {
     response: reqwest::Response,
     parser: A2aSseParser,
+    /// Incremental UTF-8 decoder retaining incomplete multibyte sequences
+    /// between network chunks (FA-67).
+    decoder: Utf8ChunkDecoder,
     pending: VecDeque<TaskPushNotification>,
     /// Self-heal config; `None` keeps the legacy "break surfaces at once" path.
     reconnect: Option<SseReconnect>,
@@ -122,6 +186,7 @@ impl A2ASseStream {
         Self {
             response,
             parser: A2aSseParser::new(),
+            decoder: Utf8ChunkDecoder::default(),
             pending: VecDeque::new(),
             reconnect,
             reconnect_left,
@@ -148,7 +213,11 @@ impl A2ASseStream {
             // silently stops sending can't hang the caller forever.
             match tokio::time::timeout(self.idle_timeout, self.response.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    let text = String::from_utf8_lossy(&chunk);
+                    // FA-67: decode incrementally. A UTF-8 sequence split
+                    // across two network chunks is retained in the decoder and
+                    // completed by the next chunk — it is never lossily replaced
+                    // in the middle of a valid character.
+                    let text = self.decoder.push(&chunk);
                     // F-02: a runaway stream whose frame never terminates must
                     // surface as an error (bounded buffer) rather than growing
                     // memory without bound. It is treated as fatal — no
@@ -231,6 +300,9 @@ impl A2ASseStream {
                     // Seed it with the replay id so a further reconnect (if the
                     // new stream also breaks) stays pinned to the same offset.
                     self.parser = A2aSseParser::with_last_event_id(last_event_id.clone());
+                    // FA-67: a partial UTF-8 sequence from the old connection is
+                    // garbage; the new connection starts on a byte boundary.
+                    self.decoder.clear();
                     return true;
                 }
                 Ok(Ok(resp)) => {
@@ -255,8 +327,9 @@ impl A2ASseStream {
 /// Incremental parser for A2A SSE event frames.
 ///
 /// Mirrors the SSE parsing in `lc-providers/src/openai/sse.rs`: events are
-/// terminated by a blank line (`\n\n`), and the payload is the `data:` field
-/// (multi-line `data:` fields are joined with newlines per the SSE spec).
+/// terminated by a blank line (LF, CRLF, or a mixed pair), and the payload is
+/// the `data:` field (multi-line `data:` fields are joined with newlines per
+/// the SSE spec).
 struct A2aSseParser {
     buffer: String,
     /// Most recent SSE `id:` field seen (0.27.0 T3 #100 event replay). Per the
@@ -294,14 +367,18 @@ impl A2aSseParser {
     /// and skipped; only transport-level errors surface to the caller.
     ///
     /// F-02: a frame that accumulates beyond [`SSE_MAX_BUFFER_BYTES`] without a
-    /// `\n\n` terminator is a hostile/runaway stream — the buffer is dropped
+    /// blank-line terminator is a hostile/runaway stream — the buffer is dropped
     /// and `Err` is returned so the caller surfaces a clean error instead of
     /// letting memory grow without bound.
+    ///
+    /// FA-68: both LF (`\n\n`) and CRLF (`\r\n\r\n`) blank lines terminate an
+    /// event; line endings are normalized before fields are interpreted.
     fn feed(&mut self, chunk: &str) -> Result<Vec<TaskPushNotification>, String> {
         // The bound is on the *un-terminated* tail: the check happens before
         // `push_str`, so a legitimate chunk carrying complete frame(s) that the
         // drain loop below consumes never trips it. Only an endless frame (no
-        // `\n\n`) accumulates across chunks and eventually exceeds the ceiling.
+        // blank line) accumulates across chunks and eventually exceeds the
+        // ceiling.
         if self.buffer.len().saturating_add(chunk.len()) > SSE_MAX_BUFFER_BYTES {
             self.buffer.clear();
             return Err(format!(
@@ -310,9 +387,13 @@ impl A2aSseParser {
         }
         self.buffer.push_str(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buffer.find("\n\n") {
-            let event_text: String = self.buffer[..pos].to_string();
-            self.buffer.drain(..=pos + 1);
+        while let Some((end, terminator_len)) = find_event_boundary(&self.buffer) {
+            let event_text: String = self.buffer[..end].to_string();
+            self.buffer.drain(..end + terminator_len);
+            // FA-68: normalize CRLF (and bare CR) before splitting into fields,
+            // so `data:`/`id:` lines parse identically regardless of the
+            // server's line-ending convention.
+            let event_text = event_text.replace("\r\n", "\n").replace('\r', "\n");
 
             // T3 #100: the `id:` field names this event for `Last-Event-ID`
             // replay. It persists (per SSE) until a later event sets a new one.
@@ -341,6 +422,61 @@ impl A2aSseParser {
             }
         }
         Ok(out)
+    }
+}
+
+/// Find the first blank-line event boundary in an SSE buffer.
+///
+/// Returns `(event_end, terminator_len)`: the event body is `buffer[..event_end]`
+/// and the next event starts after `event_end + terminator_len`. LF, CRLF, and
+/// mixed pairs are accepted (FA-68); a trailing `\r` that could still become a
+/// CRLF is left in the buffer until the next chunk (`None`).
+fn find_event_boundary(buffer: &str) -> Option<(usize, usize)> {
+    let bytes = buffer.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let first = line_ending_len(bytes, i);
+        let first = match first {
+            Some(0) => {
+                // Not a line terminator.
+                i += 1;
+                continue;
+            }
+            Some(len) => len,
+            // `\r` at the very end of the buffer: wait for a possible `\n`.
+            None => return None,
+        };
+        let next = i + first;
+        let second = line_ending_len(bytes, next);
+        match second {
+            // A blank line: the first terminator is immediately followed by a
+            // second one, which is the event boundary.
+            Some(len) if len > 0 => return Some((i, first + len)),
+            // The first terminator ended a normal line; continue scanning.
+            Some(_) => i = next,
+            // A `\r` ending the buffer after a complete line: wait for its `\n`.
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Length of the line terminator starting at `pos`, if any.
+///
+/// - `Some(0)`: not a line terminator.
+/// - `Some(1)`: `\n` or a bare `\r`.
+/// - `Some(2)`: `\r\n`.
+/// - `None`: `\r` is the last byte of the buffer, so it may yet become `\r\n`.
+fn line_ending_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    match bytes.get(pos) {
+        None => Some(0),
+        Some(b'\n') => Some(1),
+        Some(b'\r') => match bytes.get(pos + 1) {
+            Some(b'\n') => Some(2),
+            Some(_) => Some(1),
+            None => None,
+        },
+        Some(_) => Some(0),
     }
 }
 
@@ -423,5 +559,84 @@ mod tests {
         assert_eq!(sse_reconnect_backoff(1000), SSE_RECONNECT_MAX_DELAY);
         // The cap equals the named maximum.
         assert_eq!(sse_reconnect_backoff(5), SSE_RECONNECT_MAX_DELAY);
+    }
+
+    // ---- FA-67: incremental UTF-8 decoding ----
+
+    #[test]
+    fn utf8_decoder_retains_a_multibyte_sequence_split_between_chunks() {
+        let text = "事件完成✅";
+        let bytes = text.as_bytes();
+        // Split one byte into the second three-byte character.
+        let mut decoder = Utf8ChunkDecoder::default();
+        let first = decoder.push(&bytes[..4]);
+        let second = decoder.push(&bytes[4..]);
+        let joined = format!("{first}{second}");
+        assert_eq!(joined, text);
+        assert!(
+            !joined.contains('\u{FFFD}'),
+            "a split character must not be lossily decoded: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn utf8_decoder_reassembles_a_value_delivered_one_byte_per_chunk() {
+        let text = "多字节流";
+        let mut decoder = Utf8ChunkDecoder::default();
+        let mut joined = String::new();
+        for byte in text.as_bytes() {
+            joined.push_str(&decoder.push(&[*byte]));
+        }
+        assert_eq!(joined, text);
+    }
+
+    #[test]
+    fn utf8_decoder_still_replaces_genuinely_invalid_bytes() {
+        let mut decoder = Utf8ChunkDecoder::default();
+        assert_eq!(decoder.push(&[0xff]), "\u{FFFD}");
+        // A valid remainder is decoded normally.
+        assert_eq!(decoder.push(b"ok"), "ok");
+    }
+
+    // ---- FA-68: CRLF event boundaries ----
+
+    #[test]
+    fn parser_accepts_crlf_event_boundaries() {
+        let mut p = A2aSseParser::new();
+        let events = p
+            .feed(
+                "event: status-update\r\n\
+                 data: {\"kind\":\"status-update\",\"id\":\"t1\",\"status\":\"completed\"}\r\n\r\n",
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id(), "t1");
+    }
+
+    #[test]
+    fn parser_waits_for_a_crlf_boundary_split_between_chunks() {
+        let mut p = A2aSseParser::new();
+        // The blank line is split as `\r\n\r` + `\n`.
+        let first = p
+            .feed("data: {\"kind\":\"status-update\",\"id\":\"t1\",\"status\":\"working\"}\r\n\r")
+            .unwrap();
+        assert!(first.is_empty(), "an incomplete CRLF boundary must wait");
+        let events = p.feed("\n").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id(), "t1");
+    }
+
+    #[test]
+    fn parser_normalizes_mixed_line_endings_in_data_lines() {
+        // Multi-line `data:` fields joined with LF even when the server mixes
+        // CRLF and LF line endings.
+        let mut p = A2aSseParser::new();
+        let events = p
+            .feed(
+                "data: {\"kind\":\"status-update\",\r\ndata: \"id\":\"t1\",\"status\":\"working\"}\n\n",
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id(), "t1");
     }
 }

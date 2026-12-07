@@ -194,7 +194,24 @@ impl PlanExecuteAgent {
                     }
                 };
 
-                match self.execute_step(&step_desc, config).await {
+                // FA-110: carry the objective and every completed step's result
+                // into this step's input so dependent steps can use earlier
+                // outputs ("search for a document" → "summarize the document").
+                let prior_results: Vec<(String, String)> = plan
+                    .steps
+                    .iter()
+                    .filter(|s| s.id != step_id && s.status == StepStatus::Completed)
+                    .filter_map(|s| {
+                        s.result
+                            .as_ref()
+                            .map(|result| (s.description.clone(), result.clone()))
+                    })
+                    .collect();
+
+                match self
+                    .execute_step(objective, &step_desc, &prior_results, config)
+                    .await
+                {
                     Ok(result) => {
                         record_decision(ctx, || {
                             DecisionEvent::new(DecisionKind::Stage)
@@ -327,9 +344,15 @@ impl PlanExecuteAgent {
     ///
     /// T6 (v0.23.0): `config` is forwarded to the executor so per-step LLM calls
     /// share the same callbacks/OTel trace as the planning calls.
+    ///
+    /// FA-110: the executor input contains the objective, the results of all
+    /// previously completed steps, and the current step, so dependent steps can
+    /// build on earlier outputs instead of running blind.
     async fn execute_step(
         &self,
+        objective: &str,
         step: &str,
+        prior_results: &[(String, String)],
         config: Option<&lc_core::runnables::RunnableConfig>,
     ) -> Result<String, PlanExecuteError> {
         let agent: Arc<dyn BaseAgent> = match &self.agent_factory {
@@ -341,11 +364,43 @@ impl PlanExecuteAgent {
             )) as Arc<dyn BaseAgent>,
         };
         let executor = AgentExecutor::new(agent, self.tools.clone()).with_max_iterations(5);
+        let input = build_step_input(objective, step, prior_results);
         executor
-            .invoke_with_config(step.to_string(), config.cloned())
+            .invoke_with_config(input, config.cloned())
             .await
             .map_err(|e| PlanExecuteError::StepExecutionError(e.to_string()))
     }
+}
+
+/// Builds the per-step executor input (FA-110).
+///
+/// The objective and every completed step's result are included ahead of the
+/// current step so the step agent has the context produced by earlier steps.
+fn build_step_input(objective: &str, step: &str, prior_results: &[(String, String)]) -> String {
+    let mut input = String::new();
+    input.push_str("Objective:\n");
+    input.push_str(objective.trim());
+    input.push_str("\n\n");
+
+    if !prior_results.is_empty() {
+        input.push_str("Completed step results (use these as context):\n");
+        for (index, (description, result)) in prior_results.iter().enumerate() {
+            input.push_str(&format!(
+                "{}. {}\nResult: {}\n",
+                index + 1,
+                description.trim(),
+                result.trim()
+            ));
+        }
+        input.push('\n');
+    }
+
+    input.push_str("Current step:\n");
+    input.push_str(step.trim());
+    input.push_str(
+        "\n\nComplete only the current step, using the completed results above when relevant.",
+    );
+    input
 }
 
 #[cfg(test)]
@@ -380,7 +435,88 @@ mod tests {
     async fn test_execute_step_uses_agent_factory() {
         let agent = PlanExecuteAgent::new(OpenAIChat::new(OpenAIConfig::default()), vec![])
             .with_agent_factory(Arc::new(|| Arc::new(FakeAgent) as Arc<dyn BaseAgent>));
-        let result = agent.execute_step("step 1", None).await.unwrap();
+        let result = agent
+            .execute_step("objective", "step 1", &[], None)
+            .await
+            .unwrap();
         assert_eq!(result, "executed by factory");
+    }
+
+    /// Mock agent that records the `inputs` map it is invoked with.
+    struct CapturingAgent {
+        inputs: Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
+    }
+
+    #[async_trait]
+    impl BaseAgent for CapturingAgent {
+        async fn plan(
+            &self,
+            _intermediate_steps: &[AgentStep],
+            inputs: &HashMap<String, String>,
+            _config: Option<&lc_core::runnables::RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.inputs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(inputs.clone());
+            Ok(AgentOutput::Finish(AgentFinish::new(
+                "done".to_string(),
+                String::new(),
+            )))
+        }
+    }
+
+    /// FA-110: the objective and earlier step results must reach the step agent.
+    #[tokio::test]
+    async fn test_execute_step_includes_objective_and_prior_results() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_for_factory = captured.clone();
+        let agent = PlanExecuteAgent::new(OpenAIChat::new(OpenAIConfig::default()), vec![])
+            .with_agent_factory(Arc::new(move || {
+                Arc::new(CapturingAgent {
+                    inputs: captured_for_factory.clone(),
+                }) as Arc<dyn BaseAgent>
+            }));
+
+        let prior = vec![(
+            "search for a document".to_string(),
+            "document 42: the answer is 42".to_string(),
+        )];
+        agent
+            .execute_step(
+                "Find then summarize the document",
+                "summarize it",
+                &prior,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let captured = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(captured.len(), 1);
+        let input = &captured[0]["input"];
+        assert!(
+            input.contains("Find then summarize the document"),
+            "objective missing from step input: {input}"
+        );
+        assert!(
+            input.contains("search for a document") && input.contains("document 42"),
+            "prior step description/result missing from step input: {input}"
+        );
+        assert!(
+            input.contains("summarize it"),
+            "current step missing from step input: {input}"
+        );
+    }
+
+    /// The first step still receives the objective even with no prior results.
+    #[test]
+    fn test_build_step_input_first_step_has_objective() {
+        let input = build_step_input("Objective text", "first step", &[]);
+        assert!(input.contains("Objective text"));
+        assert!(input.contains("first step"));
+        assert!(!input.contains("Completed step results"));
     }
 }

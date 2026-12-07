@@ -224,6 +224,11 @@ impl VectorStore for InMemoryVectorStore {
             .await
     }
 
+    fn upsert_is_in_place(&self) -> bool {
+        // The override replaces entries in the map under one lock.
+        true
+    }
+
     async fn upsert_documents_in_namespace(
         &self,
         documents: Vec<Document>,

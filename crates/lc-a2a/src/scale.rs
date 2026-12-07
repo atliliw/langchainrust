@@ -410,6 +410,11 @@ impl Default for CircuitBreakerConfig {
 /// admitted (`HalfOpen`); a success resets to `Closed`, another failure trips
 /// it straight back `Open`. Shared via the interior lock, so a fleet of
 /// concurrent callers is throttled collectively.
+///
+/// FA-71: an admitted probe that is never recorded (the routed call was
+/// cancelled, or the caller did not execute the route) is treated as abandoned
+/// after `open_duration`, and the next request becomes a fresh probe. This
+/// keeps one stuck probe from blocking the agent forever.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     config: CircuitBreakerConfig,
@@ -425,6 +430,12 @@ struct BreakerInner {
     /// every other request is refused so only ONE probe probes the recovering
     /// backend at a time (B7 guard — previously concurrent callers all passed).
     probe_in_flight: bool,
+    /// When the in-flight half-open probe was admitted (FA-71). A probe that is
+    /// never recorded — the caller was cancelled before executing the route, or
+    /// obtained a route and never used it — is considered abandoned once it has
+    /// been in flight for `open_duration`, so it cannot block the agent
+    /// forever.
+    probe_started_at: Option<Instant>,
 }
 
 impl CircuitBreaker {
@@ -437,6 +448,7 @@ impl CircuitBreaker {
                 consecutive_failures: 0,
                 opened_at: None,
                 probe_in_flight: false,
+                probe_started_at: None,
             }),
         }
     }
@@ -448,13 +460,33 @@ impl CircuitBreaker {
     /// probe) and transitions to `HalfOpen`. While that probe is in flight,
     /// every other request is refused; it is released by
     /// [`Self::record_success`] / [`Self::record_failure`].
+    ///
+    /// FA-71: a probe that is admitted but never recorded (the routed future
+    /// was cancelled, or the caller never executed the route) would otherwise
+    /// hold `probe_in_flight` forever. A probe in flight for at least
+    /// `open_duration` is treated as abandoned: the next request is admitted as
+    /// a fresh probe, so a recovered agent becomes reachable again without the
+    /// caller having to report an outcome.
     pub fn allow_request(&self) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.state {
             BreakerState::Closed => true,
             BreakerState::HalfOpen => {
-                // A probe is already probing; drain the rest until it reports.
-                !inner.probe_in_flight
+                if inner.probe_in_flight {
+                    let abandoned = inner
+                        .probe_started_at
+                        .is_none_or(|at| at.elapsed() >= self.config.open_duration);
+                    if !abandoned {
+                        // A live probe is already probing; drain the rest.
+                        return false;
+                    }
+                    // Release the abandoned probe and let this caller probe.
+                    inner.probe_started_at = Some(Instant::now());
+                    return true;
+                }
+                inner.probe_in_flight = true;
+                inner.probe_started_at = Some(Instant::now());
+                true
             }
             BreakerState::Open => {
                 let reopened = inner
@@ -463,6 +495,7 @@ impl CircuitBreaker {
                 if reopened {
                     inner.state = BreakerState::HalfOpen;
                     inner.probe_in_flight = true;
+                    inner.probe_started_at = Some(Instant::now());
                     return true;
                 }
                 false
@@ -477,6 +510,7 @@ impl CircuitBreaker {
         inner.consecutive_failures = 0;
         inner.opened_at = None;
         inner.probe_in_flight = false;
+        inner.probe_started_at = None;
     }
 
     /// Record a failed call; trips `Open` once the threshold is reached.
@@ -487,6 +521,7 @@ impl CircuitBreaker {
     pub fn record_failure(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.probe_in_flight = false;
+        inner.probe_started_at = None;
         if inner.state == BreakerState::HalfOpen {
             inner.state = BreakerState::Open;
             inner.opened_at = Some(Instant::now());
@@ -888,6 +923,10 @@ impl AgentFleet {
     /// [`CircuitBreaker::allow_request`] only mutates state when it returns
     /// `true`, so probing candidates in order cannot leak a half-open probe:
     /// the first admitted candidate is the one returned.
+    ///
+    /// FA-71: a returned route that is never executed leaves the admitted
+    /// half-open probe in flight, but [`CircuitBreaker`] releases an abandoned
+    /// probe after `open_duration`, so the agent cannot stay blocked forever.
     fn first_admitting(&self, candidates: &[AgentCard]) -> Option<AgentCard> {
         for card in candidates {
             match self.breaker(&card.url) {
@@ -1151,6 +1190,45 @@ mod tests {
             "a failing half-open probe must immediately re-trip open"
         );
         assert!(!breaker.allow_request());
+    }
+
+    #[test]
+    fn abandoned_half_open_probe_is_released_after_open_duration() {
+        // FA-71: a probe that is admitted but never recorded (cancelled route /
+        // never-executed route) must not block the agent forever. After
+        // `open_duration` a fresh probe is admitted instead of rejecting every
+        // request indefinitely.
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration: Duration::from_millis(10),
+        });
+        breaker.record_failure();
+        assert_eq!(breaker.state(), BreakerState::Open);
+
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(breaker.allow_request(), "the initial probe is admitted");
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+        assert!(
+            !breaker.allow_request(),
+            "a live probe still drains concurrent requests"
+        );
+
+        // The probe is never recorded (the caller was cancelled). Once it has
+        // been in flight for open_duration it is treated as abandoned.
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            breaker.allow_request(),
+            "an abandoned probe must be released so recovery can proceed"
+        );
+        assert_eq!(breaker.state(), BreakerState::HalfOpen);
+        assert!(
+            !breaker.allow_request(),
+            "the released slot admits exactly one fresh probe"
+        );
+
+        breaker.record_success();
+        assert_eq!(breaker.state(), BreakerState::Closed);
+        assert!(breaker.allow_request());
     }
 
     #[test]

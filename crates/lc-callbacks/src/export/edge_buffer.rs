@@ -1,6 +1,7 @@
 //! Bounded on-disk FIFO queue for export batches that could not be delivered.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use super::batch::{ExportError, ExportEvent};
@@ -14,6 +15,12 @@ const FILE_PREFIX: &str = "batch-";
 /// File-name suffix for buffered batches.
 const FILE_SUFFIX: &str = ".json";
 
+/// Process-local counter distinguishing `EdgeBuffer` instances opened on the
+/// same directory. Combined with the process id, it keeps two independent
+/// instances (or two processes) from choosing the same file name before either
+/// has written anything.
+static INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Queue bookkeeping guarded by the buffer's mutex.
 struct EdgeState {
     /// Sequence number handed to the next buffered batch.
@@ -24,10 +31,13 @@ struct EdgeState {
 
 /// A bounded, on-disk FIFO queue of undelivered export batches.
 ///
-/// Each batch is one JSON file named `batch-<seq>.json`; ordering is by the
-/// zero-padded sequence number, so replaying the queue reproduces the order the
-/// events were produced in. The queue survives a process restart: [`open`]
-/// resumes numbering after the highest sequence already on disk.
+/// Each batch is one JSON file named `batch-<seq>-<instance>.json`; ordering
+/// is by the zero-padded sequence number (ties broken by the name), so
+/// replaying the queue reproduces the order the events were produced in. The
+/// `instance` component (`pid-counter`) keeps independently opened buffers on
+/// the same directory from overwriting each other's first batch. The queue
+/// survives a process restart: [`open`] resumes numbering after the highest
+/// sequence already on disk.
 ///
 /// # Overflow policy — drop oldest
 ///
@@ -49,6 +59,10 @@ struct EdgeState {
 pub struct EdgeBuffer {
     dir: PathBuf,
     max_entries: usize,
+    /// Unique `pid-counter` component appended to every batch file name, so
+    /// independently opened instances on one directory cannot overwrite each
+    /// other's first batch.
+    instance: String,
     state: Mutex<EdgeState>,
 }
 
@@ -66,9 +80,15 @@ impl EdgeBuffer {
             .last()
             .map(|(seq, _)| seq + 1)
             .unwrap_or(1);
+        let instance = format!(
+            "{}-{}",
+            std::process::id(),
+            INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         Ok(Self {
             dir,
             max_entries: max_entries.max(1),
+            instance,
             state: Mutex::new(EdgeState {
                 next_seq,
                 dropped: 0,
@@ -101,9 +121,10 @@ impl EdgeBuffer {
             state.next_seq += 1;
             seq
         };
-        let path = self
-            .dir
-            .join(format!("{FILE_PREFIX}{seq:020}{FILE_SUFFIX}"));
+        let path = self.dir.join(format!(
+            "{FILE_PREFIX}{seq:020}-{}{FILE_SUFFIX}",
+            self.instance
+        ));
         std::fs::write(&path, &bytes)
             .map_err(|e| ExportError::Io(format!("write {}: {e}", path.display())))?;
         self.enforce_capacity()
@@ -194,15 +215,19 @@ impl EdgeBuffer {
                 out.push((seq, entry.path()));
             }
         }
-        out.sort_by_key(|(seq, _)| *seq);
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(out)
     }
 }
 
-/// Extract the sequence number from a `batch-<seq>.json` file name.
+/// Extract the sequence number from a `batch-<seq>-<instance>.json` file name.
+///
+/// Also accepts the older `batch-<seq>.json` form (`<instance>` optional).
 fn parse_seq(name: &str) -> Option<u64> {
     name.strip_prefix(FILE_PREFIX)?
         .strip_suffix(FILE_SUFFIX)?
+        .split('-')
+        .next()?
         .parse()
         .ok()
 }
@@ -234,6 +259,37 @@ mod tests {
         assert_eq!(queued[0].1[0].id, "a1", "oldest batch first");
         assert_eq!(queued[0].1[1].id, "a2");
         assert_eq!(queued[1].1[0].id, "b1");
+    }
+
+    #[test]
+    fn independently_opened_buffers_do_not_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        // Both instances scan the empty directory and start at sequence 1; a
+        // shared file name would make the second push truncate the first batch.
+        let first = EdgeBuffer::open(dir.path(), 8).unwrap();
+        let second = EdgeBuffer::open(dir.path(), 8).unwrap();
+
+        first.push(&batch(&["from-first"])).unwrap();
+        second.push(&batch(&["from-second"])).unwrap();
+
+        assert_eq!(first.len(), 2, "both independently written batches survive");
+        let ids: Vec<String> = first
+            .batches()
+            .unwrap()
+            .into_iter()
+            .map(|(_, batch)| batch[0].id.clone())
+            .collect();
+        assert!(ids.contains(&"from-first".to_string()), "got {ids:?}");
+        assert!(ids.contains(&"from-second".to_string()), "got {ids:?}");
+    }
+
+    #[test]
+    fn parse_seq_accepts_legacy_and_instance_file_names() {
+        assert_eq!(parse_seq("batch-00000000000000000001.json"), Some(1));
+        assert_eq!(
+            parse_seq("batch-00000000000000000042-1234-7.json"),
+            Some(42)
+        );
     }
 
     #[test]

@@ -59,10 +59,19 @@ impl DocumentLoader for CSVLoader {
         };
 
         // §3.2 (LOW): resolve the content column index once, outside the record
-        // loop — it does not change per row.
+        // loop — it does not change per row. FA-33: validate it against the
+        // header before iterating, so a header-only file (or a misspelled
+        // column) still reports the documented error instead of returning an
+        // empty successful result.
         let content_idx = headers
             .iter()
-            .position(|h| h == self.content_column.as_str());
+            .position(|h| h == self.content_column.as_str())
+            .ok_or_else(|| {
+                LoaderError::CsvError(format!(
+                    "content column '{}' does not exist in CSV file",
+                    self.content_column
+                ))
+            })?;
 
         for result in reader.records() {
             let record = match result {
@@ -70,39 +79,31 @@ impl DocumentLoader for CSVLoader {
                 Err(e) => return Err(LoaderError::CsvError(e.to_string())),
             };
 
-            if let Some(idx) = content_idx {
-                // Get the content
-                let content = record.get(idx).unwrap_or_default().to_string();
+            // Get the content
+            let content = record.get(content_idx).unwrap_or_default().to_string();
 
-                // Skip this row if the content is empty
-                if content.is_empty() {
-                    continue;
-                }
-
-                // Create the document content, including all columns of the CSV row
-                let mut document = Document::new(content);
-
-                // Add the values of all columns as metadata
-                for (i, header) in headers.iter().enumerate() {
-                    let value = record.get(i).unwrap_or_default().to_string();
-                    document = document.with_metadata(header.to_string(), value);
-                }
-
-                // Add the file source information
-                document =
-                    document.with_metadata("source".to_string(), self.path.display().to_string());
-                document = document.with_metadata("format".to_string(), "csv".to_string());
-                document = document
-                    .with_metadata("content_column".to_string(), self.content_column.clone());
-
-                documents.push(document);
-            } else {
-                // Return an error if the content column does not exist
-                return Err(LoaderError::CsvError(format!(
-                    "content column '{}' does not exist in CSV file",
-                    self.content_column
-                )));
+            // Skip this row if the content is empty
+            if content.is_empty() {
+                continue;
             }
+
+            // Create the document content, including all columns of the CSV row
+            let mut document = Document::new(content);
+
+            // Add the values of all columns as metadata
+            for (i, header) in headers.iter().enumerate() {
+                let value = record.get(i).unwrap_or_default().to_string();
+                document = document.with_metadata(header.to_string(), value);
+            }
+
+            // Add the file source information
+            document =
+                document.with_metadata("source".to_string(), self.path.display().to_string());
+            document = document.with_metadata("format".to_string(), "csv".to_string());
+            document =
+                document.with_metadata("content_column".to_string(), self.content_column.clone());
+
+            documents.push(document);
         }
 
         Ok(documents)
@@ -134,6 +135,22 @@ mod tests {
 
         assert!(result.is_err());
         match result.unwrap_err() {
+            LoaderError::CsvError(msg) => assert!(msg.contains("does not exist")),
+            _ => panic!("Expected CsvError"),
+        }
+    }
+
+    /// FA-33: the missing-column check must run even when there are no records,
+    /// so a header-only file reports the documented error instead of an empty
+    /// successful load.
+    #[tokio::test]
+    async fn test_csv_loader_header_only_missing_column_errors() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        writeln!(temp_file, "col1,col2").unwrap();
+
+        let loader = CSVLoader::new(temp_file.path(), "content");
+        let err = loader.load().await.unwrap_err();
+        match err {
             LoaderError::CsvError(msg) => assert!(msg.contains("does not exist")),
             _ => panic!("Expected CsvError"),
         }

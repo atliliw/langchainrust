@@ -42,7 +42,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    encode_path_segment, validate_namespace, Document, SearchResult, VectorStore, VectorStoreError,
+    encode_path_segment, namespaced_storage_key, validate_namespace, Document, SearchResult,
+    VectorStore, VectorStoreError,
 };
 
 /// Reserved Elasticsearch `_source` field that carries a document's namespace.
@@ -58,7 +59,7 @@ const METADATA_FIELD: &str = "metadata";
 const DEFAULT_VECTOR_FIELD: &str = "embedding";
 
 /// Elasticsearch / OpenSearch connection and index configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ElasticsearchConfig {
     /// Base URL of the cluster, e.g. `http://localhost:9200`.
     pub url: String,
@@ -74,6 +75,22 @@ pub struct ElasticsearchConfig {
     pub vector_field: String,
     /// Vector dimension declared in the index mapping.
     pub dims: usize,
+}
+
+impl std::fmt::Debug for ElasticsearchConfig {
+    /// FA-134: username is not secret, but the password and API key never
+    /// appear; only whether each is configured.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElasticsearchConfig")
+            .field("url", &self.url)
+            .field("index", &self.index)
+            .field("username", &self.username)
+            .field("password", &crate::redacted_secret(self.password.is_some()))
+            .field("api_key", &crate::redacted_secret(self.api_key.is_some()))
+            .field("vector_field", &self.vector_field)
+            .field("dims", &self.dims)
+            .finish()
+    }
 }
 
 impl ElasticsearchConfig {
@@ -335,10 +352,14 @@ impl ElasticsearchVectorStore {
                 })?,
             );
 
+            // The backend id must include the namespace. Elasticsearch keys its
+            // primary `_id` by this value; using the logical id alone let two
+            // tenants writing the same id overwrite each other's `_source`.
+            let storage_id = namespaced_storage_key(namespace, id);
             let action = json!({
                 "index": {
                     "_index": config.index,
-                    "_id": id,
+                    "_id": storage_id,
                 }
             });
             ndjson.push_str(&serde_json::to_string(&action).map_err(|error| {
@@ -476,23 +497,37 @@ impl ElasticsearchVectorStore {
     }
 
     /// Parses a `_search` response into [`SearchResult`]s.
-    fn parse_search_response(text: &str) -> Result<Vec<SearchResult>, VectorStoreError> {
+    fn parse_search_response(
+        text: &str,
+        namespace: &str,
+    ) -> Result<Vec<SearchResult>, VectorStoreError> {
         let response: EsSearchResponse = serde_json::from_str(text).map_err(|error| {
             VectorStoreError::StorageError(format!(
                 "failed to parse Elasticsearch search response: {error}"
             ))
         })?;
+        // `_id` is the namespaced storage key; callers must see the logical id
+        // they wrote (the namespace is already implied by the search scope).
+        let prefix = namespaced_storage_key(namespace, "");
         Ok(response
             .hits
             .hits
             .into_iter()
             .map(|hit| {
                 let source = hit.source.unwrap_or_default();
+                let logical_id = if namespace.is_empty() {
+                    hit.id
+                } else {
+                    hit.id
+                        .strip_prefix(&prefix)
+                        .map(str::to_string)
+                        .unwrap_or(hit.id)
+                };
                 SearchResult {
                     document: Document {
                         content: source.content,
                         metadata: source.metadata,
-                        id: Some(hit.id),
+                        id: Some(logical_id),
                     },
                     score: hit.score,
                 }
@@ -543,7 +578,7 @@ impl ElasticsearchVectorStore {
                 .json(&body);
             let (status, text) = self.send_text(request, name).await?;
             if status.is_success() {
-                return Self::parse_search_response(&text);
+                return Self::parse_search_response(&text, namespace);
             }
             failures.push(format!("{name}: HTTP {status}: {text}"));
             // Only a shape rejection (400) is worth trying the next dialect;
@@ -560,22 +595,14 @@ impl ElasticsearchVectorStore {
         )))
     }
 
-    async fn search_in_namespace(
-        &self,
-        query_embedding: &[f32],
-        k: usize,
-        namespace: &str,
-    ) -> Result<Vec<SearchResult>, VectorStoreError> {
-        validate_namespace(namespace)?;
-        self.search_impl(query_embedding, k, namespace).await
-    }
-
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
         self.ensure_index().await?;
         let request = self.request(reqwest::Method::GET, &self.doc_url(id));
         let (status, text) = self.send_text(request, "get document").await?;
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(VectorStoreError::DocumentNotFound(id.to_string()));
+            // Trait contract (shared by the other backends): a missing id is
+            // `Ok(None)`, not an error.
+            return Ok(None);
         }
         if !status.is_success() {
             return Err(VectorStoreError::StorageError(format!(
@@ -588,7 +615,7 @@ impl ElasticsearchVectorStore {
             ))
         })?;
         if !response.found {
-            return Err(VectorStoreError::DocumentNotFound(id.to_string()));
+            return Ok(None);
         }
         let source = response.source.unwrap_or_default();
         Ok(Some(Document {
@@ -618,7 +645,9 @@ impl ElasticsearchVectorStore {
         if !response.found {
             return Ok(None);
         }
-        Ok(response.source.and_then(|source| source.embedding))
+        Ok(response
+            .source
+            .and_then(|source| source.vector(&self.config.vector_field)))
     }
 
     async fn delete_document(&self, id: &str) -> Result<(), VectorStoreError> {
@@ -648,32 +677,29 @@ impl ElasticsearchVectorStore {
     async fn delete_in_namespace(&self, id: &str, namespace: &str) -> Result<(), VectorStoreError> {
         validate_namespace(namespace)?;
         self.ensure_index().await?;
-        let body = json!({
-            "query": {
-                "bool": {
-                    "filter": [
-                        { "term": { ELASTICSEARCH_NAMESPACE_FIELD: namespace } },
-                        { "ids": { "values": [id] } }
-                    ]
-                }
-            }
-        });
-        let request = self
-            .request(reqwest::Method::POST, &self.delete_by_query_url())
-            .json(&body);
+        // Delete by the namespaced storage id. A delete-by-query on the raw
+        // logical id matched the un-namespaced key only and could never see a
+        // tenant's document once ids are namespaced.
+        let storage_id = namespaced_storage_key(namespace, id);
+        let url = format!("{}?refresh=true", self.doc_url(&storage_id));
+        let request = self.request(reqwest::Method::DELETE, &url);
         let (status, text) = self.send_text(request, "delete in namespace").await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(VectorStoreError::DocumentNotFound(format!(
+                "{id} (namespace '{namespace}')"
+            )));
+        }
         if !status.is_success() {
             return Err(VectorStoreError::StorageError(format!(
                 "Elasticsearch namespace delete HTTP {status}: {text}"
             )));
         }
-        let response: EsDeleteByQueryResponse = serde_json::from_str(&text).map_err(|error| {
+        let response: EsDeleteResponse = serde_json::from_str(&text).map_err(|error| {
             VectorStoreError::StorageError(format!(
-                "failed to parse Elasticsearch delete-by-query response: {error}"
+                "failed to parse Elasticsearch delete response: {error}"
             ))
         })?;
-        Self::check_delete_by_query(&response)?;
-        if response.deleted == 0 {
+        if response.result == "not_found" {
             return Err(VectorStoreError::DocumentNotFound(format!(
                 "{id} (namespace '{namespace}')"
             )));
@@ -771,8 +797,31 @@ struct EsSource {
     content: String,
     #[serde(default)]
     metadata: HashMap<String, Value>,
+    /// Vector stored in the default `embedding` field.
     #[serde(default)]
     embedding: Option<Vec<f32>>,
+    /// FA-98: every other `_source` field, including a vector written to a
+    /// configured non-default field. Captured as JSON so the field name can
+    /// come from [`ElasticsearchConfig::vector_field`] at read time.
+    #[serde(flatten)]
+    extra: HashMap<String, Value>,
+}
+
+impl EsSource {
+    /// Returns the vector from the configured `dense_vector` field.
+    ///
+    /// The default field keeps its dedicated deserializer; a custom field is
+    /// read from the flattened remainder. Documents written by older code (or
+    /// by another writer) with the default field remain readable as a fallback.
+    fn vector(&self, field: &str) -> Option<Vec<f32>> {
+        if field == DEFAULT_VECTOR_FIELD {
+            return self.embedding.clone();
+        }
+        self.extra
+            .get(field)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .or_else(|| self.embedding.clone())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -795,8 +844,6 @@ struct EsDeleteResponse {
 
 #[derive(Debug, Deserialize)]
 struct EsDeleteByQueryResponse {
-    #[serde(default)]
-    deleted: u64,
     #[serde(default)]
     failures: Vec<Value>,
     #[serde(default)]
@@ -821,6 +868,11 @@ impl ElasticsearchVectorStore {
             return Err(VectorStoreError::StorageError(
                 "document count and embedding count mismatch".to_string(),
             ));
+        }
+        for document in &documents {
+            if let Some(id) = &document.id {
+                crate::validate_document_id(id)?;
+            }
         }
         self.ensure_index().await?;
 
@@ -886,6 +938,19 @@ impl VectorStore for ElasticsearchVectorStore {
         self.add_documents_impl(documents, embeddings, "").await
     }
 
+    async fn upsert_documents(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>, VectorStoreError> {
+        // The `index` bulk action replaces by `_id`; no delete window.
+        self.add_documents_impl(documents, embeddings, "").await
+    }
+
+    fn upsert_is_in_place(&self) -> bool {
+        true
+    }
+
     async fn add_documents_in_namespace(
         &self,
         documents: Vec<Document>,
@@ -908,6 +973,19 @@ impl VectorStore for ElasticsearchVectorStore {
                 "document count and embedding count mismatch".to_string(),
             ));
         }
+        // Validate the batch (ids + dimensions) BEFORE deleting the old
+        // documents: a wrong-dimension embedding used to delete first and fail
+        // in the writer, leaving the tenant without the previous version.
+        let ids: Vec<String> = documents
+            .iter()
+            .map(|document| {
+                document
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+            })
+            .collect();
+        Self::build_bulk_ndjson(&self.config, &documents, &embeddings, &ids, namespace)?;
         for document in &documents {
             let Some(id) = &document.id else {
                 continue;
@@ -982,6 +1060,19 @@ mod tests {
 
     fn document(id: &str, content: &str) -> Document {
         Document::new(content).with_id(id)
+    }
+
+    /// FA-134: config debug output redacts both credential forms.
+    #[test]
+    fn config_debug_redacts_password_and_api_key() {
+        let config = ElasticsearchConfig::new("http://localhost:9200", "idx", 3)
+            .with_basic_auth("elastic", "elastic-password")
+            .with_api_key("es-api-secret");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("elastic-password"));
+        assert!(!debug.contains("es-api-secret"));
+        assert!(debug.contains("elastic"));
+        assert!(debug.contains("<set>"));
     }
 
     #[test]
@@ -1187,7 +1278,7 @@ mod tests {
             }
         })
         .to_string();
-        let results = ElasticsearchVectorStore::parse_search_response(&text).unwrap();
+        let results = ElasticsearchVectorStore::parse_search_response(&text, "").unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].document.id.as_deref(), Some("d1"));
         assert_eq!(results[0].document.content, "rust doc");
@@ -1198,7 +1289,7 @@ mod tests {
     #[test]
     fn parse_search_response_accepts_missing_source() {
         let text = json!({ "hits": { "hits": [{ "_id": "d1", "_score": 0.1 }] } }).to_string();
-        let results = ElasticsearchVectorStore::parse_search_response(&text).unwrap();
+        let results = ElasticsearchVectorStore::parse_search_response(&text, "").unwrap();
         assert_eq!(results[0].document.content, "");
     }
 
@@ -1224,7 +1315,6 @@ mod tests {
     #[test]
     fn delete_by_query_rejects_partial_results() {
         let response = EsDeleteByQueryResponse {
-            deleted: 1,
             failures: vec![json!({ "cause": "boom" })],
             timed_out: false,
         };
@@ -1268,6 +1358,42 @@ mod tests {
             body["query"]["script_score"]["query"]["bool"]["filter"][0]["term"]
                 [ELASTICSEARCH_NAMESPACE_FIELD],
             "tenant"
+        );
+    }
+
+    /// FA-98: `get_embedding` reads the configured vector field, not the
+    /// literal `embedding`.
+    #[test]
+    fn get_response_vector_uses_configured_field() {
+        let response: EsGetResponse = serde_json::from_value(json!({
+            "found": true,
+            "_source": {
+                "content": "text",
+                "metadata": {},
+                "vec": [0.1, 0.2, 0.3]
+            }
+        }))
+        .unwrap();
+        let source = response.source.expect("source present");
+        assert_eq!(source.vector("vec"), Some(vec![0.1, 0.2, 0.3]));
+        assert_eq!(source.vector("embedding"), None);
+    }
+
+    /// FA-98: the default field keeps working, and a custom field falls back to
+    /// a default-field vector when the configured field is absent.
+    #[test]
+    fn get_response_vector_keeps_default_behavior() {
+        let response: EsGetResponse = serde_json::from_value(json!({
+            "found": true,
+            "_source": { "content": "text", "embedding": [1.0] }
+        }))
+        .unwrap();
+        let source = response.source.expect("source present");
+        assert_eq!(source.vector("embedding"), Some(vec![1.0]));
+        assert_eq!(
+            source.vector("vec"),
+            Some(vec![1.0]),
+            "legacy default-field vector remains readable"
         );
     }
 }

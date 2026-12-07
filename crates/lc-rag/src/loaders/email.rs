@@ -229,7 +229,13 @@ fn message_document(message: &str, source: &str, index: Option<usize>) -> Option
         .with_metadata("date", headers.get("date").cloned().unwrap_or_default());
     if let Some(index) = index {
         document = document
-            .with_id(format!("email:{}", index + 1))
+            // FA-100: mbox messages are identified by archive + position so
+            // two archives with the same message sequence stay distinct.
+            .with_id(super::source_document_id(
+                "email",
+                source,
+                &(index + 1).to_string(),
+            ))
             .with_metadata("message", index + 1);
     } else if let Some(message_id) = headers.get("message-id") {
         document = document.with_id(message_id.clone());
@@ -341,6 +347,15 @@ mod tests {
         assert_eq!(documents[0].content, "alpha");
         assert_eq!(documents[1].content, "beta");
         assert_eq!(documents[1].metadata["message"], 2);
+        // FA-100: the archive path is part of the deterministic id.
+        assert!(
+            documents[0]
+                .id
+                .as_deref()
+                .is_some_and(|id| id.contains("archive.mbox")),
+            "id should include the source: {:?}",
+            documents[0].id
+        );
     }
 
     #[test]

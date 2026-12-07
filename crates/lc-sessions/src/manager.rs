@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use lc_core::runnables::RunnableConfig;
 use lc_core::BaseChatModel;
 use lc_memory::BaseMemory;
 use lc_schema::Message;
@@ -173,11 +174,32 @@ impl SessionManager {
     }
 
     /// Chats within a session: append the user message -> call the LLM -> append the AI reply -> persist
+    ///
+    /// Equivalent to [`Self::chat_with_config`] with no invocation configuration.
     pub async fn chat<L: BaseChatModel>(
         &self,
         id: &str,
         llm: &L,
         user_message: String,
+    ) -> Result<String, SessionError>
+    where
+        L::Error: std::fmt::Display,
+    {
+        self.chat_with_config(id, llm, user_message, None).await
+    }
+
+    /// Same as [`Self::chat`], but forwards the caller's [`RunnableConfig`]
+    /// (cancellation token, callbacks, sampling overrides, ...) to the model
+    /// call instead of discarding it (FA-121).
+    ///
+    /// The config is passed through unchanged to [`BaseChatModel::chat`]; the
+    /// session/memory semantics are identical to [`Self::chat`].
+    pub async fn chat_with_config<L: BaseChatModel>(
+        &self,
+        id: &str,
+        llm: &L,
+        user_message: String,
+        config: Option<RunnableConfig>,
     ) -> Result<String, SessionError>
     where
         L::Error: std::fmt::Display,
@@ -192,11 +214,15 @@ impl SessionManager {
             .get(id)
             .await?
             .ok_or_else(|| SessionError::NotFound(id.to_string()))?;
-        session.add_message(Message::human(&user_message));
-
         // P2-1: with memory attached, the LLM context = memory-compressed history + the current user message; without it the original logic runs.
         // H-M1: resolve this session's own memory (per-session factory instance, or the legacy shared one).
         let session_memory = self.session_memory(id).await;
+        // FA-119: keep the pre-turn history so a failed memory write can be
+        // compensated (see below) — memory must never end up ahead of the log.
+        // Only needed when memory is actually written for this turn.
+        let original_session = session_memory.as_ref().map(|_| session.clone());
+        session.add_message(Message::human(&user_message));
+
         let response = if let Some(memory) = &session_memory {
             let history_messages = {
                 let mem = memory.lock().await;
@@ -210,7 +236,7 @@ impl SessionManager {
 
             let mut messages = history_messages;
             messages.push(Message::human(&user_message));
-            llm.chat(messages, None)
+            llm.chat(messages, config)
                 .await
                 .map_err(|e| SessionError::Llm(e.to_string()))?
         } else {
@@ -220,28 +246,50 @@ impl SessionManager {
                 Some(n) => session.recent_messages(n).into_iter().cloned().collect(),
                 None => session.messages.clone(),
             };
-            llm.chat(messages, None)
+            llm.chat(messages, config)
                 .await
                 .map_err(|e| SessionError::Llm(e.to_string()))?
         };
         let content = response.content.clone();
         session.add_message(Message::ai(content.clone()));
 
-        if let Some(memory) = &session_memory {
-            let mut mem = memory.lock().await;
-            let inputs = HashMap::from([(self.memory_input_key.clone(), user_message)]);
-            let outputs = HashMap::from([(self.memory_output_key.clone(), content.clone())]);
-            mem.save_context(&inputs, &outputs)
-                .await
-                .map_err(|e| SessionError::Memory(format!("failed to save memory: {}", e)))?;
-        }
-
         // H-bounded (§3.4): when a context window is configured, trim the
         // *stored* history to that window before persisting, so a long-lived
         // session's store does not grow without limit (mirrors the events API's
         // compaction, which is likewise only bounded when configured).
         self.trim_to_window(&mut session);
+        // FA-119: persist the session *before* saving to memory. A failed
+        // `update` then leaves memory untouched (no turn the history does not
+        // have), so the caller can retry without the model seeing a duplicated
+        // turn. Saving memory first meant a failed update left memory one turn
+        // ahead of the stored history.
         self.store.update(&session).await?;
+
+        if let Some(memory) = &session_memory {
+            let mut mem = memory.lock().await;
+            let inputs = HashMap::from([(self.memory_input_key.clone(), user_message)]);
+            let outputs = HashMap::from([(self.memory_output_key.clone(), content.clone())]);
+            if let Err(error) = mem.save_context(&inputs, &outputs).await {
+                // The turn is already durable in the store. Restore the pre-turn
+                // history (best effort) so history and memory stay aligned and a
+                // retry cannot append the same turn twice; if the compensating
+                // write also fails, the store keeps the turn — history is then
+                // ahead of memory, never the reverse (FA-119).
+                drop(mem);
+                if let Some(original_session) = &original_session {
+                    if let Err(rollback_error) = self.store.update(original_session).await {
+                        log::warn!(
+                            "failed to roll back session {id} after a memory save error: {rollback_error}"
+                        );
+                    }
+                }
+                return Err(SessionError::Memory(format!(
+                    "failed to save memory: {}",
+                    error
+                )));
+            }
+        }
+
         Ok(content)
     }
 
@@ -856,5 +904,121 @@ mod tests {
 
         let err = mgr.chat(&id, &llm, "你好".to_string()).await.unwrap_err();
         assert!(matches!(err, SessionError::Llm(ref msg) if msg.contains("model timed out")));
+    }
+
+    // ---- FA-119: a failed session update must not advance memory ----------
+
+    /// A store that can fail its next `update` once (injected).
+    #[derive(Default)]
+    struct FailingUpdateStore {
+        inner: MemorySessionStore,
+        fail_next_update: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl SessionStore for FailingUpdateStore {
+        async fn create(&self, session: Session) -> Result<String, SessionError> {
+            self.inner.create(session).await
+        }
+        async fn get(&self, id: &str) -> Result<Option<Session>, SessionError> {
+            self.inner.get(id).await
+        }
+        async fn update(&self, session: &Session) -> Result<(), SessionError> {
+            if self
+                .fail_next_update
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(SessionError::StoreError(
+                    "injected update failure".to_string(),
+                ));
+            }
+            self.inner.update(session).await
+        }
+        async fn delete(&self, id: &str) -> Result<(), SessionError> {
+            self.inner.delete(id).await
+        }
+        async fn list_by_user(&self, user_id: &str) -> Result<Vec<Session>, SessionError> {
+            self.inner.list_by_user(user_id).await
+        }
+    }
+
+    /// FA-119: if the session-store update fails, memory must not have advanced
+    /// past the stored history — otherwise a retry feeds the failed turn to the
+    /// model and duplicates it. The turn is persisted before memory, so a failed
+    /// update leaves memory untouched.
+    #[tokio::test]
+    async fn failed_session_update_does_not_advance_memory() {
+        let llm = MockSessionLlm::new("回复");
+        let store = Arc::new(FailingUpdateStore::default());
+        let rec = Arc::new(Mutex::new(RecordingMemory::new("")));
+        let mgr = SessionManager::new(store.clone()).with_memory(rec.clone());
+        let id = mgr.create_session().await.unwrap();
+
+        store
+            .fail_next_update
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = mgr.chat(&id, &llm, "问题".to_string()).await.unwrap_err();
+        assert!(matches!(err, SessionError::StoreError(_)), "got: {err:?}");
+
+        assert!(
+            rec.lock().await.saved.lock().await.is_empty(),
+            "memory must not record a turn the store rejected"
+        );
+        assert!(
+            mgr.history(&id).await.unwrap().is_empty(),
+            "the rejected turn must not be in history either"
+        );
+
+        // Retry: the turn lands in history and memory exactly once.
+        mgr.chat(&id, &llm, "问题".to_string()).await.unwrap();
+        assert_eq!(rec.lock().await.saved.lock().await.len(), 1);
+        assert_eq!(mgr.history(&id).await.unwrap().len(), 2);
+    }
+
+    /// Memory whose `save_context` always fails.
+    struct FailingSaveMemory;
+
+    #[async_trait]
+    impl BaseMemory for FailingSaveMemory {
+        fn memory_variables(&self) -> Vec<&str> {
+            vec!["history"]
+        }
+
+        async fn load_memory_variables(
+            &self,
+            _inputs: &HashMap<String, String>,
+        ) -> Result<HashMap<String, serde_json::Value>, MemoryError> {
+            Ok(HashMap::new())
+        }
+
+        async fn save_context(
+            &mut self,
+            _inputs: &HashMap<String, String>,
+            _outputs: &HashMap<String, String>,
+        ) -> Result<(), MemoryError> {
+            Err(MemoryError::SaveError("boom".to_string()))
+        }
+
+        async fn clear(&mut self) -> Result<(), MemoryError> {
+            Ok(())
+        }
+    }
+
+    /// FA-119: if memory fails after the turn was persisted, the stored history
+    /// is rolled back to the pre-turn state — history never ends up ahead of
+    /// model context, and a retry cannot duplicate the turn.
+    #[tokio::test]
+    async fn failed_memory_save_rolls_back_the_stored_turn() {
+        let llm = MockSessionLlm::new("回复");
+        let store = Arc::new(MemorySessionStore::new());
+        let mgr = SessionManager::new(store).with_memory(Arc::new(Mutex::new(FailingSaveMemory)));
+        let id = mgr.create_session().await.unwrap();
+
+        let err = mgr.chat(&id, &llm, "问题".to_string()).await.unwrap_err();
+        assert!(matches!(err, SessionError::Memory(_)), "got: {err:?}");
+        assert!(
+            mgr.history(&id).await.unwrap().is_empty(),
+            "the stored turn must be rolled back when memory cannot record it"
+        );
     }
 }

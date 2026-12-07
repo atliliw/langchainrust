@@ -11,6 +11,7 @@
 
 use async_trait::async_trait;
 use lc_core::language_models::{LogprobChatModel, LogprobResult};
+use lc_core::runnables::RunnableConfig;
 use lc_evaluation::hallucination::{FlaggedSpan, HallucinationSpanEvaluator};
 use lc_schema::Message;
 
@@ -27,6 +28,21 @@ pub trait ConfidenceModel: Send + Sync {
         messages: Vec<Message>,
         top_logprobs: usize,
     ) -> Result<LogprobResult, String>;
+
+    /// Config-aware variant used when a caller (e.g. a RAG pipeline) needs
+    /// callbacks, sampling overrides or cancellation to reach this call too.
+    ///
+    /// The default keeps existing implementations working; the blanket
+    /// [`LogprobChatModel`] implementation below forwards the config to the
+    /// provider.
+    async fn chat_with_logprobs_with_config(
+        &self,
+        messages: Vec<Message>,
+        top_logprobs: usize,
+        _config: Option<RunnableConfig>,
+    ) -> Result<LogprobResult, String> {
+        self.chat_with_logprobs(messages, top_logprobs).await
+    }
 }
 
 #[async_trait]
@@ -40,6 +56,17 @@ where
         top_logprobs: usize,
     ) -> Result<LogprobResult, String> {
         LogprobChatModel::chat_with_logprobs(self, messages, top_logprobs, None)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn chat_with_logprobs_with_config(
+        &self,
+        messages: Vec<Message>,
+        top_logprobs: usize,
+        config: Option<RunnableConfig>,
+    ) -> Result<LogprobResult, String> {
+        LogprobChatModel::chat_with_logprobs(self, messages, top_logprobs, config)
             .await
             .map_err(|error| error.to_string())
     }

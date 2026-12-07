@@ -179,8 +179,12 @@ fn to_testkit<E: Into<ProviderError>>(e: E) -> TestkitError {
 }
 
 /// Wraps any `BaseChatModel`: after a successful response, appends the request/response pair to JSONL.
-pub struct RecordingProvider<M> {
+pub struct RecordingProvider<M: BaseChatModel> {
     inner: M,
+    /// FA-74: the model actually called when tools are bound — the inner model returned by
+    /// [`BaseChatModel::bind_tools`] with the definitions attached. `None` when nothing was
+    /// bound or the inner model cannot call tools; `chat`/`stream_chat` then use `inner`.
+    bound: Option<Box<dyn BaseChatModel<Error = M::Error> + Send + Sync>>,
     recorder: Arc<Recorder>,
     model_name: String,
     /// Currently bound tool definitions (set by `bind_tools`, recorded into the exchange on chat).
@@ -198,6 +202,7 @@ where
         let recorder = Arc::new(Recorder::new(path)?);
         Ok(Self {
             inner,
+            bound: None,
             recorder,
             model_name,
             tools: Vec::new(),
@@ -209,6 +214,25 @@ where
         &self.inner
     }
 
+    /// The model that `chat`/`stream_chat` actually call: the tool-bound model when
+    /// [`bind_tools`](Self::bind_tools) succeeded, otherwise the raw inner model.
+    fn active_model(&self) -> &(dyn BaseChatModel<Error = M::Error> + Send + Sync) {
+        match &self.bound {
+            Some(bound) => bound.as_ref(),
+            None => &self.inner,
+        }
+    }
+
+    /// Re-applies the current tool set after the inner model is reconfigured
+    /// (`with_temperature` / `with_max_tokens`), so the bound model carries the new setting.
+    fn reapply_binding(&mut self) {
+        self.bound = if self.tools.is_empty() {
+            None
+        } else {
+            self.inner.bind_tools(self.tools.clone())
+        };
+    }
+
     /// Forces the buffered recording to disk (L316). Use at a test boundary where
     /// durability matters — a completed exchange buffered by [`Recorder::record`]
     /// can otherwise be lost on a crash before the recorder is dropped.
@@ -218,14 +242,22 @@ where
 
     /// Binds tools: returns a new instance that records that tool set.
     ///
+    /// FA-74: this now calls [`BaseChatModel::bind_tools`] on the inner model and keeps the
+    /// resulting bound model, so subsequent `chat`/`stream_chat` calls actually send the tool
+    /// definitions. If the inner model cannot bind tools (`bind_tools` returns `None`), the
+    /// calls fall back to the raw inner model, exactly as the inner model itself would — the
+    /// tool set is still recorded (this method's contract) but no tools were sent.
+    ///
     /// Later `chat` calls record the tool definitions into `RecordedExchange.tools`, letting the
     /// replay side route by tool name (see [`crate::ReplayStrategy::ByToolName`]).
     pub fn bind_tools(&self, tools: Vec<ToolDefinition>) -> Self
     where
         M: Clone,
     {
+        let bound = self.inner.bind_tools(tools.clone());
         Self {
             inner: self.inner.clone(),
+            bound,
             recorder: self.recorder.clone(),
             model_name: self.model_name.clone(),
             tools,
@@ -273,11 +305,14 @@ where
 
     fn with_temperature(mut self, temp: f32) -> Self {
         self.inner = self.inner.with_temperature(temp);
+        // Keep the bound model (if any) consistent with the reconfigured inner model.
+        self.reapply_binding();
         self
     }
 
     fn with_max_tokens(mut self, max: usize) -> Self {
         self.inner = self.inner.with_max_tokens(max);
+        self.reapply_binding();
         self
     }
 }
@@ -294,7 +329,7 @@ where
         config: Option<RunnableConfig>,
     ) -> Result<LLMResult, Self::Error> {
         let response = self
-            .inner
+            .active_model()
             .chat(messages.clone(), config)
             .await
             .map_err(to_testkit)?;
@@ -320,7 +355,7 @@ where
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
     {
         let inner = self
-            .inner
+            .active_model()
             .stream_chat(messages.clone(), config)
             .await
             .map_err(to_testkit)?;
@@ -342,11 +377,12 @@ where
             None::<TokenUsage>,
             None::<Vec<ToolCall>>,
             String::new(),
+            None::<String>,
             false, // `errored`: a mid-stream error already forwarded → suppress recording.
         );
         let stream = futures_util::stream::unfold(
             seed,
-            move |(mut inner, mut full, mut usage, mut tcs, mut thinking, errored)| {
+            move |(mut inner, mut full, mut usage, mut tcs, mut thinking, mut finish, errored)| {
                 let recorder = recorder.clone();
                 let model_name = model_name.clone();
                 let tools = tools.clone();
@@ -370,14 +406,22 @@ where
                             if let Some(t) = &chunk.thinking_content {
                                 thinking.push_str(t);
                             }
-                            Some((Ok(chunk), (inner, full, usage, tcs, thinking, errored)))
+                            // FA-75: keep the terminal finish reason (e.g. `length`) so the
+                            // assembled recording reproduces truncation/termination behavior.
+                            if chunk.finish_reason.is_some() {
+                                finish = chunk.finish_reason.clone();
+                            }
+                            Some((
+                                Ok(chunk),
+                                (inner, full, usage, tcs, thinking, finish, errored),
+                            ))
                         }
                         Some(Err(e)) => {
                             // Forward the error and mark the stream errored, so the next
                             // iteration terminates without recording anything.
                             Some((
                                 Err(to_testkit(e)),
-                                (inner, full, usage, tcs, thinking, true),
+                                (inner, full, usage, tcs, thinking, finish, true),
                             ))
                         }
                         None => {
@@ -391,7 +435,7 @@ where
                                 } else {
                                     Some(thinking)
                                 },
-                                finish_reason: None,
+                                finish_reason: finish,
                             };
                             recorder.record(&RecordedExchange {
                                 messages: record_request,
@@ -419,14 +463,25 @@ where
         &self,
         tools: Vec<ToolDefinition>,
     ) -> Option<Box<dyn BaseChatModel<Error = Self::Error> + Send + Sync>> {
-        // Delegate to the inherent `bind_tools`: clone the inner model, record the tool set, return a new instance.
-        Some(Box::new(self.bind_tools(tools)))
+        // FA-74: actually bind on the inner model so subsequent calls send the definitions.
+        // `None` means the model cannot call tools — preserve that semantics rather than
+        // returning a wrapper whose calls silently lack the tools.
+        let bound = self.inner.bind_tools(tools.clone())?;
+        Some(Box::new(Self {
+            inner: self.inner.clone(),
+            bound: Some(bound),
+            recorder: self.recorder.clone(),
+            model_name: self.model_name.clone(),
+            tools,
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use futures_util::StreamExt;
 
     fn sample_exchange() -> RecordedExchange {
         RecordedExchange {
@@ -440,6 +495,135 @@ mod tests {
                 finish_reason: None,
             },
             tools: Vec::new(),
+        }
+    }
+
+    /// FA-74/FA-75 test double: an inner model that (a) reflects bound tools in its reply so
+    /// the test can tell whether the *actual* call carried them, and (b) streams text plus a
+    /// configurable terminal `finish_reason`.
+    #[derive(Clone)]
+    struct ScriptedModel {
+        content: String,
+        finish_reason: Option<String>,
+        tools: Vec<ToolDefinition>,
+        supports_tools: bool,
+    }
+
+    impl ScriptedModel {
+        fn new(content: impl Into<String>) -> Self {
+            Self {
+                content: content.into(),
+                finish_reason: None,
+                tools: Vec::new(),
+                supports_tools: true,
+            }
+        }
+
+        fn with_finish(mut self, reason: &str) -> Self {
+            self.finish_reason = Some(reason.to_string());
+            self
+        }
+
+        fn without_tool_support(mut self) -> Self {
+            self.supports_tools = false;
+            self
+        }
+
+        fn reply(&self) -> LLMResult {
+            let content = if self.tools.is_empty() {
+                self.content.clone()
+            } else {
+                let names: Vec<&str> = self
+                    .tools
+                    .iter()
+                    .map(|t| t.function.name.as_str())
+                    .collect();
+                format!("{} [tools:{}]", self.content, names.join(","))
+            };
+            LLMResult {
+                content,
+                model: "scripted".into(),
+                finish_reason: self.finish_reason.clone(),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for ScriptedModel {
+        type Error = ProviderError;
+
+        async fn invoke(
+            &self,
+            _input: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, ProviderError> {
+            Ok(self.reply())
+        }
+    }
+
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for ScriptedModel {
+        fn model_name(&self) -> &str {
+            "scripted"
+        }
+
+        fn get_num_tokens(&self, text: &str) -> usize {
+            text.chars().count()
+        }
+
+        fn with_temperature(self, _temp: f32) -> Self {
+            self
+        }
+
+        fn with_max_tokens(self, _max: usize) -> Self {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl BaseChatModel for ScriptedModel {
+        async fn chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, ProviderError> {
+            Ok(self.reply())
+        }
+
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<
+            Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderError>> + Send>>,
+            ProviderError,
+        > {
+            let mut chunks = vec![StreamChunk {
+                text: self.content.clone(),
+                ..Default::default()
+            }];
+            if let Some(reason) = &self.finish_reason {
+                chunks.push(StreamChunk {
+                    finish_reason: Some(reason.clone()),
+                    ..Default::default()
+                });
+            }
+            Ok(Box::pin(futures_util::stream::iter(
+                chunks.into_iter().map(Ok::<StreamChunk, ProviderError>),
+            )))
+        }
+
+        fn bind_tools(
+            &self,
+            tools: Vec<ToolDefinition>,
+        ) -> Option<Box<dyn BaseChatModel<Error = ProviderError> + Send + Sync>> {
+            if !self.supports_tools {
+                return None;
+            }
+            Some(Box::new(Self {
+                tools,
+                ..self.clone()
+            }))
         }
     }
 
@@ -477,6 +661,77 @@ mod tests {
             // drops, so an unconsumed recording provider is not silently lost.
         }
         assert_eq!(read_exchanges(&path).unwrap().len(), 2);
+        std::fs::remove_dir_all(std::env::temp_dir().join(tag)).ok();
+    }
+
+    /// FA-74: binding tools through the trait must bind on the *inner* model, so the actual
+    /// call carries the definitions (the fake echoes them back), and the recording still
+    /// carries the request-side tool set.
+    #[tokio::test]
+    async fn bind_tools_binds_inner_model_and_records_tools() {
+        let (path, tag) = scratch_dir("bind");
+        let provider = RecordingProvider::new(ScriptedModel::new("answer"), &path).unwrap();
+        let bound =
+            BaseChatModel::bind_tools(&provider, vec![ToolDefinition::new("calculator", "math")])
+                .expect("inner supports tool binding");
+
+        let result = bound.chat(vec![Message::human("2+2")], None).await.unwrap();
+        assert!(
+            result.content.contains("tools:calculator"),
+            "实际调用应携带绑定工具定义: {}",
+            result.content
+        );
+
+        let exchanges = read_exchanges(&path).unwrap();
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].tools.len(), 1);
+        assert_eq!(exchanges[0].tools[0].function.name, "calculator");
+        std::fs::remove_dir_all(std::env::temp_dir().join(tag)).ok();
+    }
+
+    /// FA-74: when the inner model cannot bind tools, the wrapper preserves that `None`
+    /// instead of returning a tool-less wrapper that claims otherwise.
+    #[tokio::test]
+    async fn bind_tools_returns_none_when_inner_cannot_bind() {
+        let (path, tag) = scratch_dir("nobind");
+        let provider =
+            RecordingProvider::new(ScriptedModel::new("x").without_tool_support(), &path).unwrap();
+        let bound =
+            BaseChatModel::bind_tools(&provider, vec![ToolDefinition::new("calculator", "m")]);
+        assert!(bound.is_none(), "内层不支持绑定时应保留 None");
+        std::fs::remove_dir_all(std::env::temp_dir().join(tag)).ok();
+    }
+
+    /// FA-75: a completed stream records its terminal `finish_reason` in the assembled
+    /// response (and forwards it to the consumer), so replay reproduces truncation behavior.
+    #[tokio::test]
+    async fn stream_recording_preserves_finish_reason() {
+        let (path, tag) = scratch_dir("finish");
+        let provider =
+            RecordingProvider::new(ScriptedModel::new("truncated").with_finish("length"), &path)
+                .unwrap();
+
+        let mut stream = provider
+            .stream_chat(vec![Message::human("q")], None)
+            .await
+            .unwrap();
+        let mut terminal = None;
+        while let Some(item) = stream.next().await {
+            let chunk = item.unwrap();
+            if chunk.finish_reason.is_some() {
+                terminal = chunk.finish_reason;
+            }
+        }
+        assert_eq!(terminal.as_deref(), Some("length"), "消费者应看到终止原因");
+
+        let exchanges = read_exchanges(&path).unwrap();
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].response.content, "truncated");
+        assert_eq!(
+            exchanges[0].response.finish_reason.as_deref(),
+            Some("length"),
+            "录播应保留终止原因"
+        );
         std::fs::remove_dir_all(std::env::temp_dir().join(tag)).ok();
     }
 }

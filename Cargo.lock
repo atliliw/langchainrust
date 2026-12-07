@@ -3638,6 +3638,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "fastembed",
+ "fs4",
  "futures-util",
  "hf-hub",
  "lc-core",

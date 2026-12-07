@@ -180,6 +180,24 @@ pub trait AgentHook: Send + Sync {
         StreamAction::Forward(chunk.to_string())
     }
 
+    /// Called once when a streaming run starts.
+    ///
+    /// Hooks that carry stream-scoped state (for example a cross-chunk hold-back
+    /// buffer) must clear it here, so a later run can never inherit text from an
+    /// earlier run that ended in an error or was dropped.
+    fn on_stream_start(&self) {}
+
+    /// Called once when a streaming run ends.
+    ///
+    /// Returns text that still has to be emitted, such as a suffix that was
+    /// withheld while it looked like the start of a sensitive word but turned out
+    /// not to be one. The executor emits it immediately before the terminal
+    /// event. Implementations must clear their stream-scoped state; `None` means
+    /// nothing is pending.
+    fn on_stream_end(&self) -> Option<String> {
+        None
+    }
+
     /// Called when the agent starts execution.
     fn on_agent_start(&self, _input: &str) -> Result<(), HookError> {
         Ok(())

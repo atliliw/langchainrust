@@ -128,11 +128,25 @@ pub(crate) fn build_chain_input(content: &str, chain: &dyn BaseChain) -> HashMap
 }
 
 /// Extract the output text from a chain result (first value).
-pub(crate) fn extract_output(result: &ChainResult) -> String {
-    result
-        .values()
-        .next()
-        .and_then(|v| v.as_str())
+/// Extracts the textual answer from a chain result.
+///
+/// FA-170: prefer the chain's declared output keys, in declaration order. A
+/// `HashMap`'s iteration order is not stable, so the old `values().next()`
+/// could pick a sources array (empty answer) or a different string field. When
+/// no declared key yields a string, fall back to the lexicographically first
+/// string value so the result stays deterministic.
+pub(crate) fn extract_output(result: &ChainResult, output_keys: &[&str]) -> String {
+    if let Some(value) = output_keys
+        .iter()
+        .find_map(|key| result.get(*key).and_then(|value| value.as_str()))
+    {
+        return value.to_string();
+    }
+
+    let mut keys: Vec<&String> = result.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .find_map(|key| result.get(key).and_then(|value| value.as_str()))
         .unwrap_or("")
         .to_string()
 }

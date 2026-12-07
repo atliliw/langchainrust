@@ -498,6 +498,11 @@ impl VectorStore for ChunkedVectorStore {
         self.add_documents(documents, embeddings).await
     }
 
+    fn upsert_is_in_place(&self) -> bool {
+        // `add_documents` validates the whole batch before replacing rows by id.
+        true
+    }
+
     async fn add_documents(
         &self,
         documents: Vec<Document>,

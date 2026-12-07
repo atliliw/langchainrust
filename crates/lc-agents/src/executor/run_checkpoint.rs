@@ -13,8 +13,11 @@
 //!
 //! Semantics are **at-least-once** for the in-flight step: the checkpoint is
 //! written before the next planning round, so a crash during a tool call
-//! replays that call (unless the approval journal in [`crate::resume`] already
-//! recorded its observation).
+//! replays that call. The approval journal in [`crate::resume`] only protects
+//! the *approval-resume* path (which replays the recorded action and its tool
+//! id); a run-checkpoint replay re-plans from the saved steps, so the model
+//! may emit a different tool id and the journal cannot match it. Exactly-once
+//! for an interrupted call therefore requires the approval resume path.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -37,6 +40,10 @@ pub struct AgentRunState {
     pub tool_calls: usize,
     /// Tokens consumed so far, when the agent reports usage.
     pub tokens: Option<usize>,
+    /// Set on the terminal save of a successful run. A checkpoint that could
+    /// not be deleted afterwards must never be resumed as an in-progress run.
+    #[serde(default)]
+    pub completed: bool,
 }
 
 /// Persists [`AgentRunState`] for one logical conversation thread.
@@ -78,7 +85,9 @@ impl FileRunCheckpointer {
 impl RunCheckpointer for FileRunCheckpointer {
     async fn save(&self, thread_id: &str, state: &AgentRunState) -> Result<(), ResumeError> {
         let path = self.path(thread_id);
-        let tmp = path.with_extension("json.tmp");
+        // Unique temp name: a fixed `*.json.tmp` let two concurrent saves for
+        // the same thread overwrite each other's in-progress bytes.
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
         let bytes = serde_json::to_vec(state)
             .map_err(|e| ResumeError::Serialize(format!("serialize run state: {e}")))?;
         tokio::fs::write(&tmp, bytes)
@@ -169,6 +178,7 @@ mod tests {
             iteration,
             tool_calls: 1,
             tokens: Some(42),
+            completed: false,
         }
     }
 

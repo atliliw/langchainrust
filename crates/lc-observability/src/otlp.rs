@@ -77,7 +77,11 @@ const AGENT_DURATION_MS_ATTR: &str = "langchainrust.agent.duration_ms";
 
 /// Configuration for the OTLP sink. [`Default`] reads the standard
 /// `OTEL_EXPORTER_OTLP_*` / `OTEL_SERVICE_NAME` environment variables.
-#[derive(Debug, Clone)]
+///
+/// [`Debug`] is implemented manually (FA-151): header *names* are shown but
+/// every header *value* is redacted, because `OTEL_EXPORTER_OTLP_HEADERS`
+/// commonly carries bearer tokens or API keys.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct OtlpConfig {
     /// Collector base URL, e.g. `http://localhost:4318`.
@@ -96,6 +100,26 @@ pub struct OtlpConfig {
     /// Metric export interval for the token-usage counter. Only read when
     /// [`OtlpConfig::metrics`] is enabled.
     pub metric_export_interval: Duration,
+}
+
+impl std::fmt::Debug for OtlpConfig {
+    /// FA-151: header values are credentials (bearer tokens, API keys), so they
+    /// are redacted while the header names stay visible for debugging.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_headers: Vec<(&String, &str)> = self
+            .headers
+            .keys()
+            .map(|name| (name, "<redacted>"))
+            .collect();
+        f.debug_struct("OtlpConfig")
+            .field("endpoint", &self.endpoint)
+            .field("service_name", &self.service_name)
+            .field("headers", &redacted_headers)
+            .field("timeout", &self.timeout)
+            .field("metrics", &self.metrics)
+            .field("metric_export_interval", &self.metric_export_interval)
+            .finish()
+    }
 }
 
 impl Default for OtlpConfig {
@@ -896,6 +920,26 @@ mod tests {
     fn decodes_percent_encoded_values() {
         assert_eq!(percent_decode("a%2Cb"), "a,b");
         assert_eq!(percent_decode("%41%42%43"), "ABC");
+    }
+
+    /// FA-151: `Debug` prints header names but never header values.
+    #[test]
+    fn config_debug_redacts_header_values() {
+        let mut config = OtlpConfig::default();
+        config.headers.insert(
+            "authorization".to_string(),
+            "Bearer sk-super-secret".to_string(),
+        );
+        config
+            .headers
+            .insert("x-api-key".to_string(), "key-secret".to_string());
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("sk-super-secret"), "debug leaked: {debug}");
+        assert!(!debug.contains("key-secret"), "debug leaked: {debug}");
+        assert!(debug.contains("authorization"), "header names stay visible");
+        assert!(debug.contains("x-api-key"), "header names stay visible");
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]

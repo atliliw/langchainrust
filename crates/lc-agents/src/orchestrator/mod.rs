@@ -55,7 +55,8 @@ pub use governor::{governor, RunGovernor};
 pub use group_chat::{
     consensus_score, group_chat_envelope, parse_group_chat_decision, worker_failure_content,
     GroupChat, GroupChatConfig, GroupChatDecision, GroupChatError, GroupChatResult, GroupMessage,
-    GroupParticipant, SpeakerSelector, Termination, CONSENSUS_PASS_MARKER, GROUP_CHAT_FINISH,
+    GroupMessageKind, GroupParticipant, SpeakerSelector, Termination, CONSENSUS_PASS_MARKER,
+    GROUP_CHAT_FINISH,
 };
 pub use group_chat_store::{
     FileGroupChatTranscriptStore, GroupChatTranscriptStore, MemoryGroupChatTranscriptStore,

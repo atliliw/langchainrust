@@ -169,9 +169,10 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
         self.run_with_config(query, None).await
     }
 
-    /// Runs the full CRAG pipeline with a [`RunnableConfig`], so the grading and
-    /// query-rewrite LLM calls emit `on_llm_start/end` to callbacks/OTel
-    /// (T6, v0.23.0).
+    /// Runs the full CRAG pipeline with a [`RunnableConfig`], so every LLM
+    /// call — grading, query rewriting, generation and hallucination checking —
+    /// emits `on_llm_start/end` to callbacks/OTel and honours the caller's
+    /// sampling overrides and cancellation token (T6, v0.23.0; FA-112).
     pub async fn run_with_config(
         &self,
         query: &str,
@@ -217,25 +218,40 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
             }
         }
 
+        // FA-113: truncate once and reuse the exact same list for generation,
+        // grounding verification and the returned `sources`. The verifier must
+        // never see a document the generating model did not.
+        let context_docs = self.context_documents(&source_docs);
+
         // Step 5: Generate answer
         let reasoning_section = format_reasoning(&state.grade_reasoning);
-        self.generate(&mut state, &source_docs, &reasoning_section)
+        self.generate(&mut state, &context_docs, &reasoning_section, config)
             .await?;
 
         // Step 6: Hallucination check (optional)
         if self.enable_hallucination_check && state.answer.is_some() {
-            self.hallucination_check(&mut state, &source_docs).await?;
+            self.hallucination_check(&mut state, &context_docs, config)
+                .await?;
         }
 
         Ok(CRAGResult {
             answer: state.answer.unwrap_or_default(),
             grounded: state.grounded,
-            sources: source_docs,
+            sources: context_docs,
             grade_scores: state.grade_scores,
             grade_reasoning: state.grade_reasoning,
             #[cfg(feature = "hallucination-spans")]
             confidence: state.confidence,
         })
+    }
+
+    /// Returns the documents that fit within the configured context budget.
+    ///
+    /// Generation, grounding verification and the returned sources all use
+    /// this same list so the verifier cannot find support in a document that
+    /// was excluded from the prompt (FA-113).
+    pub(crate) fn context_documents(&self, docs: &[Document]) -> Vec<Document> {
+        truncate_docs_by_tokens(docs, self.max_context_tokens)
     }
 
     /// Step 1: Retrieve documents from the retriever.
@@ -371,26 +387,36 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
         Ok(())
     }
 
-    /// Step 5: Generate an answer from the filtered documents.
+    /// Step 5: Generate an answer from the context documents.
+    ///
+    /// `context_docs` must already be truncated to the configured budget (see
+    /// [`Self::context_documents`]) so generation and verification share the
+    /// same evidence. `config` reaches the model so callbacks, sampling
+    /// overrides and cancellation apply to the final call too (FA-112).
     pub(crate) async fn generate(
         &self,
         state: &mut CRAGState,
-        source_docs: &[Document],
+        context_docs: &[Document],
         reasoning: &str,
+        config: Option<&RunnableConfig>,
     ) -> Result<(), CRAGError> {
-        let truncated_docs = truncate_docs_by_tokens(source_docs, self.max_context_tokens);
-        let context = build_context(&truncated_docs, state.web_results.as_deref());
+        let context = build_context(context_docs, state.web_results.as_deref());
 
         let user_message = build_generate_prompt(&context, &state.query, reasoning);
 
+        let messages = vec![
+            Message::system(GENERATE_SYSTEM_PROMPT.to_string()),
+            Message::human(user_message),
+        ];
+
         #[cfg(feature = "hallucination-spans")]
         if let Some(logprob_llm) = self.logprob_llm {
-            let messages = vec![
-                Message::system(GENERATE_SYSTEM_PROMPT.to_string()),
-                Message::human(user_message),
-            ];
             let result = logprob_llm
-                .chat_with_logprobs(messages, DEFAULT_CONFIDENCE_TOP_LOGPROBS)
+                .chat_with_logprobs_with_config(
+                    messages,
+                    DEFAULT_CONFIDENCE_TOP_LOGPROBS,
+                    config.cloned(),
+                )
                 .await
                 .map_err(CRAGError::GenerationError)?;
             let confidence = lc_rag::assess_answer_confidence(&result, &self.confidence_evaluator)
@@ -400,10 +426,9 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
             return Ok(());
         }
 
-        let messages = vec![Message::human(&user_message)];
         let result = self
             .llm
-            .chat_with_system(GENERATE_SYSTEM_PROMPT.to_string(), messages)
+            .chat(messages, config.cloned())
             .await
             .map_err(|e| CRAGError::GenerationError(e.to_string()))?;
 
@@ -416,24 +441,29 @@ impl<'a, M: BaseChatModel, R: RetrieverTrait> CRAGGraph<'a, M, R> {
     /// Uses `grader_llm` if configured (to avoid self-verification bias), otherwise
     /// falls back to the main LLM. If the check call itself fails, degrades
     /// gracefully by marking the answer as not grounded instead of aborting.
+    /// `config` is forwarded to the verifier call (FA-112).
     pub(crate) async fn hallucination_check(
         &self,
         state: &mut CRAGState,
-        source_docs: &[Document],
+        context_docs: &[Document],
+        config: Option<&RunnableConfig>,
     ) -> Result<(), CRAGError> {
         let answer = match &state.answer {
             Some(a) => a.clone(),
             None => return Ok(()),
         };
 
-        let context = build_context(source_docs, state.web_results.as_deref());
+        let context = build_context(context_docs, state.web_results.as_deref());
         let user_message = build_hallucination_check_prompt(&context, &answer);
 
-        let messages = vec![Message::human(&user_message)];
+        let messages = vec![
+            Message::system(HALLUCINATION_SYSTEM_PROMPT.to_string()),
+            Message::human(user_message),
+        ];
         let result = match self
             .grader_llm
             .unwrap_or(self.llm)
-            .chat_with_system(HALLUCINATION_SYSTEM_PROMPT.to_string(), messages)
+            .chat(messages, config.cloned())
             .await
         {
             Ok(r) => r,

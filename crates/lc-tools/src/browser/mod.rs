@@ -28,6 +28,8 @@
 //! # Ok(()) }
 //! ```
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,6 +49,9 @@ use std::process::Stdio;
 use tokio::process::{Child, Command as ProcessCommand};
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+mod proxy;
+use proxy::ResolvingProxy;
 
 /// Per-command CDP deadline.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -69,6 +74,20 @@ pub struct CdpBrowser {
     next_id: AtomicU64,
     /// Reads as the SSRF default during per-hop interception (V0.27, #200).
     allow_private_urls: AtomicBool,
+    /// Set when a response arrived from a private address while private access
+    /// was disabled (FA-153). CDP cannot pin Chrome's resolver, so the peer
+    /// address is verified on `Network.responseReceived`; once set, later
+    /// operations fail instead of trusting or exposing that page.
+    ssrf_violation: AtomicBool,
+    /// FA-153 residual: the address set observed the first time a host was
+    /// allowed. A later resolution that differs is a DNS-rebinding signal and
+    /// is blocked before Chrome is told to continue.
+    dns_pins: std::sync::Mutex<HashMap<String, Vec<IpAddr>>>,
+    /// Set when the browser was launched through the local resolving proxy.
+    /// Chrome then reports the loopback proxy as `remoteIPAddress` rather than
+    /// the origin peer, so the post-hoc address check below must stand down:
+    /// the proxy already validated and pinned the address before connecting.
+    resolving_proxy: AtomicBool,
 }
 
 impl std::fmt::Debug for CdpBrowser {
@@ -195,6 +214,9 @@ impl CdpBrowser {
             ws: tokio::sync::Mutex::new(ws),
             next_id: AtomicU64::new(0),
             allow_private_urls: AtomicBool::new(false),
+            ssrf_violation: AtomicBool::new(false),
+            dns_pins: std::sync::Mutex::new(HashMap::new()),
+            resolving_proxy: AtomicBool::new(false),
         };
         browser.enable_domains().await?;
         Ok(browser)
@@ -210,14 +232,84 @@ impl CdpBrowser {
         self.allow_private_urls.load(Ordering::Relaxed)
     }
 
+    /// Declares that this browser's traffic passes through the launcher's local
+    /// resolving proxy (FA-153), which validates and pins every target address
+    /// before connecting.
+    ///
+    /// This is needed because Chrome reports the proxy's loopback address as
+    /// the response peer; without this flag the post-hoc private-address check
+    /// would reject every proxied response. [`ChromeSession::connect`] sets it
+    /// automatically. A browser attached to an externally-started Chrome must
+    /// leave it off and keeps the best-effort post-hoc check.
+    pub fn set_resolving_proxy(&self, enabled: bool) {
+        self.resolving_proxy.store(enabled, Ordering::Relaxed);
+    }
+
+    /// records the peer address of a `Network.responseReceived` event and flags
+    /// a private connection when the private-address opt-in is off (FA-153).
+    ///
+    /// This fallback is used when attaching to an externally-managed Chrome:
+    /// the peer address is known only after Chrome connected and received the
+    /// response. What it guarantees is that page content from an internal
+    /// connection is not returned, and all later operations fail. A browser
+    /// launched by [`ChromeLauncher`] instead routes through the local
+    /// resolving proxy, which pins the address before connecting; that browser
+    /// sets [`CdpBrowser::set_resolving_proxy`] so this check is skipped (Chrome
+    /// reports the loopback proxy, not the origin peer).
+    fn note_response_address(&self, value: &serde_json::Value) {
+        if self.resolving_proxy.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(ip) = value
+            .pointer("/params/response/remoteIPAddress")
+            .and_then(|v| v.as_str())
+            .and_then(|addr| addr.parse::<IpAddr>().ok())
+        else {
+            return;
+        };
+        if !self.allow_private_urls.load(Ordering::Relaxed) && lc_core::ssrf::is_private_ip(&ip) {
+            self.ssrf_violation.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Fails once a private peer was observed, so no page content from that
+    /// connection is returned to the caller.
+    fn ensure_no_ssrf_violation(&self) -> Result<(), ToolError> {
+        if self.ssrf_violation.load(Ordering::Relaxed) {
+            return Err(ToolError::ExecutionFailed(
+                "SSRF protection: the browser completed a connection to a private/internal \
+                 address (possible DNS rebinding); refusing to continue"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn enable_domains(&self) -> Result<(), ToolError> {
         self.command("Page.enable", serde_json::json!({})).await?;
         self.command("Runtime.enable", serde_json::json!({}))
             .await?;
+        // FA-153: response events carry the peer address Chrome actually used.
+        // Enabling `Network` lets the browser verify it against the SSRF policy
+        // after the fact (CDP offers no pre-connect resolver pinning).
+        self.command("Network.enable", serde_json::json!({}))
+            .await?;
+        // FA-150: keep request interception armed for the whole lifetime of the
+        // tab, not only during `goto`. Every CDP command services paused hops
+        // while it waits for its response (see `command`), so background
+        // requests and later interactions are checked too. A request issued
+        // while no command is running simply stays paused in Chrome until the
+        // next command drains it — it is never sent unchecked.
+        self.command(
+            "Fetch.enable",
+            serde_json::json!({"patterns": [{"urlPattern": "*"}]}),
+        )
+        .await?;
         Ok(())
     }
 
-    /// Sends a command and waits for its matching response, discarding events.
+    /// Sends a command and waits for its matching response. `Fetch.requestPaused`
+    /// events seen meanwhile are resolved (FA-150); other events are discarded.
     async fn command(
         &self,
         method: &str,
@@ -242,6 +334,20 @@ impl CdpBrowser {
                         ToolError::ExecutionFailed(format!("CDP frame parse failed: {e}"))
                     })?;
                 if value.get("id").and_then(|v| v.as_u64()) != Some(id) {
+                    // FA-150: interception stays armed for the tab lifetime, so
+                    // a request paused by a later interaction or a background
+                    // script must be decided here too. It is blocked/continued
+                    // before the command's own response is awaited.
+                    match value.get("method").and_then(|v| v.as_str()) {
+                        Some("Fetch.requestPaused") => {
+                            let _ = self.resolve_hop(&mut ws, &value).await;
+                        }
+                        // FA-153: verify the peer address Chrome actually used.
+                        Some("Network.responseReceived") => {
+                            self.note_response_address(&value);
+                        }
+                        _ => {}
+                    }
                     continue; // event for an earlier command
                 }
                 if let Some(error) = value.get("error") {
@@ -249,6 +355,11 @@ impl CdpBrowser {
                         "CDP {method} error: {}",
                         error
                     )));
+                }
+                // `Browser.close` is cleanup: it may run even after a violation
+                // so the compromised tab is not left open.
+                if method != "Browser.close" {
+                    self.ensure_no_ssrf_violation()?;
                 }
                 return Ok(value
                     .get("result")
@@ -264,23 +375,19 @@ impl CdpBrowser {
     /// Navigates and waits for the load event (bounded by [`LOAD_TIMEOUT`]),
     /// then optionally settles for `wait_ms` more.
     ///
-    /// While navigating, per-hop SSRF interception is armed (V0.27, #200): the
-    /// `Fetch` CDP domain pauses every request before it leaves, and each
-    /// `Fetch.requestPaused` is validated — private hops are failed, public ones
-    /// continued — so a top-level check that passed cannot be followed later by
-    /// a redirect, DNS-rebound, or subresource request to an internal host.
+    /// Per-hop SSRF interception is armed for the whole tab lifetime (FA-150):
+    /// the `Fetch` domain is enabled once at connect and stays on. Every request
+    /// Chrome pauses is validated here, in [`Self::command`] (later interactions
+    /// and background requests), or in the settle drain below — private hops
+    /// are failed, public ones continued. A top-level check that passed can
+    /// therefore not be followed by a redirect, DNS-rebound, or subresource
+    /// request to an internal host while the page remains active.
     ///
-    /// With `wait_ms`, interception stays armed through that settle window too
-    /// (R-7) and every hop fired inside it is validated, so a `setTimeout`-scheduled
-    /// navigation that lands post-load is still caught. It is disarmed once the
-    /// load *and* settle window are over (or on any failure) so a later
-    /// `Runtime.evaluate` is never stranded on an unanswered pause.
+    /// With `wait_ms`, the post-load window is drained actively so a
+    /// `setTimeout`-scheduled navigation that lands after `load` is caught
+    /// promptly instead of waiting for the next command.
     async fn goto(&self, url: &str, wait_ms: Option<u64>) -> Result<(), ToolError> {
-        self.command(
-            "Fetch.enable",
-            serde_json::json!({"patterns": [{"urlPattern": "*"}]}),
-        )
-        .await?;
+        self.ensure_no_ssrf_violation()?;
         let fut = async {
             let mut ws = self.ws.lock().await;
             let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -310,7 +417,13 @@ impl CdpBrowser {
                     // out — validate its URL now and continue or fail it on the
                     // same connection.
                     if method == "Fetch.requestPaused" {
-                        self.resolve_hop(&mut *ws, &value).await?;
+                        self.resolve_hop(&mut ws, &value).await?;
+                        continue;
+                    }
+                    // FA-153: check the peer address Chrome connected to.
+                    if method == "Network.responseReceived" {
+                        self.note_response_address(&value);
+                        self.ensure_no_ssrf_violation()?;
                         continue;
                     }
                     if method == "Page.loadEventFired" && got_response {
@@ -343,12 +456,11 @@ impl CdpBrowser {
                 Ok(())
             }
         };
-        // R-7: keep `Fetch` interception armed through the caller's settle window
-        // and actively validate every hop fired inside it (a `setTimeout`-scheduled
-        // navigation that lands post-load used to fall outside the SSRF net). We
-        // cannot leave interception on beyond `goto` — no reader would answer the
-        // pauses — so this closes the window the tool itself observes, then the
-        // disarm below restores the documented outer boundary.
+        // R-7: actively validate every hop fired inside the caller's settle
+        // window (a `setTimeout`-scheduled navigation that lands post-load used
+        // to fall outside the SSRF net). Interception is not disarmed here
+        // (FA-150): it stays armed for the tab lifetime and later commands keep
+        // answering pauses.
         if let Some(ms) = wait_ms {
             let settle_ms = ms.min(MAX_WAIT_MS);
             let _ = tokio::time::timeout(Duration::from_millis(settle_ms + 1_000), async {
@@ -368,26 +480,40 @@ impl CdpBrowser {
                     let Ok(value) = serde_json::from_str::<serde_json::Value>(text.as_str()) else {
                         continue;
                     };
-                    if value.get("method").and_then(|v| v.as_str()) == Some("Fetch.requestPaused") {
-                        // Ignore a failed hop reply here: the only realistic failure is the
-                        // websocket send itself (i.e. the connection is already gone), and the
-                        // settle window is hard-bounded above regardless.
-                        let _ = self.resolve_hop(&mut *ws, &value).await;
+                    match value.get("method").and_then(|v| v.as_str()) {
+                        Some("Fetch.requestPaused") => {
+                            // Ignore a failed hop reply here: the only realistic failure is the
+                            // websocket send itself (i.e. the connection is already gone), and the
+                            // settle window is hard-bounded above regardless.
+                            let _ = self.resolve_hop(&mut ws, &value).await;
+                        }
+                        Some("Network.responseReceived") => self.note_response_address(&value),
+                        _ => {}
                     }
                 }
             })
             .await;
         }
-        // Disarm interception on every exit path — including timeout and error —
-        // so a later `Runtime.evaluate` is not stalled on pending pauses.
-        let _ = self.command("Fetch.disable", serde_json::json!({})).await;
+        self.ensure_no_ssrf_violation()?;
         result?;
         Ok(())
     }
 
     /// Validate one `Fetch.requestPaused` hop against the SSRF policy and continue or fail it
-    /// in place (V0.27 #200). Shared by the top-level navigation loop and the post-load settle
-    /// drain (R-7) so both use the same decision rule.
+    /// in place (V0.27 #200). Shared by the navigation loop, per-command event
+    /// handling, and the post-load settle drain so all use the same decision
+    /// rule.
+    ///
+    /// DNS-rebinding hardening (FA-153): each hop's hostname is re-resolved and
+    /// checked here, immediately before Chrome is told to continue it. For a
+    /// browser launched by [`ChromeLauncher`], Chrome is also forced through
+    /// the local resolving proxy, which validates and pins the address before
+    /// connecting — that closes the check-then-connect window. When attaching
+    /// to an externally-managed Chrome there is no proxy: this check shrinks
+    /// but cannot close that window, so the browser additionally verifies the
+    /// peer address Chrome actually used on `Network.responseReceived` (a
+    /// private address sets [`CdpBrowser::ssrf_violation`] and aborts the
+    /// operation).
     async fn resolve_hop(&self, ws: &mut Ws, value: &serde_json::Value) -> Result<(), ToolError> {
         let request_id = value
             .pointer("/params/requestId")
@@ -398,7 +524,16 @@ impl CdpBrowser {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         let allow_private = self.allow_private_urls.load(Ordering::Relaxed);
-        let block = block_request_hop(request_url, allow_private).await?;
+        // A browser behind the resolving proxy is pinned there, before it
+        // connects. Still block a host that resolves private right now (so the
+        // caller gets an explicit error), but do not maintain a second pin set
+        // here: the proxy's set is authoritative, and a CDN rotation it still
+        // serves must not be rejected by a duplicate lookup.
+        let block = if self.resolving_proxy.load(Ordering::Relaxed) {
+            block_request_hop_unpinned(request_url, allow_private).await?
+        } else {
+            block_request_hop(request_url, allow_private, &self.dns_pins).await?
+        };
         let (hop_method, hop_params) = if block {
             // Deny the request before any packet reaches the net.
             (
@@ -431,6 +566,7 @@ impl CdpBrowser {
 
     /// Runs a JS expression, requiring a JSON-serializable by-value result.
     async fn evaluate(&self, expression: &str) -> Result<serde_json::Value, ToolError> {
+        self.ensure_no_ssrf_violation()?;
         let result = self
             .command(
                 "Runtime.evaluate",
@@ -695,7 +831,10 @@ fn key_descriptor(key: &str) -> (String, i64, String) {
 ///     .with_headless(true)
 ///     .launch()
 ///     .await?;
-/// let mut tool = CdpBrowserTool::connect(session.debugger_url()).await?;
+/// // `session.connect()` marks the browser as proxied; a raw
+/// // `CdpBrowserTool::connect` would see the proxy's loopback peer.
+/// let browser = std::sync::Arc::new(session.connect().await?);
+/// let mut tool = CdpBrowserTool::from_browser(browser);
 /// # let _ = &mut tool;
 /// session.close().await?;
 /// # Ok(())
@@ -706,6 +845,12 @@ pub struct ChromeLauncher {
     port: Option<u16>,
     headless: bool,
     user_data_dir: Option<PathBuf>,
+    /// Policy enforced by the resolving proxy the launched browser is forced
+    /// through. Defaults to denying private addresses, matching
+    /// [`CdpBrowser`]. A tool that opts in with
+    /// [`CdpBrowserTool::with_allow_private_urls`] must launch with this set
+    /// too, or the proxy rejects the private target first.
+    allow_private_urls: bool,
 }
 
 impl ChromeLauncher {
@@ -758,6 +903,7 @@ impl ChromeLauncher {
             port: None,
             headless: true,
             user_data_dir: None,
+            allow_private_urls: false,
         }
     }
 
@@ -776,6 +922,16 @@ impl ChromeLauncher {
     /// Uses a fixed user-data directory (default: a fresh temp directory).
     pub fn with_user_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.user_data_dir = Some(dir.into());
+        self
+    }
+
+    /// Allows the launched browser to reach private/loopback targets through
+    /// the resolving proxy (default `false`).
+    ///
+    /// Set this to match [`CdpBrowserTool::with_allow_private_urls`]; otherwise
+    /// the proxy rejects the private address before Chrome can navigate.
+    pub fn with_allow_private_urls(mut self, allow: bool) -> Self {
+        self.allow_private_urls = allow;
         self
     }
 
@@ -802,10 +958,21 @@ impl ChromeLauncher {
             ToolError::ExecutionFailed(format!("cannot create Chrome profile dir: {e}"))
         })?;
 
+        // FA-153: force Chrome through a loopback proxy that resolves, checks
+        // and pins every target before connecting. `<-loopback>` keeps loopback
+        // targets inside the same policy instead of Chrome bypassing the proxy,
+        // and QUIC/WebRTC are disabled so UDP cannot escape it.
+        let proxy = ResolvingProxy::start(self.allow_private_urls).await?;
+
         let mut command = ProcessCommand::new(&self.executable);
         command
             .arg(format!("--remote-debugging-port={port}"))
             .arg(format!("--user-data-dir={}", user_data_dir.display()))
+            .arg(format!("--proxy-server=http://127.0.0.1:{}", proxy.port()))
+            .arg("--proxy-bypass-list=<-loopback>")
+            .arg("--disable-quic")
+            .arg("--dns-prefetch-disable")
+            .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--remote-allow-origins=*")
@@ -854,6 +1021,8 @@ impl ChromeLauncher {
             child,
             debugger_url: format!("http://127.0.0.1:{port}"),
             user_data_dir,
+            allow_private_urls: self.allow_private_urls,
+            _proxy: proxy,
         })
     }
 }
@@ -870,6 +1039,9 @@ pub struct ChromeSession {
     child: Child,
     debugger_url: String,
     user_data_dir: PathBuf,
+    allow_private_urls: bool,
+    /// Keeps the resolving proxy alive exactly as long as the browser session.
+    _proxy: ResolvingProxy,
 }
 
 impl ChromeSession {
@@ -879,8 +1051,14 @@ impl ChromeSession {
     }
 
     /// Connects a [`CdpBrowser`] to this session.
+    ///
+    /// The browser is marked as proxied and inherits the launcher's
+    /// private-address policy, so its CDP checks agree with the proxy.
     pub async fn connect(&self) -> Result<CdpBrowser, ToolError> {
-        CdpBrowser::connect(&self.debugger_url).await
+        let browser = CdpBrowser::connect(&self.debugger_url).await?;
+        browser.set_resolving_proxy(true);
+        browser.set_allow_private_urls(self.allow_private_urls);
+        Ok(browser)
     }
 
     /// Kills the process and removes the temporary profile directory.
@@ -1029,6 +1207,12 @@ impl std::fmt::Debug for CdpBrowserTool {
 
 impl CdpBrowserTool {
     /// Opens a fresh tab against the given Chrome debugger endpoint.
+    ///
+    /// When the endpoint belongs to a Chrome launched by [`ChromeLauncher`],
+    /// connect through [`ChromeSession::connect`] and wrap it with
+    /// [`CdpBrowserTool::from_browser`] instead: the launched browser sits
+    /// behind the local resolving proxy, and a raw connection would mistake the
+    /// proxy's loopback peer address for an SSRF violation.
     pub async fn connect(debugger_url: impl AsRef<str>) -> Result<Self, ToolError> {
         let browser = Arc::new(CdpBrowser::connect(debugger_url).await?);
         let allow_private_urls = browser.allow_private();
@@ -1069,15 +1253,79 @@ impl CdpBrowserTool {
 /// Returns `true` when `allow_private` is off and `url` resolves to a
 /// private/loopback/link-local address. A private opt-in, or a non-network URL
 /// (data:/blob:/about:), is never blocked here — such requests carry no SSRF
-/// vector. Shared by the `Fetch.requestPaused` handler and its tests.
-async fn block_request_hop(url: &str, allow_private: bool) -> Result<bool, ToolError> {
+/// vector. A resolution/parse failure fails closed: an address that could not
+/// be checked is not allowed to leave. Shared by the `Fetch.requestPaused`
+/// handler and its tests.
+async fn block_request_hop(
+    url: &str,
+    allow_private: bool,
+    pins: &std::sync::Mutex<HashMap<String, Vec<IpAddr>>>,
+) -> Result<bool, ToolError> {
+    block_request_hop_with(url, allow_private, Some(pins)).await
+}
+
+/// Private-address check without the local pin set, for a browser whose
+/// traffic is pinned by the resolving proxy instead.
+async fn block_request_hop_unpinned(url: &str, allow_private: bool) -> Result<bool, ToolError> {
+    block_request_hop_with(url, allow_private, None).await
+}
+
+async fn block_request_hop_with(
+    url: &str,
+    allow_private: bool,
+    pins: Option<&std::sync::Mutex<HashMap<String, Vec<IpAddr>>>>,
+) -> Result<bool, ToolError> {
     if allow_private
         || url.is_empty()
         || !(url.starts_with("http://") || url.starts_with("https://"))
     {
         return Ok(false);
     }
-    url_points_to_private_ip(url).await
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(true);
+    };
+    let Some(host) = parsed.host_str() else {
+        return Ok(true);
+    };
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let mut addresses: Vec<IpAddr> = match tokio::net::lookup_host((host, port)).await {
+        Ok(iter) => iter.map(|addr| addr.ip()).collect(),
+        // Fail closed: DNS failure or an unparsable host must not become a
+        // silent allow.
+        Err(_) => return Ok(true),
+    };
+    addresses.sort();
+    addresses.dedup();
+    if addresses.is_empty() || addresses.iter().any(lc_core::ssrf::is_private_ip) {
+        return Ok(true);
+    }
+    match pins {
+        Some(pins) => Ok(!check_pinned_addresses(pins, host, &addresses)),
+        None => Ok(false),
+    }
+}
+
+/// Returns whether `addresses` may be used for `host`, pinning the first
+/// observed public address set. A later differing set is treated as DNS
+/// rebinding (FA-153 residual hardening).
+fn check_pinned_addresses(
+    pins: &std::sync::Mutex<HashMap<String, Vec<IpAddr>>>,
+    host: &str,
+    addresses: &[IpAddr],
+) -> bool {
+    if addresses.is_empty() || addresses.iter().any(lc_core::ssrf::is_private_ip) {
+        return false;
+    }
+    let key = host.to_ascii_lowercase();
+    let mut pins = pins.lock().unwrap_or_else(|error| error.into_inner());
+    match pins.get(&key) {
+        Some(pinned) if pinned.as_slice() != addresses => false,
+        Some(_) => true,
+        None => {
+            pins.insert(key, addresses.to_vec());
+            true
+        }
+    }
 }
 
 /// Requires a non-empty CSS selector for selector-driven operations.
@@ -1113,6 +1361,10 @@ impl Tool for CdpBrowserTool {
     type Output = BrowserOutput;
 
     async fn invoke(&self, input: Self::Input) -> Result<Self::Output, ToolError> {
+        // `close` stays available as cleanup after an SSRF violation.
+        if input.operation != "close" {
+            self.browser.ensure_no_ssrf_violation()?;
+        }
         let navigation_op = matches!(
             input.operation.as_str(),
             "navigate" | "extract_text" | "extract_links" | "metadata"
@@ -1432,9 +1684,9 @@ mod tests {
                             .unwrap_or("");
                         let value = if expr.contains("click()") || expr.contains("el.focus()") {
                             serde_json::json!("ok")
-                        } else if expr.contains("!!document.querySelector") {
-                            serde_json::json!(true)
-                        } else if expr.contains("innerText.includes") {
+                        } else if expr.contains("!!document.querySelector")
+                            || expr.contains("innerText.includes")
+                        {
                             serde_json::json!(true)
                         } else if expr.contains("querySelectorAll") {
                             serde_json::json!(r#"[{"text":"A","href":"https://a.example/"}]"#)
@@ -1626,10 +1878,13 @@ mod tests {
 
     #[tokio::test]
     async fn launcher_rejects_a_missing_executable() {
-        let error = crate::browser::ChromeLauncher::new("definitely-not-chrome")
+        let error = match crate::browser::ChromeLauncher::new("definitely-not-chrome")
             .launch()
             .await
-            .unwrap_err();
+        {
+            Ok(_) => panic!("launching a missing executable must fail"),
+            Err(error) => error,
+        };
         assert!(error.to_string().contains("not found"), "{error}");
     }
 
@@ -1662,38 +1917,98 @@ mod tests {
     #[tokio::test]
     async fn per_hop_block_request_private_vs_public() {
         use std::net::{IpAddr, Ipv4Addr};
+        let pins = std::sync::Mutex::new(std::collections::HashMap::new());
         // Private IP literals are rejected (no DNS round-trip, stays offline).
         assert!(
-            block_request_hop("http://127.0.0.1:1/x", false)
+            block_request_hop("http://127.0.0.1:1/x", false, &pins)
                 .await
                 .unwrap(),
             "loopback must be blocked"
         );
         assert!(
-            block_request_hop("http://192.168.1.10:1/x", false)
+            block_request_hop("http://192.168.1.10:1/x", false, &pins)
                 .await
                 .unwrap(),
             "private RFC1918 must be blocked"
         );
         assert!(
-            block_request_hop("http://10.0.0.5:1/x", false)
+            block_request_hop("http://10.0.0.5:1/x", false, &pins)
                 .await
                 .unwrap(),
             "private 10/8 must be blocked"
         );
         // Non-network URLs carry no SSRF vector and are never blocked.
-        assert!(!block_request_hop("data:text/plain,hi", false)
+        assert!(!block_request_hop("data:text/plain,hi", false, &pins)
             .await
             .unwrap());
-        assert!(!block_request_hop("about:blank", false).await.unwrap());
-        assert!(!block_request_hop("", false).await.unwrap());
+        assert!(!block_request_hop("about:blank", false, &pins)
+            .await
+            .unwrap());
+        assert!(!block_request_hop("", false, &pins).await.unwrap());
         // Private opt-in lets a loopback hop through.
-        assert!(!block_request_hop("http://127.0.0.1:1/x", true)
+        assert!(!block_request_hop("http://127.0.0.1:1/x", true, &pins)
             .await
             .unwrap());
         // A public IP literal is allowed (lc-core considers non-private).
         let ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
         assert!(!lc_core::ssrf::is_private_ip(&ip));
+    }
+
+    /// FA-153 residual: a host whose DNS answer changes between requests is
+    /// treated as rebinding and blocked; a stable set stays pinned.
+    #[test]
+    fn dns_rebinding_changes_are_blocked() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let pins = std::sync::Mutex::new(std::collections::HashMap::new());
+        let public = vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))];
+        let changed = vec![IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1))];
+        let private = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))];
+
+        assert!(check_pinned_addresses(&pins, "example.com", &public));
+        assert!(
+            check_pinned_addresses(&pins, "example.com", &public),
+            "the pinned set is stable"
+        );
+        assert!(
+            !check_pinned_addresses(&pins, "example.com", &changed),
+            "a changed DNS answer must be blocked"
+        );
+        assert!(
+            !check_pinned_addresses(&pins, "other.example", &private),
+            "a private answer is blocked even for a new host"
+        );
+    }
+
+    /// FA-153: CDP cannot pin Chrome's resolver, so the browser verifies the
+    /// peer address Chrome actually connected to. A private address observed
+    /// while private access is disabled latches a violation that aborts later
+    /// operations. This is detection after the connection: the request itself
+    /// may already have reached the internal host.
+    #[tokio::test]
+    async fn private_peer_address_latches_a_violation() {
+        let browser = connect_fake().await;
+        browser.note_response_address(&serde_json::json!({
+            "params": {"response": {"remoteIPAddress": "127.0.0.1"}}
+        }));
+        assert!(browser.ensure_no_ssrf_violation().is_err());
+
+        // A public peer address, or a response without an address, is fine.
+        let browser = connect_fake().await;
+        browser.note_response_address(&serde_json::json!({
+            "params": {"response": {"remoteIPAddress": "93.184.216.34"}}
+        }));
+        browser.note_response_address(&serde_json::json!({
+            "params": {"response": {}}
+        }));
+        assert!(browser.ensure_no_ssrf_violation().is_ok());
+
+        // The explicit private-address opt-in disables the guard.
+        let browser = connect_fake().await;
+        browser.set_allow_private_urls(true);
+        browser.note_response_address(&serde_json::json!({
+            "params": {"response": {"remoteIPAddress": "127.0.0.1"}}
+        }));
+        assert!(browser.ensure_no_ssrf_violation().is_ok());
     }
 
     /// A fake CDP ws that, during `Page.navigate`, pauses a **private** hop
@@ -1770,8 +2085,10 @@ mod tests {
 
         browser.goto("http://1.1.1.1:1/", None).await.unwrap();
 
-        let got = decisions.lock().unwrap();
-        assert_eq!(got.as_slice(), &["Fetch.failRequest".to_string()]);
+        {
+            let got = decisions.lock().unwrap();
+            assert_eq!(got.as_slice(), &["Fetch.failRequest".to_string()]);
+        }
 
         // Opting into private URLs lets the same loopback hop through.
         let (ws_url, decisions) = spawn_intercepting_cdp_ws().await;
@@ -1783,6 +2100,173 @@ mod tests {
 
         let got = decisions.lock().unwrap();
         assert_eq!(got.as_slice(), &["Fetch.continueRequest".to_string()]);
+    }
+
+    /// Fake CDP peer for the FA-150 lifetime test: no hop is paused during
+    /// navigation, but the first `Runtime.evaluate` (a later interaction)
+    /// pauses a private hop before answering.
+    async fn spawn_lifetime_interception_cdp_ws() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+        let methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = methods.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw.as_str()) else {
+                    continue;
+                };
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let ack = || serde_json::json!({"id": id, "result": {}}).to_string();
+                match method {
+                    "Page.navigate" => {
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({"method": "Page.loadEventFired", "params": {}})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                    "Runtime.evaluate" => {
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({
+                                    "method": "Fetch.requestPaused",
+                                    "params": {
+                                        "requestId": "req-late",
+                                        "request": {"url": "http://127.0.0.1:9/late"},
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({
+                                    "id": id,
+                                    "result": {"result": {"type": "number", "value": 1}}
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    "Fetch.failRequest" | "Fetch.continueRequest" | "Fetch.disable" => {
+                        recorder.lock().unwrap().push(method.to_string());
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                    }
+                    _ => {
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                    }
+                }
+            }
+        });
+        (format!("ws://{addr}"), methods)
+    }
+
+    #[tokio::test]
+    async fn interception_stays_armed_after_navigation() {
+        // FA-150: a hop paused by a *later* interaction must still be checked.
+        let (ws_url, methods) = spawn_lifetime_interception_cdp_ws().await;
+        let http_url = spawn_fake_cdp_http(ws_url).await;
+        let browser = CdpBrowser::connect(http_url).await.unwrap();
+
+        browser.goto("http://1.1.1.1:1/", None).await.unwrap();
+        browser.evaluate("1").await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while methods.lock().unwrap().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let methods = methods.lock().unwrap();
+        assert!(
+            !methods.iter().any(|method| method == "Fetch.disable"),
+            "interception must stay armed for the tab lifetime: {methods:?}"
+        );
+        assert!(
+            methods.iter().any(|method| method == "Fetch.failRequest"),
+            "the late private hop must be failed: {methods:?}"
+        );
+    }
+
+    /// Fake CDP peer whose `Runtime.evaluate` reports a response received from
+    /// a private peer address (FA-153).
+    async fn spawn_private_peer_cdp_ws() -> String {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw.as_str()) else {
+                    continue;
+                };
+                let id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let ack = || serde_json::json!({"id": id, "result": {}}).to_string();
+                match method {
+                    "Page.navigate" => {
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({"method": "Page.loadEventFired", "params": {}})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                    "Runtime.evaluate" => {
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({
+                                    "method": "Network.responseReceived",
+                                    "params": {"response": {"remoteIPAddress": "127.0.0.1"}}
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(Message::Text(
+                                serde_json::json!({
+                                    "id": id,
+                                    "result": {"result": {"type": "number", "value": 1}}
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    _ => {
+                        let _ = ws.send(Message::Text(ack().into())).await;
+                    }
+                }
+            }
+        });
+        format!("ws://{addr}")
+    }
+
+    #[tokio::test]
+    async fn private_peer_address_aborts_the_operation() {
+        let ws_url = spawn_private_peer_cdp_ws().await;
+        let http_url = spawn_fake_cdp_http(ws_url).await;
+        let browser = CdpBrowser::connect(http_url).await.unwrap();
+        browser.goto("http://1.1.1.1:1/", None).await.unwrap();
+
+        let err = browser.evaluate("1").await.unwrap_err();
+        assert!(err.to_string().contains("SSRF"), "{err}");
+
+        // The violation is latched: later operations refuse to run.
+        let err = browser.goto("http://1.1.1.1:1/", None).await.unwrap_err();
+        assert!(err.to_string().contains("SSRF"), "{err}");
     }
 
     #[tokio::test]

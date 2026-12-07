@@ -164,3 +164,57 @@ async fn test_delete_document_cleans_all_structures() {
         1
     );
 }
+
+/// FA-139: when the caller supplies no id, the stored document must carry the
+/// generated id that `add_document(s)` returns.
+#[tokio::test]
+async fn test_add_document_stores_generated_id() {
+    let store = InMemoryDocumentStore::new();
+
+    let id = store.add_document(Document::new("no id")).await.unwrap();
+    let retrieved = store.get_document(&id).await.unwrap().unwrap();
+    assert_eq!(retrieved.id.as_deref(), Some(id.as_str()));
+
+    let ids = store
+        .add_documents(vec![Document::new("a"), Document::new("b")])
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        let retrieved = store.get_document(&id).await.unwrap().unwrap();
+        assert_eq!(retrieved.id.as_deref(), Some(id.as_str()));
+    }
+}
+
+/// FA-139: chunked parent insertion follows the same rule.
+#[tokio::test]
+async fn test_chunked_parent_stores_generated_id() {
+    let store = ChunkedDocumentStore::new();
+
+    let (parent_id, _) = store
+        .add_parent_document(Document::new("short text"), 100)
+        .await
+        .unwrap();
+    let parent = store
+        .get_parent_document(&parent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent.id.as_deref(), Some(parent_id.as_str()));
+
+    let (parent_id, _) = store
+        .add_parent_with_chunks(Document::new("chunks"), vec!["x".to_string()])
+        .await
+        .unwrap();
+    let parent = store
+        .get_parent_document(&parent_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent.id.as_deref(), Some(parent_id.as_str()));
+
+    // The plain DocumentStore path registers a single-chunk parent.
+    let id = store.add_document(Document::new("plain")).await.unwrap();
+    let parent = store.get_parent_document(&id).await.unwrap().unwrap();
+    assert_eq!(parent.id.as_deref(), Some(id.as_str()));
+}

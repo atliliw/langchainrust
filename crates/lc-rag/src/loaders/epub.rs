@@ -96,6 +96,11 @@ fn parse_epub(data: &[u8], source: &str) -> Result<Vec<Document>, LoaderError> {
                 let base_dir = opf_path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
 
                 let mut manifest: HashMap<String, String> = HashMap::new();
+                // FA-155: keep the OPF manifest's document order separately from
+                // the id→path lookup. `HashMap` iteration order is randomized, so
+                // the no-spine fallback would otherwise assign unstable chapter
+                // ids on every re-ingestion.
+                let mut manifest_order: Vec<(String, String)> = Vec::new();
                 for item in ITEM_RE.captures_iter(&opf) {
                     let attrs = attributes(&item[1]);
                     let (Some(id), Some(href)) = (attrs.get("id"), attrs.get("href")) else {
@@ -108,7 +113,9 @@ fn parse_epub(data: &[u8], source: &str) -> Result<Vec<Document>, LoaderError> {
                         || href.ends_with(".html")
                         || href.ends_with(".htm")
                     {
-                        manifest.insert(id.clone(), resolve_path(base_dir, href));
+                        let path = resolve_path(base_dir, href);
+                        manifest.insert(id.clone(), path.clone());
+                        manifest_order.push((id.clone(), path));
                     }
                 }
 
@@ -118,9 +125,9 @@ fn parse_epub(data: &[u8], source: &str) -> Result<Vec<Document>, LoaderError> {
                     }
                 }
 
-                // No usable spine: keep manifest order.
+                // No usable spine: keep manifest order (deterministic across runs).
                 if chapters.is_empty() {
-                    chapters.extend(manifest.into_values().map(|path| (path, None)));
+                    chapters.extend(manifest_order.into_iter().map(|(_, path)| (path, None)));
                 }
             }
         }
@@ -157,7 +164,13 @@ fn parse_epub(data: &[u8], source: &str) -> Result<Vec<Document>, LoaderError> {
             .unwrap_or_else(|| format!("chapter {}", number + 1));
         documents.push(
             Document::new(text)
-                .with_id(format!("epub:{}", number + 1))
+                // FA-100: the EPUB path is part of the id so chapters from
+                // different books do not collide.
+                .with_id(super::source_document_id(
+                    "epub",
+                    source,
+                    &(number + 1).to_string(),
+                ))
                 .with_metadata("source", source.to_string())
                 .with_metadata("href", name)
                 .with_metadata("title", title)
@@ -243,6 +256,15 @@ mod tests {
         assert_eq!(documents[0].metadata["title"], "Second");
         assert_eq!(documents[1].content, "RAPTOR builds summary trees.");
         assert_eq!(documents[1].metadata["chapter"], 2);
+        // FA-100: the book path is part of the deterministic id.
+        assert!(
+            documents[0]
+                .id
+                .as_deref()
+                .is_some_and(|id| id.contains("book.epub")),
+            "id should include the source: {:?}",
+            documents[0].id
+        );
     }
 
     #[test]
@@ -252,5 +274,87 @@ mod tests {
             resolve_path("OEBPS/text", "../ch1.xhtml"),
             "OEBPS/ch1.xhtml"
         );
+    }
+
+    // FA-155: a manifest without a usable spine must fall back to a stable
+    // manifest order, not randomized `HashMap` iteration.
+    fn epub_without_spine() -> Vec<u8> {
+        let mut buffer = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buffer));
+            let options = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("META-INF/container.xml", options)
+                .unwrap();
+            writer
+                .write_all(
+                    br#"<container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#,
+                )
+                .unwrap();
+            writer.start_file("OEBPS/content.opf", options).unwrap();
+            writer
+                .write_all(
+                    br#"<package><metadata><dc:title>No Spine</dc:title></metadata>
+                        <manifest>
+                          <item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+                          <item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>
+                          <item id="c" href="c.xhtml" media-type="application/xhtml+xml"/>
+                        </manifest>
+                        <spine></spine></package>"#,
+                )
+                .unwrap();
+            for (name, text) in [("a", "Alpha"), ("b", "Bravo"), ("c", "Charlie")] {
+                writer
+                    .start_file(format!("OEBPS/{name}.xhtml"), options)
+                    .unwrap();
+                writer
+                    .write_all(format!("<html><body><p>{text}</p></body></html>").as_bytes())
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        buffer
+    }
+
+    #[tokio::test]
+    async fn no_spine_fallback_keeps_manifest_order_and_stable_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-spine.epub");
+        std::fs::write(&path, epub_without_spine()).unwrap();
+
+        let loader = || EpubLoader::new(path.to_string_lossy().to_string());
+        let first = loader().load().await.unwrap();
+        let second = loader().load().await.unwrap();
+
+        let contents = |documents: &[Document]| {
+            documents
+                .iter()
+                .map(|document| document.content.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            contents(&first),
+            vec![
+                "Alpha".to_string(),
+                "Bravo".to_string(),
+                "Charlie".to_string()
+            ]
+        );
+        assert_eq!(
+            contents(&second),
+            vec![
+                "Alpha".to_string(),
+                "Bravo".to_string(),
+                "Charlie".to_string()
+            ]
+        );
+
+        let ids = |documents: &[Document]| {
+            documents
+                .iter()
+                .map(|document| document.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&first), ids(&second));
     }
 }

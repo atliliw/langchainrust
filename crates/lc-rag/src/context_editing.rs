@@ -28,7 +28,7 @@ use lc_vector_stores::Document;
 use std::collections::HashSet;
 
 /// Default Jaccard-overlap threshold above which two documents are considered
-/// duplicates (0.0 = never de-dup, 1.0 = only byte-identical text).
+/// duplicates (0.0 = de-duplication disabled, 1.0 = only byte-identical text).
 const DEFAULT_DEDUP_THRESHOLD: f32 = 0.8;
 
 /// Default minimum run of duplicated sentences that must be present before a
@@ -262,16 +262,21 @@ impl ContextEditor {
     }
 
     /// Cross-source de-dup: drop a hit whose token overlap with any earlier kept
-    /// hit reaches the threshold; the first copy wins.
+    /// hit reaches the threshold; the first copy wins. A threshold of `0.0`
+    /// disables de-duplication (no documents are dropped); `1.0` only treats
+    /// byte-identical content as duplicate.
     fn dedup_phase(&self, work: &mut [Work]) {
-        if !self.config.dedup_enabled {
+        if !self.config.dedup_enabled || self.config.dedup_threshold <= 0.0 {
             return;
         }
         let mut kept: Vec<usize> = Vec::new();
         for i in 0..work.len() {
             if let Some(&pi) = kept.iter().find(|&&pi| {
-                jaccard(&work[pi].document.content, &work[i].document.content)
-                    >= self.config.dedup_threshold
+                is_duplicate(
+                    &work[pi].document.content,
+                    &work[i].document.content,
+                    self.config.dedup_threshold,
+                )
             }) {
                 work[i].retained = false;
                 work[i].drop_reason = Some(DropReason::Duplicate);
@@ -382,14 +387,23 @@ pub fn dedup_hits(documents: &[Document]) -> Vec<Document> {
 }
 
 /// De-duplicates hits with an explicit similarity threshold (0.0..=1.0).
+///
+/// `0.0` disables de-duplication entirely (an empty Jaccard score is still
+/// nonnegative, so a raw `>= 0.0` comparison would drop everything), and `1.0`
+/// requires byte-identical content — token-set Jaccard can reach `1.0` for
+/// different texts that merely share a token set, so equality is checked
+/// explicitly at the maximum threshold.
 pub fn dedup_hits_with_threshold(documents: &[Document], threshold: f32) -> Vec<Document> {
     let threshold = threshold.clamp(0.0, 1.0);
+    if threshold <= 0.0 {
+        return documents.to_vec();
+    }
     let mut kept: Vec<&Document> = Vec::new();
     let mut out = Vec::with_capacity(documents.len());
     for doc in documents {
         if kept
             .iter()
-            .any(|prev| jaccard(&prev.content, &doc.content) >= threshold)
+            .any(|prev| is_duplicate(&prev.content, &doc.content, threshold))
         {
             continue;
         }
@@ -478,6 +492,25 @@ pub fn fit_to_budget_owned(documents: &[Document], max_chars: Option<usize>) -> 
 // ---------------------------------------------------------------------------
 // Similarity & segmentation primitives
 // ---------------------------------------------------------------------------
+
+/// Whether `candidate` duplicates `kept` at `threshold`.
+///
+/// - `threshold <= 0.0`: de-duplication is disabled — no document is dropped.
+///   (A plain `jaccard >= 0.0` test is always true, which used to drop every
+///   document after the first.)
+/// - `threshold >= 1.0`: token-set Jaccard ignores order and punctuation, so two
+///   different texts can share one token set and both score `1.0`. Require
+///   byte-identical content to honor the documented "identical at 1.0" contract.
+/// - otherwise: the Jaccard score must reach the threshold.
+fn is_duplicate(kept: &str, candidate: &str, threshold: f32) -> bool {
+    if threshold <= 0.0 {
+        return false;
+    }
+    if threshold >= 1.0 {
+        return kept == candidate;
+    }
+    jaccard(kept, candidate) >= threshold
+}
 
 /// Jaccard token-overlap similarity in `0.0..=1.0`. Two empty texts score `1.0`
 /// (identical); a non-empty vs empty pair scores `0.0`.
@@ -600,6 +633,46 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].content, d1.content);
         assert_eq!(out[1].content, d2.content);
+    }
+
+    /// FA-60: threshold 0.0 is documented as "disabled" and must not drop any
+    /// document, including completely unrelated ones.
+    #[test]
+    fn dedup_threshold_zero_disables_dropping() {
+        let a = Document::new("alpha beta gamma").with_id("a");
+        let b = Document::new("completely unrelated words here").with_id("b");
+
+        let out = dedup_hits_with_threshold(&[a.clone(), b.clone()], 0.0);
+        assert_eq!(out.len(), 2, "0.0 must disable de-duplication");
+
+        let editor = ContextEditor::new().with_dedup_threshold(0.0);
+        let edited = editor.edit(&[a, b]);
+        assert!(
+            edited.iter().all(|e| e.retained),
+            "editor pipeline must agree: 0.0 drops nothing"
+        );
+        assert!(edited.iter().all(|e| e.drop_reason.is_none()));
+    }
+
+    /// FA-60: threshold 1.0 promises "byte-identical"; a shared token set with a
+    /// different text is not enough, but an exact copy still de-duplicates.
+    #[test]
+    fn dedup_threshold_one_requires_identical_content() {
+        let a = Document::new("the quick brown fox");
+        let reordered = Document::new("fox brown quick the");
+        let out = dedup_hits_with_threshold(&[a.clone(), reordered.clone()], 1.0);
+        assert_eq!(out.len(), 2, "Jaccard 1.0 is not byte-identical");
+
+        let identical = Document::new("the quick brown fox");
+        let out = dedup_hits_with_threshold(&[a.clone(), identical], 1.0);
+        assert_eq!(out.len(), 1, "byte-identical content is still deduped");
+
+        let editor = ContextEditor::new().with_dedup_threshold(1.0);
+        let edited = editor.edit(&[reordered, a]);
+        assert!(
+            edited.iter().all(|e| e.retained),
+            "editor pipeline must agree at 1.0"
+        );
     }
 
     // --- redundancy trim ---

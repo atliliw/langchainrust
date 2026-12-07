@@ -437,7 +437,13 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
                 if let Some(targets) = fan_out_targets {
                     recursion_count += 1;
                     let branch_results = match graph
-                        .execute_parallel_branches(&targets, &state, recursion_count)
+                        .execute_parallel_branches(
+                            &targets,
+                            &state,
+                            recursion_count,
+                            &NodeConfig::default(),
+                            graph.recursion_limit,
+                        )
                         .await
                     {
                         Ok(r) => r,
@@ -822,13 +828,19 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
     pub(super) async fn find_fan_in_target(&self, sources: &[String]) -> Option<String> {
         {
             let re = self.runtime_edges.read().await;
-            if let Some(GraphEdge::FanIn {
-                sources: edge_sources,
-                target,
-            }) = re.iter().find(|e| matches!(e, GraphEdge::FanIn { .. }))
-            {
-                if edge_sources.iter().all(|s| sources.contains(s)) {
-                    return Some(target.clone());
+            // FA-38: inspect EVERY runtime-injected FanIn edge and match its
+            // sources. The previous `find` only looked at the first FanIn edge;
+            // if that one did not match it fell through to the static edges and
+            // missed a later runtime join, terminating the branch early.
+            for edge in re.iter() {
+                if let GraphEdge::FanIn {
+                    sources: edge_sources,
+                    target,
+                } = edge
+                {
+                    if edge_sources.iter().all(|s| sources.contains(s)) {
+                        return Some(target.clone());
+                    }
                 }
             }
         }
@@ -851,20 +863,35 @@ impl<S: StateSchema + Send + Sync + 'static> CompiledGraph<S> {
         targets: &[String],
         state: &S,
         recursion_count: usize,
+        config: &NodeConfig,
+        limit: usize,
     ) -> GraphResult<Vec<(String, GraphInvocation<S>)>> {
         // Q6: branches inherit the main path's recursion count so their depth is
         // charged against the same shared `recursion_limit` budget. A branch that
         // would exceed the limit returns `RecursionLimitReached` and aborts the
         // whole fan-out instead of running unbounded.
+        //
+        // FA-11: static fan-out branches also inherit the caller's config
+        // (metadata/debug) and the caller-bounded limit — the same context the
+        // runtime `Send` path passes through `execute_sends` — instead of
+        // silently running with `NodeConfig::default()` and the graph's own
+        // (possibly looser) limit.
         let futures: Vec<_> = targets
             .iter()
             .filter(|t| *t != END)
             .map(|target| {
                 let target = target.clone();
                 let state_clone = state.clone();
+                let config = config.clone();
                 async move {
                     let result = self
-                        .invoke_from_node_with_count(target.clone(), state_clone, recursion_count)
+                        .invoke_from_node_with_count(
+                            target.clone(),
+                            state_clone,
+                            recursion_count,
+                            &config,
+                            limit,
+                        )
                         .await;
                     result.map(|inv| (target, inv))
                 }

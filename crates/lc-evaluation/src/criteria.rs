@@ -31,6 +31,10 @@ pub enum EvalError {
         /// Reference sample count
         references: usize,
     },
+    /// Two evaluators configured for one run share a name. Per-example scores and
+    /// summaries are keyed by name, so duplicates would make the two views disagree.
+    #[error("duplicate evaluator name: '{0}'; each evaluator name must be unique within a run")]
+    DuplicateEvaluatorName(String),
 }
 
 /// P2-6: errors from the shared judge core (lc-core::judge) map into the evaluation error domain,

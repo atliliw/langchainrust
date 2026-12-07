@@ -84,9 +84,11 @@ impl<M: BaseChatModel, R: RetrieverTrait> AdaptiveRAG<M, R> {
         self.invoke_with_config(query, None).await
     }
 
-    /// Invokes the adaptive RAG pipeline with a [`RunnableConfig`] so the
-    /// routing and multi-query-planning LLM calls emit `on_llm_start/end` to
-    /// the configured callbacks/OTel backend (T6, v0.23.0).
+    /// Invokes the adaptive RAG pipeline with a [`RunnableConfig`].
+    ///
+    /// The config is forwarded to every LLM call — routing, multi-query
+    /// planning, and final generation — so callbacks/OTel, sampling overrides
+    /// and cancellation reach the whole pipeline (T6, v0.23.0).
     pub async fn invoke_with_config(
         &self,
         query: &str,
@@ -96,8 +98,8 @@ impl<M: BaseChatModel, R: RetrieverTrait> AdaptiveRAG<M, R> {
         let decision = self.route(query, config).await?;
 
         match decision {
-            RagDecision::NoRetrieval => self.generate_no_retrieval(query).await,
-            RagDecision::SingleSearch => self.generate_single_search(query).await,
+            RagDecision::NoRetrieval => self.generate_no_retrieval(query, config).await,
+            RagDecision::SingleSearch => self.generate_single_search(query, config).await,
             RagDecision::MultiQuery => self.generate_multi_query(query, config).await,
         }
     }
@@ -139,14 +141,14 @@ impl<M: BaseChatModel, R: RetrieverTrait> AdaptiveRAG<M, R> {
                     step: "generating".to_string(),
                     detail: Some("No retrieval needed, generating directly...".to_string()),
                 });
-                self.generate_no_retrieval(query).await?
+                self.generate_no_retrieval(query, None).await?
             }
             RagDecision::SingleSearch => {
                 events.push(AgentStreamEvent::PipelineStep {
                     step: "retrieving".to_string(),
                     detail: Some("Single search retrieval...".to_string()),
                 });
-                let result = self.generate_single_search(query).await?;
+                let result = self.generate_single_search(query, None).await?;
                 events.push(AgentStreamEvent::PipelineStep {
                     step: "generating".to_string(),
                     detail: Some(format!("Sources: {} documents", result.sources.len())),
@@ -214,11 +216,15 @@ impl<M: BaseChatModel, R: RetrieverTrait> AdaptiveRAG<M, R> {
     async fn generate_no_retrieval(
         &self,
         query: &str,
+        config: Option<&RunnableConfig>,
     ) -> Result<AdaptiveRAGResult, AdaptiveRAGError> {
-        let messages = vec![Message::human(query)];
+        let messages = vec![
+            Message::system(GENERATE_SYSTEM_PROMPT.to_string()),
+            Message::human(query),
+        ];
         let result = self
             .llm
-            .chat_with_system(GENERATE_SYSTEM_PROMPT.to_string(), messages)
+            .chat(messages, config.cloned())
             .await
             .map_err(|e| AdaptiveRAGError::Llm(e.to_string()))?;
 
@@ -235,16 +241,20 @@ impl<M: BaseChatModel, R: RetrieverTrait> AdaptiveRAG<M, R> {
     async fn generate_single_search(
         &self,
         query: &str,
+        config: Option<&RunnableConfig>,
     ) -> Result<AdaptiveRAGResult, AdaptiveRAGError> {
         let docs = self.retriever.retrieve(query, self.retrieve_k).await?;
 
         let context = build_context(&docs);
         let user_msg = format!("Context:\n{}\n\nQuestion: {}\n\nAnswer:", context, query);
-        let messages = vec![Message::human(&user_msg)];
+        let messages = vec![
+            Message::system(GENERATE_SYSTEM_PROMPT.to_string()),
+            Message::human(&user_msg),
+        ];
 
         let result = self
             .llm
-            .chat_with_system(GENERATE_SYSTEM_PROMPT.to_string(), messages)
+            .chat(messages, config.cloned())
             .await
             .map_err(|e| AdaptiveRAGError::Llm(e.to_string()))?;
 
@@ -276,11 +286,14 @@ impl<M: BaseChatModel, R: RetrieverTrait> AdaptiveRAG<M, R> {
 
         let context = build_context(&docs);
         let user_msg = format!("Context:\n{}\n\nQuestion: {}\n\nAnswer:", context, query);
-        let messages = vec![Message::human(&user_msg)];
+        let messages = vec![
+            Message::system(GENERATE_SYSTEM_PROMPT.to_string()),
+            Message::human(&user_msg),
+        ];
 
         let result = self
             .llm
-            .chat_with_system(GENERATE_SYSTEM_PROMPT.to_string(), messages)
+            .chat(messages, config.cloned())
             .await
             .map_err(|e| AdaptiveRAGError::Llm(e.to_string()))?;
 

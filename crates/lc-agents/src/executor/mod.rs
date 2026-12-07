@@ -247,6 +247,8 @@ mod tests;
 mod tool_gate;
 mod tools;
 
+pub(crate) use semantic_memory::{delimited_memory_block, SEMANTIC_MEMORY_INPUT_KEY};
+
 pub use budget::{BudgetConfig, BudgetExceeded};
 pub use compaction::{
     estimate_step_tokens, CompactionConfig, CompactionStrategy, CompactionTrigger,

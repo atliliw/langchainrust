@@ -224,6 +224,11 @@ impl HyDERetriever {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        // FA-87: merging the hypothetical-document results with the original-query
+        // results can yield up to 2k documents; `k` is the documented number to
+        // retrieve, so keep only the top-k by score (stable sort → deterministic).
+        all_results.truncate(self.config.k);
+
         Ok(all_results)
     }
 
@@ -236,6 +241,128 @@ impl HyDERetriever {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::retriever::{RetrieverError, RetrieverTrait};
+    use async_trait::async_trait;
+    use futures_util::Stream;
+    use lc_core::language_models::{BaseLanguageModel, LLMResult, StreamChunk};
+    use lc_core::runnables::{Runnable, RunnableConfig};
+    use std::pin::Pin;
+
+    /// Fixed-reply chat model; the hypothetical document is irrelevant to the
+    /// merge/truncate assertion, only that generation succeeds.
+    struct MockChat;
+
+    #[async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for MockChat {
+        type Error = ProviderError;
+        async fn invoke(
+            &self,
+            _input: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            Ok(LLMResult {
+                content: "hypothetical passage".to_string(),
+                model: "mock".to_string(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for MockChat {
+        fn model_name(&self) -> &str {
+            "mock"
+        }
+        fn get_num_tokens(&self, t: &str) -> usize {
+            t.len()
+        }
+        fn with_temperature(self, _: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _: usize) -> Self {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl BaseChatModel for MockChat {
+        async fn chat(
+            &self,
+            messages: Vec<Message>,
+            config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            <Self as Runnable<Vec<Message>, LLMResult>>::invoke(self, messages, config).await
+        }
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
+        {
+            Err(ProviderError::Config("no stream".to_string()))
+        }
+    }
+
+    /// Returns disjoint result sets for the hypothetical document vs the original
+    /// query, each exactly `k` long — the FA-87 trigger for a 2k merge.
+    struct SplitRetriever;
+
+    #[async_trait]
+    impl RetrieverTrait for SplitRetriever {
+        async fn retrieve(&self, query: &str, k: usize) -> Result<Vec<Document>, RetrieverError> {
+            Ok(self
+                .retrieve_with_scores(query, k)
+                .await?
+                .into_iter()
+                .map(|r| r.document)
+                .collect())
+        }
+
+        async fn retrieve_with_scores(
+            &self,
+            query: &str,
+            k: usize,
+        ) -> Result<Vec<SearchResult>, RetrieverError> {
+            let hits: Vec<(&str, f32)> = if query == "query" {
+                vec![("query-0", 0.90), ("query-1", 0.80)]
+            } else {
+                vec![("hyde-0", 0.95), ("hyde-1", 0.70)]
+            };
+            Ok(hits
+                .into_iter()
+                .take(k)
+                .map(|(content, score)| SearchResult {
+                    document: Document::new(content),
+                    score,
+                })
+                .collect())
+        }
+
+        async fn add_documents(&self, _documents: Vec<Document>) -> Result<(), RetrieverError> {
+            Ok(())
+        }
+    }
+
+    /// FA-87: HyDE merges hypothetical-document hits with original-query hits
+    /// (up to 2k) and must return at most the configured k, highest score first.
+    #[tokio::test]
+    async fn retrieve_with_scores_truncates_merged_results_to_k() {
+        let retriever = HyDERetriever::new(MockChat, Arc::new(SplitRetriever)).with_k(2);
+
+        let results = retriever.retrieve_with_scores("query").await.unwrap();
+        assert_eq!(results.len(), 2, "merged HyDE + query results must honor k");
+        assert_eq!(results[0].document.content, "hyde-0");
+        assert_eq!(results[1].document.content, "query-0");
+
+        // The document-only API shares the same truncated, score-sorted merge.
+        let docs = retriever.retrieve("query").await.unwrap();
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].content, "hyde-0");
+    }
 
     #[test]
     fn test_hyde_config_default() {

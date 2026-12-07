@@ -372,10 +372,13 @@ where
         loop {
             match this.inner.as_mut().poll_next(cx) {
                 std::task::Poll::Ready(Some(Ok(token))) => {
-                    // v0.27.0 L48: scan the grown buffer for configured stop words
-                    // before parse (the new token may complete one).
+                    // v0.27.0 L48: the new token is part of the accumulated
+                    // buffer, so push it before scanning — a stop word completed
+                    // by this very token must fire (the old order scanned the
+                    // pre-push buffer and missed it).
+                    let parsed = this.parser.push_and_parse(&token);
                     this.scan_stop_words();
-                    match this.parser.push_and_parse(&token) {
+                    match parsed {
                         Ok(json_value) => match serde_json::from_value::<T>(json_value) {
                             Ok(value) => {
                                 this.last_value = Some(value.clone());
@@ -440,24 +443,17 @@ where
                             }
                         },
                         Err(PartialJsonError::Invalid(msg)) => {
-                            // If we had a last_value, the stream was still "successful"
-                            // in yielding partial results, but the final buffer is invalid.
-                            // This can happen if the LLM appended non-JSON text.
-                            if this.last_value.is_some() {
-                                log::warn!("structured output stream ended with invalid buffer (already returned earlier partial results): {msg}");
-                                return std::task::Poll::Ready(None);
-                            }
+                            // The final buffer is invalid and was not repaired.
+                            // Always surface it: earlier partial values do not
+                            // make a truncated/invalid final payload complete.
                             return std::task::Poll::Ready(Some(Err(
                                 StructuredOutputError::StreamIncomplete(msg),
                             )));
                         }
                         Err(PartialJsonError::Incomplete(msg)) => {
-                            if this.last_value.is_some() {
-                                log::warn!(
-                                    "structured output stream ended with incomplete buffer (already returned earlier partial results): {msg}"
-                                );
-                                return std::task::Poll::Ready(None);
-                            }
+                            // The model stopped before emitting a complete value.
+                            // Always surface it, even if partial values were
+                            // yielded earlier.
                             return std::task::Poll::Ready(Some(Err(
                                 StructuredOutputError::StreamIncomplete(msg),
                             )));

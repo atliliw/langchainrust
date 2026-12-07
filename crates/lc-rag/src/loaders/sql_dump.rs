@@ -50,6 +50,8 @@ impl SqlDumpLoader {
 }
 
 /// Removes comments and splits on `;`, respecting `'`, `"` and backtick quotes.
+/// Doubled quotes and MySQL-style backslash escapes (`\'`, `\"`, `\\`) inside
+/// `'`/`"` literals are both treated as escaped characters.
 fn split_statements(sql: &str) -> Vec<String> {
     let mut statements = Vec::new();
     let mut current = String::new();
@@ -59,6 +61,16 @@ fn split_statements(sql: &str) -> Vec<String> {
     while let Some(ch) = chars.next() {
         if let Some(active) = quote {
             current.push(ch);
+            // FA-159: MySQL-style literals use backslash escapes (`\'`, `\"`,
+            // `\\`). Consume the escaped character so a quote (or a second
+            // backslash) inside the literal cannot close the quoted region.
+            // Backticks are identifiers and only use doubled-quote escaping.
+            if ch == '\\' && (active == '\'' || active == '"') {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+                continue;
+            }
             if ch == active {
                 if chars.peek() == Some(&active) {
                     // Doubled quote = escaped quote inside a literal.
@@ -133,7 +145,9 @@ fn parse_dump(sql: &str, source: &str, kinds: &[String]) -> Vec<Document> {
         .map(|(index, statement)| {
             let kind = statement_kind(&statement);
             Document::new(statement)
-                .with_id(format!("sql:{index}"))
+                // FA-100: include the source so two dumps with the same
+                // statement positions do not overwrite each other.
+                .with_id(super::source_document_id("sql", source, &index.to_string()))
                 .with_metadata("source", source.to_string())
                 .with_metadata("kind", kind)
                 .with_metadata("statement", index)
@@ -174,6 +188,29 @@ mod tests {
         assert!(statements[3].starts_with("COMMIT"));
     }
 
+    #[test]
+    fn splits_around_backslash_escaped_quotes() {
+        // FA-159: the `\'` must not close the literal, so the embedded
+        // semicolon stays inside the INSERT statement.
+        let sql = r"INSERT INTO t VALUES ('a\';b');CREATE TABLE t (id INT);";
+        let statements = split_statements(sql);
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains(r"'a\';b'"), "{:?}", statements[0]);
+        assert!(statements[1].starts_with("CREATE TABLE"));
+    }
+
+    #[test]
+    fn handles_backslash_escaped_backslash_and_quote() {
+        // `\\` is an escaped backslash (does not escape the next character);
+        // `\"` inside a single-quoted literal stays in the literal.
+        let sql = r#"INSERT INTO t VALUES ('a\\b;c', 'd\"e');SELECT 1;"#;
+        let statements = split_statements(sql);
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("'a\\\\b;c'"), "{:?}", statements[0]);
+        assert!(statements[0].contains(r#"'d\"e'"#), "{:?}", statements[0]);
+        assert!(statements[1].starts_with("SELECT"));
+    }
+
     #[tokio::test]
     async fn keeps_schema_and_data_statements_by_default() {
         let dir = tempfile::tempdir().unwrap();
@@ -191,6 +228,15 @@ mod tests {
         assert_eq!(documents.len(), 2);
         assert_eq!(documents[0].metadata["kind"], "CREATE");
         assert_eq!(documents[1].metadata["kind"], "INSERT");
+        // FA-100: the source file is part of the deterministic id.
+        assert!(
+            documents[0]
+                .id
+                .as_deref()
+                .is_some_and(|id| id.contains("dump.sql")),
+            "id should include the source: {:?}",
+            documents[0].id
+        );
     }
 
     #[tokio::test]

@@ -1284,10 +1284,15 @@ impl OpenAIChat {
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            log::error!(
-                                "Failed to parse streaming SSE chunk (skipping this token): {}",
-                                e
-                            );
+                            // Never skip an unparseable SSE payload: the stream may
+                            // still deliver a terminal marker, which would report a
+                            // result missing text or tool calls as successful.
+                            let _ = tx
+                                .send(Err(OpenAIError::StreamInterrupted(format!(
+                                    "unparseable streaming SSE chunk: {e}"
+                                ))))
+                                .await;
+                            return;
                         }
                     }
                 }

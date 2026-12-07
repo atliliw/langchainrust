@@ -185,13 +185,23 @@ pub trait TaskStore: Send + Sync {
     }
 }
 
-/// Default maximum number of tasks stored before LRU eviction.
+/// Default maximum number of tasks stored before LRU eviction of terminal
+/// tasks (FA-69: live tasks are never evicted and may cause temporary
+/// overflow).
 pub const DEFAULT_MAX_TASKS: usize = 10_000;
 
 /// In-memory [`TaskStore`] backed by a `RwLock<HashMap>`.
 ///
 /// When at capacity and a *new* task id is inserted, the least recently
-/// updated task is evicted (LRU). Re-inserting an existing id never evicts.
+/// updated **terminal** task is evicted (LRU). Re-inserting an existing id
+/// never evicts.
+///
+/// FA-69: live (non-terminal) tasks are never evicted — a running task's worker
+/// may still need to persist its result, which would otherwise be lost after
+/// the chain already produced side effects. If every stored task is live, the
+/// store temporarily exceeds `max_tasks` rather than discarding work; capacity
+/// is reclaimed as soon as a task reaches a terminal state.
+///
 /// This is the default backend used by `A2AServer`.
 #[derive(Debug, Clone)]
 pub struct InMemoryTaskStore {
@@ -206,6 +216,9 @@ impl InMemoryTaskStore {
     }
 
     /// Create a store with an explicit capacity cap.
+    ///
+    /// The cap is a soft bound: it is never enforced by evicting a live
+    /// (non-terminal) task. See [`InMemoryTaskStore`] for the FA-69 rationale.
     pub fn with_max_tasks(max_tasks: usize) -> Self {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
@@ -214,8 +227,13 @@ impl InMemoryTaskStore {
     }
 
     /// Core insert under a held write lock, shared by `upsert` and
-    /// `upsert_claimed`: capacity check, LRU eviction for a *new* id, then
-    /// insert. Re-inserting an existing id never evicts.
+    /// `upsert_claimed`: capacity check, LRU eviction of a *terminal* task for
+    /// a new id, then insert. Re-inserting an existing id never evicts.
+    ///
+    /// FA-69: only terminal tasks are eviction candidates. When every stored
+    /// task is still live the insert overflows the configured capacity rather
+    /// than deleting a running task (whose worker may still write a result);
+    /// overflow is logged once per insert at debug level.
     fn insert_locked(
         &self,
         guard: &mut tokio::sync::RwLockWriteGuard<'_, HashMap<String, StoredTask>>,
@@ -223,13 +241,25 @@ impl InMemoryTaskStore {
     ) {
         let inserting_new = !guard.contains_key(&stored.task.id);
         if inserting_new && self.max_tasks > 0 && guard.len() >= self.max_tasks {
-            // Oldest-by-updated wins the LRU slot.
-            let oldest_key = guard
+            // Oldest-by-updated *terminal* task wins the LRU slot. Running tasks
+            // are never candidates: their worker may still persist an outcome.
+            let oldest_terminal = guard
                 .iter()
+                .filter(|(_, t)| t.task.status.is_terminal())
                 .min_by_key(|(_, t)| t.updated_at)
                 .map(|(k, _)| k.clone());
-            if let Some(key) = oldest_key {
-                guard.remove(&key);
+            match oldest_terminal {
+                Some(key) => {
+                    guard.remove(&key);
+                }
+                None => {
+                    debug_assert!(guard.values().all(|t| !t.task.status.is_terminal()));
+                    log::debug!(
+                        "in-memory task store at capacity ({}) with no terminal task to evict; \
+                         allowing temporary overflow rather than dropping a running task",
+                        self.max_tasks
+                    );
+                }
             }
         }
         guard.insert(stored.task.id.clone(), stored);
@@ -246,8 +276,10 @@ impl Default for InMemoryTaskStore {
 impl TaskStore for InMemoryTaskStore {
     async fn upsert(&self, stored: StoredTask) -> Result<(), StoreError> {
         // Atomic section: capacity check, LRU eviction and insert share one
-        // write lock, so concurrent upserts cannot exceed `max_tasks` (the
-        // previous check-then-act released the lock between the steps).
+        // write lock, so concurrent upserts cannot race the eviction decision
+        // (the previous check-then-act released the lock between the steps).
+        // FA-69: only terminal tasks are evicted, so `max_tasks` is a soft cap
+        // that live tasks may temporarily exceed.
         let mut guard = self.inner.write().await;
         self.insert_locked(&mut guard, stored);
         Ok(())
@@ -823,23 +855,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evicts_oldest_when_full() {
+    async fn evicts_oldest_terminal_when_full() {
         let store = InMemoryTaskStore::with_max_tasks(2);
+        // t1 is terminal, so it is the only legal eviction candidate.
         store
-            .upsert(StoredTask::new(sample_task("t1", TaskStatus::Submitted)))
+            .upsert(StoredTask::new(sample_task("t1", TaskStatus::Completed)))
             .await
             .unwrap();
         store
             .upsert(StoredTask::new(sample_task("t2", TaskStatus::Submitted)))
             .await
             .unwrap();
-        // t3 is new → evicts oldest (t1).
+        // t3 is new → evicts the oldest terminal task (t1).
         store
             .upsert(StoredTask::new(sample_task("t3", TaskStatus::Submitted)))
             .await
             .unwrap();
 
         assert!(store.get("t1").await.unwrap().is_none());
+        assert!(store.get("t2").await.unwrap().is_some());
+        assert!(store.get("t3").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn eviction_prefers_a_terminal_task_even_when_a_live_task_is_older() {
+        // FA-69: LRU is applied only among terminal tasks. A newer completed
+        // task is evicted instead of an older task whose chain may still run.
+        let store = InMemoryTaskStore::with_max_tasks(2);
+        store
+            .upsert(StoredTask::new(sample_task(
+                "live-old",
+                TaskStatus::Working,
+            )))
+            .await
+            .unwrap();
+        store
+            .upsert(StoredTask::new(sample_task(
+                "done-new",
+                TaskStatus::Completed,
+            )))
+            .await
+            .unwrap();
+
+        store
+            .upsert(StoredTask::new(sample_task(
+                "incoming",
+                TaskStatus::Submitted,
+            )))
+            .await
+            .unwrap();
+
+        assert!(
+            store.get("live-old").await.unwrap().is_some(),
+            "a running task must never be evicted"
+        );
+        assert!(store.get("done-new").await.unwrap().is_none());
+        assert!(store.get("incoming").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn capacity_overflows_rather_than_discarding_running_tasks() {
+        // FA-69: if every stored task is live there is nothing safe to evict,
+        // so the store temporarily exceeds its soft cap instead of losing
+        // work whose side effects may already have happened.
+        let store = InMemoryTaskStore::with_max_tasks(2);
+        store
+            .upsert(StoredTask::new(sample_task("t1", TaskStatus::Working)))
+            .await
+            .unwrap();
+        store
+            .upsert(StoredTask::new(sample_task("t2", TaskStatus::Submitted)))
+            .await
+            .unwrap();
+        store
+            .upsert(StoredTask::new(sample_task("t3", TaskStatus::Submitted)))
+            .await
+            .unwrap();
+
+        let all = store.list(&TaskFilter::new()).await.unwrap();
+        assert_eq!(
+            all.len(),
+            3,
+            "live tasks overflow rather than being evicted"
+        );
+        assert!(store.get("t1").await.unwrap().is_some());
         assert!(store.get("t2").await.unwrap().is_some());
         assert!(store.get("t3").await.unwrap().is_some());
     }

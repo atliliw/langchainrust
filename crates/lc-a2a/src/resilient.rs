@@ -22,6 +22,18 @@
 //! L1/L2/L4 are applied automatically by the `send_*`/`get_*`/`cancel_*`
 //! helpers; L3 is exposed as a public recovery method and used by the
 //! `send_task_and_wait` variants.
+//!
+//! # Fallback idempotency (FA-65)
+//!
+//! The in-tree A2A servers keep their `message_id -> task_id` table **per
+//! server instance**, so the same id does *not* deduplicate work across
+//! independent fallback agents. By default each endpoint therefore gets its
+//! own generated `message_id`, and a task-creating send does not fall back
+//! after an ambiguous timeout (the primary may already have accepted and
+//! started the task). If every configured endpoint shares one durable
+//! idempotency authority (for example a single gateway/store), opt in with
+//! [`ResilientA2AClient::with_shared_idempotency_authority`]: the same id is
+//! then reused across hops and timeout fallback is enabled.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -70,13 +82,31 @@ impl Default for ResilienceConfig {
     }
 }
 
+/// How generated `message_id`s are scoped across the fallback chain (FA-65).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackIdempotency {
+    /// Default: every endpoint gets its own generated id. A per-server
+    /// idempotency table only deduplicates retries that reach that same server,
+    /// so ids are never shared across independent agents and a task-creating
+    /// send is not retried on another agent after an ambiguous timeout.
+    Independent,
+    /// The caller declared that all endpoints share one durable idempotency
+    /// authority. One generated id is reused across the whole chain and
+    /// timeout fallback is safe.
+    Shared,
+}
+
 /// A client that absorbs transient failures and degrades to backup agents.
 ///
 /// Wraps a primary [`A2AClient`] plus an ordered list of fallback agents (L4).
 /// Every operation is attempted against the primary first — with L1 transport
 /// retries — and moves down the fallback chain only when the current agent
-/// cannot serve the request. For exactly-once semantics across retries prefer
-/// the `*_with_message_id` variants.
+/// cannot serve the request.
+///
+/// Exactly-once delivery across fallback hops requires a durable idempotency
+/// authority shared by every endpoint; see
+/// [`ResilientA2AClient::with_shared_idempotency_authority`]. Without it, each
+/// endpoint is treated as an independent authority (the safe default).
 pub struct ResilientA2AClient {
     /// The preferred agent.
     primary: A2AClient,
@@ -84,6 +114,8 @@ pub struct ResilientA2AClient {
     fallbacks: Vec<A2AClient>,
     /// Retry / reconnect / recovery tuning.
     config: ResilienceConfig,
+    /// How generated message ids are scoped across endpoints (FA-65).
+    fallback_idempotency: FallbackIdempotency,
 }
 
 impl ResilientA2AClient {
@@ -93,6 +125,7 @@ impl ResilientA2AClient {
             primary,
             fallbacks: Vec::new(),
             config,
+            fallback_idempotency: FallbackIdempotency::Independent,
         }
     }
 
@@ -104,49 +137,140 @@ impl ResilientA2AClient {
         self
     }
 
+    /// Declare whether every configured endpoint shares one durable
+    /// idempotency authority (FA-65).
+    ///
+    /// `false` (the default) is the safe choice for independent A2A agents,
+    /// whose `message_id` tables are per server:
+    ///
+    /// - each endpoint receives its own generated `message_id`;
+    /// - a task-creating send is **not** retried on a fallback after an
+    ///   ambiguous timeout, because the primary may already have accepted and
+    ///   started the task.
+    ///
+    /// `true` is only correct when a retry carrying the same `message_id` is
+    /// guaranteed to deduplicate across every endpoint (e.g. a shared gateway
+    /// or store). It reuses one generated id across the chain and allows
+    /// timeout fallback.
+    ///
+    /// Caller-supplied ids ([`ResilientA2AClient::send_task_with_message_id`])
+    /// are always sent verbatim; their cross-endpoint deduplication has the
+    /// same shared-authority requirement.
+    pub fn with_shared_idempotency_authority(mut self, shared: bool) -> Self {
+        self.fallback_idempotency = if shared {
+            FallbackIdempotency::Shared
+        } else {
+            FallbackIdempotency::Independent
+        };
+        self
+    }
+
     /// The active resilience configuration.
     pub fn config(&self) -> &ResilienceConfig {
         &self.config
     }
 
+    /// The endpoint at `index` (0 = primary, then fallbacks in order).
+    fn endpoint(&self, index: usize) -> &A2AClient {
+        match index {
+            0 => &self.primary,
+            i => &self.fallbacks[i - 1],
+        }
+    }
+
+    /// Message ids for each endpoint (primary first), in endpoint order.
+    ///
+    /// In the default independent mode every endpoint gets a distinct id so a
+    /// fallback cannot rely on another server's per-instance idempotency table.
+    /// In shared mode all endpoints reuse one id. An explicit caller id is
+    /// always used verbatim on every endpoint.
+    fn message_ids_per_endpoint(&self, explicit: Option<&str>) -> Vec<String> {
+        let count = 1 + self.fallbacks.len();
+        match explicit {
+            Some(id) => vec![id.to_string(); count],
+            None => match self.fallback_idempotency {
+                FallbackIdempotency::Independent => (0..count)
+                    .map(|_| uuid::Uuid::new_v4().to_string())
+                    .collect(),
+                FallbackIdempotency::Shared => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    vec![id; count]
+                }
+            },
+        }
+    }
+
     /// Fetch the primary agent's card, retrying transient failures and
     /// degrading to fallbacks (L1/L4).
     pub async fn get_agent_card(&self) -> Result<AgentCard, A2AError> {
-        self.with_fallbacks(&|c| Box::pin(async move { c.get_agent_card().await }))
-            .await
+        let (card, _) = self
+            .with_fallbacks(
+                &|c, _| Box::pin(async move { c.get_agent_card().await }),
+                should_fallback,
+            )
+            .await?;
+        Ok(card)
     }
 
     /// Send a task, retrying transient transport failures and degrading to
     /// fallback agents (L1/L4).
     ///
-    /// For exactly-once delivery across fallback hops use
-    /// [`ResilientA2AClient::send_task_with_message_id`].
+    /// Idempotency scope follows the client's fallback mode: by default each
+    /// endpoint receives its own generated `message_id` and an ambiguous
+    /// timeout does not hop to another agent (see
+    /// [`ResilientA2AClient::with_shared_idempotency_authority`]). L1 retries on
+    /// one endpoint always reuse that endpoint's id.
     pub async fn send_task(&self, message: A2AMessage) -> Result<A2ATask, A2AError> {
-        // Idempotent by default: one stable message_id is reused by every L1
-        // retry and L4 fallback hop, so a response lost after the server
-        // already created the task never runs the chain twice. Callers that
-        // need a specific id use `send_task_with_message_id`.
-        let message_id = uuid::Uuid::new_v4().to_string();
-        self.with_fallbacks(&|c| {
-            let msg = message.clone();
-            let mid = message_id.clone();
-            Box::pin(async move { c.send_task_with_message_id(msg, &mid).await })
-        })
+        let (task, _) = self.send_task_indexed(message).await?;
+        Ok(task)
+    }
+
+    /// Like [`Self::send_task`], but also reports which endpoint created the
+    /// task so the caller can poll that same endpoint (FA-64).
+    async fn send_task_indexed(&self, message: A2AMessage) -> Result<(A2ATask, usize), A2AError> {
+        let ids = self.message_ids_per_endpoint(None);
+        self.with_fallbacks(
+            &|c, index| {
+                let msg = message.clone();
+                let mid = ids[index].clone();
+                Box::pin(async move { c.send_task_with_message_id(msg, &mid).await })
+            },
+            |err| should_fallback_send(err, self.fallback_idempotency),
+        )
         .await
     }
 
-    /// Idempotent `tasks/send` — retried calls return the already-created task
-    /// instead of running the chain twice (P1-6).
+    /// Send a task with a caller-chosen idempotency key, retrying L1 failures
+    /// and degrading to fallback agents (L1/L4).
+    ///
+    /// The id is sent verbatim on every endpoint. Cross-endpoint duplicate
+    /// suppression only holds when the endpoints share an idempotency
+    /// authority; independent servers keep separate tables (FA-65).
     pub async fn send_task_with_message_id(
         &self,
         message: A2AMessage,
         message_id: &str,
     ) -> Result<A2ATask, A2AError> {
-        self.with_fallbacks(&|c| {
-            let msg = message.clone();
-            let mid = message_id.to_string();
-            Box::pin(async move { c.send_task_with_message_id(msg, &mid).await })
-        })
+        let (task, _) = self
+            .send_task_with_message_id_indexed(message, message_id)
+            .await?;
+        Ok(task)
+    }
+
+    async fn send_task_with_message_id_indexed(
+        &self,
+        message: A2AMessage,
+        message_id: &str,
+    ) -> Result<(A2ATask, usize), A2AError> {
+        let ids = self.message_ids_per_endpoint(Some(message_id));
+        self.with_fallbacks(
+            &|c, index| {
+                let msg = message.clone();
+                let mid = ids[index].clone();
+                Box::pin(async move { c.send_task_with_message_id(msg, &mid).await })
+            },
+            |err| should_fallback_send(err, self.fallback_idempotency),
+        )
         .await
     }
 
@@ -157,83 +281,125 @@ impl ResilientA2AClient {
         task_id: &str,
         message: A2AMessage,
     ) -> Result<A2ATask, A2AError> {
-        // Idempotent by default (same rationale as `send_task`): a retried
-        // resume must not append the continuation twice.
-        let message_id = uuid::Uuid::new_v4().to_string();
-        self.with_fallbacks(&|c| {
-            let tid = task_id.to_string();
-            let msg = message.clone();
-            let mid = message_id.clone();
-            Box::pin(async move { c.resume_task_with_message_id(&tid, msg, &mid).await })
-        })
-        .await
+        // Same fallback idempotency contract as `send_task`: a continuation is
+        // a side-effecting write, so ids are per endpoint unless the caller
+        // declared a shared authority.
+        let ids = self.message_ids_per_endpoint(None);
+        let (task, _) = self
+            .with_fallbacks(
+                &|c, index| {
+                    let tid = task_id.to_string();
+                    let msg = message.clone();
+                    let mid = ids[index].clone();
+                    Box::pin(async move { c.resume_task_with_message_id(&tid, msg, &mid).await })
+                },
+                |err| should_fallback_send(err, self.fallback_idempotency),
+            )
+            .await?;
+        Ok(task)
     }
 
     /// Read a task by ID (idempotent; safe to retry across fallbacks).
     pub async fn get_task(&self, task_id: &str) -> Result<A2ATask, A2AError> {
-        self.with_fallbacks(&|c| {
-            let tid = task_id.to_string();
-            Box::pin(async move { c.get_task(&tid).await })
-        })
-        .await
+        let (task, _) = self
+            .with_fallbacks(
+                &|c, _| {
+                    let tid = task_id.to_string();
+                    Box::pin(async move { c.get_task(&tid).await })
+                },
+                should_fallback,
+            )
+            .await?;
+        Ok(task)
     }
 
     /// Read a task's details and result (idempotent; safe to retry).
     pub async fn get_task_details(&self, task_id: &str) -> Result<A2ATaskDetails, A2AError> {
-        self.with_fallbacks(&|c| {
-            let tid = task_id.to_string();
-            Box::pin(async move { c.get_task_details(&tid).await })
-        })
-        .await
+        let (details, _) = self
+            .with_fallbacks(
+                &|c, _| {
+                    let tid = task_id.to_string();
+                    Box::pin(async move { c.get_task_details(&tid).await })
+                },
+                should_fallback,
+            )
+            .await?;
+        Ok(details)
     }
 
     /// Cancel a task by ID (idempotent; safe to retry).
     pub async fn cancel_task(&self, task_id: &str) -> Result<A2ATask, A2AError> {
-        self.with_fallbacks(&|c| {
-            let tid = task_id.to_string();
-            Box::pin(async move { c.cancel_task(&tid).await })
-        })
-        .await
+        let (task, _) = self
+            .with_fallbacks(
+                &|c, _| {
+                    let tid = task_id.to_string();
+                    Box::pin(async move { c.cancel_task(&tid).await })
+                },
+                should_fallback,
+            )
+            .await?;
+        Ok(task)
     }
 
     /// Send a task and block until it reaches a terminal state (L1/L4 + L3).
     ///
-    /// The wait is recovered by polling `tasks/get` on the agent that owns the
-    /// task — never by re-sending it. If the wait times out, the error carries
-    /// the `task_id` so the caller can recover later with
-    /// [`ResilientA2AClient::wait_for_task`].
+    /// The wait is recovered by polling `tasks/get` on **the endpoint that
+    /// created the task** (the primary or the fallback that won), never by
+    /// re-sending it (FA-64). If the wait times out, the error carries the
+    /// `task_id` so the caller can recover later with
+    /// [`ResilientA2AClient::wait_for_task`] (which still polls the primary).
     pub async fn send_task_and_wait(
         &self,
         message: A2AMessage,
         timeout: Duration,
     ) -> Result<A2ATaskResult, A2AError> {
-        let task = self.send_task(message).await?;
-        self.wait_for_task(&task.id, timeout).await
+        let (task, index) = self.send_task_indexed(message).await?;
+        self.wait_for_task_via(self.endpoint(index), &task.id, timeout)
+            .await
     }
 
     /// Idempotent variant of [`ResilientA2AClient::send_task_and_wait`].
+    ///
+    /// Polls the endpoint that accepted the task, like
+    /// [`ResilientA2AClient::send_task_and_wait`].
     pub async fn send_task_and_wait_with_message_id(
         &self,
         message: A2AMessage,
         message_id: &str,
         timeout: Duration,
     ) -> Result<A2ATaskResult, A2AError> {
-        let task = self.send_task_with_message_id(message, message_id).await?;
-        self.wait_for_task(&task.id, timeout).await
+        let (task, index) = self
+            .send_task_with_message_id_indexed(message, message_id)
+            .await?;
+        self.wait_for_task_via(self.endpoint(index), &task.id, timeout)
+            .await
     }
 
     /// L3: recover an in-flight task by polling `tasks/get` until it reaches a
     /// terminal state, without ever re-creating it.
     ///
-    /// Polls the agent that owns the task (the primary — the `task_id` was
-    /// issued there), applying L1 transport retries to each individual `get` so
-    /// a transient network blip does not abort the wait. Returns the result on
-    /// completion, a mapped error for `failed`/`cancelled`/`rejected`/`expired`
-    /// and `auth-required`, an [`A2AError::InputRequired`] when the agent asks
-    /// for more input, and an [`A2AError::Timeout`] carrying the `task_id` when
-    /// `timeout` elapses.
+    /// Polls the primary agent. Use this when the `task_id` was issued by the
+    /// primary; the `send_task_and_wait` variants automatically poll whichever
+    /// endpoint created the task. L1 transport retries apply to each individual
+    /// `get` so a transient network blip does not abort the wait. Returns the
+    /// result on completion, a mapped error for
+    /// `failed`/`cancelled`/`rejected`/`expired` and `auth-required`, an
+    /// [`A2AError::InputRequired`] when the agent asks for more input, and an
+    /// [`A2AError::Timeout`] carrying the `task_id` when `timeout` elapses.
     pub async fn wait_for_task(
         &self,
+        task_id: &str,
+        timeout: Duration,
+    ) -> Result<A2ATaskResult, A2AError> {
+        self.wait_for_task_via(&self.primary, task_id, timeout)
+            .await
+    }
+
+    /// Poll `client` for the outcome of `task_id` (FA-64: the caller may be a
+    /// fallback endpoint, not the primary).
+    async fn wait_for_task_via(
+        &self,
+        client: &A2AClient,
         task_id: &str,
         timeout: Duration,
     ) -> Result<A2ATaskResult, A2AError> {
@@ -242,10 +408,11 @@ impl ResilientA2AClient {
 
         loop {
             let details = retry_on(
-                &self.primary,
+                client,
+                0,
                 self.config.max_transport_retries,
                 self.config.retry_base_delay,
-                &|c| {
+                &|c, _| {
                     let tid = task_id.to_string();
                     Box::pin(async move { c.get_task_details(&tid).await })
                 },
@@ -322,9 +489,10 @@ impl ResilientA2AClient {
     pub async fn connect_sse(&self, sse_url: &str) -> Result<A2ASseStream, A2AError> {
         retry_on(
             &self.primary,
+            0,
             self.config.max_reconnect_attempts,
             self.config.retry_base_delay,
-            &|c| {
+            &|c, _| {
                 let url = sse_url.to_string();
                 Box::pin(async move { c.connect_sse(&url).await })
             },
@@ -340,34 +508,43 @@ impl ResilientA2AClient {
         message: A2AMessage,
     ) -> Result<A2ASseStream, A2AError> {
         let stream = self.connect_sse(sse_url).await?;
-        // The send is idempotent so an L1 retry after SSE connected does not
-        // create a second task.
-        let message_id = uuid::Uuid::new_v4().to_string();
-        self.send_task_with_message_id(message, &message_id).await?;
+        // L1 retries on one endpoint reuse the same id; fallback id scoping
+        // follows the client's configured authority (FA-65).
+        self.send_task(message).await?;
         Ok(stream)
     }
 
     /// L4: run `op` against the primary — with L1 retries — then against each
     /// fallback in order until one succeeds.
-    async fn with_fallbacks<F, T>(&self, op: &F) -> Result<T, A2AError>
+    ///
+    /// `may_fallback` decides whether a failure of the current endpoint should
+    /// degrade to the next one; `op` receives the endpoint index so callers can
+    /// select a per-endpoint idempotency key. Returns the value together with
+    /// the index of the endpoint that produced it.
+    async fn with_fallbacks<F, T, P>(&self, op: &F, may_fallback: P) -> Result<(T, usize), A2AError>
     where
-        F: for<'a> Fn(&'a A2AClient) -> BoxedOp<'a, T>,
+        F: for<'a> Fn(&'a A2AClient, usize) -> BoxedOp<'a, T>,
+        P: Fn(&A2AError) -> bool,
     {
         let mut last_err: Option<A2AError> = None;
-        for client in std::iter::once(&self.primary).chain(self.fallbacks.iter()) {
+        for (index, client) in std::iter::once(&self.primary)
+            .chain(self.fallbacks.iter())
+            .enumerate()
+        {
             match retry_on(
                 client,
+                index,
                 self.config.max_transport_retries,
                 self.config.retry_base_delay,
                 op,
             )
             .await
             {
-                Ok(value) => return Ok(value),
+                Ok(value) => return Ok((value, index)),
                 // A different agent might still serve this request — degrade.
-                Err(err) if should_fallback(&err) => last_err = Some(err),
-                // Parse/signature/input-required are caller-side problems; the
-                // request itself is bad and would fail identically anywhere.
+                Err(err) if may_fallback(&err) => last_err = Some(err),
+                // Caller-side or possibly-accepted failures are terminal; see
+                // `should_fallback` / `should_fallback_send`.
                 Err(err) => return Err(err),
             }
         }
@@ -394,19 +571,37 @@ fn should_fallback(err: &A2AError) -> bool {
     )
 }
 
+/// L4 for task-creating sends: may the next endpoint be tried?
+///
+/// A timeout is ambiguous — the request may have reached the endpoint and
+/// created (and started) the task before the response was lost. With
+/// independent per-server idempotency tables a fallback hop would then run the
+/// chain a second time, so the default mode stops there. When the caller
+/// declared a shared authority the id is reused and a timeout may fall back.
+fn should_fallback_send(err: &A2AError, mode: FallbackIdempotency) -> bool {
+    if !should_fallback(err) {
+        return false;
+    }
+    match mode {
+        FallbackIdempotency::Shared => true,
+        FallbackIdempotency::Independent => !matches!(err, A2AError::Timeout(_)),
+    }
+}
+
 /// Run `op` against a single client, retrying transient failures with
 /// exponential backoff up to `max_retries` (L1).
 async fn retry_on<F, T>(
     client: &A2AClient,
+    endpoint_index: usize,
     max_retries: usize,
     base_delay: Duration,
     op: &F,
 ) -> Result<T, A2AError>
 where
-    F: for<'a> Fn(&'a A2AClient) -> BoxedOp<'a, T>,
+    F: for<'a> Fn(&'a A2AClient, usize) -> BoxedOp<'a, T>,
 {
     for attempt in 0..=max_retries {
-        match op(client).await {
+        match op(client, endpoint_index).await {
             Ok(value) => return Ok(value),
             Err(err) if attempt < max_retries && is_retryable(&err) => {
                 let delay = base_delay.saturating_mul(2u32.saturating_pow(attempt as u32));
@@ -661,10 +856,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fallback_hops_reuse_one_stable_message_id() {
-        // Invariant (C-A2A-4): the L4 fallback hop must reuse the primary
-        // attempt's idempotency key, so the chain cannot execute once per
-        // agent when the primary failed after accepting the task.
+    async fn fallback_hops_use_distinct_ids_by_default() {
+        // FA-65: the in-tree servers keep a per-server idempotency table, so
+        // reusing the primary's id on an independent fallback would NOT dedupe
+        // the chain. The default independent mode must therefore mint a
+        // distinct id per endpoint rather than pretending otherwise.
         let primary_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let primary_seen_h = primary_seen.clone();
         let primary: Handler = Arc::new(move |_path, body| {
@@ -696,14 +892,89 @@ mod tests {
         let task = client.send_task(A2AMessage::user("hi")).await.unwrap();
         assert_eq!(task.id, "from-fallback");
 
-        assert_eq!(primary_seen.lock().unwrap().len(), 2);
+        // L1 retries on the primary still reuse one stable id there.
+        let primary_ids = primary_seen.lock().unwrap();
+        assert_eq!(primary_ids.len(), 2);
+        assert!(primary_ids.iter().all(|mid| mid == &primary_ids[0]));
+        // The fallback endpoint gets its own id.
         let fallback_ids = fallback_seen.lock().unwrap();
         assert_eq!(fallback_ids.len(), 1);
-        let expected = &primary_seen.lock().unwrap()[0];
-        assert_eq!(
-            &fallback_ids[0], expected,
-            "fallback hop reuses the primary id"
+        assert_ne!(
+            &fallback_ids[0], &primary_ids[0],
+            "independent fallback endpoints must not share the primary's id"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_idempotency_authority_reuses_one_id_across_fallbacks() {
+        // FA-65: when the caller explicitly declares a shared idempotency
+        // authority, the whole chain may reuse one id (and only then is
+        // cross-endpoint dedupe meaningful).
+        let primary_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let primary_seen_h = primary_seen.clone();
+        let primary: Handler = Arc::new(move |_path, body| {
+            if let Some(mid) = extract_message_id(body) {
+                primary_seen_h.lock().unwrap().push(mid);
+            }
+            (500, "down".to_string())
+        });
+        let primary_base = spawn_server(primary).await;
+
+        let fallback_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fallback_seen_h = fallback_seen.clone();
+        let fallback: Handler = Arc::new(move |_path, body| {
+            if let Some(mid) = extract_message_id(body) {
+                fallback_seen_h.lock().unwrap().push(mid);
+            }
+            (200, completed_task_response("from-fallback", "ok"))
+        });
+        let fallback_base = spawn_server(fallback).await;
+
+        let config = ResilienceConfig {
+            max_transport_retries: 1,
+            retry_base_delay: Duration::from_millis(5),
+            ..fast_config()
+        };
+        let client = ResilientA2AClient::new(A2AClient::new(primary_base).unwrap(), config)
+            .with_fallback(A2AClient::new(fallback_base).unwrap())
+            .with_shared_idempotency_authority(true);
+
+        client.send_task(A2AMessage::user("hi")).await.unwrap();
+
+        let expected = primary_seen.lock().unwrap()[0].clone();
+        let fallback_ids = fallback_seen.lock().unwrap();
+        assert_eq!(fallback_ids.len(), 1);
+        assert_eq!(
+            fallback_ids[0], expected,
+            "shared-authority mode reuses one id across the chain"
+        );
+    }
+
+    #[test]
+    fn independent_mode_does_not_fall_back_after_an_ambiguous_timeout() {
+        // FA-65: a timeout may occur after the primary accepted the task. With
+        // independent servers the fallback would run the chain again, so the
+        // send path stops instead of degrading. A shared authority makes the
+        // retry safe.
+        let timeout = A2AError::Timeout("lost response".to_string());
+        assert!(
+            !should_fallback_send(&timeout, FallbackIdempotency::Independent),
+            "independent endpoints must not retry a possibly-accepted send"
+        );
+        assert!(
+            should_fallback_send(&timeout, FallbackIdempotency::Shared),
+            "a shared idempotency authority makes timeout fallback safe"
+        );
+        // A refusal from the server still degrades in both modes.
+        let http = A2AError::Http("A2A request failed with status 500".to_string());
+        assert!(should_fallback_send(
+            &http,
+            FallbackIdempotency::Independent
+        ));
+        assert!(should_fallback_send(&http, FallbackIdempotency::Shared));
+        // Caller-side errors never degrade.
+        let parse = A2AError::Parse("bad json".to_string());
+        assert!(!should_fallback_send(&parse, FallbackIdempotency::Shared));
     }
 
     #[tokio::test]
@@ -754,6 +1025,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.output, "recovered");
+    }
+
+    #[tokio::test]
+    async fn fallback_task_is_polled_on_its_originating_endpoint() {
+        // FA-64: when the primary cannot create the task and a fallback does,
+        // the wait must poll that fallback for the outcome — not the primary
+        // (which would fail forever with its 500).
+        let primary: Handler = Arc::new(|_path, _body| (500, "primary down".to_string()));
+        let primary_base = spawn_server(primary).await;
+
+        let fallback: Handler = Arc::new(|_path, body| {
+            if body.contains("tasks/get") {
+                (
+                    200,
+                    completed_task_response("fallback-task", "from-fallback"),
+                )
+            } else {
+                (200, working_task_response("fallback-task"))
+            }
+        });
+        let fallback_base = spawn_server(fallback).await;
+
+        let config = ResilienceConfig {
+            max_transport_retries: 1,
+            retry_base_delay: Duration::from_millis(5),
+            ..fast_config()
+        };
+        let client = ResilientA2AClient::new(A2AClient::new(primary_base).unwrap(), config)
+            .with_fallback(A2AClient::new(fallback_base).unwrap());
+
+        let result = client
+            .send_task_and_wait(A2AMessage::user("hi"), Duration::from_secs(5))
+            .await
+            .expect("the fallback task must be polled on the endpoint that created it");
+        assert_eq!(result.output, "from-fallback");
     }
 
     #[tokio::test]

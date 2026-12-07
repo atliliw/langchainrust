@@ -109,19 +109,73 @@ impl GraphStore {
         Ok(store)
     }
 
+    /// Unique sibling path for the temp/backup files of one save.
+    ///
+    /// A fixed `<name>.tmp` / `<name>.bak` collided when two saves of the same
+    /// graph ran concurrently (one writer could truncate the other's temp file
+    /// or consume its backup). pid + process-local counter keeps each save's
+    /// files private.
+    fn sibling_with_tag(path: &std::path::Path, tag: &str) -> std::path::PathBuf {
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "graph.json".to_string());
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        path.with_file_name(format!(".{name}.{}.{seq}.{tag}", std::process::id()))
+    }
+
     /// Saves the graph atomically (temp file + rename).
+    ///
+    /// FA-48: a rename failure is only handled as a replace failure when the
+    /// platform reports `AlreadyExists`/`PermissionDenied` (Windows refuses to
+    /// rename over an open destination). The old file is first moved to a
+    /// backup and restored if the retry fails, so a crash or a second failure
+    /// cannot destroy the previously saved graph.
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        use std::io::ErrorKind;
+
         let path = path.as_ref();
         let json = self.to_json()?;
-        let temp = path.with_extension("tmp");
+        let temp = Self::sibling_with_tag(path, "tmp");
         std::fs::write(&temp, json).map_err(|e| format!("failed to write graph temp file: {e}"))?;
-        // Windows refuses to rename over an existing file.
-        if std::fs::rename(&temp, path).is_err() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&temp, path)
-                .map_err(|e| format!("failed to replace graph file: {e}"))?;
+
+        match std::fs::rename(&temp, path) {
+            Ok(()) => Ok(()),
+            Err(first_error)
+                if matches!(
+                    first_error.kind(),
+                    ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
+                ) =>
+            {
+                // Windows cannot replace an existing destination in one step.
+                // Move the old graph aside instead of deleting it, then rename
+                // the new file into place.
+                let backup = Self::sibling_with_tag(path, "bak");
+                if let Err(backup_error) = std::fs::rename(path, &backup) {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(format!(
+                        "failed to back up existing graph file before replace: {backup_error}"
+                    ));
+                }
+                match std::fs::rename(&temp, path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&backup);
+                        Ok(())
+                    }
+                    Err(replace_error) => {
+                        // Restore the previous graph rather than leaving no file.
+                        let _ = std::fs::rename(&backup, path);
+                        let _ = std::fs::remove_file(&temp);
+                        Err(format!("failed to replace graph file: {replace_error}"))
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                Err(format!("failed to replace graph file: {error}"))
+            }
         }
-        Ok(())
     }
 
     /// Loads a graph saved with [`Self::save_to_file`].
@@ -471,5 +525,8 @@ mod persistence_tests {
         store.save_to_file(&path).unwrap();
         let restored = GraphStore::load_from_file(&path).unwrap();
         assert_eq!(restored.entity_count(), 2);
+        // FA-48: a successful replace leaves no temp/backup files behind.
+        assert!(!path.with_extension("tmp").exists());
+        assert!(!path.with_extension("bak").exists());
     }
 }

@@ -120,6 +120,15 @@ impl ToolDiscovery {
         self.pinned.retain(|n| n != name);
     }
 
+    /// Removes a tool from both layers. Returns `true` if it was registered.
+    ///
+    /// Used when a server is reaped/re-registered so its stale definitions stop
+    /// being selected for injection.
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.pinned.retain(|n| n != name);
+        self.tools.remove(name).is_some()
+    }
+
     /// Static layer: resident tools injected fixedly (at most `limit` of them, keeping the pin order).
     pub fn static_layer(&self, limit: usize) -> Vec<MCPToolDefinition> {
         self.pinned

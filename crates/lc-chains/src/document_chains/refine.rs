@@ -350,18 +350,30 @@ impl RefineDocumentsChain {
             .await
             .map_err(|e| ChainError::StreamError(format!("LLM stream failed: {}", e)))?;
 
-        let stream = llm_stream.map(|result| match result {
+        // FA-136: track an upstream error so the terminal marker after the mapped
+        // stream never reports success for a failed partial answer.
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed_for_stream = failed.clone();
+        let stream = llm_stream.map(move |result| match result {
             Ok(chunk) => Ok(StreamToken {
                 token: chunk.text,
                 is_final: false,
             }),
-            Err(e) => Err(ChainError::StreamError(format!(
-                "Stream token error: {}",
-                e
-            ))),
+            Err(e) => {
+                failed_for_stream.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(ChainError::StreamError(format!(
+                    "Stream token error: {}",
+                    e
+                )))
+            }
         });
 
         let final_stream = stream.chain(futures_util::stream::once(async move {
+            if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ChainError::StreamError(
+                    "stream failed before the final token".to_string(),
+                ));
+            }
             Ok(StreamToken {
                 token: String::new(),
                 is_final: true,

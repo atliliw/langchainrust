@@ -90,6 +90,10 @@ fn walk(
 ) -> Vec<Document> {
     let mut documents = Vec::new();
     let mut queue = vec![root.to_path_buf()];
+    // FA-100: repository identity used in every document id. It is the path
+    // exactly as the caller supplied it (not canonicalized), so a relative
+    // root stays relative.
+    let repo_source = root.to_string_lossy().to_string();
 
     while let Some(dir) = queue.pop() {
         if documents.len() >= max_files {
@@ -145,8 +149,11 @@ fn walk(
                 .unwrap_or_else(|_| path.to_string_lossy().to_string());
             documents.push(
                 Document::new(content)
-                    .with_id(format!("git:{relative}"))
-                    .with_metadata("source", root.to_string_lossy().to_string())
+                    // FA-100: include the repository identity in addition to
+                    // the relative path so two repositories with the same
+                    // layout do not overwrite each other.
+                    .with_id(super::source_document_id("git", &repo_source, &relative))
+                    .with_metadata("source", repo_source.clone())
                     .with_metadata("path", relative)
                     .with_metadata("extension", extension),
             );
@@ -221,5 +228,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(documents.len(), 2);
+    }
+
+    /// FA-100: identical relative paths in two repositories must not produce
+    /// the same document id (which would overwrite one repository's content).
+    #[tokio::test]
+    async fn ids_distinguish_repositories_with_the_same_layout() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("README.md"), "first repo").unwrap();
+        std::fs::write(second.path().join("README.md"), "second repo").unwrap();
+
+        let first_docs = GitRepoLoader::new(first.path()).load().await.unwrap();
+        let second_docs = GitRepoLoader::new(second.path()).load().await.unwrap();
+
+        assert_eq!(first_docs[0].metadata["path"], "README.md");
+        assert_eq!(second_docs[0].metadata["path"], "README.md");
+        assert_ne!(
+            first_docs[0].id, second_docs[0].id,
+            "repository identity must be part of the id"
+        );
     }
 }

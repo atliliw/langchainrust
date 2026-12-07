@@ -61,6 +61,26 @@ impl GuardrailRunner {
         }
     }
 
+    /// Builds the runner for one streaming invocation.
+    ///
+    /// Stateful streaming rails are asked for an independent instance
+    /// ([`StreamingOutputGuardrail::fork_stream_state`](crate::guardrail::StreamingOutputGuardrail::fork_stream_state)),
+    /// so a concurrent guarded stream cannot share — or reset — another
+    /// stream's hold-back buffer. The violation log stays shared, so stream
+    /// violations remain visible through the owning `GuardedAgent`.
+    pub fn fork_for_stream(&self) -> Self {
+        let mut config = self.config.clone();
+        config.streaming_guardrails = config
+            .streaming_guardrails
+            .iter()
+            .map(|rail| rail.fork_stream_state().unwrap_or_else(|| Arc::clone(rail)))
+            .collect();
+        Self {
+            config,
+            violations: Arc::clone(&self.violations),
+        }
+    }
+
     /// Records a violation: writes to the bounded shared log + (optional) async audit persistence (P1-2/P1-7).
     ///
     /// Takes `&self` (not `&mut self`): the mutable endpoint is the `Arc<Mutex>` violation log,

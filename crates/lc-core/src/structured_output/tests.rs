@@ -515,6 +515,19 @@ fn test_partial_json_parser_finalize_incomplete() {
 }
 
 #[test]
+fn finalize_rejects_truncated_json_instead_of_repairing_it() {
+    let mut parser = PartialJsonParser::new();
+    // Repair would happily close this into `{"name": "Eve"}`; finalize must not
+    // pretend the model emitted a complete value.
+    parser.push_and_parse(r#"{"name": "Eve""#).ok();
+
+    let err = parser
+        .finalize()
+        .expect_err("truncated JSON must not finalize successfully");
+    assert!(matches!(err, PartialJsonError::Incomplete(_)));
+}
+
+#[test]
 fn test_partial_json_parser_default_impl() {
     let parser = PartialJsonParser::default();
     assert!(parser.buffer().is_empty());
@@ -1253,6 +1266,38 @@ async fn test_stream_structured_output_empty_stream() {
                 panic!("Expected StreamIncomplete or ParseError, got: {:?}", other);
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn test_stream_structured_output_truncated_after_partial_yields_error() {
+    // The first chunk parses to a partial value; the stream then ends while the
+    // object is still open. The earlier partial must not hide the truncation:
+    // the terminal item has to be a StreamIncomplete error, not a clean EOF.
+    let llm = StreamingMockChatModel::from_tokens(vec![r#"{"name": "Alice""#, r#", "age": "#]);
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "age": {"type": "integer"}
+        }
+    });
+
+    let mut stream = stream_structured_output::<PartialPerson, _>(&llm, schema, "test")
+        .await
+        .unwrap();
+    let results: Vec<Result<PartialPerson, StructuredOutputError>> =
+        stream.as_mut().collect().await;
+
+    assert!(
+        results.iter().any(|r| r.is_ok()),
+        "expected at least one partial value before truncation"
+    );
+    match results.last() {
+        Some(Err(StructuredOutputError::StreamIncomplete(msg))) => {
+            assert!(msg.contains("incomplete"), "unexpected message: {msg}");
+        }
+        other => panic!("expected terminal StreamIncomplete error, got: {other:?}"),
     }
 }
 

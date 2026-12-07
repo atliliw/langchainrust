@@ -73,6 +73,120 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// How a stream's usage reports are interpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum UsageMode {
+    /// No strictly increasing report has been seen yet, so the stream style is
+    /// still ambiguous.
+    #[default]
+    Unknown,
+    /// Reports are cumulative totals; only (non-negative) increments count and
+    /// repeated totals are ignored.
+    Cumulative,
+    /// Reports are per-chunk deltas; every report counts in full.
+    Delta,
+}
+
+/// Per-stream usage tracker: resolves the cumulative-vs-delta ambiguity from
+/// the observed report sequence instead of guessing from each pair alone.
+///
+/// - The first report is recorded in full.
+/// - A later report that is non-decreasing componentwise and increases at least
+///   one component latches [`UsageMode::Cumulative`]; only its increment is
+///   recorded and equal repeats count as zero.
+/// - A decrease or an exactly equal repeat before the mode is known latches
+///   [`UsageMode::Delta`]; every report is then recorded in full.
+///
+/// This keeps delta-style gateways (which may repeat `completion_tokens = 1`
+/// on every chunk) and cumulative gateways (which repeat their final total)
+/// both correct.
+#[derive(Debug, Default)]
+struct StreamUsageTracker {
+    mode: UsageMode,
+    last: Option<(usize, usize, usize)>,
+}
+
+impl StreamUsageTracker {
+    /// Records one report and returns the usage to account for it.
+    fn observe(&mut self, current: (usize, usize, usize)) -> (usize, usize, usize) {
+        let Some(previous) = self.last else {
+            self.last = Some(current);
+            return current;
+        };
+
+        let is_increase = current.0 >= previous.0
+            && current.1 >= previous.1
+            && current.2 >= previous.2
+            && current != previous;
+        let is_equal_repeat = current == previous;
+
+        match self.mode {
+            UsageMode::Unknown => {
+                if is_increase {
+                    self.mode = UsageMode::Cumulative;
+                    self.last = Some(current);
+                    (
+                        current.0 - previous.0,
+                        current.1 - previous.1,
+                        current.2 - previous.2,
+                    )
+                } else {
+                    // Equal repeat or decrease: the stream is delta-style (or
+                    // reset), so record the report in full from now on.
+                    self.mode = UsageMode::Delta;
+                    self.last = Some(current);
+                    current
+                }
+            }
+            UsageMode::Cumulative => {
+                self.last = Some(current);
+                if is_equal_repeat {
+                    (0, 0, 0)
+                } else if is_increase {
+                    (
+                        current.0 - previous.0,
+                        current.1 - previous.1,
+                        current.2 - previous.2,
+                    )
+                } else {
+                    // A cumulative stream should not decrease. Treat it as a
+                    // reset and record the fresh baseline in full rather than
+                    // silently losing usage.
+                    current
+                }
+            }
+            UsageMode::Delta => {
+                self.last = Some(current);
+                current
+            }
+        }
+    }
+}
+
+/// Records one streamed chunk's usage into the router budget.
+fn record_stream_chunk_usage(
+    budget: &Option<Arc<RouterBudget>>,
+    price: Option<ModelPrice>,
+    tracker: &mut StreamUsageTracker,
+    chunk: &StreamChunk,
+) {
+    let Some(usage) = chunk.token_usage.as_ref() else {
+        return;
+    };
+    let current = (
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+    );
+    let (prompt, completion, total) = tracker.observe(current);
+    if prompt > 0 || completion > 0 {
+        if let Some(budget) = budget {
+            let cost = price.map(|p| p.cost_of(prompt, completion)).unwrap_or(0.0);
+            budget.record(cost, total as u64);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -180,6 +294,11 @@ pub enum RoutingStrategy {
     LowestCost,
     /// Pick the primary index from a user-supplied closure over the input
     /// text; remaining models are tried in registration order as fallback.
+    ///
+    /// "Input text" is the most recent **human** message, so a normal
+    /// `[system, user]` prompt routes on the user's question rather than the
+    /// system prompt. When the prompt has no human turn, the last non-system
+    /// message is used (falling back to the first message).
     InputDirected(Arc<dyn Fn(&str) -> usize + Send + Sync>),
 }
 
@@ -468,8 +587,25 @@ impl RouterLLM {
         }
     }
 
+    /// Text handed to [`RoutingStrategy::InputDirected`].
+    ///
+    /// The most recent human message is the routing input; using
+    /// `messages.first()` handed the system prompt to the closure in the common
+    /// `[system, user]` shape.
     fn first_text(messages: &[Message]) -> &str {
-        messages.first().map(|m| m.content.as_str()).unwrap_or("")
+        messages
+            .iter()
+            .rev()
+            .find(|message| message.message_type == lc_schema::MessageType::Human)
+            .or_else(|| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.message_type != lc_schema::MessageType::System)
+            })
+            .or_else(|| messages.first())
+            .map(|message| message.content.as_str())
+            .unwrap_or("")
     }
 
     /// Effective LowestCost weight: explicit `with_cost` wins, then an
@@ -590,6 +726,15 @@ impl RouterLLM {
                 None => None,
             };
 
+            // The budget may have been spent by another request while this one
+            // waited in the rate/concurrency queue; re-check after admission so
+            // a queued call cannot overrun a tripped breaker.
+            if let Err(exceeded) = self.precheck_budget(slot, estimated_tokens) {
+                last_err = Some(Box::new(RouterError::BudgetExceeded(exceeded)));
+                drop(permit);
+                continue;
+            }
+
             // Timing starts after admission: queued wait is contention, not
             // model latency, and must not distort latency-driven routing.
             let start = Instant::now();
@@ -652,39 +797,54 @@ impl RouterLLM {
                 None => None,
             };
 
+            // Re-check after queueing: another admitted request may have spent
+            // the budget while this one waited.
+            if let Err(exceeded) = self.precheck_budget(slot, estimated_tokens) {
+                last_err = Some(Box::new(RouterError::BudgetExceeded(exceeded)));
+                drop(permit);
+                continue;
+            }
+
             let start = Instant::now();
             match slot
                 .model
                 .stream_chat(messages.clone(), config.clone())
                 .await
             {
-                Ok(stream) => {
+                Ok(mut stream) => {
                     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
                     slot.update_latency(elapsed_ms);
                     let budget = self.budget.clone();
                     let price = self.slot_price(slot);
+                    let mut usage_tracker = StreamUsageTracker::default();
+
+                    // Peek the first event before committing to this model. A
+                    // provider that fails before producing any output can be
+                    // retried on the next candidate without duplicating text;
+                    // errors after the first chunk stay on the returned stream.
+                    let first_chunk = match stream.next().await {
+                        Some(Ok(chunk)) => {
+                            record_stream_chunk_usage(&budget, price, &mut usage_tracker, &chunk);
+                            Some(chunk)
+                        }
+                        Some(Err(error)) => {
+                            last_err = Some(Box::new(error));
+                            drop(stream);
+                            drop(permit);
+                            continue;
+                        }
+                        None => None,
+                    };
+
                     let guarded = async_stream::stream! {
                         let _permit = permit;
-                        let mut recorded = false;
+                        if let Some(chunk) = first_chunk {
+                            yield Ok(chunk);
+                        }
                         let mut inner = stream;
                         while let Some(item) = inner.next().await {
                             if let Ok(chunk) = &item {
-                                if !recorded {
-                                    if let Some(usage) = chunk.token_usage.as_ref() {
-                                        if let Some(budget) = &budget {
-                                            let cost = price
-                                                .map(|p| {
-                                                    p.cost_of(
-                                                        usage.prompt_tokens,
-                                                        usage.completion_tokens,
-                                                    )
-                                                })
-                                                .unwrap_or(0.0);
-                                            budget.record(cost, usage.total_tokens as u64);
-                                        }
-                                        recorded = true;
-                                    }
-                                }
+                                record_stream_chunk_usage(&budget, price, &mut usage_tracker, chunk);
                             }
                             yield item;
                         }

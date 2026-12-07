@@ -104,6 +104,100 @@ async fn test_invoke_dynamic_runs_all_fanout_branches() {
     assert_eq!(result.final_state.output.as_deref(), Some("done"));
 }
 
+/// FA-38: `find_fan_in_target` must inspect every runtime-injected FanIn edge.
+/// A first non-matching runtime join must not shadow a later matching one.
+#[tokio::test]
+async fn test_find_fan_in_target_scans_all_runtime_edges() {
+    use crate::edge::GraphEdge;
+
+    let compiled = GraphBuilder::<AgentState>::new()
+        .add_node_fn("main", |_| Ok(StateUpdate::unchanged()))
+        .add_node_fn("b1", |_| Ok(StateUpdate::unchanged()))
+        .add_node_fn("b2", |_| Ok(StateUpdate::unchanged()))
+        .add_node_fn("join", |_| Ok(StateUpdate::unchanged()))
+        .add_edge(START, "main")
+        .add_fan_out("main", vec!["b1".to_string(), "b2".to_string()])
+        .add_fan_in(vec!["b1".to_string(), "b2".to_string()], "join")
+        .add_edge("join", END)
+        .compile()
+        .unwrap();
+
+    {
+        let mut runtime = compiled.runtime_edges.write().await;
+        // The first runtime FanIn does not match the current fan-out sources;
+        // the second one does.
+        runtime.push(GraphEdge::fan_in(vec!["other".to_string()], "wrong"));
+        runtime.push(GraphEdge::fan_in(
+            vec!["b1".to_string(), "b2".to_string()],
+            "right",
+        ));
+    }
+
+    let target = compiled
+        .find_fan_in_target(&["b1".to_string(), "b2".to_string()])
+        .await;
+    assert_eq!(
+        target.as_deref(),
+        Some("right"),
+        "a later matching runtime FanIn must be honoured"
+    );
+}
+
+/// A user-registered reducer must still run for each branch's delta during a
+/// parallel merge. The H-1 optimization used to concatenate the branch
+/// suffixes directly, bypassing dedupe/cap rules.
+#[tokio::test]
+async fn parallel_merge_runs_registered_reducer_on_branch_deltas() {
+    use crate::state::{Reducer, StepEntry};
+
+    struct DedupSteps;
+    impl Reducer<AgentState> for DedupSteps {
+        fn reduce(&self, current: &AgentState, update: &AgentState) -> AgentState {
+            let mut merged = current.clone();
+            for step in &update.steps {
+                if !merged
+                    .steps
+                    .iter()
+                    .any(|existing| existing.action == step.action)
+                {
+                    merged.steps.push(step.clone());
+                }
+            }
+            merged
+        }
+    }
+
+    let mut graph = crate::graph::StateGraph::<AgentState>::new();
+    graph.set_reducer("steps", Arc::new(DedupSteps));
+    graph
+        .add_node_fn("main", |state| Ok(StateUpdate::full(state.clone())))
+        .add_node_fn("b1", |state| {
+            let mut update = state.clone();
+            update.steps = vec![StepEntry::new("dup", "obs1")];
+            Ok(StateUpdate::full(update))
+        })
+        .add_node_fn("b2", |state| {
+            let mut update = state.clone();
+            update.steps = vec![StepEntry::new("dup", "obs2")];
+            Ok(StateUpdate::full(update))
+        })
+        .add_node_fn("join", |state| Ok(StateUpdate::full(state.clone())))
+        .add_edge(START, "main")
+        .add_fan_out("main", vec!["b1".to_string(), "b2".to_string()])
+        .add_fan_in(vec!["b1".to_string(), "b2".to_string()], "join")
+        .add_edge("join", END);
+
+    let compiled = graph.compile().unwrap();
+    let result = compiled.invoke(AgentState::new("input")).await.unwrap();
+
+    assert_eq!(
+        result.final_state.steps.len(),
+        1,
+        "the dedupe reducer must merge the two branches' identical steps"
+    );
+    assert_eq!(result.final_state.steps[0].action, "dup");
+}
+
 /// 0.26.0 P0-4: parallel fan-in used to be "last branch wins" — the merge folded
 /// each branch through the whole-state `default_reducer` (a `ReplaceReducer` when
 /// no per-field reducer is registered), so the LAST branch's full state
@@ -500,6 +594,65 @@ async fn test_resume_from_interrupt_prefers_stamped_checkpoint_over_last() {
     assert!(
         !out.contains("resumed:y"),
         "must not use last() state, got {out}"
+    );
+}
+
+/// FA-24: when the interrupt's stamped checkpoint is missing, resume must fail
+/// instead of silently applying the decision to the latest checkpoint (which
+/// can belong to an unrelated run).
+#[tokio::test]
+async fn test_resume_from_interrupt_missing_stamped_checkpoint_errors() {
+    use crate::node::InterruptibleNode;
+    use std::pin::Pin;
+
+    let compiled = GraphBuilder::<AgentState>::new()
+        .add_node(InterruptibleNode::new(
+            "ask",
+            |state: &AgentState, resume| {
+                let r = resume.cloned();
+                let input = state.input.clone();
+                Box::pin(async move {
+                    if let Some(d) = r.as_ref() {
+                        let mut ns = AgentState::new(format!("resumed:{input}"));
+                        ns.set_output(format!("approved={d};in={input}"));
+                        Ok(StateUpdate::full(ns))
+                    } else {
+                        Err(GraphError::InterruptRequest {
+                            payload: serde_json::json!({ "kind": "human" }),
+                        })
+                    }
+                }) as Pin<Box<dyn Future<Output = NodeResult<AgentState>> + Send>>
+            },
+        ))
+        .add_node_fn("finish", |s| {
+            let mut ns = s.clone();
+            ns.set_output(format!("final:{}", s.output.clone().unwrap_or_default()));
+            Ok(StateUpdate::full(ns))
+        })
+        .add_edge(START, "ask")
+        .add_edge("ask", "finish")
+        .add_edge("finish", END)
+        .compile()
+        .unwrap()
+        .with_recursion_limit(10)
+        .with_checkpointer(ThreadSafeMemoryCheckpointer::<AgentState>::new());
+
+    let err = compiled.invoke(AgentState::new("x")).await.unwrap_err();
+    let (node, mut payload) = match err {
+        GraphError::DynamicInterrupt { node, payload } => (node, payload),
+        other => panic!("expected DynamicInterrupt, got {other:?}"),
+    };
+    // Point the payload at a checkpoint that does not exist (pruned / another
+    // run's territory). The latest checkpoint above must NOT be substituted.
+    payload["__checkpoint_id"] = serde_json::json!("missing-checkpoint");
+
+    let err = compiled
+        .resume_from_interrupt(&node, &payload, serde_json::json!("yes"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GraphError::ResumeError(ref m) if m.contains("stamped checkpoint")),
+        "missing stamped checkpoint must fail closed, got {err:?}"
     );
 }
 
@@ -955,6 +1108,67 @@ async fn test_resume_from_checkpoint_by_id_and_thread() {
     );
 }
 
+/// FA-93: a stamped checkpoint resolved through a territorial graph used to be
+/// looked up in a doubly-prefixed thread (`ns::ns::default`), because
+/// `checkpoint_lineage` returns the underlying already-prefixed thread and
+/// `snapshots_threaded` prefixed it again. `create_resume_execution` must find
+/// the checkpoint and resume.
+#[tokio::test]
+async fn test_territorial_graph_resolves_stamped_checkpoint_by_lineage_thread() {
+    use crate::node::InterruptibleNode;
+    use std::pin::Pin;
+
+    let compiled = GraphBuilder::<AgentState>::new()
+        .add_node(InterruptibleNode::new("ask", |_state, resume| {
+            let resume_owned = resume.cloned();
+            Box::pin(async move {
+                if let Some(decision) = resume_owned.as_ref() {
+                    let mut s = AgentState::new("resume");
+                    s.set_output(format!("decision={}", decision));
+                    Ok(StateUpdate::full(s))
+                } else {
+                    Err(GraphError::InterruptRequest {
+                        payload: serde_json::json!({ "kind": "human_approval" }),
+                    })
+                }
+            }) as Pin<Box<dyn Future<Output = NodeResult<AgentState>> + Send>>
+        }))
+        .add_edge(START, "ask")
+        .add_edge("ask", END)
+        .compile()
+        .unwrap()
+        .with_recursion_limit(10)
+        .with_territory("cart")
+        .with_checkpointer(ThreadSafeMemoryCheckpointer::<AgentState>::new());
+
+    let err = compiled.invoke(AgentState::new("x")).await.unwrap_err();
+    let payload = match err {
+        GraphError::DynamicInterrupt { payload, .. } => payload,
+        other => panic!("expected DynamicInterrupt, got {other:?}"),
+    };
+    let checkpoint_id = payload["__checkpoint_id"]
+        .as_str()
+        .expect("interrupt payload must stamp the checkpoint id");
+
+    // Lineage reports the namespaced thread; resolving by it must not double
+    // the prefix and must find the stored checkpoint.
+    let execution = compiled
+        .create_resume_execution("ask", Some(checkpoint_id))
+        .await
+        .expect("territorial resume must resolve its stamped checkpoint");
+    assert_eq!(execution.current_node, "ask");
+    assert_eq!(execution.state.input, "x");
+
+    let resumed = compiled
+        .resume_from_interrupt("ask", &payload, serde_json::json!("yes"))
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed.final_state.output.as_deref(),
+        Some("decision=\"yes\"")
+    );
+}
+
 /// B4: two field reducers registered via `set_reducer` compose deterministically
 /// — each patches only its own field, so over a multi-node run BOTH accumulating
 /// fields survive (neither is clobbered by the other reducer running "last"),
@@ -1242,6 +1456,89 @@ async fn test_invoke_with_config_limit_never_loosens_graph_limit() {
         .await
         .unwrap();
     assert_eq!(result.recursion_count, 3);
+}
+
+/// FA-11: static FanOut branches must receive the caller's config (metadata +
+/// debug), exactly like runtime `Send` branches.
+#[tokio::test]
+async fn test_configured_fan_out_forwards_caller_config() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let compiled = GraphBuilder::<AgentState>::new()
+        .add_node_fn("main", |_| Ok(StateUpdate::unchanged()))
+        .add_node(ConfigSpy {
+            name: "b1".to_string(),
+            seen: seen.clone(),
+        })
+        .add_node(ConfigSpy {
+            name: "b2".to_string(),
+            seen: seen.clone(),
+        })
+        .add_node_fn("join", |_| Ok(StateUpdate::unchanged()))
+        .add_edge(START, "main")
+        .add_fan_out("main", vec!["b1".to_string(), "b2".to_string()])
+        .add_fan_in(vec!["b1".to_string(), "b2".to_string()], "join")
+        .add_edge("join", END)
+        .compile()
+        .unwrap();
+
+    let mut metadata = HashMap::new();
+    metadata.insert("trace_id".to_string(), serde_json::json!("fanout"));
+    compiled
+        .invoke_with_config(
+            AgentState::new("x"),
+            NodeConfig {
+                recursion_limit: 0,
+                debug: true,
+                metadata,
+                stream_writer: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "both fan-out branches must run");
+    for config in seen.iter() {
+        assert_eq!(
+            config.metadata.get("trace_id"),
+            Some(&serde_json::json!("fanout")),
+            "caller metadata must reach every static branch"
+        );
+        assert!(config.debug, "caller debug flag must reach static branches");
+    }
+}
+
+/// FA-11: static FanOut branches must honour the caller-bounded recursion
+/// limit, not the graph's looser configured limit.
+#[tokio::test]
+async fn test_configured_fan_out_uses_caller_bounded_limit() {
+    let compiled = GraphBuilder::<AgentState>::new()
+        .add_node_fn("main", |_| Ok(StateUpdate::unchanged()))
+        .add_node_fn("b1", |_| Ok(StateUpdate::unchanged()))
+        .add_node_fn("b2", |_| Ok(StateUpdate::unchanged()))
+        .add_node_fn("join", |_| Ok(StateUpdate::unchanged()))
+        .add_edge(START, "main")
+        .add_fan_out("main", vec!["b1".to_string(), "b2".to_string()])
+        .add_fan_in(vec!["b1".to_string(), "b2".to_string()], "join")
+        .add_edge("join", END)
+        .compile()
+        .unwrap()
+        .with_recursion_limit(25);
+
+    let err = compiled
+        .invoke_with_config(
+            AgentState::new("x"),
+            NodeConfig {
+                recursion_limit: 2,
+                ..NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GraphError::RecursionLimitReached(2)),
+        "static branches must use the caller-bounded limit, got {err:?}"
+    );
 }
 
 /// An interruptible graph used by the entry-point parity tests below.
@@ -1713,6 +2010,63 @@ async fn test_send_dynamic_fanout_and_deterministic_reduce() {
 
     // Branch count came from the state (3), and the append order follows the
     // router's send order, not completion order.
+    assert_eq!(result.final_state.results, vec![2, 4, 6]);
+    assert_eq!(result.final_state.total, 12);
+    let parallel_steps = result
+        .steps
+        .iter()
+        .filter(|step| matches!(step, ExecutionStep::ParallelNode { .. }))
+        .count();
+    assert_eq!(parallel_steps, 3);
+}
+
+/// FA-95: the from-node path (used by forks, time travel and static parallel
+/// branches) must dispatch runtime `Send` routes exactly like `invoke`, instead
+/// of only knowing about static FanOut and ordinary edges.
+#[tokio::test]
+async fn test_invoke_from_node_executes_dynamic_send_routes() {
+    use crate::compiled::ExecutionStep;
+    use crate::graph::StateGraph;
+    use crate::state::AppendReducer;
+
+    let mut graph = StateGraph::<MapReduceState>::new();
+    graph.add_node_fn("dispatch", |state| Ok(StateUpdate::full(state.clone())));
+    graph.add_node_fn("double", |state| {
+        let mut next = state.clone();
+        next.results = vec![state.seed * 2];
+        Ok(StateUpdate::full(next))
+    });
+    graph.add_node_fn("reduce", |state| {
+        let mut next = state.clone();
+        next.total = state.results.iter().sum();
+        next.results = Vec::new();
+        Ok(StateUpdate::full(next))
+    });
+    graph.add_send("dispatch", "reduce", FanOutRouter);
+    graph.add_edge("reduce", END);
+    graph.set_reducer(
+        "results",
+        Arc::new(AppendReducer::<MapReduceState, i64> {
+            field_accessor: |state| &state.results,
+            field_mutator: |state, values| state.results = values,
+        }),
+    );
+    graph.set_entry_point("dispatch");
+
+    let compiled = graph.compile().unwrap();
+    let result = compiled
+        .invoke_from_node(
+            "dispatch".to_string(),
+            MapReduceState {
+                items: vec![1, 2, 3],
+                seed: 0,
+                results: vec![],
+                total: 0,
+            },
+        )
+        .await
+        .unwrap();
+
     assert_eq!(result.final_state.results, vec![2, 4, 6]);
     assert_eq!(result.final_state.total, 12);
     let parallel_steps = result

@@ -737,11 +737,43 @@ impl ResponsesModel {
                             // Other events are informational.
                             _ => {}
                         },
-                        // Forward-compat: a future event type fails the tagged
-                        // enum parse. Skip it rather than killing the stream;
-                        // the terminal guard still detects truncation.
+                        // Forward compatibility only covers event types this
+                        // client does not know. A known content-bearing event
+                        // whose payload is malformed must fail the stream:
+                        // skipping it would silently lose text/tool calls while
+                        // a later `response.completed` still ends successfully.
                         Err(e) => {
-                            log::debug!("skipping unparsable Responses SSE event: {e}");
+                            let event_type = serde_json::from_str::<serde_json::Value>(&event.data)
+                                .ok()
+                                .and_then(|value| {
+                                    value
+                                        .get("type")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(|ty| ty.to_string())
+                                });
+                            let known_content_event = event_type.as_deref().is_some_and(|ty| {
+                                matches!(
+                                    ty,
+                                    "response.output_text.delta"
+                                        | "response.output_item.done"
+                                        | "response.completed"
+                                        | "response.failed"
+                                        | "response.incomplete"
+                                        | "error"
+                                )
+                            });
+                            if known_content_event {
+                                let ty = event_type.as_deref().unwrap_or("unknown");
+                                let _ = tx
+                                    .send(Err(ResponsesError::Api(format!(
+                                        "Malformed Responses SSE event '{ty}': {e}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                            log::debug!(
+                                "skipping unparsable Responses SSE event (unknown type): {e}"
+                            );
                         }
                     }
                 }

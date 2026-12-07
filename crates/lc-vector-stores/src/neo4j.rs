@@ -18,11 +18,12 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 
 use crate::{Document, FilterOp, MetadataFilter, SearchResult, VectorStore, VectorStoreError};
 
 /// Neo4j vector store configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Neo4jConfig {
     /// Neo4j URI (e.g., "bolt://localhost:7687" or "neo4j://localhost:7687").
     pub uri: String,
@@ -44,6 +45,27 @@ pub struct Neo4jConfig {
     pub metadata_property: String,
     /// ID property name on the node (default: "id").
     pub id_property: String,
+}
+
+impl std::fmt::Debug for Neo4jConfig {
+    /// FA-134: never print the password; only whether one is configured.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Neo4jConfig")
+            .field("uri", &self.uri)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &crate::redacted_secret(!self.password.is_empty()),
+            )
+            .field("database", &self.database)
+            .field("node_label", &self.node_label)
+            .field("index_name", &self.index_name)
+            .field("embedding_property", &self.embedding_property)
+            .field("content_property", &self.content_property)
+            .field("metadata_property", &self.metadata_property)
+            .field("id_property", &self.id_property)
+            .finish()
+    }
 }
 
 impl Neo4jConfig {
@@ -197,6 +219,51 @@ impl Neo4jVectorStore {
         Ok(())
     }
 
+    /// Builds one `UNWIND` row per document for the batch write.
+    ///
+    /// FA-137: the caller metadata map cannot be a Neo4j property, so it is
+    /// serialized as JSON text under `metadata_property` (round-tripped on
+    /// read) *and* mirrored per key under a deterministic hex-encoded property
+    /// name. The scalar mirrors are what [`filter_to_cypher`] targets, so
+    /// filtering stays server-side without a JSON/APOC function. Values without
+    /// a native property type (objects, nested arrays) are only in the JSON
+    /// blob and are not filterable, matching the old map-filter limit.
+    fn build_document_rows(
+        &self,
+        documents: Vec<Document>,
+        embeddings: Vec<Vec<f32>>,
+        ids: &[String],
+    ) -> Result<Vec<serde_json::Value>, VectorStoreError> {
+        documents
+            .into_iter()
+            .zip(embeddings)
+            .zip(ids.iter())
+            .map(|((doc, embedding), id)| {
+                let metadata = serde_json::to_string(&doc.metadata).map_err(|error| {
+                    VectorStoreError::StorageError(format!(
+                        "failed to serialize metadata for document '{id}': {error}"
+                    ))
+                })?;
+
+                let mut props = serde_json::Map::new();
+                props.insert(self.config.id_property.clone(), json!(id));
+                props.insert(self.config.content_property.clone(), json!(doc.content));
+                props.insert(self.config.embedding_property.clone(), json!(embedding));
+                props.insert(self.config.metadata_property.clone(), json!(metadata));
+                for (key, value) in &doc.metadata {
+                    if let Some(filterable) = filterable_metadata_value(value) {
+                        props.insert(
+                            metadata_field_property(&self.config.metadata_property, key),
+                            filterable,
+                        );
+                    }
+                }
+
+                Ok(json!({"id": id, "props": props}))
+            })
+            .collect()
+    }
+
     /// Executes a Cypher query via the HTTP transaction API.
     async fn run_query(
         &self,
@@ -255,6 +322,28 @@ impl Neo4jVectorStore {
         Ok(neo4j_response)
     }
 
+    /// Cypher for the batch document upsert.
+    ///
+    /// FA-165: `SET n += row.props` *merges* the vector-store fields into the
+    /// node instead of `SET n = row.props`, which replaced the whole property
+    /// map and deleted properties owned by other application parts. Metadata
+    /// mirror properties under the `{metadata_property}_` prefix that the new
+    /// metadata no longer defines are still vector-store state, so they are
+    /// removed explicitly (`SET n[key] = NULL` deletes a property in Neo4j).
+    fn write_query(&self) -> String {
+        format!(
+            "UNWIND $rows AS row \
+             MERGE (n:{label} {{{id_prop}: row.id}}) \
+             SET n += row.props \
+             WITH n, row \
+             UNWIND [k IN keys(n) WHERE k STARTS WITH $mirror_prefix \
+                     AND NOT (k IN keys(row.props))] AS obsolete \
+             SET n[obsolete] = NULL",
+            label = self.config.node_label,
+            id_prop = self.config.id_property,
+        )
+    }
+
     /// `db.index.vector.queryNodes` 前缀(不含 WHERE/RETURN)。
     fn search_query_prefix(&self) -> String {
         "CALL db.index.vector.queryNodes($index_name, $k, $query_vector) \
@@ -277,9 +366,15 @@ impl Neo4jVectorStore {
     }
 
     /// 把 queryNodes 的返回行解析成 [`SearchResult`](普通与过滤检索共用)。
-    fn parse_search_results(&self, response: Neo4jResponse) -> Vec<SearchResult> {
+    ///
+    /// FA-137: 元数据以 JSON 文本存储(Neo4j 节点属性不能是 map);旧版本写入的
+    /// map 仍然兼容读取,但损坏的 JSON 会显式报错而不是静默丢元数据。
+    fn parse_search_results(
+        &self,
+        response: Neo4jResponse,
+    ) -> Result<Vec<SearchResult>, VectorStoreError> {
         let Some(neo4j_result) = response.results.first() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
 
         let mut search_results = Vec::new();
@@ -290,16 +385,8 @@ impl Neo4jVectorStore {
                 let score = row.row[3].as_f64().unwrap_or(0.0) as f32;
 
                 let mut doc = Document::new(content).with_id(id);
-
-                // Parse metadata from JSON object
-                if let Some(meta_obj) = row.row[2].as_object() {
-                    for (key, value) in meta_obj {
-                        // M-22: preserve the original value (number / bool / object).
-                        // Coercing everything through `to_string()` turned `2020` into
-                        // "2020" / `true` into "true", so server-side numeric filtering
-                        // matched but the returned type came back wrong.
-                        doc = doc.with_metadata(key, value.clone());
-                    }
+                for (key, value) in parse_metadata_property(row.row.get(2))? {
+                    doc = doc.with_metadata(key, value);
                 }
 
                 search_results.push(SearchResult {
@@ -309,14 +396,16 @@ impl Neo4jVectorStore {
             }
         }
 
-        search_results
+        Ok(search_results)
     }
 }
 
 /// S3: [`MetadataFilter`] → Cypher `WHERE` 表达式 + 参数表。
 ///
-/// - 每个字段条件生成 `node.{metadata_prop}[$fNk] <op> $fNv`,key 与 value 全部
-///   参数化(防 Cypher 注入);参数名单调递增。
+/// - FA-137: metadata is written as JSON text plus one scalar mirror property
+///   per key (Neo4j node properties cannot be maps). Each condition targets
+///   that mirror: `node.{metadata_prop}_{hex(key)} <op> $fNv`; the value is
+///   parameterized (no Cypher injection) and names are monotonically numbered.
 /// - `In`/`Nin` 要求值是数组,生成 `... IN $fNv` / `NOT ... IN $fNv`。
 /// - 标量操作(`Eq/Ne/Gt/Gte/Lt/Lte`)只接受字符串/数字/布尔值,其余类型返回
 ///   [`VectorStoreError::UnsupportedFilter`],不静默忽略。
@@ -324,13 +413,122 @@ pub fn filter_to_cypher(
     filter: &MetadataFilter,
     metadata_prop: &str,
 ) -> Result<(String, serde_json::Value), VectorStoreError> {
-    // 0.26.0 §1.9: `metadata_prop` is interpolated into `node.{prop}[$k]` verbatim —
+    // 0.26.0 §1.9: `metadata_prop` is interpolated into `node.{prop}...` verbatim —
     // refuse anything that is not a bare Cypher identifier before it reaches the query.
     validate_cypher_identifier(metadata_prop)?;
     let mut state = CypherState { next: 0 };
     let mut params = serde_json::Map::new();
     let expr = state.expr(filter, metadata_prop, &mut params)?;
     Ok((expr, serde_json::Value::Object(params)))
+}
+
+/// Deterministic, injection-safe property name for one metadata entry.
+///
+/// The key is hex-encoded so arbitrary caller keys (spaces, punctuation,
+/// non-ASCII) become a bare Cypher identifier and two different keys can never
+/// collide.
+fn metadata_field_property(metadata_prop: &str, key: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut name = String::with_capacity(metadata_prop.len() + 1 + key.len() * 2);
+    name.push_str(metadata_prop);
+    name.push('_');
+    for byte in key.as_bytes() {
+        // Writing to a String cannot fail.
+        let _ = write!(name, "{byte:02x}");
+    }
+    name
+}
+
+/// Neo4j scalar property type family.
+///
+/// Neo4j lists must be homogeneous, and integers and floats are distinct
+/// property types, so a list mixing them cannot be stored even though every
+/// element is individually a primitive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Neo4jScalarKind {
+    String,
+    Boolean,
+    Integer,
+    Float,
+}
+
+fn neo4j_scalar_kind(value: &serde_json::Value) -> Option<Neo4jScalarKind> {
+    use serde_json::Value;
+
+    match value {
+        Value::String(_) => Some(Neo4jScalarKind::String),
+        Value::Bool(_) => Some(Neo4jScalarKind::Boolean),
+        Value::Number(number) if number.is_f64() => Some(Neo4jScalarKind::Float),
+        Value::Number(_) => Some(Neo4jScalarKind::Integer),
+        _ => None,
+    }
+}
+
+/// Converts a metadata value to a type Neo4j can store as a property.
+///
+/// Scalars and *homogeneous* primitive lists are kept as-is. `null` is omitted
+/// (Neo4j deletes a property assigned null); objects, nested lists, and mixed
+/// type lists have no native property type, so they stay only in the JSON blob.
+/// In particular `[1, "x"]` and `[1, 2.5]` are not mirrored: Neo4j requires a
+/// list's elements to share one type (FA-164).
+fn filterable_metadata_value(value: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+
+    let Value::Array(items) = value else {
+        return neo4j_scalar_kind(value).map(|_| value.clone());
+    };
+    // An empty list has no contradictory element types; Neo4j stores it as-is.
+    let Some(first) = items.first() else {
+        return Some(value.clone());
+    };
+    let kind = neo4j_scalar_kind(first)?;
+    if items
+        .iter()
+        .all(|item| neo4j_scalar_kind(item) == Some(kind))
+    {
+        Some(value.clone())
+    } else {
+        None
+    }
+}
+
+/// Decodes the configured metadata property into a map.
+///
+/// FA-137: current writes store JSON text; nodes written by older versions
+/// stored a map, which is accepted for a rolling upgrade. Malformed JSON is an
+/// error rather than a silent empty map.
+fn parse_metadata_property(
+    value: Option<&serde_json::Value>,
+) -> Result<HashMap<String, serde_json::Value>, VectorStoreError> {
+    let Some(value) = value else {
+        return Ok(HashMap::new());
+    };
+    // A node written without the metadata property returns JSON null.
+    if value.is_null() {
+        return Ok(HashMap::new());
+    }
+    if let Some(map) = value.as_object() {
+        return Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    }
+    let Some(text) = value.as_str() else {
+        return Err(VectorStoreError::StorageError(format!(
+            "metadata property has unexpected type {}",
+            value_type_name(value)
+        )));
+    };
+    if text.is_empty() {
+        return Ok(HashMap::new());
+    }
+    match serde_json::from_str::<serde_json::Value>(text).map_err(|error| {
+        VectorStoreError::StorageError(format!("failed to parse metadata JSON: {error}"))
+    })? {
+        serde_json::Value::Object(map) => Ok(map.into_iter().collect()),
+        other => Err(VectorStoreError::StorageError(format!(
+            "metadata property is not a JSON object (got {})",
+            value_type_name(&other)
+        ))),
+    }
 }
 
 /// 递归翻译的计数器(保证参数名唯一)。
@@ -347,13 +545,12 @@ impl CypherState {
     ) -> Result<String, VectorStoreError> {
         match filter {
             MetadataFilter::Field { key, op, value } => {
-                let kp = format!("f{}k", self.next);
                 let vp = format!("f{}v", self.next);
                 self.next += 1;
 
-                params.insert(kp.clone(), serde_json::Value::String(key.clone()));
-                // 节点上的 metadata 属性是 map,用 `node.metadata[$k]` 按下标取键值
-                let target = format!("node.{}[${}]", metadata_prop, kp);
+                // Metadata values live in one scalar mirror property per key;
+                // the key is hex-encoded so it is a safe identifier.
+                let target = format!("node.{}", metadata_field_property(metadata_prop, key));
 
                 match op {
                     FilterOp::In | FilterOp::Nin => {
@@ -539,40 +736,20 @@ impl VectorStore for Neo4jVectorStore {
             })
             .collect();
 
-        // Build UNWIND Cypher for batch insert
-        let rows: Vec<serde_json::Value> = documents
-            .into_iter()
-            .zip(embeddings)
-            .zip(ids.iter())
-            .map(|((doc, vec), id)| {
-                let metadata: serde_json::Value = doc
-                    .metadata
-                    .iter()
-                    .map(|(k, v)| (k.clone(), json!(v)))
-                    .collect();
-                json!({
-                    "id": id,
-                    "content": doc.content,
-                    "embedding": vec,
-                    "metadata": metadata,
-                })
-            })
-            .collect();
+        // FA-137: Neo4j node properties cannot hold a map. Store the metadata
+        // as JSON text plus per-key scalar mirrors used by server-side filters
+        // (see `build_document_rows`).
+        let rows = self.build_document_rows(documents, embeddings, &ids)?;
 
-        let query = format!(
-            "UNWIND $rows AS row \
-             MERGE (n:{label} {{{id_prop}: row.id}}) \
-             SET n.{content_prop} = row.content, \
-                 n.{embedding_prop} = row.embedding, \
-                 n.{metadata_prop} = row.metadata",
-            label = self.config.node_label,
-            id_prop = self.config.id_property,
-            content_prop = self.config.content_property,
-            embedding_prop = self.config.embedding_property,
-            metadata_prop = self.config.metadata_property,
-        );
-
-        self.run_query(&query, json!({ "rows": rows })).await?;
+        // FA-165: merge the vector-store fields and pass the mirror prefix so
+        // stale metadata mirrors can be removed without touching other
+        // properties on the node.
+        let params = json!({
+            "rows": rows,
+            "mirror_prefix": format!("{}_", self.config.metadata_property),
+        });
+        let query = self.write_query();
+        self.run_query(&query, params).await?;
 
         Ok(ids)
     }
@@ -596,7 +773,7 @@ impl VectorStore for Neo4jVectorStore {
         });
 
         let response = self.run_query(&query, params).await?;
-        Ok(self.parse_search_results(response))
+        self.parse_search_results(response)
     }
 
     /// S3: 带元数据过滤的相似度检索 —— 用 Cypher `WHERE` 在服务端过滤
@@ -624,7 +801,7 @@ impl VectorStore for Neo4jVectorStore {
         query.push_str(&self.search_query_suffix());
 
         let response = self.run_query(&query, params).await?;
-        Ok(self.parse_search_results(response))
+        self.parse_search_results(response)
     }
 
     async fn get_document(&self, id: &str) -> Result<Option<Document>, VectorStoreError> {
@@ -657,13 +834,8 @@ impl VectorStore for Neo4jVectorStore {
         let content = row.row[0].as_str().unwrap_or_default().to_string();
         let mut doc = Document::new(content).with_id(id);
 
-        if row.row.len() > 1 {
-            if let Some(meta_obj) = row.row[1].as_object() {
-                for (key, value) in meta_obj {
-                    // M-22: preserve original number/bool/object values (no string coercion).
-                    doc = doc.with_metadata(key, value.clone());
-                }
-            }
+        for (key, value) in parse_metadata_property(row.row.get(1))? {
+            doc = doc.with_metadata(key, value);
         }
 
         Ok(Some(doc))
@@ -770,6 +942,16 @@ mod tests {
         assert_eq!(config.password, "pass");
         assert_eq!(config.index_name, "my_index");
         assert_eq!(config.database, "neo4j");
+    }
+
+    /// FA-134: config debug output must not leak the password.
+    #[test]
+    fn config_debug_redacts_password() {
+        let config = Neo4jConfig::new("bolt://localhost:7687", "neo4j", "super-secret", "idx");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("super-secret"));
+        assert!(debug.contains("<set>"));
+        assert!(debug.contains("neo4j"));
     }
 
     #[test]
@@ -913,8 +1095,7 @@ mod tests {
     fn test_filter_to_cypher_field() {
         let f = MetadataFilter::field("lang", FilterOp::Eq, "rust");
         let (expr, params) = filter_to_cypher(&f, "metadata").unwrap();
-        assert_eq!(expr, "node.metadata[$f0k] = $f0v");
-        assert_eq!(params["f0k"], "lang");
+        assert_eq!(expr, "node.metadata_6c616e67 = $f0v");
         assert_eq!(params["f0v"], "rust");
 
         let (expr, params) = filter_to_cypher(
@@ -922,7 +1103,7 @@ mod tests {
             "metadata",
         )
         .unwrap();
-        assert_eq!(expr, "node.metadata[$f0k] >= $f0v");
+        assert_eq!(expr, "node.metadata_79656172 >= $f0v");
         assert_eq!(params["f0v"], 2020);
 
         // Ne → <>(Cypher 的不等于)
@@ -931,7 +1112,7 @@ mod tests {
             "metadata",
         )
         .unwrap();
-        assert_eq!(expr, "node.metadata[$f0k] <> $f0v");
+        assert_eq!(expr, "node.metadata_6c616e67 <> $f0v");
     }
 
     /// S3: IN/NOT IN → 数组参数。
@@ -942,7 +1123,7 @@ mod tests {
             "meta",
         )
         .unwrap();
-        assert_eq!(expr, "node.meta[$f0k] IN $f0v");
+        assert_eq!(expr, "node.meta_74616773 IN $f0v");
         assert_eq!(params["f0v"], serde_json::json!(["a", "b"]));
 
         let (expr, _) = filter_to_cypher(
@@ -950,7 +1131,7 @@ mod tests {
             "meta",
         )
         .unwrap();
-        assert_eq!(expr, "NOT node.meta[$f0k] IN $f0v");
+        assert_eq!(expr, "NOT node.meta_74616773 IN $f0v");
 
         // IN 值非数组 → 显式报错
         let err = filter_to_cypher(&MetadataFilter::field("tags", FilterOp::In, "oops"), "meta");
@@ -970,7 +1151,7 @@ mod tests {
         let (expr, params) = filter_to_cypher(&f, "metadata").unwrap();
         assert_eq!(
             expr,
-            "(node.metadata[$f0k] = $f0v) OR ((node.metadata[$f1k] = $f1v) AND (node.metadata[$f2k] > $f2v))"
+            "(node.metadata_6c616e67 = $f0v) OR ((node.metadata_6c616e67 = $f1v) AND (node.metadata_79656172 > $f2v))"
         );
         assert_eq!(params["f0v"], "python");
         assert_eq!(params["f1v"], "rust");
@@ -985,5 +1166,156 @@ mod tests {
             filter_to_cypher(&f, "metadata"),
             Err(VectorStoreError::UnsupportedFilter(_))
         ));
+    }
+
+    /// FA-137: the filter property name is a bare identifier for arbitrary
+    /// caller keys and cannot collide between two keys.
+    #[test]
+    fn metadata_field_property_is_safe_and_collision_free() {
+        assert_eq!(
+            metadata_field_property("metadata", "lang"),
+            "metadata_6c616e67"
+        );
+        assert_eq!(
+            metadata_field_property("metadata", "a b"),
+            "metadata_612062"
+        );
+        assert_ne!(
+            metadata_field_property("metadata", "a"),
+            metadata_field_property("metadata", "a_")
+        );
+        for key in ["", "a b", "数据", "x] DETACH DELETE n"] {
+            let name = metadata_field_property("metadata", key);
+            assert!(
+                validate_cypher_identifier(&name).is_ok(),
+                "{key:?} produced unsafe property {name:?}"
+            );
+        }
+    }
+
+    /// FA-137 / FA-164: only values with a native Neo4j property type are
+    /// mirrored for server-side filtering, and lists must be homogeneous
+    /// (integers and floats are distinct Neo4j types).
+    #[test]
+    fn metadata_value_filterability_matches_neo4j_property_types() {
+        use serde_json::json;
+
+        assert!(filterable_metadata_value(&json!("s")).is_some());
+        assert!(filterable_metadata_value(&json!(3)).is_some());
+        assert!(filterable_metadata_value(&json!(3.5)).is_some());
+        assert!(filterable_metadata_value(&json!(true)).is_some());
+        assert!(filterable_metadata_value(&json!(["a", "b"])).is_some());
+        assert!(filterable_metadata_value(&json!([1, 2])).is_some());
+        assert!(filterable_metadata_value(&json!([1.5, 2.5])).is_some());
+        assert!(filterable_metadata_value(&json!([true, false])).is_some());
+
+        assert!(filterable_metadata_value(&json!(["a", 1, false])).is_none());
+        assert!(filterable_metadata_value(&json!([1, "x"])).is_none());
+        assert!(
+            filterable_metadata_value(&json!([1, 2.5])).is_none(),
+            "Neo4j cannot store a list mixing integer and float"
+        );
+        assert!(filterable_metadata_value(&json!({"a": 1})).is_none());
+        assert!(filterable_metadata_value(&json!([["nested"]])).is_none());
+        assert!(filterable_metadata_value(&serde_json::Value::Null).is_none());
+    }
+
+    /// FA-137: current writes round-trip JSON text; older map-valued nodes are
+    /// still readable and malformed JSON is surfaced, not swallowed.
+    #[test]
+    fn parses_metadata_json_text_and_legacy_map() {
+        use serde_json::json;
+
+        let from_text =
+            parse_metadata_property(Some(&json!("{\"lang\":\"rust\",\"year\":2020}"))).unwrap();
+        assert_eq!(from_text["lang"], json!("rust"));
+        assert_eq!(from_text["year"], json!(2020));
+
+        let from_map = parse_metadata_property(Some(&json!({"lang": "rust"}))).unwrap();
+        assert_eq!(from_map["lang"], json!("rust"));
+
+        assert!(parse_metadata_property(None).unwrap().is_empty());
+        assert!(parse_metadata_property(Some(&serde_json::Value::Null))
+            .unwrap()
+            .is_empty());
+        assert!(parse_metadata_property(Some(&json!("not json"))).is_err());
+    }
+
+    /// FA-137: the write row stores metadata as JSON text (not a map) and
+    /// mirrors filterable entries under safe scalar property names.
+    #[test]
+    fn build_document_rows_serializes_metadata_for_neo4j() {
+        use serde_json::json;
+
+        let store = Neo4jVectorStore::new(Neo4jConfig::new(
+            "bolt://localhost:7687",
+            "neo4j",
+            "pass",
+            "idx",
+        ));
+        let documents = vec![Document::new("hello")
+            .with_id("d1")
+            .with_metadata("lang", "rust")
+            .with_metadata("nested", json!({"a": 1}))
+            .with_metadata("mixed", json!([1, "x"]))];
+        let rows = store
+            .build_document_rows(documents, vec![vec![0.1, 0.2]], &["d1".to_string()])
+            .unwrap();
+
+        let props = rows[0]["props"].as_object().expect("props map");
+        assert_eq!(props["id"], json!("d1"));
+        assert_eq!(props["content"], json!("hello"));
+        let embedding = props["embedding"].as_array().expect("embedding list");
+        assert_eq!(embedding.len(), 2);
+        assert!((embedding[0].as_f64().unwrap() - 0.1).abs() < 1e-6);
+        assert!((embedding[1].as_f64().unwrap() - 0.2).abs() < 1e-6);
+
+        let metadata = props["metadata"]
+            .as_str()
+            .expect("metadata must be stored as JSON text");
+        let parsed: serde_json::Value = serde_json::from_str(metadata).unwrap();
+        assert_eq!(parsed["lang"], json!("rust"));
+        assert_eq!(parsed["nested"], json!({"a": 1}));
+        assert_eq!(parsed["mixed"], json!([1, "x"]));
+
+        // Scalars are mirrored for server-side filtering; maps and mixed-type
+        // lists are not (FA-164) but remain in the JSON blob above.
+        assert_eq!(props["metadata_6c616e67"], json!("rust"));
+        assert!(!props.contains_key("metadata_6e6573746564"));
+        assert!(!props.contains_key("metadata_6d69786564"));
+    }
+
+    /// FA-165: the batch write merges into the node and removes only stale
+    /// metadata mirrors, never unrelated properties.
+    #[test]
+    fn write_query_merges_props_and_removes_obsolete_mirrors() {
+        let store = Neo4jVectorStore::new(Neo4jConfig::new(
+            "bolt://localhost:7687",
+            "neo4j",
+            "pass",
+            "idx",
+        ));
+        let query = store.write_query();
+
+        assert!(
+            query.contains("SET n += row.props"),
+            "must merge, not replace: {query}"
+        );
+        assert!(
+            !query.contains("SET n = row.props"),
+            "must not wipe unrelated node properties: {query}"
+        );
+        assert!(
+            query.contains("k STARTS WITH $mirror_prefix"),
+            "must restrict removal to vector-store mirrors: {query}"
+        );
+        assert!(
+            query.contains("NOT (k IN keys(row.props))"),
+            "must keep mirrors still present in the new metadata: {query}"
+        );
+        assert!(
+            query.contains("SET n[obsolete] = NULL"),
+            "must delete obsolete mirrors: {query}"
+        );
     }
 }

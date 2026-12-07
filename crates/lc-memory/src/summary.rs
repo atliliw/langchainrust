@@ -94,6 +94,11 @@ pub struct ConversationSummaryMemory<M: BaseChatModel> {
     /// 下轮成功总结时并入 `new_lines` 一并总结,保证失败轮次的内容不丢失。
     pending_lines: String,
 
+    /// FA-78: the same failed turns as structured messages, so `load_memory_variables`
+    /// can expose them raw while they wait for the next summarization retry. Without
+    /// this the model only saw the stale summary and lost the failed turns entirely.
+    pending_messages: Vec<Message>,
+
     /// P2-4: 最近一次摘要 LLM 失败的原因;成功总结或 `clear()` 后清空。
     /// 摘要失败不再让 `save_context` 冒泡错误打断链,而是保留旧摘要继续工作。
     last_summary_error: Option<String>,
@@ -113,6 +118,7 @@ impl<M: BaseChatModel> ConversationSummaryMemory<M> {
             return_messages: false,
             max_recent_turns: 2,
             pending_lines: String::new(),
+            pending_messages: Vec::new(),
             last_summary_error: None,
         }
     }
@@ -131,6 +137,7 @@ impl<M: BaseChatModel> ConversationSummaryMemory<M> {
             return_messages: false,
             max_recent_turns: 2,
             pending_lines: String::new(),
+            pending_messages: Vec::new(),
             last_summary_error: None,
         }
     }
@@ -275,6 +282,14 @@ where
         vec![&self.memory_key]
     }
 
+    fn input_key(&self) -> &str {
+        &self.input_key
+    }
+
+    fn output_key(&self) -> &str {
+        &self.output_key
+    }
+
     async fn load_memory_variables(
         &self,
         _inputs: &HashMap<String, String>,
@@ -290,13 +305,50 @@ where
             // silently dropped, so the summary history vanished for LCEL/session
             // bridging consumers. Render the summary as a one-element message
             // array so the summary survives the messages path.
-            let messages_value = vec![serialize_message_to_prompt(&summary_msg)?];
+            let mut messages_value = vec![serialize_message_to_prompt(&summary_msg)?];
+            // FA-78: turns whose summarization failed are still pending retry; expose
+            // them raw instead of returning only the stale summary.
+            messages_value.extend(
+                self.pending_messages
+                    .iter()
+                    .map(serialize_message_to_prompt)
+                    .collect::<Result<Vec<_>, MemoryError>>()?,
+            );
             result.insert(self.memory_key.clone(), Value::Array(messages_value));
         } else {
-            result.insert(self.memory_key.clone(), Value::String(buffer));
+            let mut history = buffer;
+            if !self.pending_messages.is_empty() {
+                if !history.is_empty() {
+                    history.push_str("\n\n");
+                }
+                // FA-78: keep the unsummarized turns visible until a retry succeeds.
+                for msg in &self.pending_messages {
+                    let role = match msg.message_type {
+                        lc_schema::MessageType::Human => "Human",
+                        lc_schema::MessageType::AI => "AI",
+                        lc_schema::MessageType::System => "System",
+                        lc_schema::MessageType::Tool { .. } => "Tool",
+                    };
+                    history.push_str(&format!("{}: {}\n", role, msg.content));
+                }
+            }
+            result.insert(self.memory_key.clone(), Value::String(history));
         }
 
         Ok(result)
+    }
+
+    /// FA-140/FA-161: a fork inherits the compacted prefix as its starting
+    /// summary. A fresh memory has an empty `buffer`; appending keeps a summary
+    /// already present (e.g. when a caller seeds after use). Returns true.
+    fn set_compacted_summary(&mut self, summary: String) -> bool {
+        if self.buffer.is_empty() {
+            self.buffer = summary;
+        } else {
+            self.buffer.push('\n');
+            self.buffer.push_str(&summary);
+        }
+        true
     }
 
     async fn save_context(
@@ -327,6 +379,10 @@ where
                     self.pending_lines.push('\n');
                 }
                 self.pending_lines.push_str(&new_lines);
+                // FA-78: retain the failed turn as structured messages too, so the
+                // load path can surface it raw while it waits for a retry.
+                self.pending_messages.push(Message::human(input.as_str()));
+                self.pending_messages.push(Message::ai(output.as_str()));
                 self.last_summary_error = Some(e.to_string());
                 log::warn!(
                     "ConversationSummaryMemory summarization failed, keeping old summary for next retry: {}",
@@ -341,6 +397,7 @@ where
 
         self.buffer = new_summary;
         self.pending_lines.clear();
+        self.pending_messages.clear();
         self.last_summary_error = None;
 
         // H29/D2: Trim chat_memory to prevent unbounded growth.
@@ -353,6 +410,7 @@ where
         self.buffer = String::new();
         self.chat_memory.clear();
         self.pending_lines.clear();
+        self.pending_messages.clear();
         self.last_summary_error = None;
         Ok(())
     }
@@ -543,5 +601,56 @@ mod tests {
         assert_eq!(memory.buffer().await, "final summary");
         assert!(memory.last_summary_error().is_none());
         assert!(memory.pending_lines().is_empty());
+    }
+
+    /// FA-78: while a failed turn waits in the retry buffer, loading memory must
+    /// expose it raw rather than returning only the stale summary.
+    #[tokio::test]
+    async fn failed_summary_turns_remain_visible_on_load() {
+        let llm = MockLlm::new(vec![Err("summarizer down".to_string())]);
+        let mut memory: ConversationSummaryMemory<MockLlm> = ConversationSummaryMemory::new(llm);
+
+        let inputs = HashMap::from([("input".to_string(), "hello".to_string())]);
+        let outputs = HashMap::from([("output".to_string(), "hi there".to_string())]);
+        memory.save_context(&inputs, &outputs).await.unwrap();
+
+        let vars = memory.load_memory_variables(&HashMap::new()).await.unwrap();
+        let history = vars.get("history").unwrap().as_str().unwrap();
+        assert!(
+            history.contains("Human: hello") && history.contains("AI: hi there"),
+            "unsummarized turn must stay visible on load, got: {history:?}"
+        );
+        // The retry buffer is preserved for the next summarization attempt.
+        assert!(memory.pending_lines().contains("Human: hello"));
+    }
+
+    /// FA-78 (messages path): the pending turn must survive as real Human/AI
+    /// messages, not just as text in the string form.
+    #[tokio::test]
+    async fn failed_summary_turns_survive_return_messages_path() {
+        let llm = MockLlm::new(vec![Err("summarizer down".to_string())]);
+        let mut memory: ConversationSummaryMemory<MockLlm> =
+            ConversationSummaryMemory::new(llm).with_return_messages(true);
+
+        let inputs = HashMap::from([("input".to_string(), "hello".to_string())]);
+        let outputs = HashMap::from([("output".to_string(), "hi there".to_string())]);
+        memory.save_context(&inputs, &outputs).await.unwrap();
+
+        let vars = memory.load_memory_variables(&HashMap::new()).await.unwrap();
+        let messages = memory_variables_to_messages(&vars);
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m.message_type, lc_schema::MessageType::Human)
+                    && m.content == "hello"),
+            "pending human turn must reach the messages path: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m.message_type, lc_schema::MessageType::AI)
+                    && m.content == "hi there"),
+            "pending AI turn must reach the messages path: {messages:?}"
+        );
     }
 }

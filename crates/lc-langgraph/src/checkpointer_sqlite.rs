@@ -54,14 +54,17 @@ CREATE TABLE IF NOT EXISTS lc_checkpoints (
 );
 CREATE INDEX IF NOT EXISTS idx_lc_checkpoints_thread
     ON lc_checkpoints(thread_id, ts, seq);
--- AGENT-08: at most one pending-node record per thread. Written before a node
--- body runs, deleted once the following checkpoint is persisted.
+-- AGENT-08 / FA-96: one pending-node record per (thread, run), written before
+-- a node body runs and deleted once the following checkpoint is persisted.
+-- Keying by run id keeps concurrent graph runs on one thread from overwriting
+-- or clearing each other's record.
 CREATE TABLE IF NOT EXISTS lc_pending_tasks (
-    thread_id  TEXT PRIMARY KEY,
-    node       TEXT NOT NULL,
+    thread_id  TEXT NOT NULL,
     run_id     TEXT NOT NULL,
+    node       TEXT NOT NULL,
     seq        INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, run_id)
 );
 "#;
 
@@ -82,6 +85,108 @@ fn migrate_parent_column(conn: &Connection) -> GraphResult<()> {
         conn.execute_batch("ALTER TABLE lc_checkpoints ADD COLUMN parent_id TEXT")
             .map_err(sql_err)?;
     }
+    Ok(())
+}
+
+/// The `lc_pending_tasks` table with the `(thread_id, run_id)` key.
+const PENDING_TABLE_SCHEMA: &str = r#"
+CREATE TABLE lc_pending_tasks (
+    thread_id  TEXT NOT NULL,
+    run_id     TEXT NOT NULL,
+    node       TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (thread_id, run_id)
+);
+"#;
+
+/// Copies legacy pending rows into the new table. `OR IGNORE` keeps rows that
+/// an interrupted migration already copied.
+const PENDING_COPY_FROM_LEGACY: &str = r#"
+INSERT OR IGNORE INTO lc_pending_tasks
+    (thread_id, run_id, node, seq, created_at)
+SELECT thread_id, run_id, node, seq, created_at FROM lc_pending_tasks_legacy;
+"#;
+
+fn table_exists(conn: &Connection, name: &str) -> GraphResult<bool> {
+    let count: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    Ok(count > 0)
+}
+
+/// FA-96: migrate a pre-existing single-slot `lc_pending_tasks` table (whose
+/// primary key was `thread_id` alone) to the `(thread_id, run_id)` key, so two
+/// concurrent runs on one thread no longer overwrite each other. Existing rows
+/// are preserved; each old thread slot becomes one record for its recorded run.
+///
+/// FA-133: the rename/recreate/copy runs inside one transaction, so an
+/// interrupted open rolls the whole step back instead of stranding rows in a
+/// legacy table (or dropping it before copying). On reopen a legacy table left
+/// by an older, non-transactional attempt is completed rather than skipped.
+fn migrate_pending_key(conn: &Connection) -> GraphResult<()> {
+    let has_table = table_exists(conn, "lc_pending_tasks")?;
+    let has_legacy = table_exists(conn, "lc_pending_tasks_legacy")?;
+
+    // A pre-transactional migration can crash right after the rename: the live
+    // table is gone but the legacy copy survived. Rebuild and copy it.
+    if !has_table {
+        if has_legacy {
+            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            tx.execute_batch(PENDING_TABLE_SCHEMA).map_err(sql_err)?;
+            tx.execute_batch(PENDING_COPY_FROM_LEGACY)
+                .map_err(sql_err)?;
+            tx.execute_batch("DROP TABLE lc_pending_tasks_legacy")
+                .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+        }
+        return Ok(());
+    }
+
+    // `pk` is the 1-based position in the primary key, 0 when the column is not
+    // part of it.
+    let run_id_pk: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(pk), 0) FROM pragma_table_info('lc_pending_tasks') \
+             WHERE name = 'run_id'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+
+    if run_id_pk > 0 {
+        // Already migrated. A legacy table can only be left over from an
+        // interrupted older attempt (rename succeeded, cleanup did not):
+        // finish copying whatever the new table is missing, then drop it.
+        if has_legacy {
+            let tx = conn.unchecked_transaction().map_err(sql_err)?;
+            tx.execute_batch(PENDING_COPY_FROM_LEGACY)
+                .map_err(sql_err)?;
+            tx.execute_batch("DROP TABLE lc_pending_tasks_legacy")
+                .map_err(sql_err)?;
+            tx.commit().map_err(sql_err)?;
+        }
+        return Ok(());
+    }
+
+    // Old single-slot key: rename, recreate and copy atomically.
+    let tx = conn.unchecked_transaction().map_err(sql_err)?;
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS lc_pending_tasks_legacy;
+         ALTER TABLE lc_pending_tasks RENAME TO lc_pending_tasks_legacy;",
+    )
+    .map_err(sql_err)?;
+    tx.execute_batch(PENDING_TABLE_SCHEMA).map_err(sql_err)?;
+    tx.execute_batch(PENDING_COPY_FROM_LEGACY)
+        .map_err(sql_err)?;
+    tx.execute_batch("DROP TABLE lc_pending_tasks_legacy")
+        .map_err(sql_err)?;
+    tx.commit().map_err(sql_err)?;
     Ok(())
 }
 
@@ -144,6 +249,7 @@ impl<S: StateSchema> SqliteCheckpointer<S> {
             .map_err(sql_err)?;
         conn.execute_batch(SCHEMA).map_err(sql_err)?;
         migrate_parent_column(&conn)?;
+        migrate_pending_key(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             thread_id,
@@ -460,15 +566,15 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
         };
         self.with_conn(move |conn| {
             conn.execute(
-                "INSERT INTO lc_pending_tasks (thread_id, node, run_id, seq, created_at) \
+                "INSERT INTO lc_pending_tasks (thread_id, run_id, node, seq, created_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(thread_id) DO UPDATE SET \
-                   node = excluded.node, run_id = excluded.run_id, \
+                 ON CONFLICT(thread_id, run_id) DO UPDATE SET \
+                   node = excluded.node, \
                    seq = excluded.seq, created_at = excluded.created_at",
                 params![
                     record.thread,
-                    record.node,
                     record.run_id,
+                    record.node,
                     record.seq as i64,
                     record.created_at,
                 ],
@@ -479,13 +585,14 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
     }
 
     async fn clear_pending_task(&self, thread: &str, run_id: &str) -> GraphResult<()> {
-        // One pending slot per thread; the run id is diagnostic only.
-        let _ = run_id;
+        // FA-96: delete only this run's record. Another concurrent run sharing
+        // the thread may still be in flight and must keep its slot.
         let thread_id = thread.to_string();
+        let run_id = run_id.to_string();
         self.with_conn(move |conn| {
             conn.execute(
-                "DELETE FROM lc_pending_tasks WHERE thread_id = ?1",
-                params![thread_id],
+                "DELETE FROM lc_pending_tasks WHERE thread_id = ?1 AND run_id = ?2",
+                params![thread_id, run_id],
             )
         })
         .await?;
@@ -498,7 +605,8 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
             .with_conn(move |conn| {
                 conn.query_row(
                     "SELECT thread_id, node, run_id, seq, created_at FROM lc_pending_tasks \
-                     WHERE thread_id = ?1",
+                     WHERE thread_id = ?1 \
+                     ORDER BY created_at DESC, seq DESC LIMIT 1",
                     params![thread_id],
                     |row| {
                         Ok((
@@ -600,6 +708,21 @@ impl<S: StateSchema> Checkpointer<S> for SqliteCheckpointer<S> {
                 actual,
             }),
         }
+    }
+
+    /// FA-94: threaded edit entry point. This backend is thread-bound, so any
+    /// thread other than its own is a caller error rather than a second key
+    /// space.
+    async fn update_state_threaded(
+        &self,
+        thread: &str,
+        checkpoint_id: &str,
+        state: &S,
+        expected_version: u64,
+    ) -> GraphResult<u64> {
+        self.assert_thread(thread)?;
+        self.update_state(checkpoint_id, state, expected_version)
+            .await
     }
 }
 
@@ -766,6 +889,195 @@ mod tests {
         assert!(cp.list_for_thread("a").await.unwrap().is_empty());
         assert_eq!(cp.clear_for_thread("b").await.unwrap(), 1);
         assert!(cp.last_for_thread("b").await.unwrap().is_none());
+    }
+
+    /// FA-96: two runs on one thread each keep their own pending record, and
+    /// clearing one run's record leaves the other's intact.
+    #[tokio::test]
+    async fn pending_records_are_isolated_per_run() {
+        let cp = SqliteCheckpointer::<AgentState>::in_memory("t").unwrap();
+        cp.save_pending_task("t", "first", "run-a", 1)
+            .await
+            .unwrap();
+        cp.save_pending_task("t", "second", "run-b", 2)
+            .await
+            .unwrap();
+
+        // Both coexist; diagnostics report the most recent one.
+        assert_eq!(cp.pending_task("t").await.unwrap().unwrap().run_id, "run-b");
+
+        cp.clear_pending_task("t", "run-a").await.unwrap();
+        let remaining = cp.pending_task("t").await.unwrap().unwrap();
+        assert_eq!(remaining.run_id, "run-b");
+        assert_eq!(remaining.node, "second");
+
+        cp.clear_pending_task("t", "run-b").await.unwrap();
+        assert!(cp.pending_task("t").await.unwrap().is_none());
+    }
+
+    /// FA-96: opening a database whose `lc_pending_tasks` still uses the old
+    /// single-slot key migrates it in place without losing the existing record.
+    #[test]
+    fn pending_key_migration_preserves_legacy_record() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE lc_pending_tasks (
+                 thread_id  TEXT PRIMARY KEY,
+                 node       TEXT NOT NULL,
+                 run_id     TEXT NOT NULL,
+                 seq        INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             INSERT INTO lc_pending_tasks VALUES ('t', 'legacy-node', 'legacy-run', 3, 100);",
+        )
+        .unwrap();
+
+        // Same initialization order as `SqliteCheckpointer::init`.
+        conn.execute_batch(SCHEMA).unwrap();
+        migrate_parent_column(&conn).unwrap();
+        migrate_pending_key(&conn).unwrap();
+
+        // The existing record is preserved...
+        let (node, run_id): (String, String) = conn
+            .query_row(
+                "SELECT node, run_id FROM lc_pending_tasks WHERE thread_id = 't'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (node.as_str(), run_id.as_str()),
+            ("legacy-node", "legacy-run")
+        );
+
+        // ...and a second run can now coexist on the same thread.
+        conn.execute(
+            "INSERT INTO lc_pending_tasks (thread_id, run_id, node, seq, created_at) \
+             VALUES ('t', 'run-b', 'node-b', 4, 101)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM lc_pending_tasks WHERE thread_id = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    /// FA-133: a legacy table left behind by an interrupted copy is completed
+    /// on reopen (missing rows added), then removed.
+    #[test]
+    fn pending_key_migration_completes_interrupted_copy() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE lc_pending_tasks_legacy (
+                 thread_id  TEXT NOT NULL,
+                 run_id     TEXT NOT NULL,
+                 node       TEXT NOT NULL,
+                 seq        INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (thread_id, run_id)
+             );
+             INSERT INTO lc_pending_tasks_legacy VALUES ('t', 'run-a', 'node-a', 1, 10);
+             INSERT INTO lc_pending_tasks_legacy VALUES ('t', 'run-b', 'node-b', 2, 11);",
+        )
+        .unwrap();
+        conn.execute_batch(PENDING_TABLE_SCHEMA).unwrap();
+        // Simulate the interrupted attempt: only one of the two rows reached
+        // the new table before the process stopped.
+        conn.execute(
+            "INSERT INTO lc_pending_tasks VALUES ('t', 'run-a', 'node-a', 1, 10)",
+            [],
+        )
+        .unwrap();
+
+        migrate_pending_key(&conn).unwrap();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, node FROM lc_pending_tasks WHERE thread_id = 't' \
+                 ORDER BY run_id",
+            )
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("run-a".to_string(), "node-a".to_string()),
+                ("run-b".to_string(), "node-b".to_string())
+            ]
+        );
+        assert!(!table_exists(&conn, "lc_pending_tasks_legacy").unwrap());
+    }
+
+    /// FA-133: if the rename happened and the process died before the new table
+    /// existed, reopening rebuilds it from the legacy copy.
+    #[test]
+    fn pending_key_migration_rebuilds_missing_live_table() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE lc_pending_tasks_legacy (
+                 thread_id  TEXT NOT NULL,
+                 run_id     TEXT NOT NULL,
+                 node       TEXT NOT NULL,
+                 seq        INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (thread_id, run_id)
+             );
+             INSERT INTO lc_pending_tasks_legacy VALUES ('t', 'run-a', 'node-a', 1, 10);",
+        )
+        .unwrap();
+        assert!(!table_exists(&conn, "lc_pending_tasks").unwrap());
+
+        migrate_pending_key(&conn).unwrap();
+
+        let node: String = conn
+            .query_row(
+                "SELECT node FROM lc_pending_tasks WHERE thread_id = 't' AND run_id = 'run-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(node, "node-a");
+        assert!(!table_exists(&conn, "lc_pending_tasks_legacy").unwrap());
+    }
+
+    /// FA-133: a failing copy statement rolls the whole migration back, so the
+    /// old table and its recovery records survive and nothing is stranded.
+    #[test]
+    fn pending_key_migration_failure_rolls_back() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE lc_pending_tasks (
+                 thread_id  TEXT PRIMARY KEY,
+                 node       TEXT NOT NULL,
+                 seq        INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             INSERT INTO lc_pending_tasks VALUES ('t', 'legacy-node', 3, 100);",
+        )
+        .unwrap();
+
+        // The legacy schema has no `run_id`, so the copy step fails after the
+        // rename and create have already run inside the transaction.
+        assert!(migrate_pending_key(&conn).is_err());
+
+        let (node, seq): (String, i64) = conn
+            .query_row(
+                "SELECT node, seq FROM lc_pending_tasks WHERE thread_id = 't'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((node.as_str(), seq), ("legacy-node", 3));
+        assert!(!table_exists(&conn, "lc_pending_tasks_legacy").unwrap());
     }
 
     #[tokio::test]

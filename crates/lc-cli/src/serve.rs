@@ -156,6 +156,14 @@ async fn bearer_auth(State(token): State<String>, req: Request, next: Next) -> R
     }
 }
 
+/// Builds the OpenAI client config so the served model id is the one actually
+/// sent to the provider. Without `with_model`, the client independently reads
+/// `OPENAI_MODEL` (defaulting to `gpt-3.5-turbo`) and would run a different
+/// model than the one `/v1/models` advertises.
+fn openai_config(model_id: &str) -> Result<OpenAIConfig, Box<dyn std::error::Error>> {
+    Ok(OpenAIConfig::from_env_result()?.with_model(model_id))
+}
+
 pub async fn run(
     port: u16,
     model: Option<&str>,
@@ -172,25 +180,31 @@ pub async fn run(
         "agent" => {
             let executor = Arc::new(
                 AgentBuilder::new()
-                    .llm(OpenAIChat::new(OpenAIConfig::from_env_result()?))
+                    .llm(OpenAIChat::new(openai_config(&model_id)?))
                     .system("You are a concise assistant.")
                     .tool(Calculator::new())
                     .max_iterations(5)
                     .build_executor()?,
             );
-            openai_compat_router(Arc::new(AgentBackend { executor }), model_id)
+            openai_compat_router(Arc::new(AgentBackend { executor }), model_id.clone())
         }
         "chain" => {
-            let llm = OpenAIChat::new(OpenAIConfig::from_env_result()?);
+            let llm = OpenAIChat::new(openai_config(&model_id)?);
             let chain = Arc::new(LLMChain::new(
                 llm,
                 "Answer concisely in one sentence:\n{question}",
             ));
-            openai_compat_router(Arc::new(ChainBackend { chain }), model_id)
+            openai_compat_router(Arc::new(ChainBackend { chain }), model_id.clone())
         }
-        _ => {
-            let llm = Arc::new(OpenAIChat::new(OpenAIConfig::from_env_result()?));
-            openai_compat_router(Arc::new(ModelBackend::new(llm)), model_id)
+        "model" => {
+            let llm = Arc::new(OpenAIChat::new(openai_config(&model_id)?));
+            openai_compat_router(Arc::new(ModelBackend::new(llm)), model_id.clone())
+        }
+        other => {
+            return Err(format!(
+                "unknown serve backend '{other}' (expected model, agent, or chain)"
+            )
+            .into())
         }
     };
 
@@ -215,7 +229,7 @@ pub async fn run(
 
     // Optional sidecar: A2A agent server on a separate port (LLMChain skill).
     if let Some(a2a_port) = a2a_port {
-        let llm = OpenAIChat::new(OpenAIConfig::from_env_result()?);
+        let llm = OpenAIChat::new(openai_config(&model_id)?);
         let chain = Arc::new(LLMChain::new(
             llm,
             "Answer concisely in one sentence:\n{question}",
@@ -289,6 +303,28 @@ mod tests {
             }
             on_token(" second".into()).await;
             Ok(AgentOutput::Finish(AgentFinish::new("first second", "")))
+        }
+    }
+
+    /// The model id advertised by `/v1/models` must be the one the provider
+    /// client is configured with, not the `OPENAI_MODEL` environment default.
+    #[test]
+    fn provider_config_uses_the_requested_model_over_env_default() {
+        let old_key = std::env::var("OPENAI_API_KEY").ok();
+        let old_model = std::env::var("OPENAI_MODEL").ok();
+        std::env::set_var("OPENAI_API_KEY", "test-key");
+        std::env::set_var("OPENAI_MODEL", "env-default-model");
+
+        let config = openai_config("requested-model").unwrap();
+        assert_eq!(config.model, "requested-model");
+
+        match old_key {
+            Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+        match old_model {
+            Some(value) => std::env::set_var("OPENAI_MODEL", value),
+            None => std::env::remove_var("OPENAI_MODEL"),
         }
     }
 

@@ -68,17 +68,32 @@ impl LLMChain {
             .stream_chat(messages, config)
             .await
             .map_err(|e| ChainError::StreamError(format!("LLM stream failed: {}", e)))?;
+        // FA-136: remember an upstream error. The mapped stream emits it, but a
+        // consumer that keeps polling would otherwise receive the unconditional
+        // `is_final: true` success marker afterwards and could treat the failed
+        // partial answer as complete.
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed_for_stream = failed.clone();
         let stream = llm_stream.map(move |result| match result {
             Ok(chunk) => Ok(StreamToken {
                 token: chunk.text,
                 is_final: false,
             }),
-            Err(e) => Err(ChainError::StreamError(format!(
-                "Stream token error: {}",
-                e
-            ))),
+            Err(e) => {
+                failed_for_stream.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(ChainError::StreamError(format!(
+                    "Stream token error: {}",
+                    e
+                )))
+            }
         });
         let final_stream = stream.chain(futures_util::stream::once(async move {
+            if failed.load(std::sync::atomic::Ordering::SeqCst) {
+                // End with the error; never follow a failure with success.
+                return Err(ChainError::StreamError(
+                    "stream failed before the final token".to_string(),
+                ));
+            }
             Ok(StreamToken {
                 token: String::new(),
                 is_final: true,
@@ -383,5 +398,120 @@ impl LLMChainBuilder {
         }
 
         chain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use futures_util::{Stream, StreamExt};
+    use lc_core::language_models::{LLMResult, StreamChunk};
+    use lc_core::runnables::RunnableConfig;
+    use lc_core::{BaseLanguageModel, Runnable};
+    use std::pin::Pin;
+
+    /// Model whose stream yields one token and then a terminal error.
+    struct FailingStreamLLM;
+
+    #[async_trait]
+    impl Runnable<Vec<Message>, LLMResult> for FailingStreamLLM {
+        type Error = ProviderError;
+        async fn invoke(
+            &self,
+            _input: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            Ok(LLMResult {
+                content: "unused".to_string(),
+                model: "mock".to_string(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl BaseLanguageModel<Vec<Message>, LLMResult> for FailingStreamLLM {
+        fn model_name(&self) -> &str {
+            "mock"
+        }
+        fn get_num_tokens(&self, t: &str) -> usize {
+            t.len()
+        }
+        fn with_temperature(self, _: f32) -> Self {
+            self
+        }
+        fn with_max_tokens(self, _: usize) -> Self {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl BaseChatModel for FailingStreamLLM {
+        async fn chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<LLMResult, Self::Error> {
+            Ok(LLMResult {
+                content: "unused".to_string(),
+                model: "mock".to_string(),
+                token_usage: None,
+                tool_calls: None,
+                thinking_content: None,
+                finish_reason: None,
+            })
+        }
+
+        async fn stream_chat(
+            &self,
+            _messages: Vec<Message>,
+            _config: Option<RunnableConfig>,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
+        {
+            let tokens = [
+                Ok(StreamChunk::new("partial")),
+                Err(ProviderError::Config("boom".to_string())),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(tokens)))
+        }
+    }
+
+    /// FA-136: an upstream error followed by end-of-stream must not be followed
+    /// by an `is_final: true` success marker when the caller keeps polling.
+    #[tokio::test]
+    async fn upstream_error_has_no_success_terminal() {
+        let chain = LLMChain::new(FailingStreamLLM, "{question}");
+        let mut stream = chain
+            .stream(HashMap::from([(
+                "question".to_string(),
+                Value::String("q".to_string()),
+            )]))
+            .await
+            .expect("stream setup succeeds");
+
+        let mut items = Vec::new();
+        while let Some(item) = stream.next().await {
+            items.push(item);
+        }
+
+        assert!(
+            matches!(items.first(), Some(Ok(token)) if token.token == "partial" && !token.is_final),
+            "expected the partial token first"
+        );
+        assert!(
+            items.iter().any(|item| item.is_err()),
+            "the upstream error must be surfaced"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Ok(token) if token.is_final)),
+            "no success terminal may follow an upstream error"
+        );
+        assert!(items.last().is_some_and(|item| item.is_err()));
     }
 }

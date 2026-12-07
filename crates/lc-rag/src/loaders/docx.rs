@@ -114,7 +114,9 @@ impl DocxLoader {
             if PARA_REGEX.is_match(before) && !result.is_empty() {
                 result.push('\n');
             }
-            result.push_str(m.as_str());
+            // FA-101: `<w:t>` captures raw XML, so entities such as `&amp;`
+            // must be decoded or the indexed text is not the document text.
+            result.push_str(&super::xml_unescape(m.as_str()));
             last_end = m.end();
         }
 
@@ -194,6 +196,14 @@ mod tests {
         let xml = r#"<w:p><w:r><w:t xml:space="preserve">  spaced  </w:t></w:r></w:p>"#;
         let text = DocxLoader::extract_text_from_xml(xml).unwrap();
         assert_eq!(text, "  spaced  ");
+    }
+
+    /// FA-101: XML entities in text runs are decoded to document text.
+    #[test]
+    fn test_extract_text_from_xml_decodes_entities() {
+        let xml = r#"<w:p><w:r><w:t>RAPTOR &amp; BM25 &#233; &#x2713;</w:t></w:r></w:p>"#;
+        let text = DocxLoader::extract_text_from_xml(xml).unwrap();
+        assert_eq!(text, "RAPTOR & BM25 é ✓");
     }
 
     #[test]

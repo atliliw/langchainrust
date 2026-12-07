@@ -28,7 +28,13 @@ pub enum JsonRepairError {
 
 /// Parses LLM JSON output with automatic repair of common errors.
 ///
-/// Applies these repairs in order:
+/// Ordinary `serde_json` deserialization is attempted first and, when it
+/// succeeds, its value is returned unchanged: the repair heuristics must never
+/// reinterpret an already-valid document. This matters for top-level JSON
+/// strings that contain bracket characters (e.g. `"{}"`), which bracket
+/// extraction would otherwise turn into an object.
+///
+/// Only when strict parsing fails does it apply these repairs in order:
 /// 1. Strip markdown code fences (```json ... ```)
 /// 2. Find the outermost JSON bracket pair
 /// 3. Fix unescaped inner quotes within string values (heuristic)
@@ -37,6 +43,9 @@ pub enum JsonRepairError {
 ///
 /// Returns the deserialized value or an error if repair fails.
 pub fn parse_tolerant_json<T: DeserializeOwned>(raw: &str) -> Result<T, JsonRepairError> {
+    if let Ok(value) = serde_json::from_str::<T>(raw) {
+        return Ok(value);
+    }
     let repaired = repair_json(raw)?;
     serde_json::from_str::<T>(&repaired).map_err(|e| JsonRepairError::DeserializationFailed {
         details: format!("{} (repaired JSON: {})", e, truncate(&repaired, 200)),
@@ -123,7 +132,17 @@ impl JsonRepairPipeline {
     }
 
     /// Runs the configured repair chain and returns the repaired JSON string.
+    ///
+    /// Valid JSON is returned without running any step: repair is only for
+    /// malformed LLM output, and steps such as bracket extraction or trailing
+    /// garbage truncation would otherwise corrupt an already-valid document
+    /// (for example a top-level string like `"{}"`).
     pub fn repair(&self, raw: &str) -> Result<String, JsonRepairError> {
+        let trimmed = raw.trim();
+        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+            return Ok(trimmed.to_string());
+        }
+
         let mut out = raw.to_string();
         for step in &self.steps {
             out = apply_step(out, *step);
@@ -137,7 +156,13 @@ impl JsonRepairPipeline {
     }
 
     /// Runs the configured repair chain and deserializes into `T`.
+    ///
+    /// Strict deserialization is attempted first so an already-valid document
+    /// is never altered by the repair steps (see [`parse_tolerant_json`]).
     pub fn parse<T: DeserializeOwned>(&self, raw: &str) -> Result<T, JsonRepairError> {
+        if let Ok(value) = serde_json::from_str::<T>(raw) {
+            return Ok(value);
+        }
         let repaired = self.repair(raw)?;
         serde_json::from_str::<T>(&repaired).map_err(|e| JsonRepairError::DeserializationFailed {
             details: format!("{} (repaired JSON: {})", e, truncate(&repaired, 200)),
@@ -177,7 +202,17 @@ pub fn strip_code_fences(text: &str) -> String {
 }
 
 /// Finds the outermost `[...]` or `{...}` bracket pair.
+///
+/// If `text` already is a complete, valid JSON document it is returned
+/// unchanged. Without this guard, a top-level string such as `"{}"` would be
+/// split apart and its embedded bracket pair extracted, changing the value's
+/// type. Surrounding prose that is not itself valid JSON (e.g. `text {...}`)
+/// still gets the bracket pair extracted.
 pub fn extract_bracket_pair(text: &str) -> String {
+    if serde_json::from_str::<serde_json::Value>(text).is_ok() {
+        return text.to_string();
+    }
+
     let bytes = text.as_bytes();
     let start_idx = text.find(['[', '{']);
 
@@ -504,6 +539,86 @@ mod tests {
     fn test_parse_no_json_content_fails() {
         let result: Result<TestStruct, _> = parse_tolerant_json("just some plain text");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_valid_json_object_is_unchanged() {
+        let value: serde_json::Value = parse_tolerant_json(r#"{"a": [1, 2]}"#).unwrap();
+        assert!(value.is_object());
+        assert_eq!(value["a"][1], 2);
+    }
+
+    #[test]
+    fn test_parse_valid_json_array_is_unchanged() {
+        let value: serde_json::Value = parse_tolerant_json(r#"[{"a": 1}, {"b": 2}]"#).unwrap();
+        assert_eq!(value.as_array().map(|items| items.len()), Some(2));
+    }
+
+    #[test]
+    fn test_parse_valid_json_string_with_brackets_stays_string() {
+        // FA-130: a valid top-level string must not be rewritten into the
+        // bracket pair it happens to contain.
+        let value: serde_json::Value = parse_tolerant_json(r#""{}""#).unwrap();
+        assert!(value.is_string(), "expected a string, got {value:?}");
+        assert_eq!(value.as_str(), Some("{}"));
+
+        let value: serde_json::Value = parse_tolerant_json(r#""see [1, 2] and {..}""#).unwrap();
+        assert_eq!(value.as_str(), Some("see [1, 2] and {..}"));
+        assert!(!value.is_object());
+
+        // Deserializing into String must also succeed unchanged.
+        let text: String = parse_tolerant_json(r#""{}""#).unwrap();
+        assert_eq!(text, "{}");
+    }
+
+    #[test]
+    fn test_pipeline_parse_valid_string_with_brackets_stays_string() {
+        let value: serde_json::Value = JsonRepairPipeline::default().parse(r#""[1,2]""#).unwrap();
+        assert_eq!(value.as_str(), Some("[1,2]"));
+    }
+
+    #[test]
+    fn test_repair_json_preserves_valid_bracket_string() {
+        // FA-130: the repair chain must not extract brackets out of a valid
+        // top-level string or truncate its closing quote.
+        let repaired = repair_json(r#""{}""#).unwrap();
+        assert_eq!(repaired, r#""{}""#);
+        let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(value.as_str(), Some("{}"));
+    }
+
+    #[test]
+    fn test_tool_call_arguments_valid_string_stays_string() {
+        // FA-130: `ToolCall::parse_arguments` must not silently convert a
+        // valid string argument into an object.
+        use crate::ToolCall;
+
+        let call = ToolCall::builder("call_1")
+            .name("echo")
+            .arguments(r#""{}""#)
+            .build();
+        let value: serde_json::Value = call.parse_arguments().unwrap();
+        assert!(!value.is_object());
+        assert_eq!(value.as_str(), Some("{}"));
+
+        let call = ToolCall::builder("call_2")
+            .name("echo")
+            .arguments(r#"{"path": "a/b"}"#)
+            .build();
+        let value: serde_json::Value = call.parse_arguments().unwrap();
+        assert!(value.is_object());
+        assert_eq!(value["path"], "a/b");
+    }
+
+    #[test]
+    fn test_extract_bracket_pair_preserves_valid_json_documents() {
+        // FA-130: valid documents pass through untouched...
+        assert_eq!(extract_bracket_pair(r#""{}""#), r#""{}""#);
+        assert_eq!(extract_bracket_pair(r#""a [b] c""#), r#""a [b] c""#);
+        assert_eq!(extract_bracket_pair(r#"{"a": 1}"#), r#"{"a": 1}"#);
+        assert_eq!(extract_bracket_pair(r#"[1, 2, 3]"#), r#"[1, 2, 3]"#);
+        // ...while non-JSON surrounding text is still extracted as before.
+        assert_eq!(extract_bracket_pair("prefix [1, 2] suffix"), "[1, 2]");
     }
 
     #[test]

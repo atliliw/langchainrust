@@ -122,6 +122,97 @@ impl BaseChatModel for MockLLM {
     }
 }
 
+/// FA-80 helper: records every conversation it is asked to summarize and always
+/// answers with the same fixed-size summary.
+#[derive(Debug)]
+struct RecordingLLM {
+    prompts: Arc<Mutex<Vec<String>>>,
+    answer: String,
+}
+
+impl RecordingLLM {
+    fn new(answer: String) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                prompts: prompts.clone(),
+                answer,
+            },
+            prompts,
+        )
+    }
+}
+
+impl BaseLanguageModel<Vec<Message>, LLMResult> for RecordingLLM {
+    fn model_name(&self) -> &str {
+        "recording-llm"
+    }
+
+    fn get_num_tokens(&self, text: &str) -> usize {
+        text.len()
+    }
+
+    fn with_temperature(self, _temp: f32) -> Self
+    where
+        Self: Sized,
+    {
+        self
+    }
+
+    fn with_max_tokens(self, _max: usize) -> Self
+    where
+        Self: Sized,
+    {
+        self
+    }
+}
+
+#[async_trait]
+impl Runnable<Vec<Message>, LLMResult> for RecordingLLM {
+    type Error = std::convert::Infallible;
+
+    async fn invoke(
+        &self,
+        input: Vec<Message>,
+        _config: Option<RunnableConfig>,
+    ) -> Result<LLMResult, Self::Error> {
+        let conversation = input
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.prompts.lock().await.push(conversation);
+        Ok(LLMResult {
+            content: self.answer.clone(),
+            model: "recording-llm".to_string(),
+            token_usage: None,
+            tool_calls: None,
+            thinking_content: None,
+            finish_reason: None,
+        })
+    }
+}
+
+#[async_trait]
+impl BaseChatModel for RecordingLLM {
+    async fn chat(
+        &self,
+        messages: Vec<Message>,
+        config: Option<RunnableConfig>,
+    ) -> Result<LLMResult, Self::Error> {
+        self.invoke(messages, config).await
+    }
+
+    async fn stream_chat(
+        &self,
+        _messages: Vec<Message>,
+        _config: Option<RunnableConfig>,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
+    {
+        unimplemented!("stream_chat not needed for tests")
+    }
+}
+
 // ---- Helper to build messages ----
 
 fn make_messages(contents: &[(&str, &str)]) -> Vec<Message> {
@@ -275,7 +366,9 @@ async fn test_truncate_counts_shared_boundary_once() {
 
 #[tokio::test]
 async fn test_summarize_replaces_old_messages() {
-    let mock_llm = MockLLM::new(vec!["S.".to_string()]);
+    // FA-80: the summary may be regenerated when its measured size moves the
+    // window boundary, so the mock answers consistently on every call.
+    let mock_llm = MockLLM::new(vec!["S.".to_string(); 4]);
 
     let cw = ContextWindow::with_strategy(50, Strategy::summarize(mock_llm))
         .unwrap()
@@ -309,7 +402,8 @@ async fn test_summarize_replaces_old_messages() {
 
 #[tokio::test]
 async fn test_summarize_preserves_recent_messages() {
-    let mock_llm = MockLLM::new(vec!["S.".to_string()]);
+    // FA-80: repeated answers keep the regenerated summary the same size.
+    let mock_llm = MockLLM::new(vec!["S.".to_string(); 4]);
 
     let cw = ContextWindow::with_strategy(50, Strategy::summarize(mock_llm))
         .unwrap()
@@ -336,7 +430,8 @@ async fn test_summarize_preserves_recent_messages() {
 
 #[tokio::test]
 async fn test_summarize_with_custom_prompt() {
-    let mock_llm = MockLLM::new(vec!["O.".to_string()]);
+    // FA-80: repeated answers keep the regenerated summary the same size.
+    let mock_llm = MockLLM::new(vec!["O.".to_string(); 4]);
 
     let cw = ContextWindow::with_strategy(
         50,
@@ -612,7 +707,8 @@ fn tail_len(messages: &[Message]) -> usize {
 async fn test_summarize_charges_real_summary_tokens() {
     // "[Conversation Summary] " is 22 chars; a 4-char answer makes the summary
     // message cost 4 + 26 = 30 tokens.
-    let mock_llm = MockLLM::new(vec!["long".to_string()]);
+    // FA-80: repeated answers keep the regenerated summary the same size.
+    let mock_llm = MockLLM::new(vec!["long".to_string(); 4]);
 
     let cw: ContextWindow<MockLLM> =
         ContextWindow::with_strategy(60, Strategy::summarize(mock_llm))
@@ -643,13 +739,17 @@ async fn test_summarize_charges_real_summary_tokens() {
 /// answer differs, and the longer summary must cost recent history.
 #[tokio::test]
 async fn test_summarize_measured_cost_decides_window() {
-    let short_summary =
-        ContextWindow::with_strategy(60, Strategy::summarize(MockLLM::new(vec!["x".to_string()])))
-            .unwrap()
-            .with_counter(char_counter());
+    // FA-80: repeated answers keep each regenerated summary the same size, so the
+    // comparison isolates the summary length rather than mock exhaustion.
+    let short_summary = ContextWindow::with_strategy(
+        60,
+        Strategy::summarize(MockLLM::new(vec!["x".to_string(); 4])),
+    )
+    .unwrap()
+    .with_counter(char_counter());
     let long_summary = ContextWindow::with_strategy(
         60,
-        Strategy::summarize(MockLLM::new(vec!["longer summary here".to_string()])),
+        Strategy::summarize(MockLLM::new(vec!["longer summary here".to_string(); 4])),
     )
     .unwrap()
     .with_counter(char_counter());
@@ -670,4 +770,61 @@ async fn test_summarize_measured_cost_decides_window() {
             "both runs must respect the budget, got {total}"
         );
     }
+}
+
+/// FA-80: when the measured summary pushes the recent-window boundary later than the
+/// initial split, the messages between the old and new boundaries must be folded into
+/// the summary instead of being silently dropped.
+///
+/// With the character counter (1 token/char), `max_tokens = 100` and a 25-token
+/// reservation, the initial split keeps 14 messages from index 6. A 60-char summary
+/// measures 87 tokens, moving the boundary to index 14 — eight messages that the first
+/// summary never saw. The fix regenerates the summary over the extended prefix.
+#[tokio::test]
+async fn summarize_folds_messages_between_initial_and_final_boundary() {
+    let (llm, prompts) = RecordingLLM::new("x".repeat(60));
+    let cw: ContextWindow<RecordingLLM> =
+        ContextWindow::with_strategy(100, Strategy::summarize(llm))
+            .unwrap()
+            .with_counter(char_counter());
+
+    // 14 four-char messages: 2 boundary + 5 system + 112 messages = 119 > 100.
+    let mut messages = vec![Message::system("S")];
+    for i in 0..14 {
+        let content = format!("m{i:03}");
+        if i % 2 == 0 {
+            messages.push(Message::human(content));
+        } else {
+            messages.push(Message::ai(content));
+        }
+    }
+
+    let result = cw.fit(messages).await.unwrap();
+
+    let recorded = prompts.lock().await.clone();
+    assert!(
+        recorded.len() >= 2,
+        "the summary must be regenerated for the extended prefix, got {} call(s)",
+        recorded.len()
+    );
+    let final_prompt = recorded.last().unwrap();
+    assert!(
+        final_prompt.contains("m000"),
+        "prefix start must be summarized"
+    );
+    assert!(
+        final_prompt.contains("m007"),
+        "messages between the initial and final boundaries must be folded into the summary"
+    );
+    assert!(
+        final_prompt.contains("m013"),
+        "the prefix up to the final boundary must be summarized"
+    );
+
+    let total = char_counter().count_messages(&result) as usize;
+    assert!(
+        total <= cw.max_tokens(),
+        "summarized result must respect the budget: {total} > {}",
+        cw.max_tokens()
+    );
 }

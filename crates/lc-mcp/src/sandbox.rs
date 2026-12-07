@@ -290,6 +290,17 @@ impl ToolAcl {
 ///
 /// Fields are all `Arc`/`Mutex`, cheaply `Clone`able for distribution to multiple tool adapters of the same
 /// server, sharing the same rules and audit log.
+///
+/// # Egress scope (FA-169)
+///
+/// Tool ACL and parameter rules are enforced on every adapter call. The
+/// **egress allowlist is advisory for a remote MCP server**: the client cannot
+/// observe or block the server process's own outbound sockets, so attaching
+/// this sandbox does not isolate the server's network. It is enforced only by
+/// callers that mediate the actual hop and invoke
+/// [`check_egress`](Self::check_egress) (for example an in-process proxy or a
+/// tool transport that resolves the destination itself). For real egress
+/// isolation, run the server in a network sandbox/firewall.
 #[derive(Debug, Clone)]
 pub struct ServerSandbox {
     server: String,
@@ -410,7 +421,11 @@ impl ServerSandbox {
         Ok(())
     }
 
-    /// Validates whether the egress target is in the allowlist (network layer).
+    /// Validates whether the egress target is in the allowlist.
+    ///
+    /// Advisory check: the caller must mediate the actual network hop (proxy /
+    /// in-process transport). Attaching the sandbox to a remote server does not
+    /// intercept that server's own outbound traffic (see [`ServerSandbox`]).
     ///
     /// The tool ACL is re-checked here as well, so a caller that drives this
     /// method directly (the tool transport has its own tool-less egress check)

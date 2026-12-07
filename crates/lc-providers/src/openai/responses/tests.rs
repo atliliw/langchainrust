@@ -752,6 +752,60 @@ data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\
     }
 
     #[tokio::test]
+    async fn stream_malformed_known_content_event_surfaces_error() {
+        // `response.output_text.delta` without the required `delta` field is a
+        // malformed KNOWLEDGE content event: it must fail the stream instead of
+        // being skipped and then hidden by a successful `response.completed`.
+        let sse = "\
+data: {\"type\":\"response.output_text.delta\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-4o\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+        let (base_url, _captured) = spawn_server(sse, "text/event-stream").await;
+
+        let mut stream = model_at(base_url)
+            .stream_chat_internal(vec![Message::human("hi")])
+            .await
+            .unwrap();
+
+        let mut err = None;
+        while let Some(item) = stream.next().await {
+            if let Err(e) = item {
+                err = Some(e.to_string());
+                break;
+            }
+        }
+        let msg = err.expect("malformed known content event must surface as an error");
+        assert!(
+            msg.contains("Malformed Responses SSE event 'response.output_text.delta'"),
+            "got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_unknown_event_type_is_skipped_for_forward_compat() {
+        // A future event type this client does not know must not fail the
+        // stream; the known delta and the terminal event still flow normally.
+        let sse = "\
+data: {\"type\":\"response.future_event\",\"payload\":{\"x\":1}}\n\n\
+data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"model\":\"gpt-4o\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+        let (base_url, _captured) = spawn_server(sse, "text/event-stream").await;
+
+        let mut stream = model_at(base_url)
+            .stream_chat_internal(vec![Message::human("hi")])
+            .await
+            .unwrap();
+
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => text.push_str(&chunk.text),
+                Err(e) => panic!("unknown event type must not fail the stream: {e}"),
+            }
+        }
+        assert_eq!(text, "ok");
+    }
+
+    #[tokio::test]
     async fn stream_error_event_surfaces_message() {
         let sse = "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"boom\"}\n\n";
         let (base_url, _captured) = spawn_server(sse, "text/event-stream").await;

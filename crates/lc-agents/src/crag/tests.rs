@@ -24,6 +24,10 @@ struct MockError(String);
 struct MockChatModel {
     responses: Vec<String>,
     call_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Configs seen by each call, for FA-112 trace-propagation assertions.
+    configs: std::sync::Arc<std::sync::Mutex<Vec<Option<RunnableConfig>>>>,
+    /// Messages seen by each call, for FA-113 context assertions.
+    messages: std::sync::Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
 }
 
 impl MockChatModel {
@@ -31,7 +35,34 @@ impl MockChatModel {
         Self {
             responses: responses.iter().map(|s| s.to_string()).collect(),
             call_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            configs: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    fn recorded_configs(&self) -> Vec<Option<RunnableConfig>> {
+        self.configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn recorded_messages(&self) -> Vec<Vec<Message>> {
+        self.messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record(&self, config: Option<RunnableConfig>, messages: Vec<Message>) {
+        self.configs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(config);
+        self.messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(messages);
     }
 }
 
@@ -41,9 +72,10 @@ impl Runnable<Vec<Message>, LLMResult> for MockChatModel {
 
     async fn invoke(
         &self,
-        _input: Vec<Message>,
-        _config: Option<RunnableConfig>,
+        messages: Vec<Message>,
+        config: Option<RunnableConfig>,
     ) -> Result<LLMResult, Self::Error> {
+        self.record(config, messages);
         let idx = self
             .call_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -83,9 +115,10 @@ impl BaseLanguageModel<Vec<Message>, LLMResult> for MockChatModel {
 impl BaseChatModel for MockChatModel {
     async fn chat(
         &self,
-        _messages: Vec<Message>,
-        _config: Option<RunnableConfig>,
+        messages: Vec<Message>,
+        config: Option<RunnableConfig>,
     ) -> Result<LLMResult, Self::Error> {
+        self.record(config, messages);
         let idx = self
             .call_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -503,5 +536,106 @@ async fn test_crag_agent_stream_low_score_correction() {
         step_names.contains(&"corrected"),
         "Expected 'corrected' step, got: {:?}",
         step_names
+    );
+}
+
+/// FA-112: the caller's `RunnableConfig` must reach final generation and the
+/// hallucination check, not only grading/rewriting.
+#[tokio::test]
+async fn test_crag_invoke_with_config_reaches_generation_and_hallucination_check() {
+    let llm = MockChatModel::new(vec![
+        "Relevance: relevant\nScore: 0.9\nReasoning: Directly addresses.",
+        "Relevance: relevant\nScore: 0.8\nReasoning: Closely related.",
+        "Rust is a systems programming language.",
+        "grounded",
+    ]);
+
+    let retriever = MockRetriever::new(vec![
+        Document::new("Rust is a systems programming language."),
+        Document::new("Rust emphasizes memory safety."),
+    ]);
+
+    let agent = CorrectiveRAGAgent::new(llm.clone(), retriever)
+        .with_grade_threshold(0.5)
+        .with_hallucination_check(true);
+    let config = RunnableConfig::default().with_tag("crag-final-gen");
+
+    agent
+        .invoke_with_config("What is Rust?", Some(&config))
+        .await
+        .unwrap();
+
+    let configs = llm.recorded_configs();
+    assert_eq!(
+        configs.len(),
+        4,
+        "two grades + generation + hallucination check"
+    );
+    assert!(
+        configs.iter().all(|c| c
+            .as_ref()
+            .is_some_and(|c| c.tags.iter().any(|t| t == "crag-final-gen"))),
+        "generation and hallucination check must receive the caller config"
+    );
+}
+
+/// FA-113: when `max_context_tokens` drops a document, the same truncated list
+/// must drive generation, hallucination checking and the reported sources.
+#[tokio::test]
+async fn test_crag_truncated_context_is_used_for_sources_and_hallucination_check() {
+    let kept_doc = Document::new("Rust is fast.");
+    let dropped_doc =
+        Document::new("Cargo resolves dependencies and builds every Rust crate in the workspace.");
+
+    // Budget that fits exactly the first document but not both.
+    let budget =
+        lc_core::token_counter::count_tokens(&kept_doc.content).unwrap_or(kept_doc.content.len());
+
+    let llm = MockChatModel::new(vec![
+        "Relevance: relevant\nScore: 0.9\nReasoning: Directly addresses.",
+        "Relevance: relevant\nScore: 0.8\nReasoning: Closely related.",
+        "Rust answers.",
+        "grounded",
+    ]);
+
+    let retriever = MockRetriever::new(vec![kept_doc.clone(), dropped_doc.clone()]);
+    let agent = CorrectiveRAGAgent::new(llm.clone(), retriever)
+        .with_grade_threshold(0.5)
+        .with_hallucination_check(true)
+        .with_max_context_tokens(budget);
+
+    let result = agent.invoke("What is Rust?").await.unwrap();
+
+    assert_eq!(
+        result.sources.len(),
+        1,
+        "only documents that fit the context budget may be reported"
+    );
+    assert_eq!(result.sources[0].content, kept_doc.content);
+
+    let calls = llm.recorded_messages();
+    assert_eq!(
+        calls.len(),
+        4,
+        "two grades + generation + hallucination check"
+    );
+    let generate_prompt = format!("{:?}", calls[2]);
+    let check_prompt = format!("{:?}", calls[3]);
+
+    assert!(
+        generate_prompt.contains(&kept_doc.content),
+        "the kept document must be visible to generation"
+    );
+    assert!(
+        check_prompt.contains(&kept_doc.content),
+        "the kept document must be visible to the verifier"
+    );
+    assert!(
+        !generate_prompt.contains(&dropped_doc.content),
+        "generation must not see a document excluded by max_context_tokens"
+    );
+    assert!(
+        !check_prompt.contains(&dropped_doc.content),
+        "the verifier must not verify against a document excluded from generation"
     );
 }

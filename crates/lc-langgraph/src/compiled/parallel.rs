@@ -152,7 +152,13 @@ impl<S: StateSchema> CompiledGraph<S> {
             if let Some(targets) = fan_out_targets {
                 recursion_count += 1;
                 let branch_results = self
-                    .execute_parallel_branches(&targets, &state, recursion_count)
+                    .execute_parallel_branches(
+                        &targets,
+                        &state,
+                        recursion_count,
+                        &NodeConfig::default(),
+                        self.recursion_limit,
+                    )
                     .await?;
 
                 for (name, inv) in branch_results {
@@ -367,7 +373,13 @@ impl<S: StateSchema> CompiledGraph<S> {
                 let mut parallel_branches: Vec<ParallelBranch<S>> = Vec::new();
 
                 let branch_results = self
-                    .execute_parallel_branches(&targets, &state, recursion_count)
+                    .execute_parallel_branches(
+                        &targets,
+                        &state,
+                        recursion_count,
+                        &NodeConfig::default(),
+                        self.recursion_limit,
+                    )
                     .await?;
                 for (name, inv) in branch_results {
                     parallel_branches.push(ParallelBranch {
@@ -463,27 +475,38 @@ impl<S: StateSchema> CompiledGraph<S> {
             merged = union_states(base, &merged, &branch.final_state)?;
         }
         for (field, reducer) in &self.field_reducers {
-            // H-1 (0.28 audit): fold each branch's *delta beyond `base`*, not its
-            // whole final state. Every branch starts from a clone of the fan-out
-            // `base`, so `final_state[field]` already begins with `base[field]`;
-            // folding the whole array in every round re-copied `base` `1 +
-            // branch_count` times for append-style reducers (messages/steps
-            // silently ballooned). When every branch's field array has `base` as
-            // a prefix, compute the suffix past base and concatenate
-            // `base ++ Σ deltas` (base counted exactly once); otherwise fall back
-            // to the base-seeded reducer fold for exotic / replace-style reducers.
-            match delta_union_field(base, branches, field)? {
-                Some(union) => {
-                    let out = state_with_field(base, field, union)?;
-                    merged = patch_field(&merged, &out, field)?;
-                }
-                None => {
-                    let mut acc = base.clone();
-                    for branch in branches {
-                        acc = reducer.reduce(&acc, &branch.final_state);
+            // H-1 (0.28 audit): every branch starts from a clone of the fan-out
+            // `base`, so an accumulating field's final array begins with
+            // `base[field]`. Feed the reducer only each branch's suffix past
+            // base, seeded with base: `base` is counted once, AND the user
+            // reducer still runs (dedupe, length caps, custom merge rules).
+            // The old code concatenated suffixes directly, bypassing the
+            // reducer entirely.
+            let mut deltas = Vec::with_capacity(branches.len());
+            let mut prefix_form = true;
+            for branch in branches {
+                match delta_field_value(base, &branch.final_state, field)? {
+                    Some(delta) => deltas.push(delta),
+                    None => {
+                        prefix_form = false;
+                        break;
                     }
-                    merged = patch_field(&merged, &acc, field)?;
                 }
+            }
+            if prefix_form {
+                let mut acc = base.clone();
+                for (branch, delta) in branches.iter().zip(deltas) {
+                    let delta_state = state_with_field(&branch.final_state, field, delta)?;
+                    acc = reducer.reduce(&acc, &delta_state);
+                }
+                merged = patch_field(&merged, &acc, field)?;
+            } else {
+                // Replace-style / exotic reducers: fold the whole branch states.
+                let mut acc = base.clone();
+                for branch in branches {
+                    acc = reducer.reduce(&acc, &branch.final_state);
+                }
+                merged = patch_field(&merged, &acc, field)?;
             }
         }
         Ok(merged)
@@ -523,6 +546,15 @@ fn union_states<S: StateSchema>(base: &S, merged: &S, branch: &S) -> GraphResult
             result_map.insert(k.clone(), v.clone());
         }
     }
+    // A key that existed in `base` but is ABSENT from the branch's serialized
+    // state was removed by the branch. Custom states that omit empty fields
+    // express a deletion exactly this way; iterating only `branch_map` used to
+    // leave the old value in the merged result.
+    for k in base_map.keys() {
+        if !branch_map.contains_key(k) {
+            result_map.remove(k);
+        }
+    }
     serde_json::from_value(serde_json::Value::Object(result_map)).map_err(|e| {
         GraphError::StateError(format!(
             "Parallel branch merge failed to reassemble state: {e}"
@@ -538,33 +570,30 @@ fn field_value<S: StateSchema>(s: &S, field: &str) -> Option<serde_json::Value> 
     obj.get(field).cloned()
 }
 
-/// H-1 fold: given the fan-out `base` and the branch final states, produce the
-/// reducible value for one accumulating field when every branch's array has
-/// `base[field]` as a prefix (the common append-style reducer case, e.g.
-/// messages/steps). Returns `Some(base[field] ++ Σ suffixes-past-base)`, so
-/// `base` is counted exactly once across the fold; returns `None` when any
-/// branch lacks the field, its value is not an array, or `base` is not a
-/// prefix — the caller then falls back to the reducer-seeded fold.
-fn delta_union_field<S: StateSchema>(
+/// H-1 delta extraction: the branch's contribution beyond `base[field]`.
+///
+/// Returns `Some(suffix)` when both values are arrays and the branch array
+/// begins with `base[field]`; `None` when the branch lacks the field, the
+/// value is not an array, or base is not a prefix (replace-style reducers).
+/// The suffix is what a registered reducer should merge onto `base`, so
+/// user-defined dedupe/cap rules run instead of a raw concatenation.
+fn delta_field_value<S: StateSchema>(
     base: &S,
-    branches: &[ParallelBranch<S>],
+    branch: &S,
     field: &str,
 ) -> GraphResult<Option<serde_json::Value>> {
     let Some(base_els) = field_value(base, field).and_then(|v| v.as_array().cloned()) else {
         return Ok(None);
     };
-    let mut union: Vec<serde_json::Value> = base_els.clone();
-    for branch in branches {
-        let Some(arr) = field_value(&branch.final_state, field).and_then(|v| v.as_array().cloned())
-        else {
-            return Ok(None);
-        };
-        if arr.len() < base_els.len() || arr[..base_els.len()] != base_els[..] {
-            return Ok(None);
-        }
-        union.extend_from_slice(&arr[base_els.len()..]);
+    let Some(arr) = field_value(branch, field).and_then(|v| v.as_array().cloned()) else {
+        return Ok(None);
+    };
+    if arr.len() < base_els.len() || arr[..base_els.len()] != base_els[..] {
+        return Ok(None);
     }
-    Ok(Some(serde_json::Value::Array(union)))
+    Ok(Some(serde_json::Value::Array(
+        arr[base_els.len()..].to_vec(),
+    )))
 }
 
 /// Rebuild `base` with a single top-level field replaced by `value`, so the

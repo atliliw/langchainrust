@@ -7,8 +7,8 @@
 #[cfg(feature = "browser-cdp")]
 pub(crate) use lc_core::ssrf::url_points_to_private_ip;
 pub(crate) use lc_core::ssrf::{
-    guarded_get, guarded_get_with_headers, guarded_post_json, guarded_put_bytes_with_headers,
-    read_body_bounded, MAX_FETCH_BYTES,
+    guarded_get, guarded_get_with_headers, guarded_post_bytes_with_headers, guarded_post_json,
+    guarded_put_bytes_with_headers, read_body_bounded, MAX_FETCH_BYTES,
 };
 
 #[cfg(test)]
