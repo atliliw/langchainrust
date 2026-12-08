@@ -1317,12 +1317,16 @@ is retained to avoid renumbering later findings.
   agents read only input/history and never include that value in their prompts.
   Recall succeeds internally yet the model cannot use the remembered facts.
 
-### FA-116: Agent stream filter missed sensitive words split across chunks (fixed with residual)
+### FA-116: Agent stream filter missed sensitive words split across chunks
 
 - Area: `lc-agents/src/hooks/content_filter.rs` (`on_stream_chunk`).
 - Evidence: current source buffers cross-chunk prefixes and has regression
   tests in source, not run in this audit. See FA-142 for a new end-of-stream
   and reuse problem in that implementation.
+- Resolution: the withheld suffix is now keyed by a per-run `StreamId`, so one
+  hook instance can serve concurrent streams without mixing buffers. The
+  unscoped `on_stream_*` methods keep the legacy single-stream slot for direct
+  callers, and the executor releases abandoned stream slots from a task guard.
 - Trigger: a configured sensitive word is split between model chunks, such as
   `sec` followed by `ret` for the word `secret`.
 - Effect: neither chunk independently matches the pattern, so the full word is
@@ -1930,7 +1934,7 @@ explicitly requested). New regression tests compile but have not been run.
 | FA-113 | Fixed | CRAG computes the truncated context once and uses the same list for generation, verification, and returned `sources`. |
 | FA-114 | Fixed | Gap mappings with empty/all-blank queries are not marked covered; the fallback query is generated. |
 | FA-115 | Fixed | Recalled semantic memory is included as a delimited `<remembered_context>` block in function-calling and ReAct prompts (including JSON-tool mode). |
-| FA-116 | Partially fixed | Cross-chunk matching now buffers prefixes; the trailing suffix is not flushed or reset across runs (FA-142), and state has no stream identity. |
+| FA-116 | Fixed | Cross-chunk matching buffers prefixes, and the withheld suffix is keyed by `StreamId`: one hook instance can serve concurrent streams, the executor releases abandoned stream slots from a task guard, and unscoped calls keep a legacy single-stream slot. |
 | FA-117 | Fixed | Webhook tools use manual `Debug` impls that print only scheme/host with a redacted path and drop userinfo. Residual: reqwest transport error text from the shared SSRF layer may still embed the request URL. |
 | FA-118 | Fixed | Bedrock tracks `messageStop` and buffered frame bytes; premature EOF (including mid-frame or mid-tool-use) is a truncated-stream error instead of a successful close. Residual: an explicit `messageStop` with an abnormally open block still flushes it (protocol anomaly). |
 | FA-119 | Fixed | Legacy `SessionManager::chat` persists the session before saving memory; a failed memory save rolls the session turn back (best effort) so history is never ahead/behind in a way that duplicates on retry. |
@@ -1956,7 +1960,7 @@ explicitly requested). New regression tests compile but have not been run.
 | FA-139 | Fixed | In-memory (and chunked parent) document stores stamp generated ids onto the stored document, so retrieval by the returned id includes `id: Some(..)`. |
 | FA-140 | Fixed | Event-session memories are keyed by `(session, branch)`; forks get branch-scoped memory seeded from the copied prefix (until_id honored), and shared legacy memory forks are explicitly rejected. Compacted summaries go into a persistent slot on buffer/window/summary/summary-buffer memories (see FA-161); a memory without the slot fails the fork closed instead of starting without its inherited context. |
 | FA-141 | Fixed | Projection hoists Snapshot summaries before retained dialogue in both full replay and the windowed chat path. Residual: checkpoints written by older builds keep the old order when merged (addressed further by FA-163). |
-| FA-142 | Fixed | Stream hooks gained per-run start reset and end-of-stream flush; a withheld legitimate suffix is emitted/redacted before `FinalAnswer` and cleared, so it cannot leak into the next run. Residual: one hook instance still cannot serve two interleaved streams. |
+| FA-142 | Fixed | Stream hooks gained per-run start reset and end-of-stream flush; a withheld legitimate suffix is emitted/redacted before `FinalAnswer` and cleared, so it cannot leak into the next run. Stream state is per `StreamId`, so one hook instance can serve interleaved streams. |
 | FA-143 | Fixed | HTML script/style removal regexes are case-insensitive and multiline (`(?is)`), so uppercase/mixed-case tags cannot leak code into text. Residual: malformed/unclosed tags remain regex limitations (pre-existing). |
 | FA-144 | Fixed | GCS JSON media upload now sends POST via a new guarded POST-with-bytes helper (same resolve/pin/SSRF guard); auth and content-type headers preserved. |
 | FA-145 | Fixed | S3 presigned URLs are sanitized in metadata (`scheme://host/path` only) and diagnostics redact `X-Amz-*`/`X-Goog-*`/token/secret/signature values; the fetch still uses the full URL. Residual: diagnostic redaction is key-name heuristic. |

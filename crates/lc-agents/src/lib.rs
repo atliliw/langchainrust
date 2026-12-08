@@ -92,7 +92,7 @@ pub use handoffs::HandoffManager;
 pub use hooks::{
     AgentHook, ApprovalHook, CompletionAction, CompletionContext, CompletionResult,
     ContentFilterHook, ErrorAction, HookError, LoggingHook, PromptInjectionHook, StreamAction,
-    TokenBudgetHook, ToolCallAction, ToolCallContext, ToolResultContext,
+    StreamId, TokenBudgetHook, ToolCallAction, ToolCallContext, ToolResultContext,
 };
 pub use memory_extractor::LlmMemoryExtractor;
 pub use metrics::AgentMetrics;

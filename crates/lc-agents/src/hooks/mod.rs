@@ -32,6 +32,7 @@ use async_trait::async_trait;
 use lc_schema::Message;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Error type for hook operations.
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +94,33 @@ pub enum StreamAction {
     Filter,
     /// Replace the token with different content.
     Replace(String),
+}
+
+/// Identity of one streaming run.
+///
+/// The executor allocates a fresh id for every stream and passes it to the
+/// scoped stream-hook methods. Hooks that hold per-stream state (such as a
+/// cross-chunk hold-back buffer) key that state by this id, so one hook
+/// instance can safely serve concurrent streams.
+///
+/// [`StreamId::legacy`] is the slot used by the unscoped
+/// [`AgentHook::on_stream_chunk`] / [`AgentHook::on_stream_start`] /
+/// [`AgentHook::on_stream_end`] methods, which remain for compatibility with
+/// direct single-stream callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StreamId(u64);
+
+impl StreamId {
+    /// Slot used by the unscoped compatibility methods (one stream at a time).
+    pub const fn legacy() -> Self {
+        Self(0)
+    }
+
+    /// Allocates a process-unique id for a streaming run.
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 /// Action to take on error.
@@ -176,15 +204,20 @@ pub trait AgentHook: Send + Sync {
     }
 
     /// Called for each streaming token. Can filter, replace, or forward.
+    ///
+    /// The executor calls [`on_stream_chunk_scoped`](Self::on_stream_chunk_scoped);
+    /// this unscoped form is the compatibility path for direct single-stream
+    /// callers.
     fn on_stream_chunk(&self, chunk: &str) -> StreamAction {
         StreamAction::Forward(chunk.to_string())
     }
 
     /// Called once when a streaming run starts.
     ///
-    /// Hooks that carry stream-scoped state (for example a cross-chunk hold-back
-    /// buffer) must clear it here, so a later run can never inherit text from an
-    /// earlier run that ended in an error or was dropped.
+    /// The executor calls [`on_stream_start_scoped`](Self::on_stream_start_scoped).
+    /// Hooks that carry per-stream state should override that variant; this
+    /// unscoped form remains for direct single-stream callers and must clear
+    /// their legacy slot here.
     fn on_stream_start(&self) {}
 
     /// Called once when a streaming run ends.
@@ -192,11 +225,40 @@ pub trait AgentHook: Send + Sync {
     /// Returns text that still has to be emitted, such as a suffix that was
     /// withheld while it looked like the start of a sensitive word but turned out
     /// not to be one. The executor emits it immediately before the terminal
-    /// event. Implementations must clear their stream-scoped state; `None` means
-    /// nothing is pending.
+    /// event. The executor calls [`on_stream_end_scoped`](Self::on_stream_end_scoped);
+    /// this unscoped form is the compatibility path for direct single-stream
+    /// callers.
     fn on_stream_end(&self) -> Option<String> {
         None
     }
+
+    /// Stream-scoped [`on_stream_start_scoped`](Self::on_stream_start_scoped).
+    ///
+    /// The executor calls this variant for every run with a unique
+    /// [`StreamId`]. The default delegates to the unscoped method so existing
+    /// hooks keep working; hooks that keep per-stream state should override
+    /// this and the two scoped methods below instead.
+    fn on_stream_start_scoped(&self, _stream: StreamId) {
+        self.on_stream_start();
+    }
+
+    /// Stream-scoped [`on_stream_chunk_scoped`](Self::on_stream_chunk_scoped).
+    fn on_stream_chunk_scoped(&self, _stream: StreamId, chunk: &str) -> StreamAction {
+        self.on_stream_chunk(chunk)
+    }
+
+    /// Stream-scoped [`on_stream_end_scoped`](Self::on_stream_end_scoped).
+    fn on_stream_end_scoped(&self, _stream: StreamId) -> Option<String> {
+        self.on_stream_end()
+    }
+
+    /// Called when a streaming run is abandoned before its normal end.
+    ///
+    /// The executor calls this from a guard when the background stream task
+    /// returns (including consumer drop, cancellation and errors). Hooks that
+    /// keep per-stream state must release the slot for `stream`; the default
+    /// does nothing because unscoped hooks have no per-stream state.
+    fn on_stream_abandoned_scoped(&self, _stream: StreamId) {}
 
     /// Called when the agent starts execution.
     fn on_agent_start(&self, _input: &str) -> Result<(), HookError> {

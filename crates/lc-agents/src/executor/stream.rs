@@ -16,7 +16,7 @@ use super::semantic_memory::SEMANTIC_MEMORY_INPUT_KEY;
 use super::tool_gate::ToolGate;
 use super::tools::tool_error_observation;
 use super::AgentError;
-use crate::hooks::{HookError, StreamAction};
+use crate::hooks::{HookError, StreamAction, StreamId};
 use crate::metrics::AgentMetrics;
 use crate::streaming::state::AgentStreamEvent;
 use crate::types::{AgentOutput, AgentStep, ToolInput};
@@ -93,10 +93,14 @@ impl StreamTx {
     }
 }
 
-fn apply_stream_hooks(hooks: &[Arc<dyn crate::hooks::AgentHook>], token: &str) -> Option<String> {
+fn apply_stream_hooks(
+    hooks: &[Arc<dyn crate::hooks::AgentHook>],
+    stream: StreamId,
+    token: &str,
+) -> Option<String> {
     let mut current = token.to_string();
     for hook in hooks {
-        match hook.on_stream_chunk(&current) {
+        match hook.on_stream_chunk_scoped(stream, &current) {
             StreamAction::Forward(text) => current = text,
             StreamAction::Filter => current = String::new(),
             StreamAction::Replace(text) => current = text,
@@ -121,9 +125,13 @@ fn apply_stream_hooks(hooks: &[Arc<dyn crate::hooks::AgentHook>], token: &str) -
 /// sensitive-word prefix (e.g. `sec` for `secret`), and that legitimate text
 /// must be appended instead of lost. The hook state is left clean for the next
 /// run.
-fn filter_final_answer(hooks: &[Arc<dyn crate::hooks::AgentHook>], raw: &str) -> String {
-    let mut content = apply_stream_hooks(hooks, raw).unwrap_or_default();
-    if let Some(tail) = finish_stream_hooks(hooks) {
+fn filter_final_answer(
+    hooks: &[Arc<dyn crate::hooks::AgentHook>],
+    stream: StreamId,
+    raw: &str,
+) -> String {
+    let mut content = apply_stream_hooks(hooks, stream, raw).unwrap_or_default();
+    if let Some(tail) = finish_stream_hooks(hooks, stream) {
         content.push_str(&tail);
     }
     content
@@ -134,23 +142,26 @@ fn filter_final_answer(hooks: &[Arc<dyn crate::hooks::AgentHook>], raw: &str) ->
 /// A hook may withhold a suffix while it still looks like the start of a
 /// sensitive word; at end of stream that suffix must be released instead of
 /// being dropped. Each hook's flushed text is passed through the following
-/// hooks' `on_stream_chunk` so multi-hook chains see it exactly as they would
-/// have during the run.
-fn finish_stream_hooks(hooks: &[Arc<dyn crate::hooks::AgentHook>]) -> Option<String> {
+/// hooks' `on_stream_chunk_scoped` so multi-hook chains see it exactly as they
+/// would have during the run.
+fn finish_stream_hooks(
+    hooks: &[Arc<dyn crate::hooks::AgentHook>],
+    stream: StreamId,
+) -> Option<String> {
     let mut pending: Option<String> = None;
     for hook in hooks {
         let current = match pending.take() {
             Some(text) => {
-                let forwarded = match hook.on_stream_chunk(&text) {
+                let forwarded = match hook.on_stream_chunk_scoped(stream, &text) {
                     StreamAction::Forward(t) | StreamAction::Replace(t) => t,
                     StreamAction::Filter => String::new(),
                 };
-                match hook.on_stream_end() {
+                match hook.on_stream_end_scoped(stream) {
                     Some(tail) => format!("{forwarded}{tail}"),
                     None => forwarded,
                 }
             }
-            None => hook.on_stream_end().unwrap_or_default(),
+            None => hook.on_stream_end_scoped(stream).unwrap_or_default(),
         };
         if !current.is_empty() {
             pending = Some(current);
@@ -237,12 +248,6 @@ impl AgentExecutor {
         input: String,
         chat_messages: Option<String>,
     ) -> Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>> {
-        // FA-142: every run starts with clean stream-scoped hook state. A run
-        // that ended in an error (or whose stream was dropped) may have left a
-        // withheld suffix behind; it must never be prepended to this run.
-        for hook in &self.hooks {
-            hook.on_stream_start();
-        }
         // 0.20.0 A-H2: dropping the returned stream must stop the background agent
         // loop. Without this, a consumer that stops reading (a client disconnect, an
         // early UI cancel) left the loop running — consuming tool calls and LLM tokens
@@ -276,6 +281,15 @@ impl AgentExecutor {
                 stalled,
                 stalled_reported: false,
             });
+        }
+
+        // FA-142/FA-116: every run gets a unique id and starts with clean
+        // per-stream hook state. A run that ended in an error (or whose stream
+        // was dropped) must never leak its withheld suffix into this run, and
+        // concurrent runs sharing this executor must not mix their buffers.
+        let stream_id = StreamId::next();
+        for hook in &self.hooks {
+            hook.on_stream_start_scoped(stream_id);
         }
 
         let agent = self.agent.clone();
@@ -333,7 +347,17 @@ impl AgentExecutor {
         // The receiver shares the stall latch with the producer: when a send
         // times out, the stream ends with a terminal error, not clean EOF.
         let stalled = tx.stalled.clone();
+        // FA-116: constructed before `spawn` so even a task that is dropped
+        // before its first poll releases this stream's hook state.
+        let hook_guard = StreamHookGuard {
+            hooks: hooks.clone(),
+            stream: stream_id,
+        };
         tokio::spawn(async move {
+            // Normal end, error, cancellation and consumer drop all reach this
+            // guard. `on_stream_end_scoped` already removes the slot on the
+            // normal path; release is idempotent.
+            let _hook_guard = hook_guard;
             let mut intermediate_steps: Vec<AgentStep> = Vec::new();
             let mut inputs = HashMap::new();
             inputs.insert("input".to_string(), input.clone());
@@ -500,7 +524,7 @@ impl AgentExecutor {
                         let hooks = stream_hooks.clone();
                         Box::pin(async move {
                             // Filtered tokens are dropped; Forward / Replace are emitted.
-                            if let Some(content) = apply_stream_hooks(&hooks, &token) {
+                            if let Some(content) = apply_stream_hooks(&hooks, stream_id, &token) {
                                 let _ = tx.send(Ok(AgentStreamEvent::Text { content })).await;
                             }
                         }) as Pin<Box<dyn Future<Output = ()> + Send>>
@@ -577,11 +601,11 @@ impl AgentExecutor {
                         let raw = finish.output().unwrap_or("").to_string();
                         // FA-142: release any suffix the stream hooks had to withhold
                         // (it is only a potential word prefix) before the terminal event.
-                        let streamed_tail = finish_stream_hooks(&hooks);
+                        let streamed_tail = finish_stream_hooks(&hooks, stream_id);
                         // FA-147: the terminal answer, memory and callbacks must see the
                         // same hook-filtered text the `Text` events carried; building them
                         // from the raw `finish.output()` leaked filtered content.
-                        let content = filter_final_answer(&hooks, &raw);
+                        let content = filter_final_answer(&hooks, stream_id, &raw);
                         // H-A1: memory save on the final answer, same as invoke's
                         // post-answer save_context. A save failure only warns — it
                         // must not mask a successfully finished stream.
@@ -938,10 +962,10 @@ impl AgentExecutor {
             let finish = agent.return_stopped_response(&intermediate_steps);
             let raw = finish.output().unwrap_or("").to_string();
             // FA-142: release the end-of-stream suffix of any withholding hook.
-            let streamed_tail = finish_stream_hooks(&hooks);
+            let streamed_tail = finish_stream_hooks(&hooks, stream_id);
             // FA-147: the placeholder answer is a terminal `FinalAnswer` too, so it
             // must not bypass the stream hooks either.
-            let content = filter_final_answer(&hooks, &raw);
+            let content = filter_final_answer(&hooks, stream_id, &raw);
             if let Some(memory) = &memory {
                 let mut outputs = HashMap::new();
                 outputs.insert("output".to_string(), content.clone());
@@ -982,6 +1006,23 @@ impl AgentExecutor {
             stalled,
             stalled_reported: false,
         })
+    }
+}
+
+/// FA-116: releases a streaming run's hook state when the background task
+/// exits, regardless of whether it finished, errored, was cancelled or the
+/// consumer dropped the stream. On the normal path `on_stream_end_scoped`
+/// has already removed the slot, so this is idempotent.
+struct StreamHookGuard {
+    hooks: Vec<Arc<dyn crate::hooks::AgentHook>>,
+    stream: StreamId,
+}
+
+impl Drop for StreamHookGuard {
+    fn drop(&mut self) {
+        for hook in &self.hooks {
+            hook.on_stream_abandoned_scoped(self.stream);
+        }
     }
 }
 
@@ -1121,11 +1162,15 @@ mod tests {
                 "secret".to_string()
             ]));
         let hooks = vec![hook];
+        let stream = StreamId::next();
         // "my sec" forwards "my " and withholds "sec".
-        assert_eq!(apply_stream_hooks(&hooks, "my sec").as_deref(), Some("my "));
-        assert_eq!(finish_stream_hooks(&hooks).as_deref(), Some("sec"));
+        assert_eq!(
+            apply_stream_hooks(&hooks, stream, "my sec").as_deref(),
+            Some("my ")
+        );
+        assert_eq!(finish_stream_hooks(&hooks, stream).as_deref(), Some("sec"));
         // A second completion is empty: the buffer was cleared.
-        assert_eq!(finish_stream_hooks(&hooks), None);
+        assert_eq!(finish_stream_hooks(&hooks, stream), None);
     }
 
     /// FA-147: the terminal answer is filtered by the configured stream hooks,
@@ -1137,8 +1182,9 @@ mod tests {
                 "secret".to_string()
             ]));
         let hooks = vec![hook];
+        let stream = StreamId::next();
         assert_eq!(
-            filter_final_answer(&hooks, "my secret value"),
+            filter_final_answer(&hooks, stream, "my secret value"),
             "my [REDACTED] value"
         );
     }
@@ -1152,9 +1198,10 @@ mod tests {
                 "secret".to_string()
             ]));
         let hooks = vec![hook];
-        assert_eq!(filter_final_answer(&hooks, "sec"), "sec");
+        let stream = StreamId::next();
+        assert_eq!(filter_final_answer(&hooks, stream, "sec"), "sec");
         // The filter state is clean afterwards (the next run starts fresh).
-        assert_eq!(finish_stream_hooks(&hooks), None);
+        assert_eq!(finish_stream_hooks(&hooks, stream), None);
     }
 
     /// FA-147: in drop-token mode the whole terminal answer is suppressed when
@@ -1165,7 +1212,8 @@ mod tests {
             crate::hooks::ContentFilterHook::new(vec!["secret".to_string()]).with_drop_token(true),
         );
         let hooks = vec![hook];
-        assert_eq!(filter_final_answer(&hooks, "my secret"), "");
+        let stream = StreamId::next();
+        assert_eq!(filter_final_answer(&hooks, stream, "my secret"), "");
     }
 
     /// A dropped consumer must not wedge the producer: `send` fails immediately

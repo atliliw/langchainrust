@@ -6,9 +6,10 @@
 
 use async_trait::async_trait;
 use regex::{NoExpand, Regex};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
-use super::{AgentHook, StreamAction};
+use super::{AgentHook, StreamAction, StreamId};
 
 /// A hook that filters sensitive words from streaming output.
 ///
@@ -25,9 +26,11 @@ use super::{AgentHook, StreamAction};
 /// immediately; only a possible word prefix (at most the longest pattern minus
 /// one character) is held back.
 ///
-/// Because the trailing buffer is per hook instance and `on_stream_chunk`
-/// carries no stream identity, do not share one hook instance between two
-/// concurrently running streams: build a separate executor/hook per run.
+/// Because the trailing buffer is per hook instance, it is keyed by the
+/// [`StreamId`] the executor passes to the scoped methods. One hook instance
+/// can therefore serve concurrent streams without mixing their withheld
+/// suffixes. The unscoped `on_stream_*` methods remain for direct single-stream
+/// callers and use [`StreamId::legacy`].
 ///
 /// # Example
 ///
@@ -53,9 +56,10 @@ pub struct ContentFilterHook {
     /// If true, drop the entire token if it contains a sensitive word.
     /// If false, replace the sensitive word with the placeholder.
     drop_token: bool,
-    /// Rolling tail withheld from the previous chunk(s) — a possible prefix of
-    /// a sensitive word whose remainder may arrive in the next chunk.
-    pending: Mutex<String>,
+    /// Rolling tails withheld from previous chunks, one slot per stream.
+    /// A possible prefix of a sensitive word whose remainder may arrive in the
+    /// next chunk of the same stream.
+    pending: Mutex<HashMap<StreamId, String>>,
 }
 
 impl ContentFilterHook {
@@ -75,7 +79,7 @@ impl ContentFilterHook {
             words,
             placeholder: "[REDACTED]".to_string(),
             drop_token: false,
-            pending: Mutex::new(String::new()),
+            pending: Mutex::new(HashMap::new()),
         }
     }
 
@@ -183,22 +187,38 @@ fn held_suffix_bytes(text: &str, words: &[String]) -> usize {
 
 #[async_trait]
 impl AgentHook for ContentFilterHook {
+    /// Compatibility path for direct single-stream callers.
     fn on_stream_chunk(&self, chunk: &str) -> StreamAction {
+        self.on_stream_chunk_scoped(StreamId::legacy(), chunk)
+    }
+
+    /// Compatibility path for direct single-stream callers.
+    fn on_stream_start(&self) {
+        self.on_stream_start_scoped(StreamId::legacy());
+    }
+
+    /// Compatibility path for direct single-stream callers.
+    fn on_stream_end(&self) -> Option<String> {
+        self.on_stream_end_scoped(StreamId::legacy())
+    }
+
+    fn on_stream_chunk_scoped(&self, stream: StreamId, chunk: &str) -> StreamAction {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let held = pending.entry(stream).or_default();
 
-        // Combine the withheld tail with the new chunk, then split into the
-        // part that can be decided now and the tail that must wait.
-        let combined = if pending.is_empty() {
+        // Combine this stream's withheld tail with the new chunk, then split
+        // into the part that can be decided now and the tail that must wait.
+        let combined = if held.is_empty() {
             chunk.to_string()
         } else {
-            format!("{}{}", *pending, chunk)
+            format!("{}{}", held.as_str(), chunk)
         };
         let split = self.split_point(&combined);
-        let (decided, held) = combined.split_at(split);
-        *pending = held.to_string();
+        let (decided, withheld) = combined.split_at(split);
+        *held = withheld.to_string();
 
         if decided.is_empty() {
             // Nothing decidable yet; the executor drops empty forwards.
@@ -216,27 +236,28 @@ impl AgentHook for ContentFilterHook {
         }
     }
 
-    /// FA-142: clear any withheld tail when a new streaming run starts.
-    fn on_stream_start(&self) {
+    /// FA-142/FA-116: start (or reset) this stream's withheld-tail slot.
+    fn on_stream_start_scoped(&self, stream: StreamId) {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+            .insert(stream, String::new());
     }
 
-    /// FA-142: flush the withheld tail at end of stream and clear it.
+    /// FA-142/FA-116: flush this stream's withheld tail at end of stream.
     ///
     /// The tail is normally only a proper prefix of a sensitive word, which is
     /// safe to emit. Overlapping configured words can leave a complete shorter
     /// word inside that tail (for example `"ab"` is both a prefix of `"abcd"` and
     /// a configured word), so the tail is still passed through the same
-    /// filter/replace decision as ordinary chunks.
-    fn on_stream_end(&self) -> Option<String> {
+    /// filter/replace decision as ordinary chunks. The stream's slot is removed
+    /// afterwards so concurrent streams never share or retain it.
+    fn on_stream_end_scoped(&self, stream: StreamId) -> Option<String> {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let tail = std::mem::take(&mut *pending);
+        let tail = pending.remove(&stream).unwrap_or_default();
         if tail.is_empty() {
             return None;
         }
@@ -247,6 +268,14 @@ impl AgentHook for ContentFilterHook {
             return Some(self.replace_sensitive(&tail));
         }
         Some(tail)
+    }
+
+    /// Release an abandoned stream's slot (consumer drop, cancellation, error).
+    fn on_stream_abandoned_scoped(&self, stream: StreamId) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&stream);
     }
 }
 
@@ -393,6 +422,51 @@ mod tests {
             other => panic!("expected Forward(\"ret\"), got {other:?}"),
         }
         assert_eq!(hook.on_stream_end(), None);
+    }
+
+    /// FA-116: concurrent streams sharing one hook instance must not mix their
+    /// withheld suffixes. Stream A's `sec` must not combine with stream B's
+    /// `ret`, and A's own continuation must still be redacted.
+    #[test]
+    fn concurrent_streams_do_not_share_withheld_suffixes() {
+        let hook = ContentFilterHook::new(vec!["secret".to_string()]);
+        let a = StreamId::next();
+        let b = StreamId::next();
+        hook.on_stream_start_scoped(a);
+        hook.on_stream_start_scoped(b);
+
+        assert!(matches!(
+            hook.on_stream_chunk_scoped(a, "sec"),
+            StreamAction::Forward(ref text) if text.is_empty()
+        ));
+        // B never emitted "sec", so its "ret" is ordinary text.
+        match hook.on_stream_chunk_scoped(b, "ret") {
+            StreamAction::Forward(text) => assert_eq!(text, "ret"),
+            other => panic!("expected Forward(\"ret\"), got {other:?}"),
+        }
+        // A's own continuation completes its secret and is redacted.
+        match hook.on_stream_chunk_scoped(a, "ret") {
+            StreamAction::Replace(text) => assert_eq!(text, "[REDACTED]"),
+            other => panic!("expected Replace(\"[REDACTED]\"), got {other:?}"),
+        }
+        assert_eq!(hook.on_stream_end_scoped(a), None);
+        assert_eq!(hook.on_stream_end_scoped(b), None);
+    }
+
+    /// FA-116: an abandoned stream (consumer drop/cancel/error) releases its
+    /// withheld suffix instead of retaining it for another run.
+    #[test]
+    fn abandoned_stream_releases_its_slot() {
+        let hook = ContentFilterHook::new(vec!["secret".to_string()]);
+        let stream = StreamId::next();
+        hook.on_stream_start_scoped(stream);
+        assert!(matches!(
+            hook.on_stream_chunk_scoped(stream, "sec"),
+            StreamAction::Forward(ref text) if text.is_empty()
+        ));
+        hook.on_stream_abandoned_scoped(stream);
+        // A retained slot would flush "sec" here.
+        assert_eq!(hook.on_stream_end_scoped(stream), None);
     }
 
     /// FA-142: overlapping words can leave a complete shorter word inside the
