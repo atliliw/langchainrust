@@ -74,6 +74,70 @@ all expected tools and required arguments to match. Expected and actual calls
 are matched by tool and arguments rather than requiring the same order. This
 metric does not itself measure token cost, latency or factual correctness.
 
+## Agent task evaluation (offline)
+
+`AgentTaskRunner` evaluates one Agent run per task, not just a single text
+prediction. A task has a stable `case_id`, input, optional expected answer,
+answer assertions, expected tool calls, and expected sources. The report keeps
+per-task results, aggregate metrics, failures, and a baseline comparison keyed
+by `case_id`.
+
+```rust
+use langchainrust::evaluation::{
+    AgentAssertion, AgentRunResult, AgentTask, AgentTaskDataset, AgentTaskRunner,
+    AgentToolEvent, AgentToolStatus, ScriptedAgent, ToolExpectation,
+};
+use serde_json::json;
+
+let dataset = AgentTaskDataset::new(vec![
+    AgentTask::new("case-1", "2+2?")
+        .with_expected_answer("4")
+        .with_assertion(AgentAssertion::Contains { text: "4".into() })
+        .with_expected_tool(
+            ToolExpectation::new("calculator").with_argument("expression", json!("2+2")),
+        )
+        .with_expected_source("doc-1"),
+])
+.with_dataset_version("v1");
+
+let mut agent = ScriptedAgent::new();
+agent.insert(
+    "case-1",
+    AgentRunResult::completed("4")
+        .with_tool_events(vec![AgentToolEvent::new(
+            "call-1",
+            "calculator",
+            json!({"expression": "2+2"}),
+            AgentToolStatus::Ok,
+        )])
+        .with_sources(vec!["doc-1".into()]),
+);
+
+let report = AgentTaskRunner::new().run(&dataset, &agent).await?;
+assert_eq!(report.summary.pass_rate, 1.0);
+```
+
+The first version is intentionally executor-agnostic:
+
+- `ScriptedAgent` returns prebuilt results for tests and offline examples;
+- `lc-testkit::ReplayAgent` is answer-only: it replays one chat response per
+  task and leaves `tool_events` empty rather than guessing tools from text;
+- `lc-testkit::ExecutorAgent` wraps a real `AgentExecutor` built with a
+  `ToolRecorder` hook and records tool events from execution, not from the
+  final answer. It covers the non-streaming `invoke` path; streaming tool
+  events still require the executor's call-level event surface.
+
+Unknown token/cost/duration values stay `None`; they are never defaulted to
+zero. A task that did not execute is never counted as passed. Reports with a
+different `dataset_version` or `environment` are marked incomparable by
+`compare_agent_reports` instead of being diffed silently.
+
+Run the offline example:
+
+```bash
+cargo run -p lc-evaluation --example agent_task
+```
+
 ## Batch Evaluation
 
 ```rust

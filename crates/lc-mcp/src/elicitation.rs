@@ -77,7 +77,9 @@ mod tests {
         };
         let json_str = serde_json::to_string(&req).unwrap();
         assert!(json_str.contains("\"message\":\"Do you want to proceed?\""));
-        assert!(json_str.contains("\"schema\""));
+        // MCP wire field is `requestedSchema`; `schema` is input-only alias.
+        assert!(json_str.contains("\"requestedSchema\""));
+        assert!(!json_str.contains("\"schema\":"));
     }
 
     #[test]
@@ -88,6 +90,14 @@ mod tests {
         };
         let json_str = serde_json::to_string(&req).unwrap();
         assert!(!json_str.contains("schema"));
+    }
+
+    #[test]
+    fn test_elicitation_request_accepts_legacy_schema_alias() {
+        let json = r#"{"message":"legacy","schema":{"type":"object"}}"#;
+        let req: ElicitationRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.message, "legacy");
+        assert!(req.schema.is_some());
     }
 
     #[test]

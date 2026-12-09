@@ -198,6 +198,16 @@ pub trait AgentHook: Send + Sync {
         ToolCallAction::Continue
     }
 
+    /// Called after every `on_before_tool_call` hook and the approval gate have
+    /// resolved the final tool name and arguments, immediately before the tool
+    /// runs.
+    ///
+    /// This is the recording point for the call that will actually execute:
+    /// earlier hook contexts may still be rewritten by a later hook or by
+    /// `ApprovalDecision::Modify`. Calls rejected, skipped or denied before this
+    /// point never reach it.
+    fn on_tool_resolved(&self, _ctx: &ToolCallContext) {}
+
     /// Called after a tool call. Can modify the result.
     fn on_after_tool_call(&self, _ctx: &mut ToolResultContext) -> Result<(), HookError> {
         Ok(())

@@ -5,10 +5,11 @@
 //! how many steps it took. It is deliberately independent of any specific agent
 //! implementation — callers record a [`Trajectory`] from their run and score it.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One tool invocation recorded from an agent run.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrajectoryStep {
     /// Tool name as called.
     pub tool: String,
@@ -27,7 +28,7 @@ impl TrajectoryStep {
 }
 
 /// One tool invocation the run was expected to make.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolExpectation {
     /// Expected tool name.
     pub tool: String,
@@ -65,7 +66,7 @@ pub struct Trajectory {
 }
 
 /// Score breakdown for one trajectory.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrajectoryScore {
     /// Fraction of actual tool calls that matched an expected call.
     pub tool_precision: f64,

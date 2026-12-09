@@ -631,6 +631,28 @@ mode.
 | Many parallel angles | `MultiQueryRetriever` (RAG layer) |
 | Iterative query refinement | `IterativeRetriever` (RAG layer) |
 
+## Reliable tool execution
+
+Tools that declare `ToolReliability::Idempotent` or `Recoverable` can use an
+operation store to record their state and reconcile an interrupted call. Attach
+an operation store with `AgentExecutor::with_operation_store` and configure a
+run checkpointer and thread ID for ordinary invocation. For process-restart
+recovery, use persistent stores: the memory implementations do not survive
+process termination. Reliable calls also require a stable tool-call ID.
+
+An idempotent tool must honor the operation ID and its external service's
+deduplication contract; a recoverable tool implements `recover_operation`.
+If the outcome cannot be established, execution stops for the caller to
+resolve. The framework cannot guarantee exactly-once effects for an external
+service that supplies neither deduplication nor a reliable status query.
+
+The streaming path does not currently support reliable tool execution. Custom
+operation stores must implement `operations_for_run` including completed
+records; the default returns an error so recovery cannot silently miss them.
+Tool inputs and outputs may be persisted, so configure storage access and
+redaction appropriately. Output hooks run again when a raw stored result is
+recovered; hooks should be deterministic and safe to repeat.
+
 ## Decision Ledger
 
 Orchestrators make decisions that used to live only in local variables: which

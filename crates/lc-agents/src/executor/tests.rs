@@ -1254,6 +1254,7 @@ async fn resumed_completed_tool_still_consumes_budget() {
         iteration: 0,
         tool_calls_consumed: 0,
         tokens_consumed: None,
+        run_id: Some(trace.clone()),
         trace_id: Some(trace.clone()),
         skip_tool: false,
     };
@@ -1309,6 +1310,7 @@ async fn test_resume_budget_continues_from_consumed() {
             iteration: 0,
             tool_calls_consumed: 0,
             tokens_consumed: None,
+            run_id: None,
             trace_id: None,
             skip_tool: false,
         })

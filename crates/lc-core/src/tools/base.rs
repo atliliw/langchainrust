@@ -10,6 +10,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
+use super::operation::{RecoveryResult, ToolOperationContext, ToolReliability};
+
 /// Base tool trait (object-safe version).
 ///
 /// This is the base interface for tool registries and Agents.
@@ -39,6 +41,60 @@ pub trait BaseTool: Send + Sync {
     /// # Returns
     /// String representation of execution result.
     async fn run(&self, input: String) -> Result<String, ToolError>;
+
+    /// Declares whether the tool supports reliable execution (0.34.0).
+    ///
+    /// Defaults to [`ToolReliability::Ordinary`], so existing tools keep the
+    /// existing execution path with no operation record and no retry guarantee.
+    /// A tool with external side effects may opt in to `Idempotent` or
+    /// `Recoverable`; the executor then persists an operation record before
+    /// calling [`run_with_operation`](Self::run_with_operation). The executor
+    /// must be configured with an operation store; without one the call fails
+    /// closed instead of running unprotected.
+    fn reliability(&self) -> ToolReliability {
+        ToolReliability::Ordinary
+    }
+
+    /// Executes the tool with its stable operation context.
+    ///
+    /// The default delegates to [`run`](Self::run), so an `Idempotent` tool that
+    /// does not need the id in its request can opt in with only
+    /// [`reliability`](Self::reliability). A tool that sends the id to its
+    /// external service must override this method.
+    async fn run_with_operation(
+        &self,
+        _context: &ToolOperationContext,
+        input: String,
+    ) -> Result<String, ToolError> {
+        self.run(input).await
+    }
+
+    /// Reconciles an operation whose outcome is unknown.
+    ///
+    /// Only called for [`ToolReliability::Recoverable`] tools. The default is
+    /// [`RecoveryResult::Unknown`], which keeps the operation paused rather than
+    /// guessing. The tool must use the original `operation_id` and must not
+    /// create a new external operation here.
+    async fn recover_operation(
+        &self,
+        _context: &ToolOperationContext,
+        _input: &str,
+    ) -> Result<RecoveryResult, ToolError> {
+        Ok(RecoveryResult::Unknown)
+    }
+
+    /// Returns `true` only when `error` proves the tool did not reach its
+    /// external side effect.
+    ///
+    /// Reliable execution defaults to the conservative answer (`false`):
+    /// `InvalidInput`, `PermissionDenied`, `ControlAbort` and every other
+    /// `ToolError` are returned *by the tool implementation*, which may have
+    /// performed a partial side effect before failing. A tool that validates
+    /// everything before touching external state may override this for the
+    /// specific variants it can prove.
+    fn error_means_not_executed(&self, _error: &ToolError) -> bool {
+        false
+    }
 
     /// Returns the input JSON Schema.
     ///

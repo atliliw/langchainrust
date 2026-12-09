@@ -8,6 +8,8 @@
 //! - `EvalError` / `Score` / `Example` / `Dataset` / `Evaluator` / `Predictor`
 //! - `PairwiseEvaluator` (pairwise comparison, a first-class citizen alongside pointwise, P1-1)
 //! - `EvalRunner` and the `Report` (with original text + stddev + failure list)
+//! - Agent task evaluation: `AgentTask` / `AgentTaskRunner` / `AgentEvalReport`
+//!   (tool, source, answer and assertion expectations; offline `ScriptedAgent`)
 //! - built-in evaluators: `ExactMatch` / `StringDistance` / `EmbeddingSimilarity` / `LLMAsJudge`
 //! - other evaluators: `Bleu` / `Faithfulness` / `PairwiseJudge` / `ContainsKeyword` / `RegexMatch`
 //! - N2 (v0.25.0): `compare_reports` / `ReportComparison` — baseline-vs-candidate regression gates;
@@ -24,6 +26,7 @@
 //! // let report = runner.run(&dataset, &predictor).await?;
 //! ```
 
+mod agent_task;
 mod bleu;
 mod compare;
 mod criteria;
@@ -53,6 +56,12 @@ pub use verifier::{
 #[cfg(test)]
 mod test_support;
 
+pub use agent_task::{
+    compare_agent_reports, AgentAssertion, AgentCaseChange, AgentCaseDelta, AgentComparisonSummary,
+    AgentEvalReport, AgentEvalSummary, AgentFailure, AgentReportComparison, AgentRunResult,
+    AgentRunStatus, AgentTask, AgentTaskAgent, AgentTaskDataset, AgentTaskResult, AgentTaskRunner,
+    AgentToolEvent, AgentToolStatus, ScriptedAgent,
+};
 pub use bleu::Bleu;
 pub use compare::{
     compare_reports, compare_reports_with, paired_significance, CompareOptions, MetricDelta,

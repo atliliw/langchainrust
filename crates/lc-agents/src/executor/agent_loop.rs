@@ -10,20 +10,48 @@ use super::budget::{
 };
 use super::engine::{AgentExecutor, MaxIterationsPolicy};
 use super::tool_gate::{ResumeCtx, ToolGate};
-use super::tools::tool_error_observation;
+use super::tools::{tool_error_observation, wrap_tool_output};
 use super::AgentError;
 use crate::approval::ApprovalDecision;
+use crate::hooks::ToolResultContext;
 use crate::metrics::AgentMetrics;
+use crate::reliable::{execute_reliable, OperationRecord, ReliableExecutionError};
 use crate::resume::PendingApproval;
 use crate::types::{AgentAction, AgentOutput, AgentStep, ToolInput};
 use lc_callbacks::RunTree;
 use lc_core::runnables::RunnableConfig;
+use lc_core::tools::ToolOperationContext;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Instant;
 
 //
 // The checkpoint context + approval-decision application live in `super::tool_gate`
 // (`ResumeCtx` / `apply_approval_decision`) so the stream path shares them.
+
+/// Metadata key carrying the logical run id (distinct from the trace id).
+pub(crate) const RUN_ID_METADATA_KEY: &str = "lc_run_id";
+
+/// Returns the logical run id stamped on `root_run`, falling back to the
+/// per-execution `RunTree.id` for callers that never stamped one.
+pub(crate) fn current_run_id(root_run: &RunTree) -> String {
+    root_run
+        .metadata
+        .get(RUN_ID_METADATA_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| root_run.id.to_string())
+}
+
+/// Stamps and returns the logical run id for this root run.
+pub(crate) fn stamp_run_id(root_run: &mut RunTree) -> String {
+    let run_id = current_run_id(root_run);
+    root_run.metadata.insert(
+        RUN_ID_METADATA_KEY.to_string(),
+        Value::String(run_id.clone()),
+    );
+    run_id
+}
 
 impl AgentExecutor {
     /// Runs the agent loop from scratch.
@@ -37,8 +65,16 @@ impl AgentExecutor {
         metrics: &mut AgentMetrics,
         config: Option<&RunnableConfig>,
     ) -> Result<String, AgentError> {
+        // 0.34.0: every run has a stable identity before any checkpoint or
+        // reliable operation record is written. A resumed checkpoint overwrites
+        // this with the identity saved by the original process.
+        if root_run.trace_id.is_none() {
+            root_run.trace_id = Some(root_run.id);
+        }
+        let mut resumed = false;
+        let mut resumed_run_id: Option<String> = None;
         // AGENT-02: resume a previously checkpointed run for this thread.
-        let (inputs, intermediate_steps, start_iteration) = match (
+        let (inputs, mut intermediate_steps, mut start_iteration, pending_actions) = match (
             &self.run_checkpointer,
             &self.thread_id,
         ) {
@@ -60,7 +96,7 @@ impl AgentExecutor {
                             "failed to clear a completed run checkpoint for thread '{thread}': {error}"
                         );
                     }
-                    (inputs, intermediate_steps, 0)
+                    (inputs, intermediate_steps, 0, Vec::new())
                 } else {
                     match checkpointer.load(thread).await {
                         Ok(Some(state)) if state.completed => {
@@ -73,14 +109,35 @@ impl AgentExecutor {
                                     "failed to clear completed run checkpoint for thread '{thread}': {error}"
                                 );
                             }
-                            (inputs, intermediate_steps, 0)
+                            (inputs, intermediate_steps, 0, Vec::new())
                         }
                         Ok(Some(state)) => {
+                            if state.run_id.is_none() && self.operation_store.is_some() {
+                                return Err(AgentError::Resume(format!(
+                                    "run checkpoint for thread '{thread}' has no run_id; reliable \
+                                     execution cannot match its operation records"
+                                )));
+                            }
+                            if let Some(run_id) = &state.run_id {
+                                uuid::Uuid::parse_str(run_id).map_err(|_| {
+                                    AgentError::Resume(format!(
+                                        "run checkpoint for thread '{thread}' has an invalid run_id \
+                                         '{run_id}'; refusing to resume"
+                                    ))
+                                })?;
+                                resumed_run_id = Some(run_id.clone());
+                            }
+                            resumed = true;
                             metrics.tool_calls = state.tool_calls;
                             metrics.total_tokens = state.tokens;
-                            (state.inputs, state.steps, state.iteration)
+                            (
+                                state.inputs,
+                                state.steps,
+                                state.iteration,
+                                state.pending_actions,
+                            )
                         }
-                        Ok(None) => (inputs, intermediate_steps, 0),
+                        Ok(None) => (inputs, intermediate_steps, 0, Vec::new()),
                         // Do NOT restart from scratch: the checkpoint's completed steps
                         // may contain tools with side effects, and replaying them can
                         // duplicate those effects. A load failure is a resume failure.
@@ -92,8 +149,43 @@ impl AgentExecutor {
                     }
                 }
             }
-            _ => (inputs, intermediate_steps, 0),
+            _ => (inputs, intermediate_steps, 0, Vec::new()),
         };
+
+        let run_id = resumed_run_id.unwrap_or_else(|| root_run.id.to_string());
+        root_run.metadata.insert(
+            RUN_ID_METADATA_KEY.to_string(),
+            Value::String(run_id.clone()),
+        );
+
+        if resumed {
+            // Replay the exact batch that was planned before the crash first.
+            let processed_pending = if pending_actions.is_empty() {
+                false
+            } else {
+                self.resume_pending_actions(
+                    &pending_actions,
+                    root_run,
+                    &mut intermediate_steps,
+                    metrics,
+                )
+                .await?
+            };
+            // Also fold in reliable operations that may predate the batch
+            // checkpoint (old checkpoints / operations created before this
+            // field existed).
+            let processed_operations = if self.operation_store.is_some() {
+                self.reconcile_pending_operations(&run_id, &mut intermediate_steps, metrics)
+                    .await?
+            } else {
+                false
+            };
+            if processed_pending || processed_operations {
+                // The recovered work belonged to the checkpointed iteration;
+                // continue with the next one.
+                start_iteration = start_iteration.saturating_add(1);
+            }
+        }
 
         let result = self
             .run_agent_loop_from(
@@ -119,12 +211,14 @@ impl AgentExecutor {
                 // reload this run's old inputs/steps and replay it. With the
                 // marker, `load` treats it as finished and starts fresh.
                 let finished = super::run_checkpoint::AgentRunState {
+                    run_id: None,
                     inputs: HashMap::new(),
                     steps: Vec::new(),
                     iteration: 0,
                     tool_calls: metrics.tool_calls,
                     tokens: metrics.total_tokens,
                     completed: true,
+                    pending_actions: Vec::new(),
                 };
                 if let Err(error) = checkpointer.save(thread, &finished).await {
                     log::warn!(
@@ -143,6 +237,266 @@ impl AgentExecutor {
             }
         }
         result
+    }
+
+    /// Persists one run-checkpoint state.
+    ///
+    /// With reliable execution configured, a write failure is fatal: continuing
+    /// would execute a side effect that cannot be found by `run_id` after a
+    /// restart. Ordinary agents keep the previous warning-only behavior.
+    async fn persist_run_state(
+        &self,
+        state: &super::run_checkpoint::AgentRunState,
+    ) -> Result<(), AgentError> {
+        let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) else {
+            return Ok(());
+        };
+        if let Err(error) = checkpointer.save(thread, state).await {
+            if self.operation_store.is_some() {
+                return Err(AgentError::Resume(format!(
+                    "failed to save run checkpoint for thread '{thread}': {error}"
+                )));
+            }
+            log::warn!(
+                target: "lc_agents::run_checkpoint",
+                "failed to save run checkpoint for thread '{thread}': {error}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Applies one persisted reliable operation, using the final tool name and
+    /// arguments recorded after hooks/approval.
+    async fn apply_operation_record(
+        &self,
+        record: OperationRecord,
+        original_action: Option<&AgentAction>,
+        steps: &mut Vec<AgentStep>,
+        metrics: &mut AgentMetrics,
+    ) -> Result<(), AgentError> {
+        let Some(store) = &self.operation_store else {
+            return Err(AgentError::Resume(format!(
+                "operation {} exists but no operation store is configured",
+                record.operation_id
+            )));
+        };
+        if record.tool_call_id.is_empty() {
+            return Err(AgentError::Resume(format!(
+                "operation {} has no stable tool call id; refusing to re-plan",
+                record.operation_id
+            )));
+        }
+        let Some(input) = record.input.clone() else {
+            return Err(AgentError::Resume(format!(
+                "operation {} has no persisted input; cannot recover reliably",
+                record.operation_id
+            )));
+        };
+        let Some(tool) = self.tools_by_name.get(&record.tool_name) else {
+            return Err(AgentError::Resume(format!(
+                "operation {} references unknown tool '{}'",
+                record.operation_id, record.tool_name
+            )));
+        };
+        let context = ToolOperationContext {
+            operation_id: record.operation_id.clone(),
+            run_id: record.run_id.clone(),
+            tool_name: record.tool_name.clone(),
+            tool_call_id: record.tool_call_id.clone(),
+            attempt: 1,
+        };
+        let owner = uuid::Uuid::now_v7().to_string();
+        let observation = match execute_reliable(
+            tool.as_ref(),
+            &context,
+            input.clone(),
+            store.as_ref(),
+            &owner,
+            self.tool_timeout,
+        )
+        .await
+        {
+            Ok(observation) => {
+                metrics.tool_calls = metrics.tool_calls.saturating_add(1);
+                // Operation records contain the raw result. Recovery must apply
+                // the same output hooks and spotlighting as the live tool gate
+                // before exposing that result to the model.
+                let mut result = ToolResultContext {
+                    name: record.tool_name.clone(),
+                    result: observation,
+                    tool_id: record.tool_call_id.clone(),
+                };
+                for hook in &self.hooks {
+                    if let Err(error) = hook.on_after_tool_call(&mut result) {
+                        log::warn!("Hook on_after_tool_call error: {}", error);
+                    }
+                }
+                if self.spotlight_tool_output {
+                    wrap_tool_output(&result.result)
+                } else {
+                    result.result
+                }
+            }
+            Err(ReliableExecutionError::Tool(error)) => {
+                // Confirmed pre-execution failure: give the model the same
+                // error observation it would have seen during the live run.
+                format!("[Tool execution error: {error}]")
+            }
+            Err(ReliableExecutionError::Hard(message)) => {
+                return Err(AgentError::Resume(format!(
+                    "unfinished reliable operation {} could not be resolved: {message}",
+                    record.operation_id
+                )));
+            }
+        };
+
+        // Keep the original action in the model-visible step (the live loop did
+        // the same); if it is unavailable, reconstruct the final call.
+        let action = match original_action
+            .filter(|action| action.tool_call_id.as_deref() == Some(record.tool_call_id.as_str()))
+        {
+            Some(action) => action.clone(),
+            None => {
+                let tool_input = match serde_json::from_str::<serde_json::Value>(&input) {
+                    Ok(value) => ToolInput::Object { value },
+                    Err(_) => ToolInput::String { value: input },
+                };
+                AgentAction {
+                    tool: record.tool_name,
+                    tool_input,
+                    log: String::new(),
+                    tool_call_id: Some(record.tool_call_id),
+                    server_executed: false,
+                }
+            }
+        };
+        steps.push(AgentStep::new(action, observation));
+        Ok(())
+    }
+
+    /// Replays the exact action batch that was planned before a crash.
+    ///
+    /// For an action whose reliable operation record already exists, the record
+    /// is authoritative: the final tool name/arguments are used and hooks or
+    /// approval are not re-run. Actions with no record never produced a side
+    /// effect; they go through the normal gate again.
+    async fn resume_pending_actions(
+        &self,
+        actions: &[AgentAction],
+        root_run: &RunTree,
+        steps: &mut Vec<AgentStep>,
+        metrics: &mut AgentMetrics,
+    ) -> Result<bool, AgentError> {
+        let mut pending: Vec<AgentAction> = actions
+            .iter()
+            .filter(|action| {
+                action.tool_call_id.as_deref().is_none_or(|id| {
+                    !steps
+                        .iter()
+                        .any(|step| step.action.tool_call_id.as_deref() == Some(id))
+                })
+            })
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return Ok(false);
+        }
+
+        let mut records_by_call = HashMap::new();
+        if let Some(store) = &self.operation_store {
+            let run_id = current_run_id(root_run);
+            let records = store.operations_for_run(&run_id).await.map_err(|error| {
+                AgentError::Resume(format!("load unfinished operations: {error}"))
+            })?;
+            records_by_call = records
+                .into_iter()
+                .filter(|record| !record.tool_call_id.is_empty())
+                .map(|record| (record.tool_call_id.clone(), record))
+                .collect();
+        }
+
+        for action in pending.drain(..) {
+            if action.tool == crate::react::agent::PARSE_ERROR_TOOL {
+                let observation = match &action.tool_input {
+                    ToolInput::String { value } => value.clone(),
+                    ToolInput::Object { value } => value.to_string(),
+                };
+                steps.push(AgentStep::new(action, observation));
+                continue;
+            }
+
+            if let Some(record) = action
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| records_by_call.remove(id))
+            {
+                if let Some(error) = budget_tool_gate(self.budget.as_ref(), metrics, Instant::now())
+                {
+                    return Err(error);
+                }
+                self.apply_operation_record(record, Some(&action), steps, metrics)
+                    .await?;
+                continue;
+            }
+
+            // No operation record: the original attempt never reached the
+            // external side effect. Re-run the normal gate so hooks/approval
+            // still apply to this fresh attempt.
+            if let Some(error) = budget_tool_gate(self.budget.as_ref(), metrics, Instant::now()) {
+                return Err(error);
+            }
+            let (observation, executed) = match self
+                .execute_tool_inner(&action, root_run, None, None)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(error @ AgentError::ToolExecutionError(_)) => {
+                    (tool_error_observation(&error), true)
+                }
+                Err(AgentError::ToolNotFound(name)) => (format!("[Tool not found: {name}]"), false),
+                Err(error) => return Err(error),
+            };
+            if executed {
+                metrics.tool_calls = metrics.tool_calls.saturating_add(1);
+            }
+            steps.push(AgentStep::new(action, observation));
+        }
+        Ok(true)
+    }
+
+    /// Reconciles reliable operations left by a crashed run before the model is
+    /// asked to plan again.
+    ///
+    /// Returns `true` when at least one operation was applied to `steps`, which
+    /// means the checkpointed iteration already consumed its tool call and the
+    /// loop should continue at the next iteration.
+    async fn reconcile_pending_operations(
+        &self,
+        run_id: &str,
+        steps: &mut Vec<AgentStep>,
+        metrics: &mut AgentMetrics,
+    ) -> Result<bool, AgentError> {
+        let Some(store) = &self.operation_store else {
+            return Ok(false);
+        };
+        let records = store
+            .operations_for_run(run_id)
+            .await
+            .map_err(|error| AgentError::Resume(format!("load unfinished operations: {error}")))?;
+        let mut applied = false;
+        for record in records {
+            // A terminal operation already folded into the checkpoint's steps
+            // must not be appended twice.
+            if steps.iter().any(|step| {
+                step.action.tool_call_id.as_deref() == Some(record.tool_call_id.as_str())
+            }) {
+                continue;
+            }
+            self.apply_operation_record(record, None, steps, metrics)
+                .await?;
+            applied = true;
+        }
+        Ok(applied)
     }
 
     /// Runs the agent loop starting at a given iteration.
@@ -189,21 +543,18 @@ impl AgentExecutor {
             }
             // AGENT-02: persist the completed steps before the next planning
             // round. A crash during this round replays only the in-flight step.
-            if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
+            if self.run_checkpointer.is_some() && self.thread_id.is_some() {
                 let state = super::run_checkpoint::AgentRunState {
+                    run_id: Some(stamp_run_id(root_run)),
                     inputs: inputs.clone(),
                     steps: intermediate_steps.clone(),
                     iteration,
                     tool_calls: metrics.tool_calls,
                     tokens: metrics.total_tokens,
                     completed: false,
+                    pending_actions: Vec::new(),
                 };
-                if let Err(error) = checkpointer.save(thread, &state).await {
-                    log::warn!(
-                        target: "lc_agents::run_checkpoint",
-                        "failed to save run checkpoint for thread '{thread}': {error}"
-                    );
-                }
+                self.persist_run_state(&state).await?;
             }
 
             // Budget gate: iteration-level (iteration count + wall-clock). Off by default
@@ -313,6 +664,23 @@ impl AgentExecutor {
                         return Err(err);
                     }
 
+                    // Persist the exact action before executing it. A crash
+                    // during the tool call then resumes this action instead of
+                    // re-planning and generating a new tool-call id.
+                    if self.run_checkpointer.is_some() && self.thread_id.is_some() {
+                        let state = super::run_checkpoint::AgentRunState {
+                            run_id: Some(stamp_run_id(root_run)),
+                            inputs: inputs.clone(),
+                            steps: intermediate_steps.clone(),
+                            iteration,
+                            tool_calls: metrics.tool_calls,
+                            tokens: metrics.total_tokens,
+                            completed: false,
+                            pending_actions: vec![action.clone()],
+                        };
+                        self.persist_run_state(&state).await?;
+                    }
+
                     // Cross-process resume (§4.2): build the checkpoint context (only when
                     // a store is configured). Carries a snapshot of the loop context only;
                     // tool_name / arguments / tool_id are filled in by execute_tool_inner
@@ -333,6 +701,7 @@ impl AgentExecutor {
                         // `max_tool_calls` is decided on resume against the actual result.
                         tool_calls_consumed: metrics.tool_calls,
                         tokens_consumed: metrics.total_tokens,
+                        run_id: Some(stamp_run_id(root_run)),
                         trace_id: root_run.trace_id.map(|id| id.to_string()),
                         skip_tool: false,
                     };
@@ -399,6 +768,23 @@ impl AgentExecutor {
                     // tool runs.
                     if let Some(err) = budget_tool_gate(self.budget.as_ref(), metrics, loop_start) {
                         return Err(err);
+                    }
+
+                    // Persist the whole batch before any member starts. A crash
+                    // after only some members created operation records then
+                    // still resumes every planned action.
+                    if self.run_checkpointer.is_some() && self.thread_id.is_some() {
+                        let state = super::run_checkpoint::AgentRunState {
+                            run_id: Some(stamp_run_id(root_run)),
+                            inputs: inputs.clone(),
+                            steps: intermediate_steps.clone(),
+                            iteration,
+                            tool_calls: metrics.tool_calls,
+                            tokens: metrics.total_tokens,
+                            completed: false,
+                            pending_actions: actions.clone(),
+                        };
+                        self.persist_run_state(&state).await?;
                     }
 
                     let (observations, executed) = self

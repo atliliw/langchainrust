@@ -306,6 +306,7 @@ impl AgentExecutor {
         let approval_timeout = self.approval_timeout;
         let cancellation_token = self.cancellation_token.clone();
         let tool_policy = self.tool_policy.clone();
+        let operation_store = self.operation_store.clone();
         let budget = self.budget.clone();
         let compaction = self.compaction.clone();
         let metrics_store = self.metrics_store.clone();
@@ -342,6 +343,10 @@ impl AgentExecutor {
             spotlight_tool_output,
             tool_timeout,
             Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
+            operation_store,
+            // The stream path does not persist run checkpoints; reliable tools
+            // fail closed instead of claiming recoverability it cannot provide.
+            false,
         );
 
         // The receiver shares the stall latch with the producer: when a send

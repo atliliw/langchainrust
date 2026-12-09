@@ -4,15 +4,20 @@
 
 use std::sync::Arc;
 
-use langchainrust::sessions::{EventSessionManager, FileCheckpoint, MemoryEventStore};
+use langchainrust::sessions::{EventSessionManager, FileCheckpoint, FileEventStore};
 use langchainrust::{OpenAIChat, OpenAIConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let checkpoint_dir = std::env::temp_dir().join("lc-sessions-durable-example");
-    let store = Arc::new(MemoryEventStore::new());
+    let root = std::env::temp_dir().join("lc-sessions-durable-example");
+    // Start from a clean root so repeated runs tell the same story.
+    let _ = std::fs::remove_dir_all(&root);
+    let event_dir = root.join("events");
+    let checkpoint_dir = root.join("checkpoints");
+
+    let store = Arc::new(FileEventStore::new(event_dir.clone()));
     let manager = EventSessionManager::new(store)
-        .with_checkpoint(Arc::new(FileCheckpoint::new(checkpoint_dir)));
+        .with_checkpoint(Arc::new(FileCheckpoint::new(checkpoint_dir.clone())));
 
     let llm = OpenAIChat::new(OpenAIConfig::from_env_result()?);
     let session_id = manager.create_session().await?;
@@ -25,13 +30,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history = manager.history(&session_id).await?;
     println!("history: {} messages", history.len());
 
-    // Persist a snapshot, then recover from the checkpoint plus the event tail.
+    // Persist a snapshot, then drop the manager to simulate a process restart.
     manager.save_checkpoint(&session_id).await?;
-    let recovered = manager.recover_session(&session_id).await?;
-    println!("recovered: {} messages", recovered.messages.len());
+    drop(manager);
 
-    // Fork a branch from the current state without touching the trunk.
-    let forked = manager
+    // Reopen the SAME event directory and checkpoint directory as a new process.
+    let reopened_store = Arc::new(FileEventStore::new(event_dir.clone()));
+    let reopened = EventSessionManager::new(reopened_store)
+        .with_checkpoint(Arc::new(FileCheckpoint::new(checkpoint_dir.clone())));
+    let recovered = reopened.recover_session(&session_id).await?;
+    println!(
+        "recovered after restart: {} messages",
+        recovered.messages.len()
+    );
+
+    // Fork a branch from the recovered state without touching the trunk.
+    let forked = reopened
         .fork_session(&session_id, "experiment", None)
         .await?;
     let forked_history = forked.history(&session_id).await?;

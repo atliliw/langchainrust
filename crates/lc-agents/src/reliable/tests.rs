@@ -1,0 +1,962 @@
+use super::*;
+use crate::executor::{AgentRunState, MemoryRunCheckpointer, RunCheckpointer};
+use crate::hooks::{AgentHook, ToolCallAction, ToolCallContext};
+use crate::resume::ResumeError;
+use crate::{
+    AgentAction, AgentError, AgentExecutor, AgentFinish, AgentOutput, AgentStep, BaseAgent,
+    ToolInput,
+};
+use async_trait::async_trait;
+use lc_core::runnables::RunnableConfig;
+use lc_core::tools::{BaseTool, RecoveryResult, ToolError, ToolOperationContext, ToolReliability};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+struct SimTool {
+    runs: AtomicUsize,
+    fail_first: bool,
+    reliability: ToolReliability,
+    recovery: RecoveryResult,
+    seen_operation_id: std::sync::Mutex<Option<String>>,
+}
+
+impl SimTool {
+    fn new(reliability: ToolReliability, fail_first: bool, recovery: RecoveryResult) -> Self {
+        Self {
+            runs: AtomicUsize::new(0),
+            fail_first,
+            reliability,
+            recovery,
+            seen_operation_id: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl BaseTool for SimTool {
+    fn name(&self) -> &str {
+        "pay"
+    }
+
+    fn description(&self) -> &str {
+        "simulated payment"
+    }
+
+    async fn run(&self, _input: String) -> Result<String, ToolError> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst);
+        if self.fail_first && run == 0 {
+            Err(ToolError::ExecutionFailed("response lost".to_string()))
+        } else {
+            Ok("ok".to_string())
+        }
+    }
+
+    fn reliability(&self) -> ToolReliability {
+        self.reliability
+    }
+
+    async fn run_with_operation(
+        &self,
+        context: &ToolOperationContext,
+        input: String,
+    ) -> Result<String, ToolError> {
+        *self
+            .seen_operation_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(context.operation_id.clone());
+        self.run(input).await
+    }
+
+    async fn recover_operation(
+        &self,
+        _context: &ToolOperationContext,
+        _input: &str,
+    ) -> Result<RecoveryResult, ToolError> {
+        Ok(self.recovery.clone())
+    }
+}
+
+struct FailingStore;
+
+struct InvalidTool {
+    confirms_not_executed: bool,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl BaseTool for InvalidTool {
+    fn name(&self) -> &str {
+        "invalid"
+    }
+
+    fn description(&self) -> &str {
+        "returns a validation error"
+    }
+
+    async fn run(&self, _input: String) -> Result<String, ToolError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Err(ToolError::InvalidInput("bad field".to_string()))
+    }
+
+    fn reliability(&self) -> ToolReliability {
+        ToolReliability::Idempotent
+    }
+
+    fn error_means_not_executed(&self, error: &ToolError) -> bool {
+        self.confirms_not_executed && matches!(error, ToolError::InvalidInput(_))
+    }
+}
+
+#[async_trait]
+impl ToolOperationStore for FailingStore {
+    async fn load(
+        &self,
+        _operation_id: &str,
+    ) -> Result<Option<OperationRecord>, OperationStoreError> {
+        // The operation does not exist yet; `create` is the failing step.
+        Ok(None)
+    }
+
+    async fn create(&self, _record: OperationRecord) -> Result<bool, OperationStoreError> {
+        Err(OperationStoreError::Backend(
+            "store unavailable".to_string(),
+        ))
+    }
+
+    async fn compare_and_swap(
+        &self,
+        _expected_version: u64,
+        _next: OperationRecord,
+    ) -> Result<bool, OperationStoreError> {
+        Err(OperationStoreError::Backend(
+            "store unavailable".to_string(),
+        ))
+    }
+
+    async fn claim(&self, _operation_id: &str, _owner: &str) -> Result<bool, OperationStoreError> {
+        Err(OperationStoreError::Backend(
+            "store unavailable".to_string(),
+        ))
+    }
+
+    async fn release(&self, _operation_id: &str, _owner: &str) -> Result<(), OperationStoreError> {
+        Ok(())
+    }
+
+    async fn unfinished_for_run(
+        &self,
+        _run_id: &str,
+    ) -> Result<Vec<OperationRecord>, OperationStoreError> {
+        Err(OperationStoreError::Backend(
+            "store unavailable".to_string(),
+        ))
+    }
+}
+
+fn context() -> ToolOperationContext {
+    ToolOperationContext {
+        operation_id: "op-test".to_string(),
+        run_id: "run-1".to_string(),
+        tool_name: "pay".to_string(),
+        tool_call_id: "call-1".to_string(),
+        attempt: 1,
+    }
+}
+
+#[tokio::test]
+async fn store_without_complete_run_listing_fails_closed() {
+    let error = FailingStore.operations_for_run("run-1").await.unwrap_err();
+    assert!(error.to_string().contains("does not support listing all"));
+}
+
+#[test]
+fn operation_ids_are_path_safe() {
+    let id = operation_id_for("run/1", "pay", "call-1").expect("explicit id");
+    assert!(
+        id.chars().all(|character| character.is_ascii_alphanumeric()
+            || character == '-'
+            || character == '_'),
+        "generated id must be file-store safe: {id}"
+    );
+    assert!(operation_id_for("run/1", "pay", "").is_none());
+}
+
+#[tokio::test]
+async fn success_is_persisted_and_not_re_executed() {
+    let tool = SimTool::new(ToolReliability::Idempotent, false, RecoveryResult::Unknown);
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    assert_eq!(
+        execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None)
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(tool.runs(), 1);
+    assert_eq!(
+        tool.seen_operation_id.lock().unwrap().as_deref(),
+        Some(ctx.operation_id.as_str()),
+        "the tool must receive the stable operation id"
+    );
+    assert_eq!(
+        execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None)
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(tool.runs(), 1, "a succeeded operation must not re-execute");
+    let record = store.load(&ctx.operation_id).await.unwrap().unwrap();
+    assert_eq!(record.state, ToolOperationState::Succeeded);
+    assert_eq!(record.observation.as_deref(), Some("ok"));
+}
+
+#[tokio::test]
+async fn ambiguous_failure_is_unknown_and_recovery_avoids_rerun() {
+    let tool = SimTool::new(
+        ToolReliability::Recoverable,
+        true,
+        RecoveryResult::Succeeded("recovered".to_string()),
+    );
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let first = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await;
+    assert!(matches!(first, Err(ReliableExecutionError::Hard(_))));
+    assert_eq!(tool.runs(), 1);
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Unknown
+    );
+
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert_eq!(second.unwrap(), "recovered");
+    assert_eq!(tool.runs(), 1, "recovery must not execute the tool again");
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn confirmed_not_executed_retries_with_the_same_id() {
+    let tool = SimTool::new(
+        ToolReliability::Recoverable,
+        true,
+        RecoveryResult::ConfirmedNotExecuted,
+    );
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    assert!(matches!(
+        execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await,
+        Err(ReliableExecutionError::Hard(_))
+    ));
+    assert_eq!(tool.runs(), 1);
+
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert_eq!(second.unwrap(), "ok");
+    assert_eq!(tool.runs(), 2, "confirmed-not-executed allows one retry");
+    let record = store.load(&ctx.operation_id).await.unwrap().unwrap();
+    assert_eq!(record.state, ToolOperationState::Succeeded);
+    assert_eq!(record.attempts, 2);
+}
+
+#[tokio::test]
+async fn still_running_stays_unknown_and_does_not_run() {
+    let tool = SimTool::new(
+        ToolReliability::Recoverable,
+        true,
+        RecoveryResult::StillRunning,
+    );
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    assert!(matches!(
+        execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await,
+        Err(ReliableExecutionError::Hard(_))
+    ));
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(second, Err(ReliableExecutionError::Hard(_))));
+    assert_eq!(tool.runs(), 1);
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Unknown
+    );
+}
+
+#[tokio::test]
+async fn changed_input_under_the_same_id_is_rejected() {
+    let tool = SimTool::new(ToolReliability::Idempotent, false, RecoveryResult::Unknown);
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    assert_eq!(
+        execute_reliable(
+            &tool,
+            &ctx,
+            "{\"amount\":1}".into(),
+            &store,
+            "owner-a",
+            None
+        )
+        .await
+        .unwrap(),
+        "ok"
+    );
+    let second = execute_reliable(
+        &tool,
+        &ctx,
+        "{\"amount\":2}".into(),
+        &store,
+        "owner-b",
+        None,
+    )
+    .await;
+    assert!(matches!(second, Err(ReliableExecutionError::Hard(_))));
+    assert_eq!(tool.runs(), 1);
+}
+
+#[tokio::test]
+async fn store_failure_blocks_execution() {
+    let tool = SimTool::new(ToolReliability::Idempotent, false, RecoveryResult::Unknown);
+    let result =
+        execute_reliable(&tool, &context(), "{}".into(), &FailingStore, "owner", None).await;
+    assert!(matches!(result, Err(ReliableExecutionError::Hard(_))));
+    assert_eq!(tool.runs(), 0);
+}
+
+#[tokio::test]
+async fn live_owner_blocks_a_second_worker() {
+    let tool = SimTool::new(
+        ToolReliability::Recoverable,
+        true,
+        RecoveryResult::StillRunning,
+    );
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+    record.state = ToolOperationState::Unknown;
+    store.create(record).await.unwrap();
+    assert!(store.claim(&ctx.operation_id, "owner-a").await.unwrap());
+
+    let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(result, Err(ReliableExecutionError::Hard(_))));
+    assert_eq!(tool.runs(), 0);
+}
+
+#[tokio::test]
+async fn operator_resolution_marks_success_without_rerun() {
+    let tool = SimTool::new(ToolReliability::Recoverable, false, RecoveryResult::Unknown);
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+    record.state = ToolOperationState::Unknown;
+    store.create(record).await.unwrap();
+
+    let resolved = resolve_operation(
+        &store,
+        &ctx.operation_id,
+        "operator",
+        OperationResolution::Succeeded("manual".to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved.state, ToolOperationState::Succeeded);
+
+    let output = execute_reliable(&tool, &ctx, "{}".into(), &store, "worker", None)
+        .await
+        .unwrap();
+    assert_eq!(output, "manual");
+    assert_eq!(tool.runs(), 0);
+}
+
+#[tokio::test]
+async fn in_flight_after_crash_uses_recovery() {
+    let tool = SimTool::new(
+        ToolReliability::Recoverable,
+        false,
+        RecoveryResult::Succeeded("queried".to_string()),
+    );
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+    record.state = ToolOperationState::InFlight;
+    record.attempts = 1;
+    store.create(record).await.unwrap();
+
+    let output = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner", None)
+        .await
+        .unwrap();
+    assert_eq!(output, "queried");
+    assert_eq!(tool.runs(), 0, "the pre-crash attempt must not be replayed");
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn expired_claim_can_be_taken_over() {
+    let store = MemoryToolOperationStore::new().with_claim_ttl(std::time::Duration::from_millis(1));
+    let ctx = context();
+    let record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+    store.create(record).await.unwrap();
+
+    assert!(store.claim(&ctx.operation_id, "owner-a").await.unwrap());
+    assert!(!store.claim(&ctx.operation_id, "owner-b").await.unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(store.claim(&ctx.operation_id, "owner-b").await.unwrap());
+}
+
+#[tokio::test]
+async fn file_store_round_trips_and_fences_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileToolOperationStore::new(dir.path()).unwrap();
+    let ctx = context();
+    let record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+
+    assert!(store.create(record.clone()).await.unwrap());
+    assert!(!store.create(record).await.unwrap());
+    assert!(store.claim(&ctx.operation_id, "owner-a").await.unwrap());
+    assert!(!store.claim(&ctx.operation_id, "owner-b").await.unwrap());
+
+    let loaded = store.load(&ctx.operation_id).await.unwrap().unwrap();
+    assert_eq!(loaded.owner.as_deref(), Some("owner-a"));
+    let next = loaded.with_state(ToolOperationState::InFlight, None, None);
+    let version = next.version;
+    assert!(store.compare_and_swap(version, next.clone()).await.unwrap());
+    assert!(
+        !store.compare_and_swap(version, next).await.unwrap(),
+        "a stale version must be rejected"
+    );
+
+    store.release(&ctx.operation_id, "owner-a").await.unwrap();
+    assert!(store.claim(&ctx.operation_id, "owner-b").await.unwrap());
+    let unfinished = store.unfinished_for_run("run-1").await.unwrap();
+    assert_eq!(unfinished.len(), 1);
+    assert_eq!(unfinished[0].state, ToolOperationState::InFlight);
+}
+
+#[tokio::test]
+async fn file_store_instances_share_claim_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_a = FileToolOperationStore::new(dir.path()).unwrap();
+    let store_b = FileToolOperationStore::new(dir.path()).unwrap();
+    let ctx = context();
+    let record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+
+    assert!(store_a.create(record).await.unwrap());
+    assert!(store_a.claim(&ctx.operation_id, "owner-a").await.unwrap());
+    assert!(!store_b.claim(&ctx.operation_id, "owner-b").await.unwrap());
+    store_a.release(&ctx.operation_id, "owner-a").await.unwrap();
+    assert!(store_b.claim(&ctx.operation_id, "owner-b").await.unwrap());
+}
+
+struct FailingRunCheckpointer;
+
+#[async_trait]
+impl RunCheckpointer for FailingRunCheckpointer {
+    async fn save(&self, _thread_id: &str, _state: &AgentRunState) -> Result<(), ResumeError> {
+        Err(ResumeError::Io("deliberate save failure".to_string()))
+    }
+
+    async fn load(&self, _thread_id: &str) -> Result<Option<AgentRunState>, ResumeError> {
+        Ok(None)
+    }
+
+    async fn clear(&self, _thread_id: &str) -> Result<(), ResumeError> {
+        Ok(())
+    }
+}
+
+struct CallPayAgent;
+
+#[async_trait]
+impl BaseAgent for CallPayAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _inputs: &HashMap<String, String>,
+        _config: Option<&lc_core::runnables::RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            return Ok(AgentOutput::Action(AgentAction {
+                tool: "pay".to_string(),
+                tool_input: ToolInput::Object {
+                    value: serde_json::json!({}),
+                },
+                log: String::new(),
+                tool_call_id: Some("call-1".to_string()),
+                server_executed: false,
+            }));
+        }
+        Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+    }
+}
+
+struct FinishIfStepAgent;
+
+#[async_trait]
+impl BaseAgent for FinishIfStepAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _inputs: &HashMap<String, String>,
+        _config: Option<&lc_core::runnables::RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            return Err(AgentError::Other(
+                "the recovered operation was not applied before planning".to_string(),
+            ));
+        }
+        Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+    }
+}
+
+/// 0.34.0: a run checkpoint carries a stable run id; an in-flight reliable
+/// operation is reconciled before the model plans again, so a crash during the
+/// tool call cannot be bypassed by a new tool-call id.
+#[tokio::test]
+async fn run_checkpoint_reconciles_inflight_operation_before_replanning() {
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let ctx = ToolOperationContext {
+        operation_id: "op-resume".to_string(),
+        run_id: run_id.clone(),
+        tool_name: "pay".to_string(),
+        tool_call_id: "call-1".to_string(),
+        attempt: 1,
+    };
+    let operation_store = Arc::new(MemoryToolOperationStore::new());
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+    record.state = ToolOperationState::InFlight;
+    record.attempts = 1;
+    operation_store.create(record).await.unwrap();
+
+    let checkpointer = Arc::new(MemoryRunCheckpointer::new());
+    let state = AgentRunState {
+        run_id: Some(run_id),
+        inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+        steps: Vec::new(),
+        iteration: 0,
+        tool_calls: 0,
+        tokens: None,
+        completed: false,
+        pending_actions: Vec::new(),
+    };
+    checkpointer.save("thread", &state).await.unwrap();
+
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Recoverable,
+        false,
+        RecoveryResult::Succeeded("recovered".to_string()),
+    ));
+    let executor = AgentExecutor::new(Arc::new(FinishIfStepAgent), vec![tool.clone()])
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_operation_store(operation_store.clone());
+
+    let answer = executor.invoke("goal".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+    assert_eq!(tool.runs(), 0, "the recovered tool must not execute again");
+    assert_eq!(
+        operation_store
+            .load("op-resume")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ToolOperationState::Succeeded
+    );
+}
+
+/// Two independent runs may share one trace id. Their reliable-operation ids
+/// must still be distinct: run identity is the logical run, not the trace.
+#[tokio::test]
+async fn same_trace_two_runs_get_distinct_operation_ids() {
+    let operation_store = Arc::new(MemoryToolOperationStore::new());
+    let tool_a = Arc::new(SimTool::new(
+        ToolReliability::Idempotent,
+        false,
+        RecoveryResult::Succeeded("ok".to_string()),
+    ));
+    let tool_b = Arc::new(SimTool::new(
+        ToolReliability::Idempotent,
+        false,
+        RecoveryResult::Succeeded("ok".to_string()),
+    ));
+    let executor_a = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool_a.clone()])
+        .with_run_checkpointer(Arc::new(MemoryRunCheckpointer::new()), "thread-a")
+        .with_operation_store(operation_store.clone());
+    let executor_b = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool_b.clone()])
+        .with_run_checkpointer(Arc::new(MemoryRunCheckpointer::new()), "thread-b")
+        .with_operation_store(operation_store);
+    let trace_id = "550e8400-e29b-41d4-a716-446655440000";
+    let config = RunnableConfig::new().with_metadata("trace_id", serde_json::json!(trace_id));
+
+    executor_a
+        .invoke_with_config("goal".to_string(), Some(config.clone()))
+        .await
+        .unwrap();
+    executor_b
+        .invoke_with_config("goal".to_string(), Some(config))
+        .await
+        .unwrap();
+
+    let id_a = tool_a
+        .seen_operation_id
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .expect("run A operation id");
+    let id_b = tool_b
+        .seen_operation_id
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .expect("run B operation id");
+    assert_ne!(
+        id_a, id_b,
+        "same trace must not collapse two runs into one operation"
+    );
+}
+
+#[tokio::test]
+async fn operations_for_run_includes_terminal_results() {
+    let store = MemoryToolOperationStore::new();
+    let mut succeeded = OperationRecord::prepared(
+        &ToolOperationContext {
+            operation_id: "op-1".to_string(),
+            ..context()
+        },
+        operation_input_hash("{}"),
+        "{}".to_string(),
+    );
+    succeeded = succeeded.with_state(
+        ToolOperationState::Succeeded,
+        Some("done".to_string()),
+        None,
+    );
+    let mut failed = OperationRecord::prepared(
+        &ToolOperationContext {
+            operation_id: "op-2".to_string(),
+            ..context()
+        },
+        operation_input_hash("{}"),
+        "{}".to_string(),
+    );
+    failed = failed.with_state(ToolOperationState::Failed, None, Some("failed".to_string()));
+    store.create(succeeded).await.unwrap();
+    store.create(failed).await.unwrap();
+
+    assert_eq!(store.operations_for_run("run-1").await.unwrap().len(), 2);
+    assert!(store.unfinished_for_run("run-1").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tool_error_is_unknown_unless_the_tool_proves_not_executed() {
+    let tool = InvalidTool {
+        confirms_not_executed: false,
+        runs: AtomicUsize::new(0),
+    };
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+    let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner", None).await;
+    assert!(matches!(result, Err(ReliableExecutionError::Hard(_))));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Unknown,
+        "a tool-returned InvalidInput must not be treated as proof of no side effect"
+    );
+}
+
+#[tokio::test]
+async fn tool_can_declare_a_validation_error_as_not_executed() {
+    let tool = InvalidTool {
+        confirms_not_executed: true,
+        runs: AtomicUsize::new(0),
+    };
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+    let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner", None).await;
+    assert!(matches!(
+        result,
+        Err(ReliableExecutionError::Tool(ToolError::InvalidInput(_)))
+    ));
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Failed
+    );
+}
+
+/// 0.34.0: a failed run-checkpoint write must stop the loop before any tool
+/// runs when reliable execution is configured; otherwise the process could
+/// execute a side effect with no durable run identity to recover it.
+#[tokio::test]
+async fn checkpoint_save_failure_stops_before_tool_with_reliable_execution() {
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Idempotent,
+        false,
+        RecoveryResult::Unknown,
+    ));
+    let executor = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool.clone()])
+        .with_run_checkpointer(Arc::new(FailingRunCheckpointer), "thread")
+        .with_operation_store(Arc::new(MemoryToolOperationStore::new()));
+
+    let error = executor.invoke("goal".to_string()).await.unwrap_err();
+    assert!(matches!(error, AgentError::Resume(_)), "got {error:?}");
+    assert_eq!(
+        tool.runs(),
+        0,
+        "no side effect may run without a checkpoint"
+    );
+}
+
+/// 0.34.0: reliable execution requires a durable run checkpoint + thread id.
+/// Without them the tool fails closed before executing.
+#[tokio::test]
+async fn reliable_tool_without_run_checkpoint_fails_closed() {
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Idempotent,
+        false,
+        RecoveryResult::Unknown,
+    ));
+    let executor = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool.clone()])
+        .with_operation_store(Arc::new(MemoryToolOperationStore::new()));
+
+    let error = executor.invoke("goal".to_string()).await.unwrap_err();
+    assert!(matches!(error, AgentError::Resume(_)), "got {error:?}");
+    assert_eq!(tool.runs(), 0);
+}
+
+fn planned_action(tool_call_id: &str) -> AgentAction {
+    AgentAction {
+        tool: "pay".to_string(),
+        tool_input: ToolInput::Object {
+            value: serde_json::json!({}),
+        },
+        log: String::new(),
+        tool_call_id: Some(tool_call_id.to_string()),
+        server_executed: false,
+    }
+}
+
+/// 0.34.0: a single planned action is persisted before execution and replayed
+/// on resume instead of asking the model to plan again.
+#[tokio::test]
+async fn resume_replays_a_single_pending_action() {
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let checkpointer = Arc::new(MemoryRunCheckpointer::new());
+    checkpointer
+        .save(
+            "thread",
+            &AgentRunState {
+                run_id: Some(run_id),
+                inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+                steps: Vec::new(),
+                iteration: 0,
+                tool_calls: 0,
+                tokens: None,
+                completed: false,
+                pending_actions: vec![planned_action("call-1")],
+            },
+        )
+        .await
+        .unwrap();
+
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Ordinary,
+        false,
+        RecoveryResult::Unknown,
+    ));
+    let executor = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool.clone()])
+        .with_run_checkpointer(checkpointer, "thread");
+    let answer = executor.invoke("goal".to_string()).await.unwrap();
+
+    assert_eq!(answer, "done");
+    assert_eq!(tool.runs(), 1);
+}
+
+/// 0.34.0: the entire parallel batch is persisted before any member starts, so
+/// a crash with only a subset of operation records still resumes every action.
+#[tokio::test]
+async fn resume_replays_a_parallel_pending_batch() {
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let checkpointer = Arc::new(MemoryRunCheckpointer::new());
+    checkpointer
+        .save(
+            "thread",
+            &AgentRunState {
+                run_id: Some(run_id),
+                inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+                steps: Vec::new(),
+                iteration: 0,
+                tool_calls: 0,
+                tokens: None,
+                completed: false,
+                pending_actions: vec![planned_action("call-1"), planned_action("call-2")],
+            },
+        )
+        .await
+        .unwrap();
+
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Ordinary,
+        false,
+        RecoveryResult::Unknown,
+    ));
+    let executor = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool.clone()])
+        .with_run_checkpointer(checkpointer, "thread");
+    let answer = executor.invoke("goal".to_string()).await.unwrap();
+
+    assert_eq!(answer, "done");
+    assert_eq!(
+        tool.runs(),
+        2,
+        "both actions from the persisted batch must run"
+    );
+}
+
+/// 0.34.0 boundary: a checkpoint written before run ids existed cannot be
+/// matched to reliable operation records. With an operation store configured,
+/// resume fails closed instead of running a tool with a fresh identity.
+#[tokio::test]
+async fn old_checkpoint_without_run_id_fails_closed() {
+    let checkpointer = Arc::new(MemoryRunCheckpointer::new());
+    checkpointer
+        .save(
+            "thread",
+            &AgentRunState {
+                run_id: None,
+                inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+                steps: Vec::new(),
+                iteration: 0,
+                tool_calls: 0,
+                tokens: None,
+                completed: false,
+                pending_actions: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Idempotent,
+        false,
+        RecoveryResult::Unknown,
+    ));
+    let executor = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool.clone()])
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_operation_store(Arc::new(MemoryToolOperationStore::new()));
+
+    let error = executor.invoke("goal".to_string()).await.unwrap_err();
+    assert!(matches!(error, AgentError::Resume(_)), "got {error:?}");
+    assert_eq!(tool.runs(), 0);
+}
+
+struct PanicHook;
+
+impl AgentHook for PanicHook {
+    fn on_before_tool_call(&self, _ctx: &mut ToolCallContext) -> ToolCallAction {
+        panic!("hooks must not re-run when a persisted operation is recovered");
+    }
+
+    fn on_after_tool_call(
+        &self,
+        ctx: &mut crate::hooks::ToolResultContext,
+    ) -> Result<(), crate::hooks::HookError> {
+        ctx.result = "filtered-observation".to_string();
+        Ok(())
+    }
+}
+
+/// 0.34.0: recovery uses the operation record's final tool name/arguments, not
+/// the model's original action. Hooks/approval are not re-applied for an
+/// operation that already reached the tool.
+#[tokio::test]
+async fn recovery_uses_the_final_hook_modified_call() {
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let final_input = r#"{"amount":2}"#;
+    let final_ctx = ToolOperationContext {
+        operation_id: "op-final".to_string(),
+        run_id: run_id.clone(),
+        tool_name: "pay".to_string(),
+        tool_call_id: "call-1".to_string(),
+        attempt: 1,
+    };
+    let operation_store = Arc::new(MemoryToolOperationStore::new());
+    let mut record = OperationRecord::prepared(
+        &final_ctx,
+        operation_input_hash(final_input),
+        final_input.to_string(),
+    );
+    record.state = ToolOperationState::InFlight;
+    record.attempts = 1;
+    operation_store.create(record).await.unwrap();
+
+    let checkpointer = Arc::new(MemoryRunCheckpointer::new());
+    let mut original = planned_action("call-1");
+    original.tool = "original_tool_name".to_string();
+    checkpointer
+        .save(
+            "thread",
+            &AgentRunState {
+                run_id: Some(run_id),
+                inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+                steps: Vec::new(),
+                iteration: 0,
+                tool_calls: 0,
+                tokens: None,
+                completed: false,
+                pending_actions: vec![original],
+            },
+        )
+        .await
+        .unwrap();
+
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Recoverable,
+        false,
+        RecoveryResult::Succeeded("final-observation".to_string()),
+    ));
+    let executor = AgentExecutor::new(Arc::new(FinalObservationAgent), vec![tool.clone()])
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_operation_store(operation_store)
+        .hook(PanicHook);
+
+    let answer = executor.invoke("goal".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+    assert_eq!(
+        tool.runs(),
+        0,
+        "the final call must be recovered from the operation record"
+    );
+}
+
+struct FinalObservationAgent;
+
+#[async_trait]
+impl BaseAgent for FinalObservationAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _inputs: &HashMap<String, String>,
+        _config: Option<&lc_core::runnables::RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps
+            .iter()
+            .any(|step| step.observation.contains("filtered-observation"))
+        {
+            return Ok(AgentOutput::Finish(AgentFinish::new("done", "")));
+        }
+        Err(AgentError::Other(
+            "recovery did not use the final operation record".to_string(),
+        ))
+    }
+}

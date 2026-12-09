@@ -52,13 +52,14 @@ use crate::approval::{ApprovalDecision, ApprovalHandler};
 use crate::hooks::{AgentHook, ToolCallAction, ToolCallContext, ToolResultContext};
 use crate::metrics::AgentMetrics;
 use crate::policy::ToolPolicy;
+use crate::reliable::{execute_reliable, operation_id_for, ReliableExecutionError};
 use crate::resume::{scoped_journal_key, JournalObservation, PendingApproval, ResumeStore};
 use crate::types::{AgentAction, ToolInput};
 use lc_callbacks::{
     semconv::{GEN_AI_TOOL_CALL_ID, GEN_AI_TOOL_DESCRIPTION},
     CallbackManager, RunTree, RunType,
 };
-use lc_core::tools::{BaseTool, ToolError};
+use lc_core::tools::{BaseTool, ToolError, ToolOperationContext, ToolReliability};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -184,6 +185,14 @@ pub(crate) struct ToolGate {
     spotlight: bool,
     timeout: Option<Duration>,
     concurrency: Arc<Semaphore>,
+    /// Reliable-execution state store (0.34.0). `None` means tools that opt in
+    /// via `BaseTool::reliability` fail closed instead of running unprotected.
+    operation_store: Option<Arc<dyn crate::reliable::ToolOperationStore>>,
+    /// Whether the executor has a durable run checkpoint + thread id. Reliable
+    /// tools require this so a restarted process can find their operation by
+    /// `run_id`; stream currently has no run-checkpoint integration and passes
+    /// `false`.
+    durable_run_identity: bool,
 }
 
 impl ToolGate {
@@ -201,6 +210,8 @@ impl ToolGate {
             ex.spotlight_tool_output,
             ex.tool_timeout,
             ex.concurrency_sem.clone(),
+            ex.operation_store.clone(),
+            ex.run_checkpointer.is_some() && ex.thread_id.is_some(),
         )
     }
 
@@ -219,6 +230,8 @@ impl ToolGate {
         spotlight: bool,
         timeout: Option<Duration>,
         concurrency: Arc<Semaphore>,
+        operation_store: Option<Arc<dyn crate::reliable::ToolOperationStore>>,
+        durable_run_identity: bool,
     ) -> Self {
         Self {
             tools: Arc::new(tools),
@@ -232,6 +245,8 @@ impl ToolGate {
             spotlight,
             timeout,
             concurrency,
+            operation_store,
+            durable_run_identity,
         }
     }
 
@@ -283,11 +298,18 @@ impl ToolGate {
         }
         // B5: resolve the tool_id up front. An explicit provider id wins; otherwise
         // the gate stamps a framework uuid so observability / resume never persist
-        // an empty id.
-        let tool_id = match &action.tool_call_id {
-            Some(id) if !id.is_empty() => id.clone(),
-            _ => uuid::Uuid::new_v4().to_string(),
-        };
+        // an empty id. Reliable execution requires the *explicit* id: a stamped
+        // per-attempt uuid is not stable across retries and cannot de-duplicate.
+        let explicit_tool_id = action
+            .tool_call_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        // Captured before the approval gate consumes `pre_decided`.
+        let resuming = pre_decided.is_some();
+        let tool_id = explicit_tool_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let mut tool_ctx = ToolCallContext {
             name: action.tool.clone(),
@@ -300,24 +322,31 @@ impl ToolGate {
         };
 
         // 1. Sync hooks — may rename the tool and/or rewrite arguments.
-        for hook in &self.hooks {
-            match hook.on_before_tool_call(&mut tool_ctx) {
-                ToolCallAction::Continue => {}
-                ToolCallAction::Modify { name, arguments } => {
-                    tool_ctx.name = name;
-                    tool_ctx.arguments = arguments;
-                }
-                ToolCallAction::Reject { reason } => {
-                    return Err(AgentError::Other(format!(
-                        "Tool call rejected by hook: {}",
-                        reason
-                    )));
-                }
-                ToolCallAction::Skip => {
-                    return Ok(ToolOutcome::Done {
-                        observation: "[Skipped by hook]".to_string(),
-                        executed: false,
-                    });
+        //
+        // On an approval resume the action already carries the final tool
+        // name/arguments that the operator approved; re-running a
+        // non-deterministic hook here could execute a different call than the
+        // one recorded in the pending approval, so the hook chain is skipped.
+        if !resuming {
+            for hook in &self.hooks {
+                match hook.on_before_tool_call(&mut tool_ctx) {
+                    ToolCallAction::Continue => {}
+                    ToolCallAction::Modify { name, arguments } => {
+                        tool_ctx.name = name;
+                        tool_ctx.arguments = arguments;
+                    }
+                    ToolCallAction::Reject { reason } => {
+                        return Err(AgentError::Other(format!(
+                            "Tool call rejected by hook: {}",
+                            reason
+                        )));
+                    }
+                    ToolCallAction::Skip => {
+                        return Ok(ToolOutcome::Done {
+                            observation: "[Skipped by hook]".to_string(),
+                            executed: false,
+                        });
+                    }
                 }
             }
         }
@@ -419,6 +448,76 @@ impl ToolGate {
         let input_for_tool = serde_json::to_string(&tool_ctx.arguments)
             .unwrap_or_else(|_| tool_ctx.arguments.to_string());
 
+        // 0.34.0 reliable execution: opt-in tools persist the intent before the
+        // side effect. Missing store / tool-call id is a hard failure, not a
+        // silent fallback to unprotected execution.
+        let reliable_call = match tool.reliability() {
+            ToolReliability::Ordinary => None,
+            _ => {
+                let Some(store) = self.operation_store.as_ref() else {
+                    return Err(AgentError::Resume(format!(
+                        "tool '{}' requires reliable execution, but no operation store is configured",
+                        tool_name
+                    )));
+                };
+                if !self.durable_run_identity && !resuming {
+                    return Err(AgentError::Resume(format!(
+                        "tool '{}' requires reliable execution, but the executor has no durable \
+                         run checkpoint and thread id; configure with_run_checkpointer",
+                        tool_name
+                    )));
+                }
+                let stable_run_id = resume
+                    .and_then(|ctx| ctx.pending.run_id.clone())
+                    .or_else(|| resume.and_then(|ctx| ctx.pending.trace_id.clone()))
+                    .or_else(|| {
+                        root_run
+                            .metadata
+                            .get(crate::executor::agent_loop::RUN_ID_METADATA_KEY)
+                            .and_then(|value| value.as_str())
+                            .map(str::to_string)
+                    })
+                    .or_else(|| Some(root_run.id.to_string()));
+                let run_id = match stable_run_id {
+                    Some(run_id) => run_id,
+                    None if resuming => {
+                        return Err(AgentError::Resume(format!(
+                            "reliable tool '{}' is resuming without a stable run id; refusing to \
+                             execute without de-duplication",
+                            tool_name
+                        )));
+                    }
+                    None => root_run.id.to_string(),
+                };
+                let Some(operation_id) = explicit_tool_id
+                    .as_deref()
+                    .and_then(|tool_call_id| operation_id_for(&run_id, &tool_name, tool_call_id))
+                else {
+                    return Err(AgentError::Resume(format!(
+                        "reliable tool '{}' requires an explicit, stable tool call id",
+                        tool_name
+                    )));
+                };
+                Some((
+                    Arc::clone(store),
+                    ToolOperationContext {
+                        operation_id,
+                        run_id,
+                        tool_name: tool_name.clone(),
+                        tool_call_id: explicit_tool_id.clone().unwrap_or_default(),
+                        attempt: 1,
+                    },
+                ))
+            }
+        };
+
+        // 5b. The call is final here: every modifying hook and the approval
+        // gate have run, and rejected/skipped/denied calls already returned.
+        // Recorders must capture this context, not the pre-hook action.
+        for hook in &self.hooks {
+            hook.on_tool_resolved(&tool_ctx);
+        }
+
         // 6. Tool-level RunTree + chain callbacks (T10 metadata: description + id).
         let mut tool_run = root_run.create_child(
             &tool_name,
@@ -442,15 +541,49 @@ impl ToolGate {
         // the observation instead of executing the tool twice. Anonymous calls
         // (no tool id) cannot be de-duplicated safely, so they are not journaled.
         let journaled = resume.and_then(|ctx| {
-            scoped_journal_key(ctx.pending.trace_id.as_deref(), &tool_ctx.tool_id)
-                .map(|key| (ctx, key))
+            scoped_journal_key(
+                ctx.pending
+                    .run_id
+                    .as_deref()
+                    .or(ctx.pending.trace_id.as_deref()),
+                &tool_ctx.tool_id,
+            )
+            .map(|key| (ctx, key))
         });
         if let Some((ctx, key)) = &journaled {
             if let Err(e) = ctx.store.mark_started(key).await {
                 log::warn!(target: "lc_agents::resume", "failed to journal tool start: {e}");
             }
         }
-        let result = run_tool_with_timeout(tool, input_for_tool.clone(), self.timeout).await;
+        let result = if let Some((store, context)) = &reliable_call {
+            let owner = uuid::Uuid::now_v7().to_string();
+            match execute_reliable(
+                tool.as_ref(),
+                context,
+                input_for_tool.clone(),
+                store.as_ref(),
+                &owner,
+                self.timeout,
+            )
+            .await
+            {
+                Ok(output) => Ok(output),
+                Err(ReliableExecutionError::Tool(error)) => Err(error),
+                Err(ReliableExecutionError::Hard(message)) => {
+                    tool_run.end_with_error(message.clone());
+                    if let Some(ref callbacks) = self.callbacks {
+                        for handler in callbacks.handlers() {
+                            handler.on_tool_error(&tool_run, &message).await;
+                        }
+                    }
+                    // Leave the approval checkpoint in place: the operation may
+                    // have reached the external service.
+                    return Err(AgentError::Resume(message));
+                }
+            }
+        } else {
+            run_tool_with_timeout(tool, input_for_tool.clone(), self.timeout).await
+        };
         let tool_duration_ms = started.elapsed().as_millis();
         let trace = root_run
             .trace_id
@@ -821,6 +954,27 @@ mod tests {
         }
     }
 
+    struct ReliableTool {
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BaseTool for ReliableTool {
+        fn name(&self) -> &str {
+            "reliable"
+        }
+        fn description(&self) -> &str {
+            "reliable simulated side effect"
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok("paid".to_string())
+        }
+        fn reliability(&self) -> ToolReliability {
+            ToolReliability::Idempotent
+        }
+    }
+
     /// Counts how many times it actually ran (FA-31 launch constraint).
     struct CountingTool {
         runs: Arc<AtomicUsize>,
@@ -877,6 +1031,8 @@ mod tests {
             false,
             Some(Duration::from_secs(5)),
             Arc::new(Semaphore::new(3)),
+            None,
+            false,
         );
         let budget = BudgetConfig {
             max_tool_calls: Some(2),
@@ -924,6 +1080,8 @@ mod tests {
             false,
             Some(Duration::from_secs(5)),
             Arc::new(Semaphore::new(2)),
+            None,
+            false,
         );
         let budget = BudgetConfig {
             max_tool_calls: Some(2),
@@ -963,6 +1121,8 @@ mod tests {
             false,
             Some(Duration::from_secs(5)),
             Arc::new(Semaphore::new(3)),
+            None,
+            false,
         );
         // One slot remains (cap 2, base 1): exactly one of the three may run.
         let budget = BudgetConfig {
@@ -1006,6 +1166,8 @@ mod tests {
             false,
             Some(Duration::from_secs(5)),
             Arc::new(Semaphore::new(2)),
+            None,
+            false,
         );
         // Cap of 10: one success (base 0) is well within budget.
         let budget = BudgetConfig {
@@ -1017,5 +1179,88 @@ mod tests {
             .execute_many(&[action("ok")], &root, Some(&budget), Instant::now(), 0)
             .await;
         assert_eq!(result.unwrap(), (vec!["done".to_string()], 1));
+    }
+
+    /// 0.34.0: an opt-in reliable tool persists its operation and a second call
+    /// with the same tool-call id reuses the stored result instead of executing
+    /// the side effect again.
+    #[tokio::test]
+    async fn reliable_tool_deduplicates_through_the_operation_store() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut tools: HashMap<String, Arc<dyn BaseTool>> = HashMap::new();
+        tools.insert(
+            "reliable".to_string(),
+            Arc::new(ReliableTool {
+                runs: Arc::clone(&runs),
+            }),
+        );
+        let store: Arc<dyn crate::reliable::ToolOperationStore> =
+            Arc::new(crate::reliable::MemoryToolOperationStore::new());
+        let gate = ToolGate::from_parts(
+            tools,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(5)),
+            Arc::new(Semaphore::new(1)),
+            Some(store),
+            true,
+        );
+        let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
+        let mut reliable_action = action("reliable");
+        reliable_action.tool_call_id = Some("call-1".to_string());
+
+        let first = gate
+            .execute_one(&reliable_action, &root, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(first, ToolOutcome::Done { executed: true, .. }));
+        let second = gate
+            .execute_one(&reliable_action, &root, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(second, ToolOutcome::Done { executed: true, .. }));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// 0.34.0: a reliable tool without an operation store fails closed before
+    /// the side effect instead of falling back to unprotected execution.
+    #[tokio::test]
+    async fn reliable_tool_without_store_fails_closed() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut tools: HashMap<String, Arc<dyn BaseTool>> = HashMap::new();
+        tools.insert(
+            "reliable".to_string(),
+            Arc::new(ReliableTool {
+                runs: Arc::clone(&runs),
+            }),
+        );
+        let gate = ToolGate::from_parts(
+            tools,
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(5)),
+            Arc::new(Semaphore::new(1)),
+            None,
+            false,
+        );
+        let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
+        let mut reliable_action = action("reliable");
+        reliable_action.tool_call_id = Some("call-1".to_string());
+
+        let result = gate.execute_one(&reliable_action, &root, None, None).await;
+        assert!(matches!(result, Err(AgentError::Resume(_))));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 }

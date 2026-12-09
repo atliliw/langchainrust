@@ -213,6 +213,19 @@ mod tests {
     }
 
     #[test]
+    fn capability_matrix_lists_every_declared_provider() {
+        let markdown = capability_matrix_markdown();
+        for entry in all_provider_capabilities() {
+            assert!(
+                markdown.contains(&format!("| `{}` |", entry.provider)),
+                "capability matrix omitted provider '{}'",
+                entry.provider
+            );
+        }
+        assert!(markdown.contains("Unknown providers"));
+    }
+
+    #[test]
     fn registry_check_uses_provider_defaults() {
         let registry = apply_provider_defaults(ModelRegistry::new());
         let check = registry.check("openai", "unlisted-model", &[Capability::Tools]);

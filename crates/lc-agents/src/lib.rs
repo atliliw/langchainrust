@@ -60,6 +60,10 @@ pub mod graph_tool;
 pub mod plan_execute;
 pub mod policy;
 pub mod react;
+/// Reliable tool execution (0.34.0): stable operation ids, persisted operation
+/// state, optional query/reconcile, plus in-memory and file-backed stores.
+/// Opt-in per tool via [`lc_core::tools::BaseTool::reliability`].
+pub mod reliable;
 pub mod resume;
 pub mod retry;
 pub mod streaming;

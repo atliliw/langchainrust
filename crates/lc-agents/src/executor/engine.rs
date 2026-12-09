@@ -212,6 +212,12 @@ pub struct AgentExecutor {
     /// continue via `resume(decision)`. `None` = off (default).
     pub(crate) resume_store: Option<Arc<dyn ResumeStore>>,
 
+    /// Reliable tool execution (0.34.0): operation state store. A tool that
+    /// declares `Idempotent` or `Recoverable` requires this store; without it
+    /// the executor fails closed rather than executing an unprotected side
+    /// effect. `None` = off (default); ordinary tools are unaffected.
+    pub(crate) operation_store: Option<Arc<dyn crate::reliable::ToolOperationStore>>,
+
     /// Observability sink (v0.20.2): exports one `AgentMetrics` event per run
     /// (invoke / stream / resume). `None` = off (default). Failures are `warn` only.
     pub(crate) metrics_sink: Option<Arc<dyn MetricsSink>>,
@@ -355,6 +361,7 @@ impl AgentExecutor {
             thread_id: None,
             completed_threads: Arc::new(Mutex::new(HashSet::new())),
             resume_store: None,
+            operation_store: None,
             metrics_sink: None,
             cost_tracker: None,
             semantic_memory: None,
@@ -716,6 +723,26 @@ impl AgentExecutor {
         self
     }
 
+    /// Attaches the store used by tools that opt into reliable execution
+    /// (0.34.0).
+    ///
+    /// A tool declaring [`lc_core::tools::ToolReliability::Idempotent`] or
+    /// [`lc_core::tools::ToolReliability::Recoverable`] is refused when this
+    /// store is absent: the executor cannot persist the operation intent before
+    /// the side effect. Ordinary tools are unaffected.
+    ///
+    /// Reliable tools also require a durable run checkpoint + thread id
+    /// ([`Self::with_run_checkpointer`]) so a restarted process can find the
+    /// operation by `run_id`. The streaming path does not persist run
+    /// checkpoints, so it fails reliable tools closed.
+    pub fn with_operation_store(
+        mut self,
+        store: Arc<dyn crate::reliable::ToolOperationStore>,
+    ) -> Self {
+        self.operation_store = Some(store);
+        self
+    }
+
     /// Tool registration validation (P2-2).
     ///
     /// The Agent declares the tool names it may call via `get_allowed_tools()`; when it
@@ -934,6 +961,14 @@ impl AgentExecutor {
                 root_run = root_run.with_metadata("trace_id", json!(tid));
             }
         }
+        // Reliable-operation identity is separate from the trace. New approvals
+        // carry `run_id`; old approvals fall back to their trace id.
+        if let Some(run_id) = pending.run_id.as_deref().or(pending.trace_id.as_deref()) {
+            root_run.metadata.insert(
+                crate::executor::agent_loop::RUN_ID_METADATA_KEY.to_string(),
+                json!(run_id),
+            );
+        }
         // T10: root run is a GenAI agent invocation, not a generic chain.
         root_run = root_run.with_metadata(GEN_AI_OPERATION_NAME, json!("invoke_agent"));
 
@@ -972,7 +1007,10 @@ impl AgentExecutor {
             // Execute the pending tool (inject the given decision; do not re-run the
             // approval handler). If the journal already recorded this tool id as
             // completed, reuse its observation instead of executing twice.
-            let journal_key = scoped_journal_key(pending.trace_id.as_deref(), &pending.tool_id);
+            let journal_key = scoped_journal_key(
+                pending.run_id.as_deref().or(pending.trace_id.as_deref()),
+                &pending.tool_id,
+            );
             let completed = if let Some(key) = &journal_key {
                 store
                     .completed_observation(key)
@@ -1176,12 +1214,14 @@ impl AgentExecutor {
                 // Same completion marker as the invoke path: if the clear fails,
                 // the next run must not resume this finished run's state.
                 let finished = super::run_checkpoint::AgentRunState {
+                    run_id: None,
                     inputs: HashMap::new(),
                     steps: Vec::new(),
                     iteration: 0,
                     tool_calls: metrics.tool_calls,
                     tokens: metrics.total_tokens,
                     completed: true,
+                    pending_actions: Vec::new(),
                 };
                 if let Err(error) = checkpointer.save(thread, &finished).await {
                     log::warn!(
@@ -1620,6 +1660,7 @@ impl AgentExecutor {
             thread_id: self.thread_id.clone(),
             completed_threads: self.completed_threads.clone(),
             resume_store: self.resume_store.clone(),
+            operation_store: self.operation_store.clone(),
             metrics_sink: self.metrics_sink.clone(),
             cost_tracker: self.cost_tracker.clone(),
             semantic_memory: self.semantic_memory.clone(),

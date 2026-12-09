@@ -11,13 +11,18 @@
 //! [`RunCheckpointer`] persists it after every planning round. Re-invoking the
 //! same `thread_id` resumes from the saved state instead of starting over.
 //!
-//! Semantics are **at-least-once** for the in-flight step: the checkpoint is
-//! written before the next planning round, so a crash during a tool call
-//! replays that call. The approval journal in [`crate::resume`] only protects
-//! the *approval-resume* path (which replays the recorded action and its tool
-//! id); a run-checkpoint replay re-plans from the saved steps, so the model
-//! may emit a different tool id and the journal cannot match it. Exactly-once
-//! for an interrupted call therefore requires the approval resume path.
+//! Semantics are **at-least-once** for an ordinary in-flight step: the
+//! checkpoint is written before the next planning round, so a crash during a
+//! tool call replays that call. The approval journal in [`crate::resume`] only
+//! protects the *approval-resume* path (which replays the recorded action and
+//! its tool id); a run-checkpoint replay re-plans from the saved steps, so the
+//! model may emit a different tool id and the journal cannot match it.
+//!
+//! 0.34.0 reliable tools add a second bridge: the checkpoint carries a stable
+//! `run_id`, and the executor reconciles `ToolOperationStore` records for that
+//! run **before** the next planning round. Tools that opted into reliable
+//! execution therefore do not depend on the model re-emitting the same tool
+//! id; ordinary tools keep the at-least-once behavior described above.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -25,11 +30,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::resume::ResumeError;
-use crate::types::AgentStep;
+use crate::types::{AgentAction, AgentStep};
 
 /// Serializable state of an in-progress agent run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRunState {
+    /// Stable identity of the logical run, reused after a process restart.
+    /// `None` for checkpoints written before 0.34.0; such a checkpoint can
+    /// still resume, but reliable-operation recovery cannot match its records.
+    #[serde(default)]
+    pub run_id: Option<String>,
     /// Prompt variables (including `input`).
     pub inputs: HashMap<String, String>,
     /// Completed tool actions + observations.
@@ -44,6 +54,13 @@ pub struct AgentRunState {
     /// not be deleted afterwards must never be resumed as an in-progress run.
     #[serde(default)]
     pub completed: bool,
+    /// Actions planned by the model but not yet applied to `steps`.
+    ///
+    /// A parallel batch is saved as a whole before any member starts, so a
+    /// crash after only some members created operation records does not lose
+    /// the rest of the batch.
+    #[serde(default)]
+    pub pending_actions: Vec<AgentAction>,
 }
 
 /// Persists [`AgentRunState`] for one logical conversation thread.
@@ -162,6 +179,7 @@ mod tests {
         let mut inputs = HashMap::new();
         inputs.insert("input".to_string(), "goal".to_string());
         AgentRunState {
+            run_id: Some("run-1".to_string()),
             inputs,
             steps: vec![AgentStep::new(
                 AgentAction {
@@ -179,6 +197,7 @@ mod tests {
             tool_calls: 1,
             tokens: Some(42),
             completed: false,
+            pending_actions: Vec::new(),
         }
     }
 
@@ -192,6 +211,7 @@ mod tests {
         let reopened = FileRunCheckpointer::new(&dir).unwrap();
         let loaded = reopened.load("thread-1").await.unwrap().unwrap();
         assert_eq!(loaded.iteration, 3);
+        assert_eq!(loaded.run_id.as_deref(), Some("run-1"));
         assert_eq!(loaded.steps.len(), 1);
         reopened.clear("thread-1").await.unwrap();
         assert!(reopened.load("thread-1").await.unwrap().is_none());

@@ -555,7 +555,8 @@ async fn handle_tasks_list_cursor_survives_cursor_task_removal() {
 /// invisible under the current owner filter still positions after its key.
 #[tokio::test]
 async fn handle_tasks_list_cursor_position_respects_filter() {
-    let server = echo_server();
+    // Owner comes from request metadata in this legacy-trust test.
+    let server = echo_server().with_trust_metadata_owner(true);
     let mut tasks = Vec::new();
     for (id, owner) in [("f-a", "alice"), ("f-b", "bob"), ("f-c", "alice")] {
         tasks.push(A2ATask::new(id.to_string(), A2AMessage::user("hi")).with_owner(owner));

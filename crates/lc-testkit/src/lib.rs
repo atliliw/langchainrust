@@ -6,11 +6,14 @@
 //! - [`ReplayProvider`]: replays from the recording file in FIFO order, zero network.
 //! - N2 (v0.25.0): [`golden_dataset`] / [`ReplayPredictor`] sink recordings into
 //!   `lc-evaluation` golden sets and score them offline — the trace → golden → regression loop.
+//! - Agent task evaluation: [`ReplayAgent`] (answer-only replay) and
+//!   [`ExecutorAgent`] + [`ToolRecorder`] (real non-streaming executor tool events).
 //!
 //! Data format and usage are described in `docs/internal/v0.16.0/HARNESS_DESIGN.md` Part A.
 
 #![warn(missing_docs)]
 
+mod agent;
 mod canon;
 mod error;
 mod golden;
@@ -22,6 +25,7 @@ mod replay;
 #[cfg(feature = "wire")]
 pub mod wire;
 
+pub use agent::{ExecutorAgent, ReplayAgent, ToolRecorder};
 pub use canon::assert_json_canonical;
 pub use error::TestkitError;
 pub use golden::{

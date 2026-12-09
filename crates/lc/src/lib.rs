@@ -191,6 +191,7 @@ pub use core::router_llm::{
 pub use core::token_counter::{ModelPricing, TiktokenCounter, TokenCounter, TokenTrackingLLM};
 pub use core::tools::to_tool_definition;
 pub use core::tools::StructuredOutput;
+pub use core::tools::{RecoveryResult, ToolOperationContext, ToolReliability};
 pub use core::{
     // LCEL types
     into_runnable_any,

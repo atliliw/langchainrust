@@ -152,6 +152,13 @@ pub struct PendingApproval {
     pub tool_calls_consumed: usize,
     /// Budget: LLM tokens consumed (None if the agent does not report).
     pub tokens_consumed: Option<usize>,
+    /// Logical run id reused across checkpoint/approval recovery.
+    ///
+    /// Separate from `trace_id`: two independent runs may share one trace, but
+    /// must never share reliable-operation ids. Old checkpoints without this
+    /// field fall back to `trace_id` (legacy behavior).
+    #[serde(default)]
+    pub run_id: Option<String>,
     /// Original run trace_id (reused after recovery to keep tracing continuous).
     pub trace_id: Option<String>,
     /// When true, the recorded tool has already executed (and is journaled);
@@ -1217,6 +1224,7 @@ mod tests {
             iteration: 3,
             tool_calls_consumed: 4,
             tokens_consumed: Some(128),
+            run_id: None,
             trace_id: Some("trace-1".to_string()),
             skip_tool: false,
         }
