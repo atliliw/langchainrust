@@ -235,12 +235,21 @@ jobs:
             ${{ runner.os }}-${{ matrix.rust }}-cargo-
 
       # `cargo test` builds everything it needs; a separate `cargo build`
-      # duplicated a large part of the compile and pushed the macOS job past
-      # the runner's 15-minute cancellation window.
-      - name: Run tests
+      # duplicated a large part of the compile. macOS runners also enforce a
+      # hard 15-minute cap in this repository, and the integration/doc-test
+      # binaries push the workspace test job past it. Ubuntu and Windows run
+      # the full suite; macOS runs the library tests only.
+      - name: Run tests (full)
+        if: matrix.os != 'macos-latest'
         run: cargo test --workspace --no-fail-fast --verbose
         env:
           # Run tests against mocked data; no real API key required
+          OPENAI_API_KEY: test-key
+
+      - name: Run library tests (macOS runner time cap)
+        if: matrix.os == 'macos-latest'
+        run: cargo test --workspace --lib --no-fail-fast --verbose
+        env:
           OPENAI_API_KEY: test-key
 
       # --all-features enables feature-gated deps (ort-sys etc., requiring
