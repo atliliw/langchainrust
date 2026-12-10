@@ -234,11 +234,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.rust }}-cargo-
 
-      - name: Build
-        run: cargo build --verbose
-
+      # `cargo test` builds everything it needs; a separate `cargo build`
+      # duplicated a large part of the compile and pushed the macOS job past
+      # the runner's 15-minute cancellation window.
       - name: Run tests
-        run: cargo test --verbose
+        run: cargo test --workspace --no-fail-fast --verbose
         env:
           # Run tests against mocked data; no real API key required
           OPENAI_API_KEY: test-key
