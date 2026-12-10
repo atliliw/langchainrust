@@ -78,7 +78,7 @@ pub use vision_qwen::{
 pub use fastembed_emb::FastEmbedEmbeddings;
 
 #[cfg(feature = "local-candle")]
-pub use candle_emb::{CandleEmbeddings, CandleEmbeddingsBuilder, Quantization};
+pub use candle_emb::{CandleEmbeddings, CandleEmbeddingsBuilder, HfHubFetcher, Quantization};
 
 /// Debug wrapper that always prints `[REDACTED]`, never the wrapped value.
 ///

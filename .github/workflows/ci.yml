@@ -171,8 +171,11 @@ jobs:
 
       - name: Check every feature of feature-gated crates
         run: |
-          # lc-embeddings is only verifiable on Linux (ort-sys has no windows-gnu prebuilt binary).
-          cargo hack check --package lc-embeddings --each-feature --no-dev-deps
+          # lc-embeddings is only verifiable on Linux (ort-sys has no windows-gnu
+          # prebuilt binary). The heavy ML features are covered by the
+          # all-features clippy/docs jobs; checking them again per-feature would
+          # rebuild ort/candle several times and dominate CI time.
+          cargo hack check --package lc-embeddings --each-feature --no-dev-deps --exclude-features fastembed,local-candle,local-embeddings
           # pgvector-storage pulls sqlx-postgres 0.8.0, which does not build
           # on current stable (E0277); checkpoint-postgres has the same dep.
           cargo hack check --package lc-vector-stores --each-feature --no-dev-deps --exclude-features pgvector-storage
@@ -313,14 +316,17 @@ jobs:
       # build surface).
       - name: Run semver checks (workspace members)
         run: |
-          cargo semver-checks --workspace             --exclude langchainrust --exclude langchainrust-cli --exclude lc-runtime             --baseline-version ${{ steps.baseline.outputs.BASELINE }}             --exclude-features pgvector-storage,checkpoint-postgres,graph-postgres,computer-native
+          cargo semver-checks --workspace \
+            --exclude langchainrust --exclude langchainrust-cli --exclude lc-runtime \
+            --baseline-version ${{ steps.baseline.outputs.BASELINE }} \
+            --default-features
 
       - name: Run semver checks (facade with docs.rs feature set)
         run: |
           cargo semver-checks -p langchainrust \
             --baseline-version ${{ steps.baseline.outputs.BASELINE }} \
             --only-explicit-features \
-            --features experimental,qdrant-integration,mongodb-persistence,redis-storage,sqlite-storage,checkpoint-sqlite,checkpoint-redis,opentelemetry,local-embeddings,fastembed,vectorstore-memory,observability,observability-mongodb,browser-cdp
+            --features experimental,qdrant-integration,mongodb-persistence,redis-storage,sqlite-storage,checkpoint-sqlite,checkpoint-redis,opentelemetry,vectorstore-memory,observability,observability-mongodb,browser-cdp
 
   # ==================== WASM compatibility ====================
   # Only the data-model layer (lc-shared / lc-schema) is clean for

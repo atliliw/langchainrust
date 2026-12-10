@@ -86,7 +86,8 @@ pub enum Quantization {
 ///
 /// Mirrors the `with_*` builder style used by the sibling providers
 /// (`OpenAIEmbeddings::new(..).with_model(..)`, ...). The model is built on
-/// [`CandleEmbeddingsBuilder::build`], so call [`with_quantization`] before it.
+/// [`CandleEmbeddingsBuilder::build`], so call
+/// [`CandleEmbeddingsBuilder::with_quantization`] before it.
 ///
 /// ```
 /// # use lc_embeddings::{CandleEmbeddingsBuilder, Quantization};
@@ -349,7 +350,7 @@ impl ModelFetcher for HfHubFetcher {
             ))
         })?;
         for file in spec.layout.required_files() {
-            let downloaded = repo.get(*file).map_err(hf_err)?;
+            let downloaded = repo.get(file).map_err(hf_err)?;
             let target = dir.join(file);
             std::fs::copy(&downloaded, &target).map_err(|e| {
                 EmbeddingError::Config(format!(

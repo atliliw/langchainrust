@@ -925,12 +925,11 @@ mod tests {
     #[tokio::test]
     async fn discovery_rejects_cross_host_redirect() {
         // The server 302s from `http://127.0.0.1:PORT/origin` to
-        // `http://127.0.0.2:PORT/final`. `127.0.0.2` is the standard loopback
-        // alias: a *different host string* than `127.0.0.1` (so the same-host
-        // guard fires), yet plain IPv4 loopback on every platform — unlike a
-        // `localhost` target whose `::1`/`127.0.0.1` resolution order can fail
-        // to connect in some environments *before* any response is returned,
-        // which would skip the same-host guard entirely.
+        // `http://localhost:PORT/final`. This is a different host string, so
+        // the same-host guard fires, while the dual-stack listener accepts
+        // either resolved loopback address. (Do not use 127.0.0.2: macOS does
+        // not route it to the loopback listener, so the redirect would fail
+        // before the guard could inspect the response URL.)
         let (origin_url, handle) = {
             use socket2::{Domain, Protocol, Socket as Sock, Type};
             // Bind a dual-stack (`::` / v6only=false) listener so the redirect
@@ -945,7 +944,7 @@ mod tests {
             std_listener.set_nonblocking(true).unwrap();
             let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
             let port = listener.local_addr().unwrap().port();
-            let local_final = format!("http://127.0.0.2:{port}/final");
+            let local_final = format!("http://localhost:{port}/final");
             let task = tokio::spawn(async move {
                 loop {
                     let (mut sock, _) = match listener.accept().await {
