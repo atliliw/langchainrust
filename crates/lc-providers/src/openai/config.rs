@@ -52,7 +52,7 @@ pub struct OpenAIConfig {
     ///
     /// Held as a [`SensitiveString`] so `Debug`/`Display` can never render it;
     /// read the plaintext only via
-    /// [`expose_secret`](lc_core::SensitiveString::expose_secret).
+    /// [the secret accessor](lc_core::SensitiveString::expose_secret).
     pub api_key: SensitiveString,
     /// Base URL of the OpenAI-compatible API endpoint.
     pub base_url: String,
@@ -97,7 +97,7 @@ pub struct OpenAIConfig {
     /// Provider-agnostic prompt-cache request (see [`lc_core::PromptCache`]).
     ///
     /// OpenAI caches automatically, so only
-    /// [`key`](lc_core::PromptCache::key) is mapped — it becomes the request's
+    /// [the cache key](lc_core::PromptCache::key) is mapped — it becomes the request's
     /// `prompt_cache_key`, routing related requests to the same cache bucket.
     /// The `ttl` and last-message breakpoint settings have no OpenAI
     /// equivalent and are silently ignored. `None` (default) omits the field
@@ -303,7 +303,7 @@ impl OpenAIConfig {
 
     /// Sets an engine-side structured-output constraint from a raw JSON Schema.
     ///
-    /// Unlike [`OpenAIChat::with_json_schema_output`](crate::OpenAIChat::with_json_schema_output)
+    /// Unlike [OpenAI's JSON-schema output](crate::OpenAIChat::with_json_schema_output)
     /// this needs no Rust type: the caller passes the schema it already has.
     /// When the schema requests strict mode, it is normalized for OpenAI
     /// (`additionalProperties: false`, every property required) before being
@@ -371,7 +371,7 @@ impl OpenAIConfig {
         self
     }
 
-    /// Fills `capabilities` from a [`ModelRegistry`](lc_core::ModelRegistry).
+    /// Fills `capabilities` from a [the model registry](lc_core::ModelRegistry).
     ///
     /// Exact model entries win, then the provider default. An undeclared model
     /// leaves `capabilities` untouched (unknown never means "supports all").

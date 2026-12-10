@@ -48,6 +48,8 @@ GITGREP=(grep -rn --exclude-dir=target --exclude-dir=.git)
 KNOWN_ACCEPTED_KEYS=(
   "sk-6eb65fcf5d17491ca10b984efe1f43e7"   # 用户接受的真实 key(例程/测试夹具)
   "sk-abcdefghijklmnopqrstuvwxyz123456"   # 测试夹具假 key
+  "sk-9876543210abcdefghijklmnopqrstuvwxyz123456" # guardrails 测试夹具假 key
+  "sk-abcdef1234567890"                   # provider 清洗测试夹具假 key
 )
 
 # ---------------------------------------------------------------------------
@@ -56,6 +58,14 @@ KNOWN_ACCEPTED_KEYS=(
 # ---------------------------------------------------------------------------
 A2_ALLOW_FILES=(
   "crates/lc-vector-stores/src/pgvector.rs"
+)
+
+# ---------------------------------------------------------------------------
+# A3 已接受文件(人工复核:Chrome 安装路径候选是固定 OS 路径,不含用户输入;
+# 用于定位本机 chrome.exe,不读取任意用户路径)。
+# ---------------------------------------------------------------------------
+A3_ALLOW_FILES=(
+  "crates/lc-tools/src/browser/mod.rs"
 )
 
 # ---------------------------------------------------------------------------
@@ -94,6 +104,15 @@ filter_a2() { # 过滤已接受文件
     [ -z "$line" ] && continue
     local f="${line%%:*}" allowed=false
     for a in "${A2_ALLOW_FILES[@]}"; do [ "$f" = "$a" ] && allowed=true; done
+    if $allowed; then printf '%s  [allowlisted]\n' "$line"; else printf '%s\n' "$line"; fi
+  done
+}
+
+filter_a3() { # 过滤已接受文件
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    local f="${line%%:*}" allowed=false
+    for a in "${A3_ALLOW_FILES[@]}"; do [ "$f" = "$a" ] && allowed=true; done
     if $allowed; then printf '%s  [allowlisted]\n' "$line"; else printf '%s\n' "$line"; fi
   done
 }
@@ -137,7 +156,7 @@ echo
 
 # ---- A3 (BLOCK) 路径拼接 + 读取 ------------------------------------------
 # 文件操作直接吃 format!/拼接路径,无 normalize/沙箱校验 → 路径穿越面。
-A3_HITS="$("${GITGREP[@]}" -E '(read_to_string|fs::read|fs::write|fs::File::open|File::open|std::fs::)[[:space:]]*\([[:space:]]*(format!|concat!)|PathBuf::from\([^)]*\)[[:space:]]*\.join\(' --include='*.rs' "${SCAN_DIRS[@]}" 2>/dev/null || true)"
+A3_HITS="$("${GITGREP[@]}" -E '(read_to_string|fs::read|fs::write|fs::File::open|File::open|std::fs::)[[:space:]]*\([[:space:]]*(format!|concat!)|PathBuf::from\([^)]*\)[[:space:]]*\.join\(' --include='*.rs' "${SCAN_DIRS[@]}" 2>/dev/null | filter_a3 || true)"
 report A3 BLOCK '路径拼接后文件操作(需 normalize/沙箱)' "$A3_HITS"
 echo
 

@@ -115,10 +115,7 @@ impl SseByteFramer {
         // trailer (a single O(trailer) move per push).
         let mut events = Vec::new();
         let mut start = 0usize;
-        loop {
-            let Some((sep_len, end)) = find_event_end(&self.buf[start..]) else {
-                break;
-            };
+        while let Some((sep_len, end)) = find_event_end(&self.buf[start..]) {
             let end_abs = start + end;
             events.push(format!(
                 "{}\n\n",

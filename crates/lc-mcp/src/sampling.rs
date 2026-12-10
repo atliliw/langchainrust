@@ -324,6 +324,7 @@ impl SamplingGuard {
     /// assert_eq!(guard.release_tokens(10), 10); // 20 - 10
     /// assert_eq!(guard.release_tokens(999), 0); // saturate at zero
     /// ```
+    #[allow(deprecated)] // `fetch_update` is the MSRV 1.85 name; renamed `try_update` in 1.100
     pub fn release_tokens(&self, n: usize) -> usize {
         let _ = self
             .tokens_used

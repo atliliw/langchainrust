@@ -22,7 +22,17 @@ use lc_core::tools::{BaseTool, Tool, ToolError};
 
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex_lower(&digest)
+}
+
+/// Lowercase hex without building one `String` per byte.
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
 }
 
 fn hmac_sha256(key: &[u8], data: &str) -> Vec<u8> {
@@ -119,10 +129,13 @@ pub fn sign_v4(request: &SigV4Request<'_>) -> Vec<(String, String)> {
     }
     headers.sort_by(|left, right| left.0.cmp(&right.0));
 
-    let canonical_headers: String = headers
-        .iter()
-        .map(|(name, value)| format!("{name}:{value}\n"))
-        .collect();
+    let mut canonical_headers = String::new();
+    {
+        use std::fmt::Write as _;
+        for (name, value) in &headers {
+            let _ = writeln!(canonical_headers, "{name}:{value}");
+        }
+    }
     let signed_headers = headers
         .iter()
         .map(|(name, _)| name.as_str())
@@ -151,10 +164,7 @@ pub fn sign_v4(request: &SigV4Request<'_>) -> Vec<(String, String)> {
     key = hmac_sha256(&key, request.region);
     key = hmac_sha256(&key, request.service);
     key = hmac_sha256(&key, "aws4_request");
-    let signature = hmac_sha256(&key, &string_to_sign)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let signature = hex_lower(&hmac_sha256(&key, &string_to_sign));
 
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",

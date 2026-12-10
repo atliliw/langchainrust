@@ -83,7 +83,7 @@ pub struct ResponsesConfig {
     /// Built-in tools to include in every request.
     pub builtin_tools: Vec<BuiltinTool>,
     /// Locally-executed function tools bound via
-    /// [`ResponsesModel::bind_tools`](crate::openai::responses::model::ResponsesModel::bind_tools).
+    /// [binding tools on ResponsesModel](crate::openai::responses::model::ResponsesModel::bind_tools).
     pub tools: Vec<ToolDefinition>,
 }
 

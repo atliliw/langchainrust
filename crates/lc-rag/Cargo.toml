@@ -29,6 +29,10 @@ csv = "1.3"
 fnv = "1"
 pdf-extract = "0.7"
 zip = "2"
+# zip 2.4 pulls deflate64 ^0.1.9; 0.1.10+ uses `unbounded_shr`, which is
+# unstable on the workspace MSRV (1.85). Pin the last MSRV-compatible release
+# so consumers on Rust 1.85 do not resolve to 0.1.12.
+deflate64 = "=0.1.9"
 
 # B4: optional Postgres graph-snapshot backend.
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"], optional = true }

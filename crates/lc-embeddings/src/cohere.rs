@@ -4,10 +4,10 @@
 //! Uses Cohere's v2/embed endpoint for generating text embeddings.
 
 use async_trait::async_trait;
-use lc_core::http::{HttpClient, RequestOptions};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::retry::{embedding_client, post_json_with_retry, DEFAULT_RETRY};
 use crate::{EmbeddingError, Embeddings};
 
 /// Default Cohere embedding model.
@@ -171,7 +171,7 @@ impl CohereEmbeddingsBody {
 /// Cohere embedding provider.
 pub struct CohereEmbeddings {
     config: CohereEmbeddingsConfig,
-    http: HttpClient,
+    client: reqwest::Client,
     dimension: usize,
 }
 
@@ -196,12 +196,9 @@ impl CohereEmbeddings {
             ));
         }
         let dimension = Self::dimension_for(&config.model)?;
-        let http = HttpClient::api()
-            .build()
-            .map_err(|e| EmbeddingError::Config(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             config,
-            http,
+            client: embedding_client(),
             dimension,
         })
     }
@@ -223,25 +220,6 @@ impl CohereEmbeddings {
         Self::new(config)
     }
 
-    /// Per-request options: bearer auth (the unified client defaults to
-    /// `no_proxy()`, matching this client's historical behavior).
-    fn request_options(&self) -> RequestOptions {
-        RequestOptions::new().bearer(self.config.api_key.clone())
-    }
-
-    /// Maps unified-layer errors onto [`EmbeddingError`]: an error status keeps
-    /// its status code and body text; transport/timeout/build errors collapse
-    /// to [`EmbeddingError::HttpError`].
-    fn map_http_error(err: lc_core::http::HttpError) -> EmbeddingError {
-        match err {
-            lc_core::http::HttpError::Status { status, body }
-            | lc_core::http::HttpError::Api(lc_core::http::ApiError { status, body, .. }) => {
-                EmbeddingError::ApiError(format!("HTTP {status}: {body}"))
-            }
-            other => EmbeddingError::HttpError(other.to_string()),
-        }
-    }
-
     /// Posts one `/embed` request for a chunk of at most [`COHERE_MAX_BATCH`]
     /// texts and returns one float vector per text, order preserved.
     async fn embed_chunk(
@@ -257,17 +235,33 @@ impl CohereEmbeddings {
             "embedding_types": ["float"],
         });
 
-        // The unified layer retries the closed retryable-status set (429/5xx);
-        // POST bodies are only re-sent per the pre-dispatch safety default.
-        let response = self
-            .http
-            .post_json_with(&url, &body, self.request_options())
+        // P2-5: the shared embedding retry helper replays only 429 (provably
+        // pre-dispatch) and connect-phase failures; 5xx is not replayed to
+        // avoid double-billing a non-idempotent embedding POST.
+        let response = post_json_with_retry(
+            &self.client,
+            &url,
+            &self.config.api_key,
+            &body,
+            &DEFAULT_RETRY,
+        )
+        .await
+        .map_err(|e| EmbeddingError::HttpError(e.to_string()))?;
+
+        let status = response.status();
+        let response_body = response
+            .text()
             .await
-            .map_err(Self::map_http_error)?;
+            .map_err(|e| EmbeddingError::HttpError(format!("failed to read response body: {e}")))?;
+        if !status.is_success() {
+            return Err(EmbeddingError::ApiError(format!(
+                "HTTP {status}: {response_body}"
+            )));
+        }
 
         let embed_response: CohereEmbedResponse =
-            serde_json::from_str(&response.body).map_err(|e| {
-                let preview: String = response.body.chars().take(200).collect();
+            serde_json::from_str(&response_body).map_err(|e| {
+                let preview: String = response_body.chars().take(200).collect();
                 EmbeddingError::ParseError(format!("{e} - body: {preview}"))
             })?;
 

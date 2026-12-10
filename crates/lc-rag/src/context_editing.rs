@@ -523,8 +523,8 @@ fn jaccard(a: &str, b: &str) -> f32 {
     if sa.is_empty() || sb.is_empty() {
         return 0.0;
     }
-    let inter = sa.intersection(&sb).count() as usize;
-    let union = sa.union(&sb).count() as usize;
+    let inter = sa.intersection(&sb).count();
+    let union = sa.union(&sb).count();
     inter as f32 / union as f32
 }
 

@@ -767,7 +767,7 @@ mod tests {
         vars.insert("name", "Alice");
 
         let messages = template.format_strict(&vars).unwrap();
-        assert_eq!(messages[0].content, "你好，小明！");
+        assert_eq!(messages[0].content, "你好，Alice！");
     }
 
     #[test]

@@ -26,11 +26,11 @@
 name: CI - Services (live backends)
 
 on:
-  push:
-    branches: [ main, master, develop ]
-  pull_request:
-    branches: [ main, master, develop ]
-  # 也可手动在仓库 Actions 页触发,方便用户带真后端复跑某一路。
+  # Live-backend tests are environment-dependent (Docker services, image
+  # versions, network). Run them nightly and on demand rather than on every
+  # push/PR, so they do not block the main CI badge.
+  schedule:
+    - cron: '0 3 * * *'  # 03:00 UTC daily
   workflow_dispatch:
 
 env:

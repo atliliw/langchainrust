@@ -589,7 +589,7 @@ impl OpenAIChat {
     /// Equivalent to
     /// `with_response_format(ResponseFormat::from_output(output))` — the
     /// schema is normalized for OpenAI strict mode when
-    /// [`JsonSchemaOutput::is_strict`](lc_core::JsonSchemaOutput::is_strict) is
+    /// [the strictness flag](lc_core::JsonSchemaOutput::is_strict) is
     /// set. The parsed JSON comes back in `LLMResult.content`; use
     /// [`serde_json::from_str`] to decode it.
     pub fn with_json_schema_output_raw(mut self, output: lc_core::JsonSchemaOutput) -> Self {

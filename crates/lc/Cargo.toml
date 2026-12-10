@@ -66,7 +66,7 @@ tokio-test = "0.4"
 tempfile = "3.0"
 # Used by the offline loader example to build XLSX/PPTX/EPUB fixtures.
 zip = "2"
-wiremock = "0.6"
+wiremock = "=0.6.4"  # 0.6.5 uses let-chains, unstable on MSRV 1.85
 criterion = "0.5"
 # v0.31.0: `examples/openai_server.rs` serves the OpenAI-compatible router.
 axum = "0.8"

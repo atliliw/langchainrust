@@ -489,7 +489,7 @@ mod tests {
         vars.insert("name", "Alice");
 
         let result = template.format(&vars).unwrap();
-        assert_eq!(result, "你好，小明！");
+        assert_eq!(result, "你好，Alice！");
     }
 
     #[test]
@@ -501,7 +501,7 @@ mod tests {
         vars.insert("day", "Monday");
 
         let result = template.format(&vars).unwrap();
-        assert_eq!(result, "早上好，小红！今天是星期一。");
+        assert_eq!(result, "Good morning，Bob！今天是Monday。");
     }
 
     #[test]
@@ -582,7 +582,7 @@ mod tests {
         let mut vars = HashMap::new();
         vars.insert("name", "Alice");
 
-        assert_eq!(template.format_strict(&vars).unwrap(), "你好，小明！");
+        assert_eq!(template.format_strict(&vars).unwrap(), "你好，Alice！");
     }
 
     #[test]
@@ -635,7 +635,7 @@ mod tests {
         vars.insert("name".to_string(), "Alice".to_string());
 
         let result = template.invoke(vars, None).await.unwrap();
-        assert_eq!(result, "你好，小明！");
+        assert_eq!(result, "你好，Alice！");
     }
 
     #[tokio::test]

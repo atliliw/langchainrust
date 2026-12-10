@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 /// Generic endpoint label used when no preset is selected.
 pub(crate) const LABEL_GENERIC: &str = "openai-compatible";
-/// Groq endpoint label (surfaced in [`ProviderError`](crate::ProviderError)).
+/// Groq endpoint label (surfaced in [the provider error type](crate::ProviderError)).
 pub(crate) const LABEL_GROQ: &str = "groq";
 /// OpenRouter endpoint label.
 pub(crate) const LABEL_OPENROUTER: &str = "openrouter";
@@ -128,9 +128,9 @@ pub fn vertex_base_url(project: &str, location: &str) -> String {
 ///
 /// Construct either explicitly for a private/self-hosted endpoint
 /// ([`OpenAICompatibleConfig::new`], keyless by default — opt in with
-/// [`with_api_key`](Self::with_api_key)), or through a hosted preset
-/// ([`groq`](Self::groq) / [`openrouter`](Self::openrouter) /
-/// [`xai`](Self::xai)).
+/// [the API-key builder](Self::with_api_key)), or through a hosted preset
+/// ([the Groq preset](Self::groq) / [the OpenRouter preset](Self::openrouter) /
+/// [the xAI preset](Self::xai)).
 #[derive(Clone)]
 pub struct OpenAICompatibleConfig {
     /// Bearer token. `None` sends no `Authorization` header at all
@@ -193,7 +193,7 @@ impl OpenAICompatibleConfig {
     ///
     /// Keyless by default — many local servers ignore auth, and no
     /// `Authorization` header is sent until
-    /// [`with_api_key`](Self::with_api_key) is called.
+    /// [the API-key builder](Self::with_api_key) is called.
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             api_key: None,

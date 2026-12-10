@@ -11,7 +11,7 @@
 //! - **Self-hosted/private endpoints** (vLLM, LM Studio, SGLang, Ollama's
 //!   `/v1` shim, internal gateways) via
 //!   [`OpenAICompatibleConfig::new`] — keyless by default, with
-//!   [`with_api_key`](OpenAICompatibleConfig::with_api_key) and arbitrary
+//!   [the API-key builder](OpenAICompatibleConfig::with_api_key) and arbitrary
 //!   [extra headers](OpenAICompatibleConfig::with_extra_header) when the
 //!   deployment needs them.
 //!
@@ -19,7 +19,7 @@
 //! DeepSeek/Qwen/Moonshot pattern), presets differ only in config: base URL,
 //!   auth, default model, and the error label. Streaming, function calling,
 //! engine-side structured output, retries and callbacks all come from the
-//! shared [`OpenAIChat`](crate::openai::OpenAIChat) implementation.
+//! shared [the compatible chat implementation](crate::openai::OpenAIChat) implementation.
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
@@ -69,7 +69,7 @@ use crate::openai::{OpenAIChat, OpenAIError, StructuredOutputMethod};
 
 /// Chat client for any OpenAI-compatible endpoint.
 ///
-/// Construct via [`OpenAICompatibleConfig`] — [`new`](Self::new) for a custom
+/// Construct via [`OpenAICompatibleConfig`] — [the constructor](Self::new) for a custom
 /// endpoint or one of the `*_from_env` preset constructors.
 #[derive(Clone)]
 pub struct OpenAICompatibleChat {

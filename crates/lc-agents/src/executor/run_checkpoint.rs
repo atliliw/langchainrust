@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::resume::ResumeError;
+use crate::resume::{hex_encode, ResumeError};
 use crate::types::{AgentAction, AgentStep};
 
 /// Serializable state of an in-progress agent run.
@@ -96,11 +96,7 @@ impl FileRunCheckpointer {
     }
 
     fn path(&self, thread_id: &str) -> PathBuf {
-        let key: String = thread_id
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let key = hex_encode(thread_id.as_bytes());
         self.dir.join(format!("{key}.json"))
     }
 }

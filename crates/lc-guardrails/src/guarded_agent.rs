@@ -832,12 +832,18 @@ mod tests {
         let mut g = GuardedAgent::from_chain(chain, config);
 
         let mut first = g.invoke_stream("q".to_string()).await.unwrap();
-        // Start stream 1 and consume one chunk, leaving its buffer active.
-        let _ = first.next().await;
+        // Start stream 1 and consume one chunk, leaving its buffer active. The
+        // consumed chunk belongs to the first stream's output, so keep it and
+        // prepend it after draining the rest.
+        let mut first_prefix = String::new();
+        if let Some(Ok(chunk)) = first.next().await {
+            first_prefix.push_str(&chunk.token);
+        }
 
         let mut second = g.invoke_stream("q".to_string()).await.unwrap();
         let (second_text, second_finals) = drain(&mut second).await;
-        let (first_text, first_finals) = drain(&mut first).await;
+        let (first_rest, first_finals) = drain(&mut first).await;
+        let first_text = format!("{first_prefix}{first_rest}");
 
         assert_eq!(second_text, "call [REDACTED_PHONE] end");
         assert_eq!(second_finals, 1);

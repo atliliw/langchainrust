@@ -379,9 +379,8 @@ async fn deep_research_research_forwards_config_to_planning_calls() {
     assert_eq!(seen, vec![Some(h.manager_ptr), Some(h.manager_ptr)]);
 }
 
-/// T6 site 7: AdaptiveRAG routing call (adaptive_rag/mod.rs) carries config.
-/// The no-retrieval *generation* call deliberately stays untraced
-/// (`chat_with_system` has no config parameter; out of T6 scope).
+/// T6 site 7: both the AdaptiveRAG routing call and the no-retrieval generation
+/// call carry the config (v0.23.0 forwards it to every LLM call).
 struct EmptyRetriever;
 
 #[async_trait]
@@ -418,12 +417,12 @@ async fn adaptive_rag_routing_forwards_config() {
         .expect("adaptive invoke ok");
     assert_eq!(result.answer, "direct knowledge answer");
 
-    // Exactly the routing call was traced: one LLM pair...
-    assert_eq!(h.recorder.starts.lock().unwrap().len(), 1);
-    assert_eq!(h.recorder.ends.lock().unwrap().len(), 1);
-    // ...the router saw the manager, the untraced generation saw None.
+    // Both the routing and the generation call were traced.
+    assert_eq!(h.recorder.starts.lock().unwrap().len(), 2);
+    assert_eq!(h.recorder.ends.lock().unwrap().len(), 2);
+    // ...and both saw the same callback manager.
     let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen, vec![Some(h.manager_ptr), None]);
+    assert_eq!(seen, vec![Some(h.manager_ptr), Some(h.manager_ptr)]);
 }
 
 /// T6 site 8: `StreamingFunctionCallingAgent::invoke_stream_with_config`

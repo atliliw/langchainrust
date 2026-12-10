@@ -331,12 +331,10 @@ fn first_divergence(
             return Some(MessageDiff::FieldsDiffer { at: i, fields });
         }
     }
-    if request.len() < recorded.len() {
-        Some(MessageDiff::RequestShorter { at: request.len() })
-    } else if request.len() > recorded.len() {
-        Some(MessageDiff::RequestLonger { at: recorded.len() })
-    } else {
-        None
+    match request.len().cmp(&recorded.len()) {
+        std::cmp::Ordering::Less => Some(MessageDiff::RequestShorter { at: request.len() }),
+        std::cmp::Ordering::Greater => Some(MessageDiff::RequestLonger { at: recorded.len() }),
+        std::cmp::Ordering::Equal => None,
     }
 }
 

@@ -259,10 +259,10 @@ mod tests {
     use super::*;
     use lc_core::model_registry::{StructuredFallback, VisionFallback};
 
-    fn gate<'a>(
+    fn gate(
         capabilities: Option<ModelCapabilities>,
-        policy: &'a CapabilityPolicy,
-    ) -> CapabilityGate<'a> {
+        policy: &CapabilityPolicy,
+    ) -> CapabilityGate<'_> {
         CapabilityGate {
             provider: "test",
             model: "model",

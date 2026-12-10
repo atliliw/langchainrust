@@ -108,6 +108,16 @@ const BLOCKED_SUFFIX: &str = ".blocked";
 ///
 /// Both outcomes defeat the single-owner TTL, so refresh after every successful
 /// claim rename.
+/// Encodes bytes as lowercase hex without allocating one `String` per byte.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
 fn refresh_claim_mtime(path: &Path) -> std::io::Result<()> {
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     file.set_modified(SystemTime::now())
@@ -460,11 +470,7 @@ impl FileResumeStore {
         let key = if tool_id.is_empty() {
             "anonymous".to_string()
         } else {
-            tool_id
-                .as_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect()
+            hex_encode(tool_id.as_bytes())
         };
         self.journal_dir().join(format!("{key}.{suffix}"))
     }
