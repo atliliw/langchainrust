@@ -4,7 +4,7 @@
 
 ```toml
 [dependencies]
-langchainrust = "0.33"
+langchainrust = "0.34"
 ```
 
 The default build enables `graph` (LangGraph + `ApprovalGate`) and the five
@@ -20,7 +20,7 @@ LangChainRust uses feature flags to keep the default build lean:
 
 ```toml
 [dependencies.langchainrust]
-version = "0.33"
+version = "0.34"
 features = ["qdrant-integration"]  # Optional features
 ```
 
@@ -67,9 +67,9 @@ You can also use individual crates directly:
 
 ```toml
 [dependencies]
-lc-core = "0.33"
-lc-providers = "0.33"
-lc-agents = "0.33"
+lc-core = "0.34"
+lc-providers = "0.34"
+lc-agents = "0.34"
 ```
 
 ## Environment Variables

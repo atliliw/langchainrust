@@ -6,7 +6,7 @@ all in pure Rust.
 
 ## Start here
 
-- [0.33.0 Upgrade & Operations](migration/v0.32-to-v0.33.md) — capabilities, runtime, decision records, evaluation, and migration
+- [0.34.0 Upgrade & Operations](migration/v0.33-to-v0.34.md) — reliable tool execution, Agent-task evaluation, and migration
 - [Quick Start](quick-start.md) — a working agent in 5 minutes (Rust or Python)
 - [Installation](installation.md) — versions, feature flags, MSRV
 - [CLI (`lc`)](cli.md) — scaffold, run, serve, evaluate

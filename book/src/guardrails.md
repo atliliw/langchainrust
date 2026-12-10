@@ -1,7 +1,7 @@
 # Guardrails
 
 > **Cargo feature (v0.31+):** opt-in. Enable it with
-> `langchainrust = { version = "0.33", features = ["guardrails"] }`.
+> `langchainrust = { version = "0.34", features = ["guardrails"] }`.
 
 Guardrails provide input/output validation to protect production agents from malicious input and sensitive information leakage.
 

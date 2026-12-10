@@ -61,6 +61,13 @@ pub struct AgentRunState {
     /// the rest of the batch.
     #[serde(default)]
     pub pending_actions: Vec<AgentAction>,
+    /// Tool-call IDs whose observation has already been folded into the run.
+    ///
+    /// This survives context compaction, which may remove the corresponding
+    /// `steps`; recovery must not mistake a compacted operation for an
+    /// unapplied one.
+    #[serde(default)]
+    pub applied_tool_calls: Vec<String>,
 }
 
 /// Persists [`AgentRunState`] for one logical conversation thread.
@@ -198,6 +205,7 @@ mod tests {
             tokens: Some(42),
             completed: false,
             pending_actions: Vec::new(),
+            applied_tool_calls: Vec::new(),
         }
     }
 

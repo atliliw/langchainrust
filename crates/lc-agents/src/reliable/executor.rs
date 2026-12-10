@@ -5,6 +5,7 @@ use super::{
 use lc_core::tools::{BaseTool, RecoveryResult, ToolError, ToolOperationContext, ToolReliability};
 use lc_shared::decision::content_hash;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::Duration;
 
 /// Derives the stable id for one logical tool call.
@@ -122,11 +123,14 @@ pub async fn execute_reliable(
             });
         }
         ToolOperationState::Failed => {
-            return Err(ReliableExecutionError::Tool(ToolError::ExecutionFailed(
-                record
-                    .error
-                    .unwrap_or_else(|| "previous operation failed".to_string()),
-            )));
+            return Err(ReliableExecutionError::Tool {
+                error: ToolError::ExecutionFailed(
+                    record
+                        .error
+                        .unwrap_or_else(|| "previous operation failed".to_string()),
+                ),
+                definitely_not_executed: true,
+            });
         }
         ToolOperationState::NeedsReview => {
             return Err(hard(format!(
@@ -257,15 +261,35 @@ async fn run_claimed(
     ) {
         match tool.reliability() {
             ToolReliability::Recoverable => {
-                let recovery = tool
-                    .recover_operation(context, &input)
-                    .await
-                    .map_err(|error| {
-                        hard(format!(
-                            "recovery query for operation {} failed: {error}",
+                let recovery = match recover_with_heartbeat(
+                    tool, context, &input, store, owner, timeout,
+                )
+                .await
+                {
+                    Ok(recovery) => recovery,
+                    Err(error) => {
+                        let message = error.to_string();
+                        // A query timeout/failure leaves the external outcome
+                        // unknown; persist that conservative state before
+                        // returning the hard pause.
+                        let mut next = record.with_state(
+                            ToolOperationState::Unknown,
+                            None,
+                            Some(message.clone()),
+                        );
+                        if let Err(cas_error) = cas(store, &mut next).await {
+                            log::warn!(
+                                target: "lc_agents::reliable",
+                                "could not persist unknown state for operation {}: {cas_error}",
+                                context.operation_id
+                            );
+                        }
+                        return Err(hard(format!(
+                            "recovery query for operation {} did not complete: {message}",
                             context.operation_id
-                        ))
-                    })?;
+                        )));
+                    }
+                };
                 match recovery {
                     RecoveryResult::Succeeded(observation) => {
                         let mut next = record.with_state(
@@ -300,13 +324,14 @@ async fn run_claimed(
                             Some(message.clone()),
                         );
                         cas(store, &mut next).await?;
-                        return Err(ReliableExecutionError::Tool(ToolError::ExecutionFailed(
-                            if retryable {
+                        return Err(ReliableExecutionError::Tool {
+                            error: ToolError::ExecutionFailed(if retryable {
                                 format!("{message} (retryable)")
                             } else {
                                 message
-                            },
-                        )));
+                            }),
+                            definitely_not_executed: true,
+                        });
                     }
                     RecoveryResult::StillRunning => {
                         let mut next = record.with_state(
@@ -388,7 +413,10 @@ async fn run_claimed(
                 let mut next =
                     record.with_state(ToolOperationState::Failed, None, Some(error.to_string()));
                 cas(store, &mut next).await?;
-                return Err(ReliableExecutionError::Tool(error));
+                return Err(ReliableExecutionError::Tool {
+                    error,
+                    definitely_not_executed: true,
+                });
             }
             let message = format!(
                 "operation {} may have executed; result unknown: {error}",
@@ -408,16 +436,19 @@ async fn run_claimed(
 /// Runs the tool while renewing the operation claim at one third of the store's
 /// lease. Without this, a tool that outlives the lease could be taken over by a
 /// second worker and executed twice.
-async fn call_tool_with_heartbeat(
-    tool: &dyn BaseTool,
-    context: &ToolOperationContext,
-    input: String,
+/// Awaits a tool-side future while renewing the operation claim at one third of
+/// the store's lease. Without this, a tool or recovery query that outlives the
+/// lease could be taken over by a second worker and executed twice.
+async fn run_with_heartbeat<F, T>(
+    future: F,
     store: &dyn ToolOperationStore,
+    context: &ToolOperationContext,
     owner: &str,
-    timeout: Option<Duration>,
-) -> Result<Result<String, ToolError>, ReliableExecutionError> {
-    let call = call_tool(tool, context, input, timeout);
-    tokio::pin!(call);
+) -> Result<Result<T, ToolError>, ReliableExecutionError>
+where
+    F: Future<Output = Result<T, ToolError>>,
+{
+    tokio::pin!(future);
     let period = (store.claim_ttl() / 3).max(Duration::from_millis(10));
     let mut heartbeat = tokio::time::interval(period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -425,7 +456,7 @@ async fn call_tool_with_heartbeat(
     heartbeat.tick().await;
     loop {
         tokio::select! {
-            result = &mut call => return Ok(result),
+            result = &mut future => return Ok(result),
             _ = heartbeat.tick() => {
                 if !store
                     .claim(&context.operation_id, owner)
@@ -439,6 +470,53 @@ async fn call_tool_with_heartbeat(
                 }
             }
         }
+    }
+}
+
+async fn call_tool_with_heartbeat(
+    tool: &dyn BaseTool,
+    context: &ToolOperationContext,
+    input: String,
+    store: &dyn ToolOperationStore,
+    owner: &str,
+    timeout: Option<Duration>,
+) -> Result<Result<String, ToolError>, ReliableExecutionError> {
+    run_with_heartbeat(
+        call_tool(tool, context, input, timeout),
+        store,
+        context,
+        owner,
+    )
+    .await
+}
+
+/// Queries the tool for an existing operation, with the same timeout and claim
+/// heartbeat as normal execution.
+async fn recover_with_heartbeat(
+    tool: &dyn BaseTool,
+    context: &ToolOperationContext,
+    input: &str,
+    store: &dyn ToolOperationStore,
+    owner: &str,
+    timeout: Option<Duration>,
+) -> Result<RecoveryResult, ReliableExecutionError> {
+    let query = async {
+        match timeout {
+            Some(limit) => {
+                match tokio::time::timeout(limit, tool.recover_operation(context, input)).await {
+                    Ok(result) => result,
+                    Err(_) => Err(ToolError::Timeout(limit.as_secs().max(1))),
+                }
+            }
+            None => tool.recover_operation(context, input).await,
+        }
+    };
+    match run_with_heartbeat(query, store, context, owner).await? {
+        Ok(recovery) => Ok(recovery),
+        Err(error) => Err(hard(format!(
+            "recovery query for operation {} failed: {error}",
+            context.operation_id
+        ))),
     }
 }
 

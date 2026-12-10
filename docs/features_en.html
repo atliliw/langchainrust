@@ -570,6 +570,7 @@
                 <a href="#deep-research" class="nav-item">🔬 Deep Research</a>
                 <a href="#subagent" class="nav-item new">🧩 Subagent v0.30.0</a>
                 <a href="#group-chat" class="nav-item new">🗣️ GroupChat v0.32.0</a>
+                <a href="#reliable-tools" class="nav-item new">♻️ Reliable Tool Execution v0.34.0</a>
                 </div>
 
                 <div class="nav-section">
@@ -2146,6 +2147,23 @@ graph.validate()?;
                 <hr class="divider">
             </section>
 
+            <section class="module" id="reliable-tools" style="animation-delay: 0.86s;">
+                <div class="module-header">
+                    <span class="module-icon">♻️</span>
+                    <h2>5.10 Reliable Tool Execution <span class="badge new">v0.34.0</span></h2>
+                </div>
+                <div class="card">
+                    <p><strong>After a crash, find out whether the side effect actually happened.</strong>Tools with external side effects can declare <code>ToolReliability::Idempotent</code> or <code>Recoverable</code>. The stable operation id and exact input are persisted before execution; recovery replays the record or queries the provider, and an unconfirmed outcome stays <code>Unknown</code> instead of being retried blindly. <code>invoke</code> and <code>stream</code> share the same run checkpoint and recovery path. See the <a href="../book/src/migration/v0.33-to-v0.34.md">0.34.0 upgrade guide</a>.</p>
+                </div>
+                <div class="card-grid">
+                    <div class="feature-card"><h3>Stable operation ids</h3><p>Derived from run_id, tool name and tool_call_id; the same call recovers to the same id across message reordering and context compaction</p></div>
+                    <div class="feature-card"><h3>Two-phase persistence</h3><p>Prepared → InFlight → Succeeded / Failed / Unknown; if the state cannot be written, execution fails closed before the side effect</p></div>
+                    <div class="feature-card"><h3>Recovery, lease and heartbeat</h3><p>Memory / File stores with atomic transitions; owner lease + heartbeat prevents concurrent takeover; recovery queries are bounded by a timeout</p></div>
+                    <div class="feature-card"><h3>Operator resolution</h3><p><code>resolve_operation</code> accepts Succeeded / Failed / NeedsReview / Unknown; old checkpoints without run_id or applied records are excluded from full recovery</p></div>
+                </div>
+                <hr class="divider">
+            </section>
+
             <!-- RouterLLM -->
 
 
@@ -3245,6 +3263,7 @@ assert!(store.supports_native_hybrid());
 <div class="feature-card"><h3>Trace → Golden → Regression gate ✨v0.24.0</h3><p>Production recordings convert to golden JSONL via lc-testkit; a candidate report is compared metric-by-metric against a baseline — a drop beyond tolerance turns CI red; paired sign test + tail percentiles separate real regression from noise</p></div>
 <div class="feature-card"><h3>Verifier / best-of-N ✨v0.30.0</h3><p>LogprobVerifier takes the expectation over the score-token distribution; JudgeVerifier degrades without logprobs; best_of_n picks the winner and keeps the earliest on ties</p></div>
 <div class="feature-card"><h3>Judge reliability ✨v0.30.0</h3><p>order_swap_consistent (A/B and B/A), cohen_kappa (chance-corrected), same_family (self-preference flag)</p></div>
+<div class="feature-card"><h3>Agent-task evaluation ✨v0.34.0</h3><p><code>AgentTask</code> / <code>AgentTaskRunner</code> checks tool trajectories, arguments, sources and result assertions per case_id; Scripted / Replay / Executor+ToolRecorder adapters; reports whose dataset or environment identity differs are marked not directly comparable</p></div>
 </div>
 <hr class="divider"></section>
 

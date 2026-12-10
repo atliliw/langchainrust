@@ -1,6 +1,6 @@
 [package]
 name = "langchainrust-cli"
-version = "0.33.0"
+version = "0.34.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
@@ -18,5 +18,5 @@ serde_json = "1"
 futures-util = "0.3"
 async-trait = "0.1"
 axum = "0.8"
-langchainrust = { path = "../lc", version = "0.33.0", features = ["openai-server", "chains", "a2a-server", "mcp"] }
-lc-observability = { path = "../lc-observability", version = "0.33.0" }
+langchainrust = { path = "../lc", version = "0.34.0", features = ["openai-server", "chains", "a2a-server", "mcp"] }
+lc-observability = { path = "../lc-observability", version = "0.34.0" }

@@ -1257,6 +1257,7 @@ async fn resumed_completed_tool_still_consumes_budget() {
         run_id: Some(trace.clone()),
         trace_id: Some(trace.clone()),
         skip_tool: false,
+        applied_tool_calls: Vec::new(),
     };
     store.save_pending(&pending).await.unwrap();
     let key = crate::resume::scoped_journal_key(Some(&trace), "call").unwrap();
@@ -1313,6 +1314,7 @@ async fn test_resume_budget_continues_from_consumed() {
             run_id: None,
             trace_id: None,
             skip_tool: false,
+            applied_tool_calls: Vec::new(),
         })
         .await
         .unwrap();

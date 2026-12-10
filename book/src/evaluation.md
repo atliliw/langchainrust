@@ -210,7 +210,7 @@ let report = runner.run(&dataset, &predictor).await?;
 
 Offline datasets go stale; the companion `lc-testkit` crate closes the loop from
 **production traces** to a checked-in golden set to a CI regression gate. It is a
-direct/dev dependency (`lc-testkit = "0.33"`) rather than part of the facade.
+direct/dev dependency (`lc-testkit = "0.34"`) rather than part of the facade.
 
 The mapping from a recorded model exchange to one `Example` is fixed:
 
@@ -309,7 +309,7 @@ fact check.
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.33", features = ["hallucination-spans"] }
+langchainrust = { version = "0.34", features = ["hallucination-spans"] }
 ```
 
 ```rust

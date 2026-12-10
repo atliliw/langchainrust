@@ -375,6 +375,50 @@ impl AgentExecutor {
         }
     }
 
+    /// Clones the executor for ownership by the detached streaming task.
+    ///
+    /// Shared runtime state — the tool semaphore, metrics store, completed-thread
+    /// set, callbacks and stores — is cloned by `Arc`, so the clone observes the
+    /// same budget/metrics state as the original. The tool index is cloned because
+    /// the stream loop needs an owned lookup table; its entries are `Arc`s.
+    pub(crate) fn clone_for_task(&self) -> Self {
+        Self {
+            agent: Arc::clone(&self.agent),
+            tools: self.tools.clone(),
+            tools_by_name: self.tools_by_name.clone(),
+            max_iterations: self.max_iterations,
+            verbose: self.verbose,
+            memory: self.memory.clone(),
+            callbacks: self.callbacks.clone(),
+            hooks: self.hooks.clone(),
+            tool_timeout: self.tool_timeout,
+            max_concurrency: self.max_concurrency,
+            concurrency_sem: Arc::clone(&self.concurrency_sem),
+            metrics_store: Arc::clone(&self.metrics_store),
+            response_cache: self.response_cache.clone(),
+            cache_namespace: self.cache_namespace.clone(),
+            tool_policy: self.tool_policy.clone(),
+            approval: self.approval.clone(),
+            approval_timeout: self.approval_timeout,
+            cancellation_token: self.cancellation_token.clone(),
+            budget: self.budget.clone(),
+            compaction: self.compaction.clone(),
+            run_checkpointer: self.run_checkpointer.clone(),
+            thread_id: self.thread_id.clone(),
+            completed_threads: Arc::clone(&self.completed_threads),
+            max_chat_messages: self.max_chat_messages,
+            last_cost_usd: Arc::clone(&self.last_cost_usd),
+            resume_store: self.resume_store.clone(),
+            operation_store: self.operation_store.clone(),
+            metrics_sink: self.metrics_sink.clone(),
+            cost_tracker: self.cost_tracker.clone(),
+            semantic_memory: self.semantic_memory.clone(),
+            on_max_iterations: self.on_max_iterations,
+            rule_of_two: self.rule_of_two,
+            spotlight_tool_output: self.spotlight_tool_output,
+        }
+    }
+
     /// Cost of the most recent run, when a shared `CostTracker` is attached.
     pub fn last_cost_usd(&self) -> Option<f64> {
         self.last_cost_usd.lock().ok().and_then(|guard| *guard)
@@ -733,8 +777,9 @@ impl AgentExecutor {
     ///
     /// Reliable tools also require a durable run checkpoint + thread id
     /// ([`Self::with_run_checkpointer`]) so a restarted process can find the
-    /// operation by `run_id`. The streaming path does not persist run
-    /// checkpoints, so it fails reliable tools closed.
+    /// operation by `run_id`. Both the `invoke` and `stream` paths persist the
+    /// same run checkpoints; without one, reliable tools fail closed before the
+    /// side effect.
     pub fn with_operation_store(
         mut self,
         store: Arc<dyn crate::reliable::ToolOperationStore>,
@@ -1077,11 +1122,28 @@ impl AgentExecutor {
 
         // A18: resumed rounds observe the same callbacks / trace linkage.
         let plan_config = build_plan_config(&self.callbacks, &root_run);
+        // The approval carries the full applied set; compaction may have removed
+        // those steps from `loop_steps`, so union instead of rebuilding only
+        // from the retained steps.
+        let mut applied_tool_calls = pending.applied_tool_calls.clone();
+        for step in &loop_steps {
+            if let Some(id) = step
+                .action
+                .tool_call_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
+                if !applied_tool_calls.iter().any(|existing| existing == id) {
+                    applied_tool_calls.push(id.to_string());
+                }
+            }
+        }
 
         let result = self
             .run_agent_loop_from(
                 loop_inputs,
                 loop_steps,
+                applied_tool_calls,
                 loop_iteration,
                 &mut root_run,
                 &mut metrics,
@@ -1136,6 +1198,7 @@ impl AgentExecutor {
                         iteration: state.iteration,
                         tool_calls_consumed: state.tool_calls,
                         tokens_consumed: state.tokens,
+                        applied_tool_calls: state.applied_tool_calls,
                         skip_tool: true,
                         ..pending_snapshot.clone()
                     };
@@ -1222,6 +1285,7 @@ impl AgentExecutor {
                     tokens: metrics.total_tokens,
                     completed: true,
                     pending_actions: Vec::new(),
+                    applied_tool_calls: Vec::new(),
                 };
                 if let Err(error) = checkpointer.save(thread, &finished).await {
                     log::warn!(

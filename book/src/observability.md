@@ -38,7 +38,7 @@ and failure records roll up per run across all sinks.
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.33", features = ["observability"] }
+langchainrust = { version = "0.34", features = ["observability"] }
 ```
 
 | Sink | Feature | Destination |
@@ -67,7 +67,7 @@ let sink = MongoSink::new("mongodb://localhost:27017", "app", "llm_events").awai
 # #[cfg(feature = "otlp")]
 # fn otlp() -> Result<(), Box<dyn std::error::Error>> {
 // The OTLP metric sink lives in the lc-observability crate; the facade does not
-// re-export it. Add `lc-observability = { version = "0.33", features = ["otlp"] }`.
+// re-export it. Add `lc-observability = { version = "0.34", features = ["otlp"] }`.
 use lc_observability::otlp::OtlpConfig;
 use lc_observability::OtlpSink;
 

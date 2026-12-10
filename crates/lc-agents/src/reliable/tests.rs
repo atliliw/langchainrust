@@ -548,6 +548,7 @@ async fn run_checkpoint_reconciles_inflight_operation_before_replanning() {
         tokens: None,
         completed: false,
         pending_actions: Vec::new(),
+        applied_tool_calls: Vec::new(),
     };
     checkpointer.save("thread", &state).await.unwrap();
 
@@ -686,7 +687,10 @@ async fn tool_can_declare_a_validation_error_as_not_executed() {
     let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner", None).await;
     assert!(matches!(
         result,
-        Err(ReliableExecutionError::Tool(ToolError::InvalidInput(_)))
+        Err(ReliableExecutionError::Tool {
+            error: ToolError::InvalidInput(_),
+            ..
+        })
     ));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -765,6 +769,7 @@ async fn resume_replays_a_single_pending_action() {
                 tokens: None,
                 completed: false,
                 pending_actions: vec![planned_action("call-1")],
+                applied_tool_calls: Vec::new(),
             },
         )
         .await
@@ -801,6 +806,7 @@ async fn resume_replays_a_parallel_pending_batch() {
                 tokens: None,
                 completed: false,
                 pending_actions: vec![planned_action("call-1"), planned_action("call-2")],
+                applied_tool_calls: Vec::new(),
             },
         )
         .await
@@ -841,6 +847,7 @@ async fn old_checkpoint_without_run_id_fails_closed() {
                 tokens: None,
                 completed: false,
                 pending_actions: Vec::new(),
+                applied_tool_calls: Vec::new(),
             },
         )
         .await
@@ -915,6 +922,7 @@ async fn recovery_uses_the_final_hook_modified_call() {
                 tokens: None,
                 completed: false,
                 pending_actions: vec![original],
+                applied_tool_calls: Vec::new(),
             },
         )
         .await
@@ -959,4 +967,318 @@ impl BaseAgent for FinalObservationAgent {
             "recovery did not use the final operation record".to_string(),
         ))
     }
+}
+
+struct AlwaysFinishAgent;
+
+#[async_trait]
+impl BaseAgent for AlwaysFinishAgent {
+    async fn plan(
+        &self,
+        _steps: &[AgentStep],
+        _inputs: &HashMap<String, String>,
+        _config: Option<&lc_core::runnables::RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+    }
+}
+
+/// 0.34.0: context compaction can remove old steps. The checkpoint's applied
+/// tool-call set must prevent recovery from adding those operations back.
+#[tokio::test]
+async fn compaction_does_not_reapply_old_operations_on_resume() {
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let ctx = ToolOperationContext {
+        operation_id: "op-old".to_string(),
+        run_id: run_id.clone(),
+        tool_name: "pay".to_string(),
+        tool_call_id: "call-old".to_string(),
+        attempt: 1,
+    };
+    let operation_store = Arc::new(MemoryToolOperationStore::new());
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+    record = record.with_state(
+        ToolOperationState::Succeeded,
+        Some("old result".to_string()),
+        None,
+    );
+    operation_store.create(record).await.unwrap();
+
+    let checkpointer = Arc::new(MemoryRunCheckpointer::new());
+    checkpointer
+        .save(
+            "thread",
+            &AgentRunState {
+                run_id: Some(run_id),
+                inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+                // Simulate compaction removing the old step.
+                steps: Vec::new(),
+                iteration: 3,
+                tool_calls: 1,
+                tokens: None,
+                completed: false,
+                pending_actions: Vec::new(),
+                applied_tool_calls: vec!["call-old".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let executor = AgentExecutor::new(Arc::new(AlwaysFinishAgent), vec![])
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_operation_store(operation_store);
+
+    let answer = executor.invoke("goal".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+    assert_eq!(
+        executor.last_metrics().unwrap().tool_calls,
+        1,
+        "a compacted, already-applied operation must not be re-added"
+    );
+}
+
+struct HangingRecoveryTool;
+
+#[async_trait]
+impl BaseTool for HangingRecoveryTool {
+    fn name(&self) -> &str {
+        "slow-recover"
+    }
+
+    fn description(&self) -> &str {
+        "never finishes its recovery query"
+    }
+
+    async fn run(&self, _input: String) -> Result<String, ToolError> {
+        Ok("unused".to_string())
+    }
+
+    fn reliability(&self) -> ToolReliability {
+        ToolReliability::Recoverable
+    }
+
+    async fn recover_operation(
+        &self,
+        _context: &ToolOperationContext,
+        _input: &str,
+    ) -> Result<RecoveryResult, ToolError> {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        Ok(RecoveryResult::Unknown)
+    }
+}
+
+/// 0.34.0: a recovery query uses the same timeout as execution; it must not
+/// hang the Agent forever, and a timeout keeps the operation unknown.
+#[tokio::test]
+async fn recovery_query_times_out_and_stays_unknown() {
+    let ctx = context();
+    let store = MemoryToolOperationStore::new();
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".to_string());
+    record.state = ToolOperationState::InFlight;
+    record.attempts = 1;
+    store.create(record).await.unwrap();
+
+    let tool = HangingRecoveryTool;
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        execute_reliable(
+            &tool,
+            &ctx,
+            "{}".into(),
+            &store,
+            "owner",
+            Some(std::time::Duration::from_millis(20)),
+        ),
+    )
+    .await
+    .expect("recovery must be bounded by the tool timeout");
+
+    assert!(matches!(outcome, Err(ReliableExecutionError::Hard(_))));
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Unknown
+    );
+}
+
+#[derive(Default)]
+struct RecordingCheckpointer {
+    saved: std::sync::Mutex<Vec<AgentRunState>>,
+}
+
+#[async_trait]
+impl RunCheckpointer for RecordingCheckpointer {
+    async fn save(&self, _thread_id: &str, state: &AgentRunState) -> Result<(), ResumeError> {
+        self.saved
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(state.clone());
+        Ok(())
+    }
+
+    async fn load(&self, _thread_id: &str) -> Result<Option<AgentRunState>, ResumeError> {
+        Ok(None)
+    }
+
+    async fn clear(&self, _thread_id: &str) -> Result<(), ResumeError> {
+        Ok(())
+    }
+}
+
+/// 0.34.0: approval recovery must carry the full applied set, not rebuild it
+/// only from the retained (possibly compacted) steps. A second interruption
+/// after this resume must not re-apply the compacted operation.
+#[tokio::test]
+async fn approval_recovery_preserves_compacted_applied_calls() {
+    use crate::approval::ApprovalDecision;
+    use crate::resume::{MemoryResumeStore, PendingApproval, ResumeStore};
+
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let resume_store = Arc::new(MemoryResumeStore::new());
+    let pending = PendingApproval {
+        tool_name: "pay".to_string(),
+        arguments: serde_json::json!({}),
+        tool_id: "call-current".to_string(),
+        inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+        steps: Vec::new(),
+        iteration: 0,
+        tool_calls_consumed: 0,
+        tokens_consumed: None,
+        run_id: Some(run_id.clone()),
+        trace_id: Some(run_id),
+        skip_tool: false,
+        // The old step was removed by compaction, but its operation was applied.
+        applied_tool_calls: vec!["call-old".to_string()],
+    };
+    resume_store.save_pending(&pending).await.unwrap();
+
+    let checkpointer = Arc::new(RecordingCheckpointer::default());
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Ordinary,
+        false,
+        RecoveryResult::Unknown,
+    ));
+    let executor = AgentExecutor::new(Arc::new(AlwaysFinishAgent), vec![tool.clone()])
+        .with_resume_store(resume_store)
+        .with_run_checkpointer(checkpointer.clone(), "thread");
+
+    let answer = executor
+        .resume(ApprovalDecision::Allow)
+        .await
+        .unwrap()
+        .expect("resume should produce an answer");
+    assert_eq!(answer, "done");
+    assert_eq!(tool.runs(), 1);
+
+    let saved = checkpointer
+        .saved
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(
+        saved
+            .iter()
+            .any(|state| state.applied_tool_calls.iter().any(|id| id == "call-old")),
+        "approval recovery must preserve compacted applied tool-call ids"
+    );
+}
+
+struct FixedCheckpointer {
+    state: AgentRunState,
+}
+
+#[async_trait]
+impl RunCheckpointer for FixedCheckpointer {
+    async fn save(&self, _thread_id: &str, _state: &AgentRunState) -> Result<(), ResumeError> {
+        Ok(())
+    }
+
+    async fn load(&self, _thread_id: &str) -> Result<Option<AgentRunState>, ResumeError> {
+        Ok(Some(self.state.clone()))
+    }
+
+    async fn clear(&self, _thread_id: &str) -> Result<(), ResumeError> {
+        Ok(())
+    }
+}
+
+struct FailingPlanAgent;
+
+#[async_trait]
+impl BaseAgent for FailingPlanAgent {
+    async fn plan(
+        &self,
+        _steps: &[AgentStep],
+        _inputs: &HashMap<String, String>,
+        _config: Option<&lc_core::runnables::RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        Err(AgentError::Other(
+            "deliberate post-resume failure".to_string(),
+        ))
+    }
+}
+
+/// 0.34.0: when a resumed approval fails after executing more tools, the
+/// latest checkpoint's applied set must be folded into the approval, including
+/// operations whose steps were compacted away.
+#[tokio::test]
+async fn failed_resume_folds_latest_applied_calls_into_the_approval() {
+    use crate::approval::ApprovalDecision;
+    use crate::resume::{MemoryResumeStore, PendingApproval, ResumeStore};
+
+    let run_id = uuid::Uuid::now_v7().to_string();
+    let resume_store = Arc::new(MemoryResumeStore::new());
+    let pending = PendingApproval {
+        tool_name: "pay".to_string(),
+        arguments: serde_json::json!({}),
+        tool_id: "call-new".to_string(),
+        inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+        steps: Vec::new(),
+        iteration: 0,
+        tool_calls_consumed: 0,
+        tokens_consumed: None,
+        run_id: Some(run_id.clone()),
+        trace_id: Some(run_id.clone()),
+        skip_tool: false,
+        applied_tool_calls: vec!["call-old".to_string()],
+    };
+    resume_store.save_pending(&pending).await.unwrap();
+
+    let checkpointer = Arc::new(FixedCheckpointer {
+        state: AgentRunState {
+            run_id: Some(run_id),
+            inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+            steps: Vec::new(),
+            iteration: 1,
+            tool_calls: 1,
+            tokens: None,
+            completed: false,
+            pending_actions: Vec::new(),
+            applied_tool_calls: vec!["call-old".to_string(), "call-new".to_string()],
+        },
+    });
+    let tool = Arc::new(SimTool::new(
+        ToolReliability::Ordinary,
+        false,
+        RecoveryResult::Unknown,
+    ));
+    let executor = AgentExecutor::new(Arc::new(FailingPlanAgent), vec![tool.clone()])
+        .with_resume_store(resume_store.clone())
+        .with_run_checkpointer(checkpointer, "thread");
+
+    let result = executor.resume(ApprovalDecision::Allow).await;
+    assert!(result.is_err(), "the resumed plan must fail");
+    assert_eq!(tool.runs(), 1, "the pending tool ran exactly once");
+
+    let updated = resume_store
+        .load_pending()
+        .await
+        .unwrap()
+        .expect("the approval should remain for retry");
+    assert!(
+        updated.applied_tool_calls.iter().any(|id| id == "call-old"),
+        "the old compacted operation must be preserved"
+    );
+    assert!(
+        updated.applied_tool_calls.iter().any(|id| id == "call-new"),
+        "the newly executed operation must be folded into the approval"
+    );
 }

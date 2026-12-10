@@ -176,6 +176,20 @@ pub struct ToolResultContext {
     pub tool_id: String,
 }
 
+/// Context for a tool call that failed after final resolution.
+#[derive(Debug, Clone)]
+pub struct ToolErrorContext {
+    /// The tool name that was executed.
+    pub name: String,
+    /// The tool call ID.
+    pub tool_id: String,
+    /// The sanitized error text.
+    pub error: String,
+    /// True only when the tool proved the error happened before any side
+    /// effect; false means the outcome must be treated as unknown.
+    pub definitely_not_executed: bool,
+}
+
 /// Trait for agent lifecycle hooks.
 ///
 /// Implement this trait to inject custom behavior at key points in the
@@ -207,6 +221,14 @@ pub trait AgentHook: Send + Sync {
     /// `ApprovalDecision::Modify`. Calls rejected, skipped or denied before this
     /// point never reach it.
     fn on_tool_resolved(&self, _ctx: &ToolCallContext) {}
+
+    /// Called after a resolved tool call fails.
+    ///
+    /// `definitely_not_executed` is true only when the tool itself proved that
+    /// the error happened before any external side effect (see
+    /// [`lc_core::tools::BaseTool::error_means_not_executed`]). Otherwise the
+    /// call may have produced a partial effect and its final state is unknown.
+    fn on_tool_error(&self, _ctx: &ToolErrorContext) {}
 
     /// Called after a tool call. Can modify the result.
     fn on_after_tool_call(&self, _ctx: &mut ToolResultContext) -> Result<(), HookError> {

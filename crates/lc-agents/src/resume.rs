@@ -170,6 +170,12 @@ pub struct PendingApproval {
     /// released, so a retry does not replay side effects.
     #[serde(default)]
     pub skip_tool: bool,
+    /// Tool-call IDs whose observations had already been applied before the
+    /// approval was persisted, including operations whose steps were removed by
+    /// context compaction. Recovery unions this with the retained steps so a
+    /// second interruption cannot re-apply the compacted operations.
+    #[serde(default)]
+    pub applied_tool_calls: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1227,6 +1233,7 @@ mod tests {
             run_id: None,
             trace_id: Some("trace-1".to_string()),
             skip_tool: false,
+            applied_tool_calls: Vec::new(),
         }
     }
 

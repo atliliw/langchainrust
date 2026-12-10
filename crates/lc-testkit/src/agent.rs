@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use lc_agents::hooks::{AgentHook, HookError, ToolCallContext, ToolResultContext};
+use lc_agents::hooks::{
+    AgentHook, HookError, ToolCallContext, ToolErrorContext, ToolResultContext,
+};
 use lc_agents::AgentExecutor;
 use lc_core::language_models::BaseChatModel;
 use lc_evaluation::{
@@ -84,6 +86,10 @@ impl AgentTaskAgent for ReplayAgent {
 #[derive(Clone, Default)]
 pub struct ToolRecorder {
     state: Arc<Mutex<RecorderState>>,
+    /// Serializes runs that share this recorder. Held by `ExecutorAgent` for
+    /// the whole task, so separate adapters wrapping the same recorder cannot
+    /// clear each other's events either.
+    run_lock: Arc<futures_util::lock::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -139,6 +145,38 @@ impl AgentHook for ToolRecorder {
         ));
     }
 
+    fn on_tool_error(&self, ctx: &ToolErrorContext) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = if ctx.tool_id.is_empty() {
+            state.events.iter().rposition(|event| {
+                event.tool == ctx.name && event.status == AgentToolStatus::Unknown
+            })
+        } else {
+            state
+                .events
+                .iter()
+                .rposition(|event| event.call_id == ctx.tool_id)
+        };
+        if let Some(index) = index {
+            let call_id = state.events[index].call_id.clone();
+            let duration_ms = state
+                .starts
+                .remove(&call_id)
+                .map(|started| started.elapsed().as_millis() as u64);
+            let event = &mut state.events[index];
+            event.status = if ctx.definitely_not_executed {
+                AgentToolStatus::Error
+            } else {
+                AgentToolStatus::Unknown
+            };
+            event.error = Some(ctx.error.clone());
+            event.duration_ms = duration_ms;
+        }
+    }
+
     fn on_after_tool_call(&self, ctx: &mut ToolResultContext) -> Result<(), HookError> {
         let mut state = self
             .state
@@ -177,23 +215,19 @@ impl AgentHook for ToolRecorder {
 /// executor exposes it through a later adapter.
 ///
 /// [`ToolRecorder`] holds one run's events at a time, so this adapter serializes
-/// `run_task` calls (including clones). Concurrent evaluation tasks wait rather
-/// than clearing each other's recorder.
+/// `run_task` calls that share the recorder (clones and separate adapters
+/// wrapping the same recorder). Concurrent evaluation tasks wait rather than
+/// clearing each other's recorder.
 #[derive(Clone)]
 pub struct ExecutorAgent {
     executor: Arc<AgentExecutor>,
     recorder: ToolRecorder,
-    run_lock: Arc<futures_util::lock::Mutex<()>>,
 }
 
 impl ExecutorAgent {
     /// Wraps an executor that was built with `recorder` as a hook.
     pub fn new(executor: Arc<AgentExecutor>, recorder: ToolRecorder) -> Self {
-        Self {
-            executor,
-            recorder,
-            run_lock: Arc::new(futures_util::lock::Mutex::new(())),
-        }
+        Self { executor, recorder }
     }
 }
 
@@ -201,7 +235,7 @@ impl ExecutorAgent {
 impl AgentTaskAgent for ExecutorAgent {
     async fn run_task(&self, task: &AgentTask) -> Result<AgentRunResult, EvalError> {
         // The recorder is single-run; serialize calls that share it.
-        let _run_guard = self.run_lock.lock().await;
+        let _run_guard = self.recorder.run_lock.lock().await;
         self.recorder.begin_run();
         let started = Instant::now();
         match self.executor.invoke(task.input.clone()).await {
@@ -444,14 +478,108 @@ mod tests {
         let first = agent.clone();
         let second = agent.clone();
 
-        let (first, second) = tokio::join!(
-            first.run_task(&AgentTask::new("a", "hi")),
-            second.run_task(&AgentTask::new("b", "hi"))
-        );
+        let first_task = AgentTask::new("a", "hi");
+        let second_task = AgentTask::new("b", "hi");
+        let (first, second) =
+            tokio::join!(first.run_task(&first_task), second.run_task(&second_task));
         let first = first.unwrap();
         let second = second.unwrap();
 
         assert_eq!(first.tool_events.len(), 1);
         assert_eq!(second.tool_events.len(), 1);
+    }
+    struct ErrorTool;
+
+    #[async_trait]
+    impl BaseTool for ErrorTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn description(&self) -> &str {
+            "fails after execution"
+        }
+
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            Err(ToolError::ExecutionFailed(
+                "lost after dispatch".to_string(),
+            ))
+        }
+    }
+
+    struct DefiniteFailureTool;
+
+    #[async_trait]
+    impl BaseTool for DefiniteFailureTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn description(&self) -> &str {
+            "rejects invalid input before execution"
+        }
+
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            Err(ToolError::InvalidInput("missing field".to_string()))
+        }
+
+        fn error_means_not_executed(&self, error: &ToolError) -> bool {
+            matches!(error, ToolError::InvalidInput(_))
+        }
+    }
+
+    #[tokio::test]
+    async fn recorder_marks_an_ambiguous_failure_unknown() {
+        let recorder = ToolRecorder::new();
+        let executor = Arc::new(
+            AgentExecutor::new(Arc::new(OneToolAgent), vec![Arc::new(ErrorTool)])
+                .hook(recorder.clone()),
+        );
+        let agent = ExecutorAgent::new(executor, recorder);
+        let result = agent
+            .run_task(&AgentTask::new("case-1", "hi"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.tool_events.len(), 1);
+        assert_eq!(result.tool_events[0].status, AgentToolStatus::Unknown);
+        assert!(result.tool_events[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn recorder_marks_a_definite_pre_execution_failure_error() {
+        let recorder = ToolRecorder::new();
+        let executor = Arc::new(
+            AgentExecutor::new(Arc::new(OneToolAgent), vec![Arc::new(DefiniteFailureTool)])
+                .hook(recorder.clone()),
+        );
+        let agent = ExecutorAgent::new(executor, recorder);
+        let result = agent
+            .run_task(&AgentTask::new("case-1", "hi"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.tool_events.len(), 1);
+        assert_eq!(result.tool_events[0].status, AgentToolStatus::Error);
+        assert!(result.tool_events[0].error.is_some());
+    }
+
+    #[tokio::test]
+    async fn recorder_marks_a_timeout_unknown() {
+        let recorder = ToolRecorder::new();
+        let executor = Arc::new(
+            AgentExecutor::new(Arc::new(OneToolAgent), vec![Arc::new(SlowEchoTool)])
+                .with_tool_timeout(Duration::from_millis(5))
+                .hook(recorder.clone()),
+        );
+        let agent = ExecutorAgent::new(executor, recorder);
+        let result = agent
+            .run_task(&AgentTask::new("case-1", "hi"))
+            .await
+            .unwrap();
+
+        assert_eq!(result.tool_events.len(), 1);
+        assert_eq!(result.tool_events[0].status, AgentToolStatus::Unknown);
+        assert!(result.tool_events[0].error.is_some());
     }
 }

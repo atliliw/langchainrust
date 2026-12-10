@@ -24,6 +24,7 @@ A LangChain-inspired Rust framework for building LLM applications.
 | [Examples](https://atliliw.github.io/langchainrust/examples.html) | 77 runnable examples by capability |
 | [中文使用指南](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE.md) | 所有组件的详细用法（中文） |
 | [Usage Guide](https://github.com/atliliw/langchainrust/blob/main/docs/USAGE_EN.md) | Detailed usage for all components |
+| [0.34.0 Upgrade & Operations](book/src/migration/v0.33-to-v0.34.md) | Reliable tool execution, Agent-task evaluation, and migration |
 | [API Docs](https://docs.rs/langchainrust) | Rust API documentation |
 | [Releases](https://github.com/atliliw/langchainrust/releases) | Release history and changes |
 
@@ -113,6 +114,7 @@ The framework is engineered around a few hard rules that come out of its own des
 | **Subagent (v0.30.0)** | `SubagentTool` runs a child `AgentExecutor` in a **fresh context** and returns only `{status, summary}`. Unlike the orchestrators (which share one message history and change roles), the child never sees the parent conversation, so a long sub-task cannot pollute the parent's context. `max_depth` caps recursion (default 2); the factory owns the child's tool subset, budget and approval handler, so the parent cannot silently grant more. |
 | **Orchestrators** | `Supervisor` (v0.24.0 — one router LLM delegates each round to a named sub-agent or `FINISH`, with scratchpad feedback and a bounded-rounds one-level recursion guard), `GroupChat` (v0.32.0 — multi-round roundtable over a shared transcript, round-robin / keyword / LLM speaker selection, `FINISH` / consensus / max-rounds termination), `ReflexionAgent` (act → evaluate → self-reflect → retry with accumulated lessons), `TreeOfThoughts` (breadth-first thought search with a value model and beam pruning), `Swarm` (decentralized handoff with shared context variables), `SelfDiscoverAgent` (compose a task-specific reasoning structure, then solve), `ReWooAgent` (plan a tool DAG once, execute with `#E1` substitution and per-step retry, then solve), `LatsAgent` (MCTS action search against an environment, with backtracking), `FanOutFanIn` (parallel fan-out + aggregate), `SequentialPipeline` (serial), `OrchestratorRunnable` for LCEL integration. |
 | **Parallel tool calls (v0.24.0)** | Multiple tool calls emitted in one model turn run concurrently, bounded by `.with_max_concurrency(n)` (default 8); observations zip back to actions in the model's call order on both invoke and stream paths. |
+| **Reliable tool execution (v0.34.0)** | Tools with external side effects can declare `ToolReliability::Idempotent` or `Recoverable`. The executor persists a stable operation id (derived from `run_id`, tool name, and tool-call id) and the exact input before execution, tracks `Prepared → InFlight → Succeeded / Failed / Unknown`, and on resume replays, queries, or blocks for review instead of retrying blindly. `MemoryToolOperationStore` / `FileToolOperationStore` provide atomic records with owner lease + heartbeat; `resolve_operation` applies an operator decision. Requires both an operation store and a durable run checkpoint/thread id; `invoke` and `stream` share the same checkpoint and recovery path, and fail closed when either piece is missing. See the [0.34 guide](book/src/migration/v0.33-to-v0.34.md). |
 | **Agent Hooks** | Approval (`on_before_tool_call` allow/reject/skip), `PromptInjectionHook`, `TokenBudgetHook`, `ContentFilterHook`, logging. |
 | **Agent Gates (v0.16)** | Async human-approval gate — `.with_approval()` (Allow / Deny / Modify; Deny feeds the reason back as an observation, Modify rewrites the arguments). Budget gate — `.with_budget()` with hard caps on tool calls / tokens / wall-clock duration / iterations, exceeding returns `AgentError::BudgetExceeded`. Both default off. |
 | **Cross-process resume (v0.18)** | `FileResumeStore` persists the pending human-approval / budget-gate state to disk (atomic write); a restarted executor loads the pending point and re-enters approval instead of restarting the agent loop. |
@@ -208,6 +210,7 @@ The framework is engineered around a few hard rules that come out of its own des
 | **Retrieval Rail (v0.21)** | `RetrievalRail` batch-scans retrieved documents for prompt injection (pattern library shared with `PromptInjectionHook`); `GuardedRetriever` wraps any `RetrieverTrait` with `RailAction::Flag` (default, tags metadata) / `Redact` / `Drop` + `RailReport` counts and optional audit sink. Place it inside `CachedRetriever` so only clean results enter the cache. |
 | **AI Disclosure (v0.21)** | `disclose()` records an EU AI Act Art. 50-style transparency notice ("you are interacting with an AI system") through an `AuditSink`; template customizable via `DisclosureConfig::with_statement` with a `{system}` placeholder. Capability, not enforcement. |
 | **Evaluation** | 10+ evaluators: `ExactMatch`, `ContainsKeyword`, `RegexMatch`, `LengthCheck`, `Bleu`, `StringDistance`, `EmbeddingSimilarity`, `LLMAsJudge`, `PairwiseJudge`, `Faithfulness`. `EvalRunner` batches all examples × all evaluators into a `Report`. |
+| **Agent-task evaluation (v0.34.0)** | `AgentTask` / `AgentTaskRunner` evaluate an agent trajectory, not just a final answer: expected tool calls and arguments, expected sources, result assertions, and per-`case_id` reports. Adapters in `lc-testkit`: `ScriptedAgent` (handcrafted events), `ReplayAgent` (recorded answers, answer-only), and `ExecutorAgent` + `ToolRecorder` (real tool events on the invoke path). Reports are comparable only when dataset version, environment and acceptance identity match; unknown token/cost values stay unknown, not zero. |
 | **Trace → golden → compare (v0.24.0)** | The `lc-testkit` record/replay harness now feeds evaluation: recordings sink into a golden `Dataset` (last user message → input, response → reference, tool results → RAG `contexts`) with a zero-network `ReplayPredictor`, and `lc-evaluation::compare_reports(&baseline, &candidate, tolerance)` gates any mean dropping by more than the tolerance (boundary inclusive), listing per-metric deltas and added/dropped evaluators. |
 | **LLM judge** | `StructuredJudge` shared with guardrails — prefers structured output, tolerant score parsing. |
 | **Verifier / best-of-N (v0.30.0)** | `Verifier` scores candidates for test-time scaling. `LogprobVerifier` takes the expectation over a model's score-token distribution (OpenAI-compatible `logprobs`); `JudgeVerifier` degrades to a single integer when the provider has no logprobs. `best_of_n` scores a batch and picks the winner, keeping the earliest candidate on ties. |
@@ -303,7 +306,7 @@ langchainrust is a **23-crate workspace** with a single facade crate `langchainr
 
 ```toml
 [dependencies]
-langchainrust = "0.33"
+langchainrust = "0.34"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
@@ -349,7 +352,7 @@ surfaces are opt-in:
 
 ```toml
 # Example: a production server with guardrails and OTLP export
-langchainrust = { version = "0.33", features = ["openai-server", "guardrails", "otlp"] }
+langchainrust = { version = "0.34", features = ["openai-server", "guardrails", "otlp"] }
 ```
 
 > PineconeStore / FileVectorStore / hosted search (Tavily, Serper, Exa) require

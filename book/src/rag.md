@@ -571,7 +571,7 @@ call.
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.33", features = ["hallucination-spans"] }
+langchainrust = { version = "0.34", features = ["hallucination-spans"] }
 ```
 
 ```rust

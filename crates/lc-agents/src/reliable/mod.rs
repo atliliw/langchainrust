@@ -164,9 +164,15 @@ pub trait ToolOperationStore: Send + Sync {
 /// Failure from the reliable executor.
 #[derive(Debug)]
 pub enum ReliableExecutionError {
-    /// Definite pre-execution failure: no external side effect happened, so the
-    /// caller may surface it as an ordinary tool error.
-    Tool(ToolError),
+    /// A tool failure. `definitely_not_executed` is true only when the tool
+    /// contract proves no external side effect happened; otherwise the caller
+    /// must treat the outcome as unknown.
+    Tool {
+        /// Sanitized tool error.
+        error: ToolError,
+        /// Whether the error proves the tool never reached its side effect.
+        definitely_not_executed: bool,
+    },
     /// Store failure, ownership conflict, parameter mismatch, or an
     /// unknown/needs-review outcome. Callers must not automatically retry.
     Hard(String),
@@ -175,7 +181,7 @@ pub enum ReliableExecutionError {
 impl fmt::Display for ReliableExecutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Tool(error) => write!(formatter, "{error}"),
+            Self::Tool { error, .. } => write!(formatter, "{error}"),
             Self::Hard(message) => formatter.write_str(message),
         }
     }

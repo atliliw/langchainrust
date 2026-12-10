@@ -9,9 +9,10 @@ use langchainrust::{OpenAIChat, OpenAIConfig};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::env::temp_dir().join("lc-sessions-durable-example");
-    // Start from a clean root so repeated runs tell the same story.
-    let _ = std::fs::remove_dir_all(&root);
+    // A private directory keeps repeated runs independent without deleting data
+    // from another invocation or a pre-existing path in the system temp dir.
+    let temporary_root = tempfile::tempdir()?;
+    let root = temporary_root.path();
     let event_dir = root.join("events");
     let checkpoint_dir = root.join("checkpoints");
 

@@ -9,9 +9,11 @@
 //! stays in `engine.rs`. **Do not let the two paths diverge** — the gates, hooks and
 //! terminal handling here intentionally mirror `run_agent_loop`.
 
+use super::agent_loop::{mark_applied_tool_call, RUN_ID_METADATA_KEY};
 use super::budget::{budget_cost_gate, budget_iteration_gate, budget_token_gate, budget_tool_gate};
 use super::engine::{build_plan_config, AgentExecutor, MaxIterationsPolicy};
 use super::hooks::{run_after_completion_hooks, run_before_completion_hooks};
+use super::run_checkpoint::AgentRunState;
 use super::semantic_memory::SEMANTIC_MEMORY_INPUT_KEY;
 use super::tool_gate::ToolGate;
 use super::tools::tool_error_observation;
@@ -19,7 +21,7 @@ use super::AgentError;
 use crate::hooks::{HookError, StreamAction, StreamId};
 use crate::metrics::AgentMetrics;
 use crate::streaming::state::AgentStreamEvent;
-use crate::types::{AgentOutput, AgentStep, ToolInput};
+use crate::types::{AgentAction, AgentOutput, AgentStep, ToolInput};
 use futures_util::Stream;
 use lc_callbacks::{semconv::GEN_AI_OPERATION_NAME, CallbackManager, RunTree, RunType};
 use lc_core::observability::{MetricsSink, ObsEvent};
@@ -331,6 +333,9 @@ impl AgentExecutor {
         // B5: converge the stream path onto the shared gate — the same
         // hooks → approval → final-name resolution → execution → callback chain the
         // invoke path uses. Per-stream semaphore caps parallel tools at max_concurrency.
+        // 0.34.0: the stream path now persists the same run checkpoints as invoke,
+        // so a reliable tool is allowed only when a durable run identity exists.
+        let durable_run_identity = self.run_checkpointer.is_some() && self.thread_id.is_some();
         let gate = ToolGate::from_parts(
             tools_by_name,
             hooks.clone(),
@@ -344,10 +349,12 @@ impl AgentExecutor {
             tool_timeout,
             Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
             operation_store,
-            // The stream path does not persist run checkpoints; reliable tools
-            // fail closed instead of claiming recoverability it cannot provide.
-            false,
+            durable_run_identity,
         );
+
+        // 0.34.0: the detached task owns a lightweight clone so it can reuse the
+        // invoke loop's checkpoint/recovery methods without borrowing `self`.
+        let task_executor = self.clone_for_task();
 
         // The receiver shares the stall latch with the producer: when a send
         // times out, the stream ends with a terminal error, not clean EOF.
@@ -445,12 +452,195 @@ impl AgentExecutor {
             let loop_start = Instant::now();
             let mut metrics = AgentMetrics::default();
 
+            // 0.34.0: resume the same per-step checkpoint the invoke path uses.
+            // Without this a process restart could not correlate reliable
+            // operation records by `run_id`, so the gate refuses reliable tools
+            // unless a durable run identity is configured.
+            let mut start_iteration = 0usize;
+            let mut pending_actions: Vec<AgentAction> = Vec::new();
+            let mut applied_tool_calls: Vec<String> = Vec::new();
+            let mut resumed_run_id: Option<String> = None;
+            let mut resumed = false;
+            if let (Some(checkpointer), Some(thread)) =
+                (&task_executor.run_checkpointer, &task_executor.thread_id)
+            {
+                // Same-process fallback: a successful run whose checkpoint clear
+                // failed must not be resumed from stale state.
+                let completed_in_memory = task_executor
+                    .completed_threads
+                    .lock()
+                    .map(|mut threads| threads.remove(thread))
+                    .unwrap_or(false);
+                if completed_in_memory {
+                    if let Err(error) = checkpointer.clear(thread).await {
+                        log::warn!(
+                            target: "lc_agents::checkpoint",
+                            "failed to clear a completed run checkpoint for thread '{thread}': {error}"
+                        );
+                    }
+                } else {
+                    match checkpointer.load(thread).await {
+                        Ok(Some(state)) if state.completed => {
+                            if let Err(error) = checkpointer.clear(thread).await {
+                                log::warn!(
+                                    target: "lc_agents::checkpoint",
+                                    "failed to clear completed run checkpoint for thread '{thread}': {error}"
+                                );
+                            }
+                        }
+                        Ok(Some(state)) => {
+                            if state.run_id.is_none() && task_executor.operation_store.is_some() {
+                                emit_stream_resume_error(
+                                    &tx,
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &hooks,
+                                    AgentError::Resume(format!(
+                                        "run checkpoint for thread '{thread}' has no run_id; \
+                                         reliable execution cannot match its operation records"
+                                    )),
+                                )
+                                .await;
+                                return;
+                            }
+                            if let Some(run_id) = &state.run_id {
+                                if uuid::Uuid::parse_str(run_id).is_err() {
+                                    emit_stream_resume_error(
+                                        &tx,
+                                        &callbacks,
+                                        &mut root_run,
+                                        &memory,
+                                        &inputs,
+                                        &hooks,
+                                        AgentError::Resume(format!(
+                                            "run checkpoint for thread '{thread}' has an invalid \
+                                             run_id '{run_id}'; refusing to resume"
+                                        )),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                resumed_run_id = Some(run_id.clone());
+                            }
+                            metrics.tool_calls = state.tool_calls;
+                            metrics.total_tokens = state.tokens;
+                            inputs = state.inputs;
+                            intermediate_steps = state.steps;
+                            start_iteration = state.iteration;
+                            pending_actions = state.pending_actions;
+                            applied_tool_calls = state.applied_tool_calls;
+                            resumed = true;
+                        }
+                        Ok(None) => {}
+                        // Never restart from scratch on a load failure: the
+                        // completed steps may contain side effects.
+                        Err(error) => {
+                            emit_stream_resume_error(
+                                &tx,
+                                &callbacks,
+                                &mut root_run,
+                                &memory,
+                                &inputs,
+                                &hooks,
+                                AgentError::Resume(format!(
+                                    "failed to load run checkpoint for thread '{thread}': {error}"
+                                )),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // The logical run id is the correlation key for reliable operation
+            // records. A resumed run keeps the id saved by the original process;
+            // a fresh run adopts the root RunTree id.
+            if root_run.trace_id.is_none() {
+                root_run.trace_id = Some(root_run.id);
+            }
+            let run_id = resumed_run_id.unwrap_or_else(|| root_run.id.to_string());
+            root_run
+                .metadata
+                .insert(RUN_ID_METADATA_KEY.to_string(), json!(run_id.clone()));
+
+            if resumed {
+                // A consumer that already dropped the stream must not start
+                // recovery tool calls it will never observe.
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                let processed_pending = if pending_actions.is_empty() {
+                    false
+                } else {
+                    match task_executor
+                        .resume_pending_actions(
+                            &pending_actions,
+                            &root_run,
+                            &mut intermediate_steps,
+                            &mut metrics,
+                            &mut applied_tool_calls,
+                        )
+                        .await
+                    {
+                        Ok(processed) => processed,
+                        Err(error) => {
+                            emit_stream_resume_error(
+                                &tx,
+                                &callbacks,
+                                &mut root_run,
+                                &memory,
+                                &inputs,
+                                &hooks,
+                                error,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                };
+                let processed_operations = if task_executor.operation_store.is_some() {
+                    match task_executor
+                        .reconcile_pending_operations(
+                            &run_id,
+                            &mut intermediate_steps,
+                            &mut metrics,
+                            &mut applied_tool_calls,
+                        )
+                        .await
+                    {
+                        Ok(processed) => processed,
+                        Err(error) => {
+                            emit_stream_resume_error(
+                                &tx,
+                                &callbacks,
+                                &mut root_run,
+                                &memory,
+                                &inputs,
+                                &hooks,
+                                error,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                } else {
+                    false
+                };
+                if processed_pending || processed_operations {
+                    // The recovered work belonged to the checkpointed iteration.
+                    start_iteration = start_iteration.saturating_add(1);
+                }
+            }
+
             // P0-5: the cost gate below reads THIS run's scoped spend keyed by its
             // root run id (the label `build_plan_config` stamps into the planning
             // config). The planning LLM is `Arc`-shared across concurrent runs, so a
             // global baseline delta would fold another run's interleaved spend in.
 
-            for iteration in 0..max_iterations {
+            for iteration in start_iteration..max_iterations {
                 if verbose {
                     log::info!("=== Stream Iteration {} ===", iteration + 1);
                 }
@@ -460,6 +650,36 @@ impl AgentExecutor {
                 // cancellation), but no new plan / tool starts.
                 if *cancel_rx.borrow() {
                     return;
+                }
+
+                // AGENT-02 / 0.34.0: persist the completed steps before planning.
+                // A crash during the next round then replays only the in-flight
+                // step, and a reliable operation can be found by `run_id`.
+                if task_executor.run_checkpointer.is_some() && task_executor.thread_id.is_some() {
+                    let state = AgentRunState {
+                        run_id: Some(run_id.clone()),
+                        inputs: inputs.clone(),
+                        steps: intermediate_steps.clone(),
+                        iteration,
+                        tool_calls: metrics.tool_calls,
+                        tokens: metrics.total_tokens,
+                        completed: false,
+                        pending_actions: Vec::new(),
+                        applied_tool_calls: applied_tool_calls.clone(),
+                    };
+                    if let Err(error) = task_executor.persist_run_state(&state).await {
+                        emit_stream_resume_error(
+                            &tx,
+                            &callbacks,
+                            &mut root_run,
+                            &memory,
+                            &inputs,
+                            &hooks,
+                            error,
+                        )
+                        .await;
+                        return;
+                    }
                 }
 
                 // Budget gate: iteration-level (iteration count + wall-clock). Over the
@@ -641,6 +861,7 @@ impl AgentExecutor {
                                 log::warn!("Hook on_agent_end error: {}", e);
                             }
                         }
+                        complete_stream_run_checkpoint(&task_executor, &metrics).await;
                         // P1-8 streaming fusion: the model text was already emitted piece
                         // by piece by plan_stream through on_token (Text events); here
                         // only the FinalAnswer terminal event is sent — the full answer is
@@ -670,7 +891,9 @@ impl AgentExecutor {
                             if verbose {
                                 log::info!("Parse repair observation: {}", observation);
                             }
+                            let applied_id = action.tool_call_id.clone();
                             intermediate_steps.push(AgentStep::new(action, observation));
+                            mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());
                             continue;
                         }
                         // P2-9: the streaming path also enforces the tool permission
@@ -725,6 +948,38 @@ impl AgentExecutor {
                                 .await;
                             let _ = tx.send(Err(err)).await;
                             return;
+                        }
+
+                        // Persist the planned action before it can create an
+                        // external effect. Recovery replays this exact batch
+                        // instead of asking the model for a new tool-call id.
+                        if task_executor.run_checkpointer.is_some()
+                            && task_executor.thread_id.is_some()
+                        {
+                            let state = AgentRunState {
+                                run_id: Some(run_id.clone()),
+                                inputs: inputs.clone(),
+                                steps: intermediate_steps.clone(),
+                                iteration,
+                                tool_calls: metrics.tool_calls,
+                                tokens: metrics.total_tokens,
+                                completed: false,
+                                pending_actions: vec![action.clone()],
+                                applied_tool_calls: applied_tool_calls.clone(),
+                            };
+                            if let Err(error) = task_executor.persist_run_state(&state).await {
+                                emit_stream_resume_error(
+                                    &tx,
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &hooks,
+                                    error,
+                                )
+                                .await;
+                                return;
+                            }
                         }
 
                         let _ = tx
@@ -802,7 +1057,9 @@ impl AgentExecutor {
                             }))
                             .await;
 
+                        let applied_id = action.tool_call_id.clone();
                         intermediate_steps.push(AgentStep::new(action, observation));
+                        mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());
                     }
 
                     AgentOutput::Actions(actions) => {
@@ -849,6 +1106,38 @@ impl AgentExecutor {
                                 .await;
                             let _ = tx.send(Err(err)).await;
                             return;
+                        }
+
+                        // Persist the whole batch before any member starts, so a
+                        // crash after only some operation records exist still
+                        // resumes every planned action.
+                        if task_executor.run_checkpointer.is_some()
+                            && task_executor.thread_id.is_some()
+                        {
+                            let state = AgentRunState {
+                                run_id: Some(run_id.clone()),
+                                inputs: inputs.clone(),
+                                steps: intermediate_steps.clone(),
+                                iteration,
+                                tool_calls: metrics.tool_calls,
+                                tokens: metrics.total_tokens,
+                                completed: false,
+                                pending_actions: actions.clone(),
+                                applied_tool_calls: applied_tool_calls.clone(),
+                            };
+                            if let Err(error) = task_executor.persist_run_state(&state).await {
+                                emit_stream_resume_error(
+                                    &tx,
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &hooks,
+                                    error,
+                                )
+                                .await;
+                                return;
+                            }
                         }
 
                         for action in &actions {
@@ -936,12 +1225,13 @@ impl AgentExecutor {
                                 }))
                                 .await;
 
+                            let applied_id = action.tool_call_id.clone();
                             intermediate_steps.push(AgentStep::new(action, observation));
+                            mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());
                         }
                     }
                 }
             }
-
             // 0.22.0 C4 fix: the iteration cap is a failure by default —
             // surface `MaxIterationsReached` on the stream instead of streaming
             // a placeholder that looks like a real answer.
@@ -1001,6 +1291,7 @@ impl AgentExecutor {
                     .send(Ok(AgentStreamEvent::Text { content: flushed }))
                     .await;
             }
+            complete_stream_run_checkpoint(&task_executor, &metrics).await;
             publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
             let _ = tx.send(Ok(AgentStreamEvent::FinalAnswer { content })).await;
         });
@@ -1080,6 +1371,25 @@ impl Drop for AgentEventStream {
     }
 }
 
+/// Reports a resume/recovery failure on the stream and ends it with the original
+/// error. Used before the loop starts, when there are no tool events to close.
+async fn emit_stream_resume_error(
+    tx: &StreamTx,
+    callbacks: &Option<Arc<CallbackManager>>,
+    root_run: &mut RunTree,
+    memory: &Option<Arc<tokio::sync::Mutex<dyn BaseMemory>>>,
+    inputs: &HashMap<String, String>,
+    hooks: &[Arc<dyn crate::hooks::AgentHook>],
+    error: AgentError,
+) {
+    let message = error.to_string();
+    emit_stream_failure(callbacks, root_run, memory, inputs, &message).await;
+    for hook in hooks {
+        hook.on_error(&HookError::Other(message.clone()));
+    }
+    let _ = tx.send(Err(error)).await;
+}
+
 /// 0.22.0 audit fix (H-A1): dispatches the chain-error callbacks on the stream
 /// path, mirroring invoke's `on_chain_error` handling. Best-effort — never
 /// fails, only marks the root run as errored first.
@@ -1122,6 +1432,44 @@ async fn save_errored_round_to_memory(
         if let Err(e) = memory.lock().await.save_context(inputs, &outputs).await {
             log::warn!("failed to save errored round to memory [stream]: {e}");
         }
+    }
+}
+
+/// Marks a successfully finished stream run as completed in the run checkpoint.
+///
+/// Mirrors the invoke path: insert the in-process completion marker first, then
+/// write a persisted `completed` marker, then clear. A crash between these
+/// steps can therefore never make the next run replay a finished conversation.
+async fn complete_stream_run_checkpoint(executor: &AgentExecutor, metrics: &AgentMetrics) {
+    let (Some(checkpointer), Some(thread)) = (&executor.run_checkpointer, &executor.thread_id)
+    else {
+        return;
+    };
+    if let Ok(mut threads) = executor.completed_threads.lock() {
+        threads.insert(thread.clone());
+    }
+    let finished = AgentRunState {
+        run_id: None,
+        inputs: HashMap::new(),
+        steps: Vec::new(),
+        iteration: 0,
+        tool_calls: metrics.tool_calls,
+        tokens: metrics.total_tokens,
+        completed: true,
+        pending_actions: Vec::new(),
+        applied_tool_calls: Vec::new(),
+    };
+    if let Err(error) = checkpointer.save(thread, &finished).await {
+        log::warn!(
+            target: "lc_agents::checkpoint",
+            "failed to mark stream run checkpoint completed for thread '{thread}': {error}"
+        );
+    }
+    if let Err(error) = checkpointer.clear(thread).await {
+        log::warn!(
+            target: "lc_agents::checkpoint",
+            "failed to clear stream run checkpoint for thread '{thread}': {error}"
+        );
     }
 }
 

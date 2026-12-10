@@ -7,7 +7,7 @@ tests ran, and loopback tests do not verify a live provider's API behavior.
 
 ```toml
 [dev-dependencies]
-lc-testkit = { version = "0.33", features = ["wire"] }
+lc-testkit = { version = "0.34", features = ["wire"] }
 ```
 
 ## Record once, replay forever

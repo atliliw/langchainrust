@@ -49,7 +49,9 @@ use super::tools::{
 };
 use super::AgentError;
 use crate::approval::{ApprovalDecision, ApprovalHandler};
-use crate::hooks::{AgentHook, ToolCallAction, ToolCallContext, ToolResultContext};
+use crate::hooks::{
+    AgentHook, ToolCallAction, ToolCallContext, ToolErrorContext, ToolResultContext,
+};
 use crate::metrics::AgentMetrics;
 use crate::policy::ToolPolicy;
 use crate::reliable::{execute_reliable, operation_id_for, ReliableExecutionError};
@@ -190,8 +192,8 @@ pub(crate) struct ToolGate {
     operation_store: Option<Arc<dyn crate::reliable::ToolOperationStore>>,
     /// Whether the executor has a durable run checkpoint + thread id. Reliable
     /// tools require this so a restarted process can find their operation by
-    /// `run_id`; stream currently has no run-checkpoint integration and passes
-    /// `false`.
+    /// `run_id`; both `invoke` and `stream` persist the same run checkpoints, and
+    /// without one the call fails closed before the side effect.
     durable_run_identity: bool,
 }
 
@@ -555,6 +557,7 @@ impl ToolGate {
                 log::warn!(target: "lc_agents::resume", "failed to journal tool start: {e}");
             }
         }
+        let mut reliable_failure_definitely_not_executed = None;
         let result = if let Some((store, context)) = &reliable_call {
             let owner = uuid::Uuid::now_v7().to_string();
             match execute_reliable(
@@ -568,9 +571,24 @@ impl ToolGate {
             .await
             {
                 Ok(output) => Ok(output),
-                Err(ReliableExecutionError::Tool(error)) => Err(error),
+                Err(ReliableExecutionError::Tool {
+                    error,
+                    definitely_not_executed,
+                }) => {
+                    reliable_failure_definitely_not_executed = Some(definitely_not_executed);
+                    Err(error)
+                }
                 Err(ReliableExecutionError::Hard(message)) => {
                     tool_run.end_with_error(message.clone());
+                    let error_ctx = ToolErrorContext {
+                        name: tool_name.clone(),
+                        tool_id: tool_ctx.tool_id.clone(),
+                        error: message.clone(),
+                        definitely_not_executed: false,
+                    };
+                    for hook in &self.hooks {
+                        hook.on_tool_error(&error_ctx);
+                    }
                     if let Some(ref callbacks) = self.callbacks {
                         for handler in callbacks.handlers() {
                             handler.on_tool_error(&tool_run, &message).await;
@@ -642,6 +660,17 @@ impl ToolGate {
                     e
                 );
                 tool_run.end_with_error(e.to_string());
+                let definitely_not_executed = reliable_failure_definitely_not_executed
+                    .unwrap_or_else(|| tool.error_means_not_executed(&e));
+                let error_ctx = ToolErrorContext {
+                    name: tool_name.clone(),
+                    tool_id: tool_ctx.tool_id.clone(),
+                    error: e.to_string(),
+                    definitely_not_executed,
+                };
+                for hook in &self.hooks {
+                    hook.on_tool_error(&error_ctx);
+                }
                 if let Some(ref callbacks) = self.callbacks {
                     for handler in callbacks.handlers() {
                         handler.on_tool_error(&tool_run, &e.to_string()).await;

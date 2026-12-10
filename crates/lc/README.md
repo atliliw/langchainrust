@@ -70,7 +70,7 @@ undeclared, and never assumes an unknown model supports everything.
 
 ```toml
 [dependencies]
-langchainrust = "0.33"
+langchainrust = "0.34"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
@@ -100,7 +100,7 @@ paths (agents, RAG, sessions, evaluation, tools) are always available.
 
 ```toml
 # Example: a production server with guardrails and OTLP export
-langchainrust = { version = "0.33", features = ["openai-server", "guardrails", "otlp"] }
+langchainrust = { version = "0.34", features = ["openai-server", "guardrails", "otlp"] }
 ```
 
 ### MSRV

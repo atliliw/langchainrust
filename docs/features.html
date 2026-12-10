@@ -569,6 +569,8 @@
                 <a href="#computer-use" class="nav-item new">🖱️ ComputerUseTool v0.4.1</a>
                 <a href="#deep-research" class="nav-item">🔬 Deep Research</a>
                 <a href="#subagent" class="nav-item new">🧩 Subagent v0.30.0</a>
+                <a href="#group-chat" class="nav-item new">🗣️ GroupChat v0.32.0</a>
+                <a href="#reliable-tools" class="nav-item new">♻️ 可靠工具执行 v0.34.0</a>
                 </div>
 
                 <div class="nav-section">
@@ -2134,6 +2136,66 @@ graph.validate()?;
                 <hr class="divider">
             </section>
 
+            <section class="module" id="group-chat" style="animation-delay: 0.85s;">
+                <div class="module-header">
+                    <span class="module-icon">🗣️</span>
+                    <h2>5.9 GroupChat <span class="badge new">v0.32.0</span></h2>
+                </div>
+                <div class="card">
+                    <p><strong>每个参与者都能看到完整对话的多轮圆桌。</strong><code>Supervisor</code> 把 worker 结果写回私有路由 scratchpad；<code>GroupChat</code> 改为共享同一份 transcript——规划、调研、评审和写作可以真正互相回应，适合角色扮演、辩论和迭代打磨。</p>
+                </div>
+                <div class="card-grid">
+                    <div class="feature-card"><h3>共享 transcript</h3><p>每轮发言追加到同一历史；下一位发言者的提示词携带完整对话</p></div>
+                    <div class="feature-card"><h3>三种选择器</h3><p>RoundRobin、关键词规则（轮询兜底），或 LLM 路由（JSON 解析失败时按分隔符兜底）</p></div>
+                    <div class="feature-card"><h3>三种终止条件</h3><p>max_rounds 硬上限、主持人 FINISH，或 Consensus（PASS 标记 / 最近两条消息一致）；先触发者生效</p></div>
+                    <div class="feature-card"><h3>错误可归因</h3><p>UnknownSpeaker / SelectorFailed / WorkerFailed{speaker, round}；不静默降级，不吞错误</p></div>
+                </div>
+                <div class="code-block">
+                    <div class="code-header">
+                        <span class="code-lang">rust</span>
+                        <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+                    </div>
+                    <pre><code><span class="kw">use</span> langchainrust::{GroupChat, GroupChatConfig, GroupParticipant, SpeakerSelector, Termination};
+
+<span class="kw">let</span> chat = GroupChat::new(
+    vec![
+        GroupParticipant::new(<span class="str">"Planner"</span>, planner).with_role(<span class="str">"break the objective into steps"</span>),
+        GroupParticipant::new(<span class="str">"Researcher"</span>, researcher).with_role(<span class="str">"supply facts"</span>),
+        GroupParticipant::new(<span class="str">"Critic"</span>, critic).with_role(<span class="str">"find weaknesses"</span>),
+        GroupParticipant::new(<span class="str">"Writer"</span>, writer).with_role(<span class="str">"write the final answer"</span>),
+    ],
+    GroupChatConfig {
+        max_rounds: <span class="num">6</span>,
+        selector: SpeakerSelector::RoundRobin,
+        termination: Termination::Consensus { threshold: <span class="num">1.0</span> },
+    },
+)?;
+
+<span class="kw">let</span> result = chat.run_detailed(AgentTask::new(<span class="str">"Should we add a reranker?"</span>), &amp;ctx).await?;
+<span class="kw">for</span> m <span class="kw">in</span> &amp;result.transcript {
+    <span class="fn">println!</span>(<span class="str">"[round {}] {}: {}"</span>, m.round, m.speaker, m.content);
+}</code></pre>
+                </div>
+                <hr class="divider">
+            </section>
+
+            <section class="module" id="reliable-tools" style="animation-delay: 0.86s;">
+                <div class="module-header">
+                    <span class="module-icon">♻️</span>
+                    <h2>5.10 可靠工具执行 <span class="badge new">v0.34.0</span></h2>
+                </div>
+                <div class="card">
+                    <p><strong>崩溃之后，先确认副作用到底做没做。</strong>有外部副作用的工具可以声明 <code>ToolReliability::Idempotent</code> 或 <code>Recoverable</code>；执行前把稳定的 operation id 与完整输入落盘，恢复时按记录重放或向外部服务查询，结果不确定就停在 <code>Unknown</code>，绝不盲目重试。<code>invoke</code> 与 <code>stream</code> 共用同一套 run checkpoint 和恢复路径。详见 <a href="../book/src/migration/v0.33-to-v0.34.md">0.34.0 升级指南</a>。</p>
+                </div>
+                <div class="card-grid">
+                    <div class="feature-card"><h3>稳定的操作 ID</h3><p>由 run_id、工具名与 tool_call_id 派生；恢复后同一调用得到同一 ID，不受消息重排或上下文压缩影响</p></div>
+                    <div class="feature-card"><h3>两阶段持久化</h3><p>Prepared → InFlight → Succeeded / Failed / Unknown；状态写不进存储就在副作用前失败关闭</p></div>
+                    <div class="feature-card"><h3>恢复、租约与心跳</h3><p>Memory / File store 原子迁移；owner lease + heartbeat 防并发接管；恢复查询受超时约束</p></div>
+                    <div class="feature-card"><h3>人工裁决</h3><p><code>resolve_operation</code> 接受 Succeeded / Failed / NeedsReview / Unknown；旧 checkpoint 缺少 run_id 或 applied 记录时拒绝参与完整恢复</p></div>
+                </div>
+                <hr class="divider">
+            </section>
+
             <!-- RouterLLM -->
 
 
@@ -3141,7 +3203,7 @@ index.add_document(Document::new(<span class="str">"Document content"</span>)).a
                     <h2>7.4 生产运行时（<code>lc-runtime</code>） <span class="badge new">v0.33.0</span></h2>
                 </div>
                 <div class="card">
-                    <p><strong>可配置的聊天服务。</strong><code>lc-runtime</code> 是独立 crate：内存会话、OpenAI 兼容 SSE、Bearer 鉴权和 Prometheus 指标；<a href="0.33.0.md">查看 0.33.0 使用、迁移与当前边界</a>。</p>
+                    <p><strong>可配置的聊天服务。</strong><code>lc-runtime</code> 是独立 crate：内存会话、OpenAI 兼容 SSE、Bearer 鉴权和 Prometheus 指标；<a href="../book/src/migration/v0.32-to-v0.33.md">查看 0.33.0 使用、迁移与当前边界</a>。</p>
                 </div>
                 <div class="card-grid">
                     <div class="feature-card"><h3>有状态会话</h3><p><code>session_id</code> / <code>conversation_id</code> 加载已存历史并写回本轮；历史按整轮裁剪，存储有上限（默认 1024 个会话）</p></div>
@@ -3254,6 +3316,7 @@ index.add_document(Document::new(<span class="str">"Document content"</span>)).a
 <div class="feature-card"><h3>Report 容错 ✨v0.15.0</h3><p>评估集逐条容错：单条失败不拖垮整份报告</p></div>
 <div class="feature-card"><h3>Verifier / best-of-N ✨v0.30.0</h3><p>LogprobVerifier 对分数 token 的 logprob 分布取期望；无 logprob 时 JudgeVerifier 降级；best_of_n 选优且并列保留最早</p></div>
 <div class="feature-card"><h3>Judge 可靠性 ✨v0.30.0</h3><p>order_swap_consistent 双序交换、cohen_kappa 机会校正、same_family 同族自评标记</p></div>
+<div class="feature-card"><h3>Agent 任务评测 ✨v0.34.0</h3><p><code>AgentTask</code> / <code>AgentTaskRunner</code> 按 case_id 校验工具轨迹、参数、来源与结果断言；Scripted / Replay / Executor+ToolRecorder 三种适配器；数据集或环境标识不一致时，报告标记为不可直接比较</p></div>
 </div>
 
 <h3>trace → golden → 回归门禁 ✨v0.24.0</h3>

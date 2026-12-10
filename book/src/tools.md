@@ -168,7 +168,7 @@ model output.
 Feature `browser-cdp`:
 
 ```toml
-langchainrust = { version = "0.33", features = ["browser-cdp"] }
+langchainrust = { version = "0.34", features = ["browser-cdp"] }
 ```
 
 | Type | Use |

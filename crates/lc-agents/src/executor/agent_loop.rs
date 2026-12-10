@@ -53,6 +53,18 @@ pub(crate) fn stamp_run_id(root_run: &mut RunTree) -> String {
     run_id
 }
 
+/// Records that an operation's observation was folded into the run. The set is
+/// checkpointed independently of `steps`, so context compaction cannot make a
+/// completed operation look unapplied.
+pub(crate) fn mark_applied_tool_call(applied: &mut Vec<String>, tool_call_id: Option<&str>) {
+    let Some(tool_call_id) = tool_call_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    if !applied.iter().any(|existing| existing == tool_call_id) {
+        applied.push(tool_call_id.to_string());
+    }
+}
+
 impl AgentExecutor {
     /// Runs the agent loop from scratch.
     ///
@@ -74,10 +86,13 @@ impl AgentExecutor {
         let mut resumed = false;
         let mut resumed_run_id: Option<String> = None;
         // AGENT-02: resume a previously checkpointed run for this thread.
-        let (inputs, mut intermediate_steps, mut start_iteration, pending_actions) = match (
-            &self.run_checkpointer,
-            &self.thread_id,
-        ) {
+        let (
+            inputs,
+            mut intermediate_steps,
+            mut start_iteration,
+            pending_actions,
+            mut applied_tool_calls,
+        ) = match (&self.run_checkpointer, &self.thread_id) {
             (Some(checkpointer), Some(thread)) => {
                 // Same-process fallback for the case where BOTH the persisted
                 // completion marker and the clear failed: this executor knows
@@ -96,7 +111,7 @@ impl AgentExecutor {
                             "failed to clear a completed run checkpoint for thread '{thread}': {error}"
                         );
                     }
-                    (inputs, intermediate_steps, 0, Vec::new())
+                    (inputs, intermediate_steps, 0, Vec::new(), Vec::new())
                 } else {
                     match checkpointer.load(thread).await {
                         Ok(Some(state)) if state.completed => {
@@ -109,7 +124,7 @@ impl AgentExecutor {
                                     "failed to clear completed run checkpoint for thread '{thread}': {error}"
                                 );
                             }
-                            (inputs, intermediate_steps, 0, Vec::new())
+                            (inputs, intermediate_steps, 0, Vec::new(), Vec::new())
                         }
                         Ok(Some(state)) => {
                             if state.run_id.is_none() && self.operation_store.is_some() {
@@ -135,9 +150,10 @@ impl AgentExecutor {
                                 state.steps,
                                 state.iteration,
                                 state.pending_actions,
+                                state.applied_tool_calls,
                             )
                         }
-                        Ok(None) => (inputs, intermediate_steps, 0, Vec::new()),
+                        Ok(None) => (inputs, intermediate_steps, 0, Vec::new(), Vec::new()),
                         // Do NOT restart from scratch: the checkpoint's completed steps
                         // may contain tools with side effects, and replaying them can
                         // duplicate those effects. A load failure is a resume failure.
@@ -149,7 +165,7 @@ impl AgentExecutor {
                     }
                 }
             }
-            _ => (inputs, intermediate_steps, 0, Vec::new()),
+            _ => (inputs, intermediate_steps, 0, Vec::new(), Vec::new()),
         };
 
         let run_id = resumed_run_id.unwrap_or_else(|| root_run.id.to_string());
@@ -168,6 +184,7 @@ impl AgentExecutor {
                     root_run,
                     &mut intermediate_steps,
                     metrics,
+                    &mut applied_tool_calls,
                 )
                 .await?
             };
@@ -175,8 +192,13 @@ impl AgentExecutor {
             // checkpoint (old checkpoints / operations created before this
             // field existed).
             let processed_operations = if self.operation_store.is_some() {
-                self.reconcile_pending_operations(&run_id, &mut intermediate_steps, metrics)
-                    .await?
+                self.reconcile_pending_operations(
+                    &run_id,
+                    &mut intermediate_steps,
+                    metrics,
+                    &mut applied_tool_calls,
+                )
+                .await?
             } else {
                 false
             };
@@ -191,6 +213,7 @@ impl AgentExecutor {
             .run_agent_loop_from(
                 inputs,
                 intermediate_steps,
+                applied_tool_calls,
                 start_iteration,
                 root_run,
                 metrics,
@@ -219,6 +242,7 @@ impl AgentExecutor {
                     tokens: metrics.total_tokens,
                     completed: true,
                     pending_actions: Vec::new(),
+                    applied_tool_calls: Vec::new(),
                 };
                 if let Err(error) = checkpointer.save(thread, &finished).await {
                     log::warn!(
@@ -244,7 +268,7 @@ impl AgentExecutor {
     /// With reliable execution configured, a write failure is fatal: continuing
     /// would execute a side effect that cannot be found by `run_id` after a
     /// restart. Ordinary agents keep the previous warning-only behavior.
-    async fn persist_run_state(
+    pub(crate) async fn persist_run_state(
         &self,
         state: &super::run_checkpoint::AgentRunState,
     ) -> Result<(), AgentError> {
@@ -273,7 +297,9 @@ impl AgentExecutor {
         original_action: Option<&AgentAction>,
         steps: &mut Vec<AgentStep>,
         metrics: &mut AgentMetrics,
+        applied: &mut Vec<String>,
     ) -> Result<(), AgentError> {
+        let applied_id = record.tool_call_id.clone();
         let Some(store) = &self.operation_store else {
             return Err(AgentError::Resume(format!(
                 "operation {} exists but no operation store is configured",
@@ -337,7 +363,7 @@ impl AgentExecutor {
                     result.result
                 }
             }
-            Err(ReliableExecutionError::Tool(error)) => {
+            Err(ReliableExecutionError::Tool { error, .. }) => {
                 // Confirmed pre-execution failure: give the model the same
                 // error observation it would have seen during the live run.
                 format!("[Tool execution error: {error}]")
@@ -371,6 +397,7 @@ impl AgentExecutor {
             }
         };
         steps.push(AgentStep::new(action, observation));
+        mark_applied_tool_call(applied, Some(applied_id.as_str()));
         Ok(())
     }
 
@@ -380,20 +407,22 @@ impl AgentExecutor {
     /// is authoritative: the final tool name/arguments are used and hooks or
     /// approval are not re-run. Actions with no record never produced a side
     /// effect; they go through the normal gate again.
-    async fn resume_pending_actions(
+    pub(crate) async fn resume_pending_actions(
         &self,
         actions: &[AgentAction],
         root_run: &RunTree,
         steps: &mut Vec<AgentStep>,
         metrics: &mut AgentMetrics,
+        applied: &mut Vec<String>,
     ) -> Result<bool, AgentError> {
         let mut pending: Vec<AgentAction> = actions
             .iter()
             .filter(|action| {
                 action.tool_call_id.as_deref().is_none_or(|id| {
-                    !steps
-                        .iter()
-                        .any(|step| step.action.tool_call_id.as_deref() == Some(id))
+                    !applied.iter().any(|applied_id| applied_id == id)
+                        && !steps
+                            .iter()
+                            .any(|step| step.action.tool_call_id.as_deref() == Some(id))
                 })
             })
             .cloned()
@@ -421,7 +450,9 @@ impl AgentExecutor {
                     ToolInput::String { value } => value.clone(),
                     ToolInput::Object { value } => value.to_string(),
                 };
+                let applied_id = action.tool_call_id.clone();
                 steps.push(AgentStep::new(action, observation));
+                mark_applied_tool_call(applied, applied_id.as_deref());
                 continue;
             }
 
@@ -434,7 +465,7 @@ impl AgentExecutor {
                 {
                     return Err(error);
                 }
-                self.apply_operation_record(record, Some(&action), steps, metrics)
+                self.apply_operation_record(record, Some(&action), steps, metrics, applied)
                     .await?;
                 continue;
             }
@@ -459,7 +490,9 @@ impl AgentExecutor {
             if executed {
                 metrics.tool_calls = metrics.tool_calls.saturating_add(1);
             }
+            let applied_id = action.tool_call_id.clone();
             steps.push(AgentStep::new(action, observation));
+            mark_applied_tool_call(applied, applied_id.as_deref());
         }
         Ok(true)
     }
@@ -470,11 +503,12 @@ impl AgentExecutor {
     /// Returns `true` when at least one operation was applied to `steps`, which
     /// means the checkpointed iteration already consumed its tool call and the
     /// loop should continue at the next iteration.
-    async fn reconcile_pending_operations(
+    pub(crate) async fn reconcile_pending_operations(
         &self,
         run_id: &str,
         steps: &mut Vec<AgentStep>,
         metrics: &mut AgentMetrics,
+        applied: &mut Vec<String>,
     ) -> Result<bool, AgentError> {
         let Some(store) = &self.operation_store else {
             return Ok(false);
@@ -483,20 +517,25 @@ impl AgentExecutor {
             .operations_for_run(run_id)
             .await
             .map_err(|error| AgentError::Resume(format!("load unfinished operations: {error}")))?;
-        let mut applied = false;
+        let mut applied_any = false;
         for record in records {
             // A terminal operation already folded into the checkpoint's steps
-            // must not be appended twice.
-            if steps.iter().any(|step| {
-                step.action.tool_call_id.as_deref() == Some(record.tool_call_id.as_str())
-            }) {
+            // must not be appended twice. `applied` also covers operations whose
+            // steps were removed by context compaction.
+            if applied
+                .iter()
+                .any(|applied_id| applied_id == &record.tool_call_id)
+                || steps.iter().any(|step| {
+                    step.action.tool_call_id.as_deref() == Some(record.tool_call_id.as_str())
+                })
+            {
                 continue;
             }
-            self.apply_operation_record(record, None, steps, metrics)
+            self.apply_operation_record(record, None, steps, metrics, applied)
                 .await?;
-            applied = true;
+            applied_any = true;
         }
-        Ok(applied)
+        Ok(applied_any)
     }
 
     /// Runs the agent loop starting at a given iteration.
@@ -509,6 +548,7 @@ impl AgentExecutor {
         &self,
         inputs: HashMap<String, String>,
         mut intermediate_steps: Vec<AgentStep>,
+        applied_tool_calls: Vec<String>,
         start_iteration: usize,
         root_run: &mut RunTree,
         metrics: &mut AgentMetrics,
@@ -519,6 +559,7 @@ impl AgentExecutor {
         // effects instead of racing the new owner.
         lease: Option<&lc_core::runnables::CancellationToken>,
     ) -> Result<String, AgentError> {
+        let mut applied_tool_calls = applied_tool_calls;
         // Budget gate (§4.2): start the loop timer, used by the max_duration /
         // max_iterations checks.
         let loop_start = Instant::now();
@@ -553,6 +594,7 @@ impl AgentExecutor {
                     tokens: metrics.total_tokens,
                     completed: false,
                     pending_actions: Vec::new(),
+                    applied_tool_calls: applied_tool_calls.clone(),
                 };
                 self.persist_run_state(&state).await?;
             }
@@ -648,7 +690,9 @@ impl AgentExecutor {
                         if self.verbose {
                             log::info!("Parse repair observation: {}", observation);
                         }
+                        let applied_id = action.tool_call_id.clone();
                         intermediate_steps.push(AgentStep::new(action, observation));
+                        mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());
                         continue;
                     }
 
@@ -677,6 +721,7 @@ impl AgentExecutor {
                             tokens: metrics.total_tokens,
                             completed: false,
                             pending_actions: vec![action.clone()],
+                            applied_tool_calls: applied_tool_calls.clone(),
                         };
                         self.persist_run_state(&state).await?;
                     }
@@ -704,6 +749,7 @@ impl AgentExecutor {
                         run_id: Some(stamp_run_id(root_run)),
                         trace_id: root_run.trace_id.map(|id| id.to_string()),
                         skip_tool: false,
+                        applied_tool_calls: applied_tool_calls.clone(),
                     };
                     let resume_ctx = self.resume_store.as_ref().map(|store| ResumeCtx {
                         pending: &pending,
@@ -746,7 +792,9 @@ impl AgentExecutor {
                         log::info!("Observation: {}", observation);
                     }
 
+                    let applied_id = action.tool_call_id.clone();
                     intermediate_steps.push(AgentStep::new(action, observation));
+                    mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());
                 }
 
                 AgentOutput::Actions(actions) => {
@@ -783,6 +831,7 @@ impl AgentExecutor {
                             tokens: metrics.total_tokens,
                             completed: false,
                             pending_actions: actions.clone(),
+                            applied_tool_calls: applied_tool_calls.clone(),
                         };
                         self.persist_run_state(&state).await?;
                     }
@@ -809,7 +858,9 @@ impl AgentExecutor {
                     // zip 第二参数本身收 IntoIterator,不必显式 .into_iter()
                     // (stable clippy::useless_conversion)。
                     for (action, observation) in actions.into_iter().zip(observations) {
+                        let applied_id = action.tool_call_id.clone();
                         intermediate_steps.push(AgentStep::new(action, observation));
+                        mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());
                     }
                 }
             }
