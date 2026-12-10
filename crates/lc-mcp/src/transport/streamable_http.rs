@@ -981,7 +981,7 @@ mod tests {
                     probe_received.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = sock
                         .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
                         )
                         .await;
                 }
@@ -995,7 +995,7 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = redirector.accept().await {
                 let resp = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
             }
@@ -1034,13 +1034,12 @@ mod tests {
                 if let Ok((mut sock, _)) = server.accept().await {
                     let (path, _) = loopback_read_once(&mut sock).await;
                     if path == "/redir" {
-                        let resp =
-                            "HTTP/1.1 302 Found\r\nLocation: /mcp\r\nContent-Length: 0\r\n\r\n";
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /mcp\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
                         let _ = sock.write_all(resp.as_bytes()).await;
                     } else {
                         let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),
                             body
                         );
