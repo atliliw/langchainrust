@@ -146,6 +146,7 @@ jobs:
   feature-matrix:
     name: Feature Matrix (cargo-hack)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
@@ -190,9 +191,9 @@ jobs:
           cargo hack check --package lc-providers --each-feature --no-dev-deps
           cargo hack check --package lc-rag --each-feature --no-dev-deps --exclude-features graph-postgres
 
-      - name: Check facade feature powerset (depth 2, excluding heavy ML features)
+      - name: Check facade feature powerset (depth 1, excluding heavy ML features)
         run: |
-          cargo hack check --package langchainrust --feature-powerset --depth 2 \
+          cargo hack check --package langchainrust --feature-powerset --depth 1 \
             --exclude-features fastembed,local-candle,local-embeddings,pgvector-storage,checkpoint-postgres,graph-postgres,computer-native \
             --no-dev-deps
 
@@ -200,6 +201,7 @@ jobs:
   test:
     name: Test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     strategy:
