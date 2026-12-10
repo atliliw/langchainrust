@@ -59,9 +59,7 @@ impl A2AWebSocketStream {
     /// Pull the next notification, `None` when the server closes the stream.
     pub async fn next(&mut self) -> Option<Result<TaskPushNotification, A2AError>> {
         loop {
-            let Some(ws_msg) = self.ws.next().await else {
-                return None;
-            };
+            let ws_msg = self.ws.next().await?;
             let msg = match ws_msg {
                 Ok(msg) => msg,
                 Err(e) => return Some(Err(A2AError::Http(format!("ws stream error: {e}")))),

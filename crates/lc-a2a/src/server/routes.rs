@@ -350,7 +350,7 @@ impl A2AServer {
         let task_id = req
             .params
             .as_ref()
-            .and_then(|p| p.get("taskId"))
+            .and_then(|p| p.get("taskId").or_else(|| p.get("id")))
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
@@ -367,6 +367,11 @@ impl A2AServer {
             Ok(Some(stored)) => {
                 if !self.caller_owns(owner, &stored.task) {
                     return forbidden(req.id, "caller does not own this task");
+                }
+                if req.method == "GetTask" {
+                    // A2A v1 `GetTask` returns the Task object directly, not the
+                    // v0.3 `{ "task": ... }` envelope.
+                    return A2AResponse::ok(req.id, serde_json::json!(stored.task));
                 }
                 task_details_response(req.id, &stored)
             }
@@ -391,7 +396,7 @@ impl A2AServer {
         let task_id = req
             .params
             .as_ref()
-            .and_then(|p| p.get("taskId"))
+            .and_then(|p| p.get("taskId").or_else(|| p.get("id")))
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
@@ -477,7 +482,7 @@ impl A2AServer {
         let task_id = req
             .params
             .as_ref()
-            .and_then(|p| p.get("taskId"))
+            .and_then(|p| p.get("taskId").or_else(|| p.get("id")))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if task_id.is_empty() {

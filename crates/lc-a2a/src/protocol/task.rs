@@ -11,35 +11,39 @@ use super::part::A2AArtifact;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskStatus {
     /// Task has been submitted but not yet started.
-    #[serde(rename = "submitted")]
+    #[serde(rename = "TASK_STATE_SUBMITTED", alias = "submitted")]
     Submitted,
     /// Task is currently being processed.
-    #[serde(rename = "working")]
+    #[serde(rename = "TASK_STATE_WORKING", alias = "working")]
     Working,
     /// Task requires additional input from the user.
-    #[serde(rename = "input-required")]
+    #[serde(rename = "TASK_STATE_INPUT_REQUIRED", alias = "input-required")]
     InputRequired,
     /// Task completed successfully.
-    #[serde(rename = "completed")]
+    #[serde(rename = "TASK_STATE_COMPLETED", alias = "completed")]
     Completed,
     /// Task failed.
-    #[serde(rename = "failed")]
+    #[serde(rename = "TASK_STATE_FAILED", alias = "failed")]
     Failed,
     /// Task was cancelled.
     ///
     /// Serializes as `cancelled` (A2A spec). The single-`l` American spelling
     /// `canceled` is accepted on receive so we stay interoperable with clients
     /// that spell it that way (B7 wire-compat fix).
-    #[serde(rename = "cancelled", alias = "canceled")]
+    #[serde(
+        rename = "TASK_STATE_CANCELED",
+        alias = "cancelled",
+        alias = "canceled"
+    )]
     Cancelled,
     /// Task was rejected by the agent (e.g. refused work).
-    #[serde(rename = "rejected")]
+    #[serde(rename = "TASK_STATE_REJECTED", alias = "rejected")]
     Rejected,
     /// Task requires authentication before it can proceed.
-    #[serde(rename = "auth-required")]
+    #[serde(rename = "TASK_STATE_AUTH_REQUIRED", alias = "auth-required")]
     AuthRequired,
     /// Task expired before reaching a terminal state.
-    #[serde(rename = "expired")]
+    #[serde(rename = "expired", alias = "TASK_STATE_EXPIRED")]
     Expired,
 }
 
@@ -106,14 +110,14 @@ impl TaskStatus {
 impl std::fmt::Display for TaskStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
-            TaskStatus::Submitted => "submitted",
-            TaskStatus::Working => "working",
-            TaskStatus::InputRequired => "input-required",
-            TaskStatus::Completed => "completed",
-            TaskStatus::Failed => "failed",
-            TaskStatus::Cancelled => "cancelled",
-            TaskStatus::Rejected => "rejected",
-            TaskStatus::AuthRequired => "auth-required",
+            TaskStatus::Submitted => "TASK_STATE_SUBMITTED",
+            TaskStatus::Working => "TASK_STATE_WORKING",
+            TaskStatus::InputRequired => "TASK_STATE_INPUT_REQUIRED",
+            TaskStatus::Completed => "TASK_STATE_COMPLETED",
+            TaskStatus::Failed => "TASK_STATE_FAILED",
+            TaskStatus::Cancelled => "TASK_STATE_CANCELED",
+            TaskStatus::Rejected => "TASK_STATE_REJECTED",
+            TaskStatus::AuthRequired => "TASK_STATE_AUTH_REQUIRED",
             TaskStatus::Expired => "expired",
         };
         f.write_str(s)

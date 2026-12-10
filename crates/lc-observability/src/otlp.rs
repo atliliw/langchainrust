@@ -164,7 +164,7 @@ impl Default for OtlpConfig {
 /// [`ObsEvent::RunError`] — starts its span under a parent context derived from
 /// that run id, so all of a run's events land in one OTel trace rather than each
 /// being an independent root. Token-usage spans also carry `provider`/`model`
-/// attribution ([`TokenUsageEvent`]) instead of a bare token count.
+/// attribution ([`lc_core::observability::TokenUsageEvent`]) instead of a bare token count.
 #[derive(Clone)]
 pub struct OtlpSink {
     provider: TracerProvider,

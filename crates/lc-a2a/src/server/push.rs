@@ -91,6 +91,7 @@ impl A2AServer {
 
     /// Resolves `taskId` from the request params and enforces that the task
     /// exists and belongs to the caller (mirrors `tasks/get` authorization).
+    #[allow(clippy::result_large_err)] // A2AResponse is the server's wire type
     async fn push_task_guard(
         &self,
         req_id: u64,

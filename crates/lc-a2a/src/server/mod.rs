@@ -881,14 +881,18 @@ impl A2AServer {
             );
         }
         match req.method.as_str() {
-            "tasks/send" | "message/send" => self.handle_tasks_send(req, owner).await,
+            "tasks/send" | "message/send" | "SendMessage" => {
+                self.handle_tasks_send(req, owner).await
+            }
             // P2-9: streaming subscribe — acknowledged like `tasks/send`, then
             // increments are pushed over the SSE/broadcast bus.
-            "tasks/sendSubscribe" | "message/stream" => {
+            "tasks/sendSubscribe" | "message/stream" | "SendStreamingMessage" => {
                 self.handle_tasks_send_subscribe(req, owner).await
             }
-            "tasks/get" | "task/get" => self.handle_tasks_get(req, owner).await,
-            "tasks/cancel" | "task/cancel" => self.handle_tasks_cancel(req, owner).await,
+            "tasks/get" | "task/get" | "GetTask" => self.handle_tasks_get(req, owner).await,
+            "tasks/cancel" | "task/cancel" | "CancelTask" => {
+                self.handle_tasks_cancel(req, owner).await
+            }
             "tasks/list" => self.handle_tasks_list(req, owner).await,
             // PROTO-02: per-task webhook configuration (stored, not delivered).
             "tasks/pushNotificationConfig/set" => self.handle_push_config_set(req, owner).await,

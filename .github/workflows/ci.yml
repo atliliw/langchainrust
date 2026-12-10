@@ -326,7 +326,7 @@ jobs:
           cargo semver-checks -p langchainrust \
             --baseline-version ${{ steps.baseline.outputs.BASELINE }} \
             --only-explicit-features \
-            --features experimental,qdrant-integration,mongodb-persistence,redis-storage,sqlite-storage,checkpoint-sqlite,checkpoint-redis,opentelemetry,vectorstore-memory,observability,observability-mongodb,browser-cdp
+            --features qdrant-integration,mongodb-persistence,redis-storage,sqlite-storage,checkpoint-sqlite,checkpoint-redis,opentelemetry,vectorstore-memory,observability,observability-mongodb,browser-cdp
 
   # ==================== WASM compatibility ====================
   # Only the data-model layer (lc-shared / lc-schema) is clean for

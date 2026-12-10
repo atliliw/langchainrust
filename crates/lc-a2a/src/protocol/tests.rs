@@ -61,27 +61,33 @@ fn task_status_serialization() {
         TaskStatus::Expired,
     ];
     let json = serde_json::to_string(&statuses).unwrap();
-    assert!(json.contains("\"submitted\""));
-    assert!(json.contains("\"working\""));
-    assert!(json.contains("\"input-required\""));
-    assert!(json.contains("\"completed\""));
-    assert!(json.contains("\"failed\""));
-    assert!(json.contains("\"cancelled\""));
-    assert!(json.contains("\"rejected\""));
-    assert!(json.contains("\"auth-required\""));
+    assert!(json.contains("\"TASK_STATE_SUBMITTED\""));
+    assert!(json.contains("\"TASK_STATE_WORKING\""));
+    assert!(json.contains("\"TASK_STATE_INPUT_REQUIRED\""));
+    assert!(json.contains("\"TASK_STATE_COMPLETED\""));
+    assert!(json.contains("\"TASK_STATE_FAILED\""));
+    assert!(json.contains("\"TASK_STATE_CANCELED\""));
+    assert!(json.contains("\"TASK_STATE_REJECTED\""));
+    assert!(json.contains("\"TASK_STATE_AUTH_REQUIRED\""));
     assert!(json.contains("\"expired\""));
 }
 
 #[test]
 fn task_status_display() {
-    assert_eq!(TaskStatus::Submitted.to_string(), "submitted");
-    assert_eq!(TaskStatus::Working.to_string(), "working");
-    assert_eq!(TaskStatus::InputRequired.to_string(), "input-required");
-    assert_eq!(TaskStatus::Completed.to_string(), "completed");
-    assert_eq!(TaskStatus::Failed.to_string(), "failed");
-    assert_eq!(TaskStatus::Cancelled.to_string(), "cancelled");
-    assert_eq!(TaskStatus::Rejected.to_string(), "rejected");
-    assert_eq!(TaskStatus::AuthRequired.to_string(), "auth-required");
+    assert_eq!(TaskStatus::Submitted.to_string(), "TASK_STATE_SUBMITTED");
+    assert_eq!(TaskStatus::Working.to_string(), "TASK_STATE_WORKING");
+    assert_eq!(
+        TaskStatus::InputRequired.to_string(),
+        "TASK_STATE_INPUT_REQUIRED"
+    );
+    assert_eq!(TaskStatus::Completed.to_string(), "TASK_STATE_COMPLETED");
+    assert_eq!(TaskStatus::Failed.to_string(), "TASK_STATE_FAILED");
+    assert_eq!(TaskStatus::Cancelled.to_string(), "TASK_STATE_CANCELED");
+    assert_eq!(TaskStatus::Rejected.to_string(), "TASK_STATE_REJECTED");
+    assert_eq!(
+        TaskStatus::AuthRequired.to_string(),
+        "TASK_STATE_AUTH_REQUIRED"
+    );
     assert_eq!(TaskStatus::Expired.to_string(), "expired");
 }
 
@@ -432,7 +438,7 @@ fn push_notification_status_serialization() {
     let n = TaskPushNotification::status("t1", TaskStatus::Working);
     let json = serde_json::to_string(&n).unwrap();
     assert!(json.contains("\"kind\":\"status-update\""));
-    assert!(json.contains("\"status\":\"working\""));
+    assert!(json.contains("\"status\":\"TASK_STATE_WORKING\""));
     assert_eq!(n.id(), "t1");
     assert_eq!(n.status_value(), Some(TaskStatus::Working));
 }
@@ -723,7 +729,7 @@ fn a2a_task_serializes_spec_shape() {
     assert_eq!(json["kind"], "task");
     assert_eq!(json["id"], "t1");
     assert_eq!(json["contextId"], "ctx-1");
-    assert_eq!(json["status"]["state"], "working");
+    assert_eq!(json["status"]["state"], "TASK_STATE_WORKING");
     assert_eq!(json["status"]["timestamp"], "2026-01-01T00:00:00Z");
     assert_eq!(json["status"]["message"]["role"], "agent");
     assert_eq!(json["history"].as_array().unwrap().len(), 1);
