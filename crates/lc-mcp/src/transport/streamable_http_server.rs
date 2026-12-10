@@ -793,9 +793,38 @@ mod tests {
         write_envelope(&mut server, 200, false, session, &envelope)
             .await
             .unwrap();
-        let mut buf = [0u8; 4096];
-        let n = client.read(&mut buf).await.unwrap();
-        String::from_utf8_lossy(&buf[..n]).to_string()
+        // TCP reads can split headers and body (notably on macOS). Read until
+        // the header terminator and the declared Content-Length body are both
+        // present, or until the peer closes.
+        let terminator = [13u8, 10, 13, 10];
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = client.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(header_end) = buf.windows(4).position(|w| w == terminator) {
+                let body_start = header_end + 4;
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= body_start + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
     }
 
     /// B8: the `MCP-Protocol-Version` header echoes the negotiated protocol

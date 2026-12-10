@@ -1624,24 +1624,35 @@ mod tests {
         ];
         let (url, count) = spawn_stub(script);
         let token = CancellationToken::new();
-        let canceller = token.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            canceller.cancel();
-        });
         let client = HttpClient::api()
             .timeouts(Duration::from_secs(5), Duration::from_secs(30))
             .retry(RetryPolicy {
                 max_attempts: 3,
-                base_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(5),
+                base_delay: Duration::from_secs(1),
+                max_delay: Duration::from_secs(1),
                 ..Default::default()
             })
-            .cancellation_token(token)
+            .cancellation_token(token.clone())
             .build()
             .unwrap();
         let start = std::time::Instant::now();
-        let err = client.get(&url).await.unwrap_err();
+        let request = client.get(&url);
+        tokio::pin!(request);
+        // Wait until the stub has served the 503, so cancellation lands while
+        // the client is in its retry backoff, not before the first request.
+        let deadline = start + Duration::from_secs(5);
+        while count.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stub never observed the first request"
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                result = &mut request => panic!("request completed before cancellation: {result:?}"),
+            }
+        }
+        token.cancel();
+        let err = request.await.unwrap_err();
         assert!(matches!(err, HttpError::Cancelled), "got {err:?}");
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
