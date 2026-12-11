@@ -1,12 +1,13 @@
 # LangChainRust
 
-A LangChain-inspired Rust framework for building production LLM applications:
-agents, RAG, memory, MCP, A2A, guardrails, evaluation, and LangGraph workflows —
-all in pure Rust.
+Production-grade Rust agents with crash-safe tool execution. A 25-crate
+pure-Rust workspace with one public facade: agents, RAG / BM25 / hybrid
+retrieval, LangGraph, MCP, A2A, guardrails, evaluation, and a production
+runtime.
 
 ## Start here
 
-- [0.34.0 Upgrade & Operations](migration/v0.33-to-v0.34.md) — reliable tool execution, Agent-task evaluation, and migration
+- [0.35.0 Upgrade & Operations](migration/v0.34-to-v0.35.md) — SQLite operation store, A2A v1 interop, and recovery verification
 - [Quick Start](quick-start.md) — a working agent in 5 minutes (Rust or Python)
 - [Installation](installation.md) — versions, feature flags, MSRV
 - [CLI (`lc`)](cli.md) — scaffold, run, serve, evaluate

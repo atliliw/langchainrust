@@ -2185,11 +2185,12 @@ graph.validate()?;
                     <h2>5.10 可靠工具执行 <span class="badge new">v0.34.0</span></h2>
                 </div>
                 <div class="card">
-                    <p><strong>崩溃之后，先确认副作用到底做没做。</strong>有外部副作用的工具可以声明 <code>ToolReliability::Idempotent</code> 或 <code>Recoverable</code>；执行前把稳定的 operation id 与完整输入落盘，恢复时按记录重放或向外部服务查询，结果不确定就停在 <code>Unknown</code>，绝不盲目重试。<code>invoke</code> 与 <code>stream</code> 共用同一套 run checkpoint 和恢复路径。详见 <a href="../book/src/migration/v0.33-to-v0.34.md">0.34.0 升级指南</a>。</p>
+                    <p><strong>崩溃之后，先确认副作用到底做没做。</strong>有外部副作用的工具可以声明 <code>ToolReliability::Idempotent</code> 或 <code>Recoverable</code>；执行前把稳定的 operation id 与完整输入落盘，恢复时按记录重放或向外部服务查询，结果不确定就停在 <code>Unknown</code>，绝不盲目重试。<code>invoke</code> 与 <code>stream</code> 共用同一套 run checkpoint 和恢复路径。详见 <a href="../book/src/migration/v0.34-to-v0.35.md">0.35.0 升级指南</a>。</p>
                 </div>
                 <div class="card-grid">
                     <div class="feature-card"><h3>稳定的操作 ID</h3><p>由 run_id、工具名与 tool_call_id 派生；恢复后同一调用得到同一 ID，不受消息重排或上下文压缩影响</p></div>
                     <div class="feature-card"><h3>两阶段持久化</h3><p>Prepared → InFlight → Succeeded / Failed / Unknown；状态写不进存储就在副作用前失败关闭</p></div>
+                    <div class="feature-card"><h3>SQLite 操作存储 ✨v0.35.0</h3><p>WAL + 立即事务；同一主机多进程共享 operation 记录，lease/CAS fencing 与 File store 一致；跨主机多实例仍需数据库后端</p></div>
                     <div class="feature-card"><h3>恢复、租约与心跳</h3><p>Memory / File store 原子迁移；owner lease + heartbeat 防并发接管；恢复查询受超时约束</p></div>
                     <div class="feature-card"><h3>人工裁决</h3><p><code>resolve_operation</code> 接受 Succeeded / Failed / NeedsReview / Unknown；旧 checkpoint 缺少 run_id 或 applied 记录时拒绝参与完整恢复</p></div>
                 </div>

@@ -7,7 +7,7 @@ tests ran, and loopback tests do not verify a live provider's API behavior.
 
 ```toml
 [dev-dependencies]
-lc-testkit = { version = "0.34", features = ["wire"] }
+lc-testkit = { version = "0.35", features = ["wire"] }
 ```
 
 ## Record once, replay forever
@@ -180,3 +180,23 @@ See [Tools](./tools.md) for the `BaseTool` implementation shape.
   order-independent properties or use `Exact`.
 - Do not commit API keys into fixtures. Fixtures contain prompts and outputs;
   scrub secrets before recording.
+
+## Verification boundaries
+
+These limits are deliberate, not silent fallbacks:
+
+- **macOS CI** runs library tests only; the runner cancels the full job at 15
+  minutes. Ubuntu and Windows run the full workspace suite.
+- **Live backends** (Redis, Postgres, MongoDB, Qdrant, Chroma) run in a
+  nightly/manual workflow, not on every push.
+- **Security audit** is advisory. Several unmaintained transitive dependencies
+  have no fixed upgrade, so the report is visible without blocking the badge.
+- **Reliable operation stores**: `FileToolOperationStore` is single-machine;
+  `SqliteToolOperationStore` supports multiple local processes but not multiple
+  hosts. A Postgres/MySQL backend is future work.
+- **Old checkpoints** without `run_id`, and approvals without
+  `applied_tool_calls`, cannot be fully reconstructed after context compaction.
+  The executor fails closed instead of guessing.
+- **Third-party idempotency** cannot be proven offline. Use
+  `reliable_external_contract` as the shape and add an integration test against
+  the real service.

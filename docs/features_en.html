@@ -2153,11 +2153,12 @@ graph.validate()?;
                     <h2>5.10 Reliable Tool Execution <span class="badge new">v0.34.0</span></h2>
                 </div>
                 <div class="card">
-                    <p><strong>After a crash, find out whether the side effect actually happened.</strong>Tools with external side effects can declare <code>ToolReliability::Idempotent</code> or <code>Recoverable</code>. The stable operation id and exact input are persisted before execution; recovery replays the record or queries the provider, and an unconfirmed outcome stays <code>Unknown</code> instead of being retried blindly. <code>invoke</code> and <code>stream</code> share the same run checkpoint and recovery path. See the <a href="../book/src/migration/v0.33-to-v0.34.md">0.34.0 upgrade guide</a>.</p>
+                    <p><strong>After a crash, find out whether the side effect actually happened.</strong>Tools with external side effects can declare <code>ToolReliability::Idempotent</code> or <code>Recoverable</code>. The stable operation id and exact input are persisted before execution; recovery replays the record or queries the provider, and an unconfirmed outcome stays <code>Unknown</code> instead of being retried blindly. <code>invoke</code> and <code>stream</code> share the same run checkpoint and recovery path. See the <a href="../book/src/migration/v0.34-to-v0.35.md">0.35.0 upgrade guide</a>.</p>
                 </div>
                 <div class="card-grid">
                     <div class="feature-card"><h3>Stable operation ids</h3><p>Derived from run_id, tool name and tool_call_id; the same call recovers to the same id across message reordering and context compaction</p></div>
                     <div class="feature-card"><h3>Two-phase persistence</h3><p>Prepared → InFlight → Succeeded / Failed / Unknown; if the state cannot be written, execution fails closed before the side effect</p></div>
+                    <div class="feature-card"><h3>SQLite operation store ✨v0.35.0</h3><p>WAL + immediate transactions; local processes share operation records with the same lease/CAS fencing as the file store. Multi-host instances still need a database backend</p></div>
                     <div class="feature-card"><h3>Recovery, lease and heartbeat</h3><p>Memory / File stores with atomic transitions; owner lease + heartbeat prevents concurrent takeover; recovery queries are bounded by a timeout</p></div>
                     <div class="feature-card"><h3>Operator resolution</h3><p><code>resolve_operation</code> accepts Succeeded / Failed / NeedsReview / Unknown; old checkpoints without run_id or applied records are excluded from full recovery</p></div>
                 </div>

@@ -22,7 +22,7 @@ call is interrupted.
 ```toml
 # Cargo.toml
 [dependencies]
-langchainrust = "0.34"
+langchainrust = "0.35"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -62,7 +62,7 @@ dies, and the next run has no idea whether the charge reached the provider.
 Retrying can charge twice; not retrying can lose the order. Prompt engineering
 cannot fix this.
 
-0.34.0 adds an opt-in reliable path for tools with external side effects:
+0.34.0 introduced an opt-in reliable path for tools with external side effects:
 
 ```rust
 use std::sync::Arc;
@@ -77,6 +77,11 @@ let executor = AgentExecutor::new(agent, tools)
     .with_run_checkpointer(Arc::new(FileRunCheckpointer::new("./runs")?), "order-42")
     .with_operation_store(Arc::new(operations));
 ```
+
+For a single machine, `FileToolOperationStore` is enough. When several local
+processes share the same journal, enable `sqlite-operation-store` and use
+`SqliteToolOperationStore`; it keeps the same lease/CAS semantics. Neither
+backend makes an external service exactly-once on its own.
 
 A tool declares its contract and, when possible, implements a recovery query
 (`self.provider` below is your own client, shown for illustration):
@@ -125,14 +130,14 @@ What the executor guarantees:
 
 The framework cannot make an arbitrary external service exactly-once. The
 service must implement idempotency or a lookup contract. See the
-[0.34.0 upgrade and operations guide](book/src/migration/v0.33-to-v0.34.md) for
+[0.35.0 upgrade and operations guide](book/src/migration/v0.34-to-v0.35.md) for
 the full state machine, streaming semantics, claim leases, and migration notes.
 
 ---
 
 ## Agent-task evaluation
 
-Final-answer accuracy is not enough for an agent. 0.34.0 adds
+Final-answer accuracy is not enough for an agent. 0.34.0 introduced
 `AgentTask` / `AgentTaskRunner` for evaluating the trajectory itself: expected
 tool calls and arguments, expected sources, result assertions, and per-`case_id`
 reports. `lc-testkit` provides `ScriptedAgent` (handcrafted events),
@@ -168,7 +173,7 @@ Full feature map: [English](docs/features_en.html) · [中文](docs/features.htm
 | [Usage guide](docs/USAGE_EN.md) | Detailed English usage for every component |
 | [中文使用指南](docs/USAGE.md) | Detailed Chinese usage for every component |
 | [API reference](https://docs.rs/langchainrust) | Rust API documentation |
-| [0.34.0 upgrade guide](book/src/migration/v0.33-to-v0.34.md) | Reliable tools, stream recovery, evaluation, migration |
+| [0.35.0 upgrade guide](book/src/migration/v0.34-to-v0.35.md) | SQLite operation store, A2A v1 interop, recovery verification |
 | [Examples catalog](book/src/examples.md) | All 77 runnable examples by capability |
 
 ---
@@ -241,7 +246,7 @@ and chains are always available. Extended surfaces are opt-in:
 
 ```toml
 # Production server with guardrails and OTLP export
-langchainrust = { version = "0.34", features = ["openai-server", "guardrails", "otlp"] }
+langchainrust = { version = "0.35", features = ["openai-server", "guardrails", "otlp"] }
 ```
 
 Rust **1.85+** works for the default feature set. Features that pull `ort`,

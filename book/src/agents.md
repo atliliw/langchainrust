@@ -640,6 +640,18 @@ run checkpointer and thread ID for `invoke` or `stream`. For process-restart
 recovery, use persistent stores: the memory implementations do not survive
 process termination. Reliable calls also require a stable tool-call ID.
 
+Stores:
+
+- `MemoryToolOperationStore` is process-local and intended for tests.
+- `FileToolOperationStore` is durable on one machine; its `fs4` lock is not a
+  multi-host protocol.
+- `SqliteToolOperationStore` (`lc-agents/sqlite-store`, facade
+  `sqlite-operation-store`) uses WAL + immediate transactions and supports
+  multiple local processes sharing one database. It is not a multi-instance
+  backend across hosts.
+- A Postgres/MySQL backend is future work; implement `ToolOperationStore` if
+  you need it now.
+
 An idempotent tool must honor the operation ID and its external service's
 deduplication contract; a recoverable tool implements `recover_operation`.
 If the outcome cannot be established, execution stops for the caller to

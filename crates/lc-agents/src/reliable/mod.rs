@@ -5,8 +5,9 @@
 //! - a stable operation id derived from the run and tool-call id;
 //! - a persisted state machine (`Prepared` → `InFlight` → terminal);
 //! - an opt-in query/reconcile contract on [`lc_core::tools::BaseTool`];
-//! - in-memory and file-backed stores, an atomic claim with a lease heartbeat,
-//!   and an operator resolution path for unknown/needs-review operations.
+//! - in-memory, file-backed and SQLite-backed stores, an atomic claim with a
+//!   lease heartbeat, and an operator resolution path for unknown/needs-review
+//!   operations.
 //!
 //! Ordinary tools never enter this module. A tool opts in by returning
 //! [`lc_core::tools::ToolReliability::Idempotent`] or
@@ -14,10 +15,14 @@
 //! [`lc_core::tools::BaseTool::reliability`].
 //!
 //! The memory store is for tests; [`crate::reliable::FileToolOperationStore`]
-//! is the single-machine durable backend. A backend can implement
-//! [`crate::reliable::ToolOperationStore`] without changing the tool contract.
+//! is the single-machine durable backend; [`crate::reliable::SqliteToolOperationStore`]
+//! (feature `sqlite-store`) supports multiple local processes on one host. A
+//! backend can implement [`crate::reliable::ToolOperationStore`] without
+//! changing the tool contract.
 
 mod executor;
+#[cfg(feature = "sqlite-store")]
+mod sqlite_store;
 mod store;
 
 #[cfg(test)]
@@ -27,6 +32,8 @@ pub use executor::{
     execute_reliable, operation_id_for, operation_input_hash, resolve_operation,
     OperationResolution,
 };
+#[cfg(feature = "sqlite-store")]
+pub use sqlite_store::SqliteToolOperationStore;
 pub use store::{FileToolOperationStore, MemoryToolOperationStore};
 
 use async_trait::async_trait;
@@ -51,6 +58,21 @@ pub enum ToolOperationState {
     Unknown,
     /// Automatic recovery is unsafe; an operator must decide.
     NeedsReview,
+}
+
+impl ToolOperationState {
+    /// Stable SQL/index spelling; kept in sync with the serde rename.
+    #[cfg(feature = "sqlite-store")]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::InFlight => "in_flight",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::NeedsReview => "needs_review",
+        }
+    }
 }
 
 /// One persisted tool operation.

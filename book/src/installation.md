@@ -4,7 +4,7 @@
 
 ```toml
 [dependencies]
-langchainrust = "0.34"
+langchainrust = "0.35"
 ```
 
 The default build enables `graph` (LangGraph + `ApprovalGate`) and the five
@@ -20,7 +20,7 @@ LangChainRust uses feature flags to keep the default build lean:
 
 ```toml
 [dependencies.langchainrust]
-version = "0.34"
+version = "0.35"
 features = ["qdrant-integration"]  # Optional features
 ```
 
@@ -40,6 +40,7 @@ features = ["qdrant-integration"]  # Optional features
 | `mongodb-persistence` | MongoDB document store |
 | `redis-storage` | Redis document store |
 | `sqlite-storage` | SQLite document store |
+| `sqlite-operation-store` | SQLite `ToolOperationStore` for multi-process recovery on one host |
 | `elasticsearch` | Elasticsearch / OpenSearch vector store |
 | `weaviate` | Weaviate vector store |
 | `pgvector-storage` | PGVector vector store |
@@ -67,9 +68,9 @@ You can also use individual crates directly:
 
 ```toml
 [dependencies]
-lc-core = "0.34"
-lc-providers = "0.34"
-lc-agents = "0.34"
+lc-core = "0.35"
+lc-providers = "0.35"
+lc-agents = "0.35"
 ```
 
 ## Environment Variables
