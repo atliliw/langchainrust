@@ -4119,9 +4119,9 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llm-token-visualizer"
-version = "0.6.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "862de6f45997ecc1e98096504742d0cab8d0e6c747dd4ada49b0da2aba2ed28d"
+checksum = "e77f12e204672fb11a222d50888254491f8193056a18646d153e3a17abfe2cf6"
 dependencies = [
  "serde",
  "serde_json",

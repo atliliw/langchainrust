@@ -84,7 +84,7 @@ graph = ["lc-agents/graph", "dep:lc-langgraph"]
 graph-postgres = ["lc-rag/graph-postgres"]
 # Zero-extra-call answer confidence from token logprobs: forwards lc-rag's
 # `RAGPipeline::query_with_confidence` and the lc-evaluation evaluator behind it.
-# Pulls llm-token-visualizer, which needs rustc >= 1.88 (above the 1.85 MSRV).
+# Pulls llm-token-visualizer (0.7.2+ builds on the 1.85 MSRV).
 hallucination-spans = ["lc-rag/hallucination-spans", "lc-agents/hallucination-spans", "lc-evaluation/hallucination-spans"]
 # v0.31.0: extended surfaces are opt-in. The default build is the five main
 # paths exposed by `langchainrust::prelude` (agents, rag, sessions,
