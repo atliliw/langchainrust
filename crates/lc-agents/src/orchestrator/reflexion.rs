@@ -181,7 +181,13 @@ impl ReflexionAgent {
             );
 
             let actor_task = AgentTask::new(reflexion_actor_envelope(objective, &reflections));
-            let answer = match self.actor.run_with_context(actor_task, ctx).await {
+            let actor_child_task = actor_task.objective().to_string();
+            let answer = match ctx
+                .run_child_string_with("actor", actor_child_task, |child_ctx| async move {
+                    self.actor.run_with_context(actor_task, &child_ctx).await
+                })
+                .await
+            {
                 Ok(answer) => answer,
                 Err(error) => {
                     let message = format!("Reflexion actor failed on attempt {attempt}: {error}");
@@ -197,7 +203,13 @@ impl ReflexionAgent {
             };
 
             let eval_task = AgentTask::new(reflexion_eval_envelope(objective, &answer));
-            let verdict_text = match self.evaluator.run_with_context(eval_task, ctx).await {
+            let eval_child_task = eval_task.objective().to_string();
+            let verdict_text = match ctx
+                .run_child_string_with("evaluator", eval_child_task, |child_ctx| async move {
+                    self.evaluator.run_with_context(eval_task, &child_ctx).await
+                })
+                .await
+            {
                 Ok(verdict) => verdict,
                 Err(error) => {
                     let message =
@@ -268,7 +280,15 @@ impl ReflexionAgent {
                 &verdict.feedback,
                 &reflections,
             ));
-            let reflection = match self.reflector.run_with_context(reflect_task, ctx).await {
+            let reflect_child_task = reflect_task.objective().to_string();
+            let reflection = match ctx
+                .run_child_string_with("reflector", reflect_child_task, |child_ctx| async move {
+                    self.reflector
+                        .run_with_context(reflect_task, &child_ctx)
+                        .await
+                })
+                .await
+            {
                 Ok(reflection) => reflection,
                 Err(error) => {
                     let message =

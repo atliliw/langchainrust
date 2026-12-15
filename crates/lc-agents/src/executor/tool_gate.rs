@@ -195,6 +195,8 @@ pub(crate) struct ToolGate {
     /// `run_id`; both `invoke` and `stream` persist the same run checkpoints, and
     /// without one the call fails closed before the side effect.
     durable_run_identity: bool,
+    /// User policy for unknown tool outcomes (0.35.0).
+    unknown_policy: crate::durable::UnknownPolicy,
 }
 
 impl ToolGate {
@@ -214,6 +216,7 @@ impl ToolGate {
             ex.concurrency_sem.clone(),
             ex.operation_store.clone(),
             ex.run_checkpointer.is_some() && ex.thread_id.is_some(),
+            ex.durable_policy.unknown.clone(),
         )
     }
 
@@ -234,6 +237,7 @@ impl ToolGate {
         concurrency: Arc<Semaphore>,
         operation_store: Option<Arc<dyn crate::reliable::ToolOperationStore>>,
         durable_run_identity: bool,
+        unknown_policy: crate::durable::UnknownPolicy,
     ) -> Self {
         Self {
             tools: Arc::new(tools),
@@ -249,6 +253,7 @@ impl ToolGate {
             concurrency,
             operation_store,
             durable_run_identity,
+            unknown_policy,
         }
     }
 
@@ -578,6 +583,37 @@ impl ToolGate {
                     reliable_failure_definitely_not_executed = Some(definitely_not_executed);
                     Err(error)
                 }
+                Err(ReliableExecutionError::Unknown { message }) => {
+                    let run_id = super::agent_loop::current_run_id(root_run);
+                    let decision = self
+                        .unknown_policy
+                        .decide(&crate::durable::UnknownContext {
+                            run_id: &run_id,
+                            tool: &tool_name,
+                            operation_id: &context.operation_id,
+                            message: &message,
+                        })
+                        .await;
+                    tool_run.end_with_error(message.clone());
+                    let error_ctx = ToolErrorContext {
+                        name: tool_name.clone(),
+                        tool_id: tool_ctx.tool_id.clone(),
+                        error: message.clone(),
+                        definitely_not_executed: false,
+                    };
+                    for hook in &self.hooks {
+                        hook.on_tool_error(&error_ctx);
+                    }
+                    if let Some(ref callbacks) = self.callbacks {
+                        for handler in callbacks.handlers() {
+                            handler.on_tool_error(&tool_run, &message).await;
+                        }
+                    }
+                    return match decision {
+                        crate::durable::UnknownDecision::Pause => Err(AgentError::Resume(message)),
+                        crate::durable::UnknownDecision::Fail => Err(AgentError::Other(message)),
+                    };
+                }
                 Err(ReliableExecutionError::Hard(message)) => {
                     tool_run.end_with_error(message.clone());
                     let error_ctx = ToolErrorContext {
@@ -600,7 +636,13 @@ impl ToolGate {
                 }
             }
         } else {
-            run_tool_with_timeout(tool, input_for_tool.clone(), self.timeout).await
+            run_tool_with_timeout(
+                tool,
+                &tool_ctx.tool_id,
+                input_for_tool.clone(),
+                self.timeout,
+            )
+            .await
         };
         let tool_duration_ms = started.elapsed().as_millis();
         let trace = root_run
@@ -1062,6 +1104,7 @@ mod tests {
             Arc::new(Semaphore::new(3)),
             None,
             false,
+            crate::durable::UnknownPolicy::default(),
         );
         let budget = BudgetConfig {
             max_tool_calls: Some(2),
@@ -1111,6 +1154,7 @@ mod tests {
             Arc::new(Semaphore::new(2)),
             None,
             false,
+            crate::durable::UnknownPolicy::default(),
         );
         let budget = BudgetConfig {
             max_tool_calls: Some(2),
@@ -1152,6 +1196,7 @@ mod tests {
             Arc::new(Semaphore::new(3)),
             None,
             false,
+            crate::durable::UnknownPolicy::default(),
         );
         // One slot remains (cap 2, base 1): exactly one of the three may run.
         let budget = BudgetConfig {
@@ -1197,6 +1242,7 @@ mod tests {
             Arc::new(Semaphore::new(2)),
             None,
             false,
+            crate::durable::UnknownPolicy::default(),
         );
         // Cap of 10: one success (base 0) is well within budget.
         let budget = BudgetConfig {
@@ -1239,6 +1285,7 @@ mod tests {
             Arc::new(Semaphore::new(1)),
             Some(store),
             true,
+            crate::durable::UnknownPolicy::default(),
         );
         let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
         let mut reliable_action = action("reliable");
@@ -1283,6 +1330,7 @@ mod tests {
             Arc::new(Semaphore::new(1)),
             None,
             false,
+            crate::durable::UnknownPolicy::default(),
         );
         let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
         let mut reliable_action = action("reliable");

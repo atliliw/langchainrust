@@ -166,10 +166,16 @@ impl HandoffManager {
             ctx.check_governor()
                 .map_err(|error| HandoffError::ExecutionError(error.to_string()))?;
         }
-        let result = executor
-            .invoke(input)
-            .await
-            .map_err(|e| HandoffError::ExecutionError(e.to_string()));
+        let result = match &self.run_context {
+            Some(ctx) => {
+                ctx.run_child_string(handoff.target_agent.clone(), input.clone(), || {
+                    executor.invoke(input)
+                })
+                .await
+            }
+            None => executor.invoke(input).await,
+        }
+        .map_err(|e| HandoffError::ExecutionError(e.to_string()));
 
         // Pop the current chain node whether it succeeds or fails, so a single failure doesn't poison subsequent handoffs
         let result = match result {
@@ -249,12 +255,19 @@ impl HandoffManager {
         };
         // Scope a fresh chain for this invocation so concurrent `run()`s never
         // observe or corrupt one another's traversal state (0.22.0 H-A7).
+        let run_context = self.run_context.clone();
         let result = HANDOFF_CHAIN
-            .scope(RefCell::new(vec![primary]), async move {
-                executor
-                    .invoke(input)
-                    .await
-                    .map_err(|e| HandoffError::ExecutionError(e.to_string()))
+            .scope(RefCell::new(vec![primary.clone()]), async move {
+                match &run_context {
+                    Some(ctx) => {
+                        ctx.run_child_string(primary.clone(), input.clone(), || {
+                            executor.invoke(input)
+                        })
+                        .await
+                    }
+                    None => executor.invoke(input).await,
+                }
+                .map_err(|e| HandoffError::ExecutionError(e.to_string()))
             })
             .await;
 

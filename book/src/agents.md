@@ -649,14 +649,33 @@ Stores:
   `sqlite-operation-store`) uses WAL + immediate transactions and supports
   multiple local processes sharing one database. It is not a multi-instance
   backend across hosts.
-- A Postgres/MySQL backend is future work; implement `ToolOperationStore` if
-  you need it now.
+- A shared backend is implementation work for the application: implement
+  `ToolOperationStore` against the store you already run when processes span
+  hosts.
 
 An idempotent tool must honor the operation ID and its external service's
 deduplication contract; a recoverable tool implements `recover_operation`.
 If the outcome cannot be established, execution stops for the caller to
 resolve. The framework cannot guarantee exactly-once effects for an external
 service that supplies neither deduplication nor a reliable status query.
+
+If the provider **expires** its idempotency key (common for payment and
+messaging APIs), declare the retention window:
+
+```rust
+fn idempotency_window(&self) -> Option<std::time::Duration> {
+    Some(std::time::Duration::from_secs(24 * 60 * 60))
+}
+```
+
+The deadline (`first attempt + window − margin`, margin is 10% of the window,
+capped at 5 minutes) is computed and stored on the operation when the first
+attempt starts. Recovery compares `now` against that stored deadline, so a later
+config or tool change cannot stretch or shrink a key that was already sent. An
+idempotent retry is refused when the deadline has passed, when a record has no
+stored deadline although the tool declares a window (pre-deadline records), or
+when the clock moved backwards. A refused retry leaves the operation `Unknown`;
+it is never sent with an expired key.
 
 The streaming path persists the same run checkpoints as `invoke`; a restarted
 stream on the same thread reconciles operation records by `run_id` instead of
@@ -668,6 +687,66 @@ returns an error so recovery cannot silently miss them. Tool inputs and
 outputs may be persisted, so configure storage access and redaction
 appropriately. Output hooks run again when a raw stored result is recovered;
 hooks should be deterministic and safe to repeat.
+
+## Durable runs (0.35.0)
+
+Reliable tools protect one side effect. A durable run records the whole run:
+planning decisions, tool calls, applied steps, approvals and child runs, all
+under one stable `run_id`. The journal is an append-only event log; state can
+be rebuilt from it, so a run can be resumed, replayed, forked and compared.
+
+```rust
+use std::sync::Arc;
+use langchainrust::{AgentExecutor, DurablePolicy, FileRunJournal};
+
+let journal = Arc::new(FileRunJournal::new("./runs")?);
+let executor = AgentExecutor::new(agent, tools)
+    .with_durable_journal(journal.clone())
+    .with_durable_run_id("order-42")
+    .with_durable_policy(DurablePolicy::default());
+```
+
+`RunHandle` reads the journal:
+
+```rust
+use langchainrust::RunHandle;
+
+let run = RunHandle::new(journal.clone(), "order-42");
+let events = run.events().await?;          // what happened
+let replayed = run.replay().await?;        // rebuild without calling a model or tool
+let forked = run.fork(8).await?;           // branch from step 8
+let diff = run.diff(&other).await?;        // first divergence
+```
+
+### Policies
+
+The framework fixes two guarantees: write the intent before the side effect,
+and never guess an unknown outcome. Everything else is configurable through
+`DurablePolicy`:
+
+- `RecordPolicy`: record plans, tool events, steps, approvals and child runs
+  independently; lifecycle events are always recorded.
+- `UnknownPolicy`: `Pause` (default), `Fail`, or `Callback` with an
+  `UnknownHandler`.
+- `Redactor`: sanitize inputs, observations, errors, outputs, tasks and custom
+  payloads.
+- `RetentionPolicy`: truncate payloads and prune old events after the terminal
+  event (run identity and terminal state are preserved).
+- `RunEventKind::Custom` / `RunHandle::append_custom`: user-defined events.
+
+### Multi-agent runs
+
+A delegated worker becomes a child run. `SubagentTool::with_durable_parent`
+and `RunContext::with_durable_parent` record `ChildSpawned` / `ChildFinished`;
+the child id keeps its own journal and parent link. Recovery walks the tree:
+completed children are reused, running children are resumed, and children that
+never started are launched.
+
+Use `FileRunJournal` for single-machine durability and `SqliteRunJournal` for
+single-machine multi-process durability. The journal and scheduler are ports:
+implement `RunJournal` / `RunScheduler` against the shared store you already
+operate if runs must span hosts. No database or queue client is part of the
+default build.
 
 ## Decision Ledger
 

@@ -21,9 +21,44 @@ use crate::types::{AgentAction, AgentOutput, AgentStep, ToolInput};
 use lc_callbacks::RunTree;
 use lc_core::runnables::RunnableConfig;
 use lc_core::tools::ToolOperationContext;
+use lc_shared::decision::content_hash;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Instant;
+
+/// Gives every planned action a stable tool-call id (0.35.0).
+///
+/// Text-parsed agents (ReAct) do not carry a provider id. Recovery filters and
+/// reliable-tool de-duplication need one, so the id is derived from the run,
+/// iteration, index and exact call, and persisted with the plan. Re-deriving it
+/// for the same planned call is deterministic.
+pub(crate) fn ensure_tool_call_ids(output: &mut AgentOutput, run_id: &str, iteration: usize) {
+    match output {
+        AgentOutput::Action(action) => ensure_one_tool_call_id(action, run_id, iteration, 0),
+        AgentOutput::Actions(actions) => {
+            for (index, action) in actions.iter_mut().enumerate() {
+                ensure_one_tool_call_id(action, run_id, iteration, index);
+            }
+        }
+        AgentOutput::Finish(_) => {}
+    }
+}
+
+fn ensure_one_tool_call_id(action: &mut AgentAction, run_id: &str, iteration: usize, index: usize) {
+    if action
+        .tool_call_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty())
+    {
+        return;
+    }
+    let input = serde_json::to_string(&action.tool_input).unwrap_or_default();
+    let fingerprint = format!("{run_id}:{iteration}:{index}:{}:{input}", action.tool);
+    action.tool_call_id = Some(format!(
+        "call-{}",
+        content_hash(&fingerprint).replace(':', "-")
+    ));
+}
 
 //
 // The checkpoint context + approval-decision application live in `super::tool_gate`
@@ -62,6 +97,20 @@ pub(crate) fn mark_applied_tool_call(applied: &mut Vec<String>, tool_call_id: Op
     };
     if !applied.iter().any(|existing| existing == tool_call_id) {
         applied.push(tool_call_id.to_string());
+    }
+}
+
+/// Best-effort classification for the parallel path, where the gate returns
+/// observations rather than typed per-call outcomes.
+pub(crate) fn classify_tool_observation(observation: &str) -> crate::durable::ToolOutcome {
+    if observation.starts_with("[Tool execution error") {
+        crate::durable::ToolOutcome::Error
+    } else if observation.starts_with("[DENIED") {
+        crate::durable::ToolOutcome::Refused
+    } else if observation.starts_with("[Tool not found") {
+        crate::durable::ToolOutcome::NotExecuted
+    } else {
+        crate::durable::ToolOutcome::Ok
     }
 }
 
@@ -168,11 +217,99 @@ impl AgentExecutor {
             _ => (inputs, intermediate_steps, 0, Vec::new(), Vec::new()),
         };
 
-        let run_id = resumed_run_id.unwrap_or_else(|| root_run.id.to_string());
+        let run_id = self
+            .durable_run_id
+            .clone()
+            .unwrap_or_else(|| resumed_run_id.unwrap_or_else(|| root_run.id.to_string()));
         root_run.metadata.insert(
             RUN_ID_METADATA_KEY.to_string(),
             Value::String(run_id.clone()),
         );
+
+        // 0.35.0: open the durable record before any planning/tool work. A
+        // journal write failure aborts here, before a side effect can run.
+        let journal_input = inputs.get("input").cloned().unwrap_or_default();
+        self.durable_begin(root_run, &journal_input).await?;
+
+        // 0.35.0: without a run checkpoint, the journal is the recovery source.
+        // Only a non-terminal run is resumed; a finished run must not replay.
+        let mut recovered_output: Option<String> = None;
+        if !resumed {
+            if let Some(journal) = &self.durable_journal {
+                let events = journal.events(&run_id).await.map_err(|error| {
+                    AgentError::Resume(format!("durable journal read failed: {error}"))
+                })?;
+                let terminal = events.last().is_some_and(|event| {
+                    matches!(
+                        event.event,
+                        crate::durable::RunEventKind::RunFinished { .. }
+                            | crate::durable::RunEventKind::RunFailed { .. }
+                    )
+                });
+                if !terminal {
+                    let mut journal_steps = Vec::new();
+                    let mut last_iteration = 0usize;
+                    let mut last_plan_actions: Vec<AgentAction> = Vec::new();
+                    for event in &events {
+                        match &event.event {
+                            crate::durable::RunEventKind::StepApplied {
+                                action,
+                                observation,
+                                ..
+                            } => {
+                                journal_steps
+                                    .push(AgentStep::new(action.clone(), observation.clone()));
+                                mark_applied_tool_call(
+                                    &mut applied_tool_calls,
+                                    action.tool_call_id.as_deref(),
+                                );
+                            }
+                            crate::durable::RunEventKind::Plan {
+                                iteration,
+                                actions,
+                                output,
+                            } => {
+                                last_iteration = last_iteration.max(*iteration);
+                                last_plan_actions = actions.clone();
+                                if let Some(answer) = output {
+                                    recovered_output = Some(answer.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !journal_steps.is_empty() {
+                        intermediate_steps = journal_steps;
+                        start_iteration = last_iteration.saturating_add(1);
+                    }
+                    // A crash between `Plan` and `StepApplied` leaves planned
+                    // calls with no result. Replay them through the normal
+                    // gate before asking the model to plan again; reliable
+                    // tools reconcile by operation id instead of re-running.
+                    let pending: Vec<AgentAction> = last_plan_actions
+                        .into_iter()
+                        .filter(|action| {
+                            action.tool_call_id.as_deref().is_none_or(|id| {
+                                !applied_tool_calls.iter().any(|applied| applied == id)
+                            })
+                        })
+                        .collect();
+                    if !pending.is_empty()
+                        && self
+                            .resume_pending_actions(
+                                &pending,
+                                root_run,
+                                &mut intermediate_steps,
+                                metrics,
+                                &mut applied_tool_calls,
+                            )
+                            .await?
+                    {
+                        start_iteration = last_iteration.saturating_add(1);
+                    }
+                }
+            }
+        }
 
         if resumed {
             // Replay the exact batch that was planned before the crash first.
@@ -194,6 +331,7 @@ impl AgentExecutor {
             let processed_operations = if self.operation_store.is_some() {
                 self.reconcile_pending_operations(
                     &run_id,
+                    root_run,
                     &mut intermediate_steps,
                     metrics,
                     &mut applied_tool_calls,
@@ -209,18 +347,35 @@ impl AgentExecutor {
             }
         }
 
-        let result = self
-            .run_agent_loop_from(
-                inputs,
-                intermediate_steps,
-                applied_tool_calls,
-                start_iteration,
-                root_run,
-                metrics,
-                config,
-                None,
-            )
-            .await;
+        let result = match recovered_output {
+            Some(output) => {
+                // The model had already produced the final answer before the
+                // crash; do not call it again just to recreate the same text.
+                self.record_durable_terminal(
+                    root_run,
+                    crate::durable::RunEventKind::RunFinished {
+                        output: output.clone(),
+                        tool_calls: metrics.tool_calls,
+                        tokens: metrics.total_tokens,
+                    },
+                )
+                .await;
+                Ok(output)
+            }
+            None => {
+                self.run_agent_loop_from(
+                    inputs,
+                    intermediate_steps,
+                    applied_tool_calls,
+                    start_iteration,
+                    root_run,
+                    metrics,
+                    config,
+                    None,
+                )
+                .await
+            }
+        };
 
         if result.is_ok() {
             if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
@@ -368,6 +523,26 @@ impl AgentExecutor {
                 // error observation it would have seen during the live run.
                 format!("[Tool execution error: {error}]")
             }
+            Err(ReliableExecutionError::Unknown { message }) => {
+                let decision = self
+                    .durable_policy
+                    .unknown
+                    .decide(&crate::durable::UnknownContext {
+                        run_id: &record.run_id,
+                        tool: &record.tool_name,
+                        operation_id: &record.operation_id,
+                        message: &message,
+                    })
+                    .await;
+                let text = format!(
+                    "unfinished reliable operation {} could not be resolved: {message}",
+                    record.operation_id
+                );
+                return match decision {
+                    crate::durable::UnknownDecision::Pause => Err(AgentError::Resume(text)),
+                    crate::durable::UnknownDecision::Fail => Err(AgentError::Other(text)),
+                };
+            }
             Err(ReliableExecutionError::Hard(message)) => {
                 return Err(AgentError::Resume(format!(
                     "unfinished reliable operation {} could not be resolved: {message}",
@@ -453,6 +628,7 @@ impl AgentExecutor {
                 let applied_id = action.tool_call_id.clone();
                 steps.push(AgentStep::new(action, observation));
                 mark_applied_tool_call(applied, applied_id.as_deref());
+                self.record_replayed_step(root_run, steps, false).await?;
                 continue;
             }
 
@@ -467,6 +643,7 @@ impl AgentExecutor {
                 }
                 self.apply_operation_record(record, Some(&action), steps, metrics, applied)
                     .await?;
+                self.record_replayed_step(root_run, steps, true).await?;
                 continue;
             }
 
@@ -493,6 +670,7 @@ impl AgentExecutor {
             let applied_id = action.tool_call_id.clone();
             steps.push(AgentStep::new(action, observation));
             mark_applied_tool_call(applied, applied_id.as_deref());
+            self.record_replayed_step(root_run, steps, executed).await?;
         }
         Ok(true)
     }
@@ -506,6 +684,7 @@ impl AgentExecutor {
     pub(crate) async fn reconcile_pending_operations(
         &self,
         run_id: &str,
+        root_run: &RunTree,
         steps: &mut Vec<AgentStep>,
         metrics: &mut AgentMetrics,
         applied: &mut Vec<String>,
@@ -533,6 +712,7 @@ impl AgentExecutor {
             }
             self.apply_operation_record(record, None, steps, metrics, applied)
                 .await?;
+            self.record_replayed_step(root_run, steps, true).await?;
             applied_any = true;
         }
         Ok(applied_any)
@@ -634,9 +814,32 @@ impl AgentExecutor {
                 }
             }
 
-            let output = self
+            let mut output = self
                 .plan_cached(&intermediate_steps, &inputs, metrics, config)
                 .await?;
+            ensure_tool_call_ids(&mut output, &current_run_id(root_run), iteration);
+
+            // 0.35.0: record the planning decision before any tool runs.
+            if self.durable_journal.is_some() {
+                let event = match &output {
+                    AgentOutput::Finish(finish) => crate::durable::RunEventKind::Plan {
+                        iteration,
+                        actions: Vec::new(),
+                        output: Some(finish.output().unwrap_or("").to_string()),
+                    },
+                    AgentOutput::Action(action) => crate::durable::RunEventKind::Plan {
+                        iteration,
+                        actions: vec![action.clone()],
+                        output: None,
+                    },
+                    AgentOutput::Actions(actions) => crate::durable::RunEventKind::Plan {
+                        iteration,
+                        actions: actions.clone(),
+                        output: None,
+                    },
+                };
+                self.record_durable_event(root_run, event).await?;
+            }
 
             // Budget gate: cumulative tokens after an LLM call; hard-stops when the limit
             // is exceeded.
@@ -689,6 +892,17 @@ impl AgentExecutor {
                         };
                         if self.verbose {
                             log::info!("Parse repair observation: {}", observation);
+                        }
+                        if self.durable_journal.is_some() {
+                            self.record_durable_event(
+                                root_run,
+                                crate::durable::RunEventKind::StepApplied {
+                                    action: action.clone(),
+                                    observation: observation.clone(),
+                                    executed: false,
+                                },
+                            )
+                            .await?;
                         }
                         let applied_id = action.tool_call_id.clone();
                         intermediate_steps.push(AgentStep::new(action, observation));
@@ -765,22 +979,54 @@ impl AgentExecutor {
                     // stage-G G1:造化出的 / 未注册工具名 (`ToolNotFound`) 是**软**
                     // observation(工具从未执行,model 可重规划),与 0.20.0 A-H3 并行
                     // 路径钉死的语义一致——同一输入在顺序/并行两条路径不再一硬一软。
-                    let (observation, executed) = match self
+                    if self.durable_journal.is_some() {
+                        self.record_durable_event(
+                            root_run,
+                            crate::durable::RunEventKind::ToolStarted {
+                                tool_call_id: action.tool_call_id.clone(),
+                                tool: action.tool.clone(),
+                                input: serde_json::to_string(&action.tool_input)
+                                    .unwrap_or_default(),
+                            },
+                        )
+                        .await?;
+                    }
+
+                    let (observation, executed, tool_outcome) = match self
                         .execute_tool_inner(&action, root_run, resume_ctx.as_ref(), None)
                         .await
                     {
-                        Ok(pair) => pair,
+                        Ok(pair) => (pair.0, pair.1, crate::durable::ToolOutcome::Ok),
                         Err(e @ AgentError::ToolExecutionError(_)) => {
                             // The tool actually ran and failed (possibly after a
                             // side effect): it consumes a max_tool_calls slot,
                             // exactly like the parallel path's F-21 handling.
-                            (tool_error_observation(&e), true)
+                            (
+                                tool_error_observation(&e),
+                                true,
+                                crate::durable::ToolOutcome::Error,
+                            )
                         }
-                        Err(AgentError::ToolNotFound(name)) => {
-                            (format!("[Tool not found: {name}]"), false)
-                        }
+                        Err(AgentError::ToolNotFound(name)) => (
+                            format!("[Tool not found: {name}]"),
+                            false,
+                            crate::durable::ToolOutcome::NotExecuted,
+                        ),
                         Err(e) => return Err(e),
                     };
+                    if self.durable_journal.is_some() {
+                        self.record_durable_event(
+                            root_run,
+                            crate::durable::RunEventKind::ToolFinished {
+                                tool_call_id: action.tool_call_id.clone(),
+                                tool: action.tool.clone(),
+                                outcome: tool_outcome,
+                                observation: Some(observation.clone()),
+                                error: None,
+                            },
+                        )
+                        .await?;
+                    }
 
                     // stage-G G6 / H2: count the call only when it actually executed.
                     // The gate's typed outcome decides this; tool output cannot spoof it.
@@ -790,6 +1036,18 @@ impl AgentExecutor {
 
                     if self.verbose {
                         log::info!("Observation: {}", observation);
+                    }
+
+                    if self.durable_journal.is_some() {
+                        self.record_durable_event(
+                            root_run,
+                            crate::durable::RunEventKind::StepApplied {
+                                action: action.clone(),
+                                observation: observation.clone(),
+                                executed,
+                            },
+                        )
+                        .await?;
                     }
 
                     let applied_id = action.tool_call_id.clone();
@@ -836,6 +1094,21 @@ impl AgentExecutor {
                         self.persist_run_state(&state).await?;
                     }
 
+                    if self.durable_journal.is_some() {
+                        for action in &actions {
+                            self.record_durable_event(
+                                root_run,
+                                crate::durable::RunEventKind::ToolStarted {
+                                    tool_call_id: action.tool_call_id.clone(),
+                                    tool: action.tool.clone(),
+                                    input: serde_json::to_string(&action.tool_input)
+                                        .unwrap_or_default(),
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+
                     let (observations, executed) = self
                         .execute_tools_parallel(
                             &actions,
@@ -858,6 +1131,29 @@ impl AgentExecutor {
                     // zip 第二参数本身收 IntoIterator,不必显式 .into_iter()
                     // (stable clippy::useless_conversion)。
                     for (action, observation) in actions.into_iter().zip(observations) {
+                        if self.durable_journal.is_some() {
+                            let outcome = classify_tool_observation(&observation);
+                            self.record_durable_event(
+                                root_run,
+                                crate::durable::RunEventKind::ToolFinished {
+                                    tool_call_id: action.tool_call_id.clone(),
+                                    tool: action.tool.clone(),
+                                    outcome,
+                                    observation: Some(observation.clone()),
+                                    error: None,
+                                },
+                            )
+                            .await?;
+                            self.record_durable_event(
+                                root_run,
+                                crate::durable::RunEventKind::StepApplied {
+                                    action: action.clone(),
+                                    observation: observation.clone(),
+                                    executed: outcome == crate::durable::ToolOutcome::Ok,
+                                },
+                            )
+                            .await?;
+                        }
                         let applied_id = action.tool_call_id.clone();
                         intermediate_steps.push(AgentStep::new(action, observation));
                         mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());

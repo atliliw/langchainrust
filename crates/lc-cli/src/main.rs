@@ -6,6 +6,7 @@
 //! - `lc serve`         serve an OpenAI-compatible endpoint
 //! - `lc eval`          run an evaluation over a JSONL dataset
 //! - `lc ledger`        inspect a run's decision ledger (show / explain)
+//! - `lc runs`          inspect, replay, fork and compare durable runs (0.35.0)
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ mod eval;
 mod init;
 mod ledger;
 mod run;
+mod runs;
 mod serve;
 
 #[derive(Parser)]
@@ -84,6 +86,58 @@ enum Command {
         #[command(subcommand)]
         command: LedgerCommand,
     },
+    /// Inspect, replay, fork and compare durable run journals (0.35.0).
+    Runs {
+        #[command(subcommand)]
+        command: RunsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunsCommand {
+    /// List every run in the journal directory.
+    List {
+        /// Directory holding the per-run JSONL files.
+        #[arg(long, default_value = "./runs")]
+        dir: PathBuf,
+    },
+    /// Print every recorded event of one run.
+    Show {
+        /// Run id to inspect.
+        run_id: String,
+        /// Directory holding the per-run JSONL files.
+        #[arg(long, default_value = "./runs")]
+        dir: PathBuf,
+    },
+    /// Rebuild a run from its journal without calling a model or a tool.
+    Replay {
+        /// Run id to replay.
+        run_id: String,
+        /// Directory holding the per-run JSONL files.
+        #[arg(long, default_value = "./runs")]
+        dir: PathBuf,
+    },
+    /// Print the first divergence between two runs.
+    Diff {
+        /// Left run id.
+        left: String,
+        /// Right run id.
+        right: String,
+        /// Directory holding the per-run JSONL files.
+        #[arg(long, default_value = "./runs")]
+        dir: PathBuf,
+    },
+    /// Fork a run at a sequence number and print the new run id.
+    Fork {
+        /// Source run id.
+        run_id: String,
+        /// Copy every applied step with `seq <= from_seq`.
+        #[arg(long)]
+        from_seq: u64,
+        /// Directory holding the per-run JSONL files.
+        #[arg(long, default_value = "./runs")]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -142,6 +196,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Ledger { command } => match command {
             LedgerCommand::Show { run_id, dir } => ledger::show(&dir, &run_id).await,
             LedgerCommand::Explain { run_id, dir } => ledger::explain(&dir, &run_id).await,
+        },
+        Command::Runs { command } => match command {
+            RunsCommand::List { dir } => runs::list(&dir).await,
+            RunsCommand::Show { run_id, dir } => runs::show(&dir, &run_id).await,
+            RunsCommand::Replay { run_id, dir } => runs::replay(&dir, &run_id).await,
+            RunsCommand::Diff { left, right, dir } => runs::diff(&dir, &left, &right).await,
+            RunsCommand::Fork {
+                run_id,
+                from_seq,
+                dir,
+            } => runs::fork(&dir, &run_id, from_seq).await,
         },
     }
 }

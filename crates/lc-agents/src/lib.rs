@@ -37,6 +37,11 @@ pub mod builder;
 pub mod cache;
 pub mod crag;
 pub mod deep_research;
+/// Durable runs (0.35.0): stable run ids, an append-only event journal, a run
+/// tree for sub-agents, and replay/fork/diff over recorded events. Backends are
+/// ports with dependency-free defaults; databases and external queues are
+/// optional adapters, never default dependencies.
+pub mod durable;
 /// Function calling based agent module.
 pub mod function_calling;
 pub mod handoffs;

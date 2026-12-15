@@ -69,10 +69,43 @@ exposed publicly without authentication by accident.
 | `GET /healthz` | Process liveness |
 | `GET /readyz` | Backend readiness (503 when the backend reports not ready) |
 | `GET /metrics` | Prometheus text format |
+| `POST /v1/runs` | Enqueue a durable run (when a `RunService` is attached) |
+| `GET /v1/runs/{id}` | Queue state, run status and output |
+| `GET /v1/runs/{id}/events` | Recorded event stream |
 
 `/v1/*` requires `Authorization: Bearer <key>` when keys are configured.
 Comparisons use `lc-core::crypto::constant_time_eq`. Probe endpoints stay
 unauthenticated.
+
+## Durable runs
+
+Attach a `RunService` when the runtime must accept long-running tasks instead
+of one synchronous chat call:
+
+```rust
+use std::sync::Arc;
+use lc_agents::durable::{FileRunJournal, InProcessScheduler};
+use lc_runtime::{BackendRunner, RunService, RuntimeState};
+
+let journal = Arc::new(FileRunJournal::new("./runs")?);
+let scheduler = Arc::new(InProcessScheduler::new());
+let runner = Arc::new(BackendRunner::new(backend.clone()));
+let service = Arc::new(RunService::new(journal, scheduler, runner));
+let worker = Arc::clone(&service).spawn_worker();
+
+let state = RuntimeState::new(backend, config, sessions).with_runs(service);
+```
+
+`POST /v1/runs` enqueues `{"input": "..."}` and returns `202` with a run id.
+The worker claims from the scheduler, records `RunStarted` / `RunFinished` (or
+`RunFailed`) in the journal, and marks the queue entry completed. Swap
+`InProcessScheduler` for `SqliteRunScheduler` (feature `sqlite-store`) and
+`FileRunJournal` for `SqliteRunJournal` to share the queue and journal across
+local processes.
+
+`RunRunner` is the extension point: implement it to execute an
+`AgentExecutor` (with the run id as its durable run id) instead of a bare
+`ChatBackend`.
 
 ## Sessions
 
@@ -103,7 +136,7 @@ enable this isolation. It is session scoping, not a quota or tenant management
 system.
 
 Batch 1 stores sessions in memory only; the store is behind a trait so a
-file/Postgres backend can be added without changing the HTTP layer.
+file/shared backend can be added without changing the HTTP layer.
 
 ## Unsupported request fields
 

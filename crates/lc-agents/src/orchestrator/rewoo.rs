@@ -378,9 +378,10 @@ impl ReWooAgent {
     ) -> Result<ReWooResult, AgentError> {
         ctx.check_governor()?;
         let envelope = rewoo_plan_envelope(objective, &self.config.tools);
-        let response = match self
-            .planner
-            .run_with_context(AgentTask::new(envelope), ctx)
+        let response = match ctx
+            .run_child_string("planner", envelope.clone(), || {
+                self.planner.run_with_context(AgentTask::new(envelope), ctx)
+            })
             .await
         {
             Ok(response) => response,
@@ -499,9 +500,11 @@ impl ReWooAgent {
 
         ctx.check_governor()?;
         let solve_envelope = rewoo_solve_envelope(objective, &plan, &observations);
-        let answer = match self
-            .solver
-            .run_with_context(AgentTask::new(solve_envelope), ctx)
+        let answer = match ctx
+            .run_child_string("solver", solve_envelope.clone(), || {
+                self.solver
+                    .run_with_context(AgentTask::new(solve_envelope), ctx)
+            })
             .await
         {
             Ok(answer) => answer,
@@ -699,6 +702,51 @@ mod tests {
         assert_eq!(
             result.observations[2].input,
             "out:search:rust + out:fetch:tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_parent_records_planner_and_solver_child_runs() {
+        let planner = Scripted::new(vec![
+            r##"{"steps":[{"id":"E1","tool":"search","input":"rust","depends_on":[]}]}"##,
+        ]);
+        let solver = Scripted::new(vec!["answer"]);
+        let rewoo = ReWooAgent::new(planner, solver, MapTools::new(0), ReWooConfig::default());
+
+        let journal: Arc<dyn crate::durable::RunJournal> =
+            Arc::new(crate::durable::MemoryRunJournal::new());
+        let parent = crate::durable::RunHandle::new(Arc::clone(&journal), "rewoo-parent");
+        parent
+            .append(crate::durable::RunEventKind::RunStarted {
+                input: "goal".to_string(),
+                agent: Some("rewoo".to_string()),
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        let ctx = RunContext::new("rewoo-trace").with_durable_parent(parent.clone());
+
+        let result = rewoo.run_detailed("goal", &ctx).await.unwrap();
+        assert_eq!(result.answer, "answer");
+
+        let events = parent.events().await.unwrap();
+        let names: Vec<String> = events
+            .iter()
+            .filter_map(|event| match &event.event {
+                crate::durable::RunEventKind::ChildSpawned { agent, .. } => Some(agent.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["planner", "solver"]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event.event,
+                    crate::durable::RunEventKind::ChildFinished { .. }
+                ))
+                .count(),
+            2
         );
     }
 

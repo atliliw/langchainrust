@@ -105,6 +105,24 @@ pub struct OperationRecord {
     pub owner_expires_at_ms: Option<u64>,
     /// Number of execution attempts.
     pub attempts: u32,
+    /// When the operation was first prepared (Unix ms). Never updated.
+    ///
+    /// Records written before 0.35.0 deserialize as `0` (unknown), and an
+    /// unknown age is treated as unsafe to retry.
+    #[serde(default)]
+    pub first_attempt_at_ms: u64,
+    /// Last instant (Unix ms) at which retrying with the same operation id is
+    /// still safe, computed once when the first attempt starts:
+    /// first attempt + [`lc_core::tools::BaseTool::idempotency_window`] minus
+    /// the safety margin.
+    ///
+    /// The deadline is frozen on the record so a later config, code or
+    /// provider-documentation change cannot retroactively stretch or shrink a
+    /// key that was already sent. `None` means the tool declared no window at
+    /// the first attempt (or the record predates this field); recovery refuses
+    /// the retry when the tool declares a window but no deadline was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_deadline_at_ms: Option<u64>,
     /// Optimistic-concurrency version. `compare_and_swap` sets the next version.
     pub version: u64,
     /// Last update time (Unix ms).
@@ -127,6 +145,11 @@ pub enum OperationStoreError {
 /// Implementations must make `create`, `claim` and `compare_and_swap` atomic. A
 /// durable backend should also provide crash recovery, ownership leases and
 /// retention; the bundled [`MemoryToolOperationStore`] is process-local.
+///
+/// A multi-host backend is application infrastructure: implement this trait
+/// against the database you already operate, and enforce fencing with a
+/// conditional update or an equivalent server-side check. The framework ships
+/// memory, file and (with `sqlite-store`) single-machine SQLite backends only.
 #[async_trait]
 pub trait ToolOperationStore: Send + Sync {
     /// Loads one operation, if present.
@@ -195,8 +218,14 @@ pub enum ReliableExecutionError {
         /// Whether the error proves the tool never reached its side effect.
         definitely_not_executed: bool,
     },
-    /// Store failure, ownership conflict, parameter mismatch, or an
-    /// unknown/needs-review outcome. Callers must not automatically retry.
+    /// The tool may have run, but its outcome could not be established.
+    /// Callers apply their [`DurablePolicy`](crate::durable::DurablePolicy).
+    Unknown {
+        /// Human-readable reason.
+        message: String,
+    },
+    /// Store failure, ownership conflict, parameter mismatch, or a
+    /// needs-review state. Callers must not automatically retry.
     Hard(String),
 }
 
@@ -204,6 +233,7 @@ impl fmt::Display for ReliableExecutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Tool { error, .. } => write!(formatter, "{error}"),
+            Self::Unknown { message } => formatter.write_str(message),
             Self::Hard(message) => formatter.write_str(message),
         }
     }
@@ -233,6 +263,8 @@ impl OperationRecord {
             owner: None,
             owner_expires_at_ms: None,
             attempts: 0,
+            first_attempt_at_ms: now_ms(),
+            retry_deadline_at_ms: None,
             version: 0,
             updated_at_ms: now_ms(),
         }

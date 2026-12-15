@@ -352,9 +352,11 @@ impl LatsAgent {
                     let child_depth = nodes[current].depth + 1;
                     let path = path_of(&nodes, current);
                     let envelope = lats_expand_envelope(objective, &path, self.config.children);
-                    let response = self
-                        .expander
-                        .run_with_context(AgentTask::new(envelope), ctx)
+                    let response = ctx
+                        .run_child_string("expander", envelope.clone(), || {
+                            self.expander
+                                .run_with_context(AgentTask::new(envelope), ctx)
+                        })
                         .await?;
                     let actions = parse_lats_actions(&response).ok_or_else(|| {
                         AgentError::Other(format!(
@@ -459,9 +461,11 @@ impl LatsAgent {
         let mut remaining = self.config.depth.saturating_sub(nodes[start].depth);
         while remaining > 0 {
             let envelope = lats_expand_envelope(objective, &path, 1);
-            let response = self
-                .expander
-                .run_with_context(AgentTask::new(envelope), ctx)
+            let response = ctx
+                .run_child_string("expander", envelope.clone(), || {
+                    self.expander
+                        .run_with_context(AgentTask::new(envelope), ctx)
+                })
                 .await?;
             let action = parse_lats_actions(&response)
                 .and_then(|actions| actions.into_iter().next())
@@ -482,12 +486,12 @@ impl LatsAgent {
             remaining -= 1;
         }
 
-        let response = self
-            .evaluator
-            .run_with_context(
-                AgentTask::new(lats_evaluate_envelope(objective, &path)),
-                ctx,
-            )
+        let evaluate_envelope = lats_evaluate_envelope(objective, &path);
+        let response = ctx
+            .run_child_string("evaluator", evaluate_envelope.clone(), || {
+                self.evaluator
+                    .run_with_context(AgentTask::new(evaluate_envelope), ctx)
+            })
             .await?;
         let value = parse_score(&response)
             .ok_or_else(|| AgentError::Other(format!("LATS: unparseable score: {response}")))?;

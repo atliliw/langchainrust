@@ -187,6 +187,51 @@ async fn test_pipeline_order_and_data_flow() {
     assert_eq!(out, "s2:s1:seed:t5:t5");
 }
 
+#[tokio::test]
+async fn test_pipeline_records_child_runs_with_a_durable_parent() {
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let parent = crate::durable::RunHandle::new(Arc::clone(&journal), "parent-pipe");
+    parent
+        .append(crate::durable::RunEventKind::RunStarted {
+            input: "seed".to_string(),
+            agent: Some("pipeline".to_string()),
+            fork_of: None,
+        })
+        .await
+        .unwrap();
+
+    let pipe = SequentialPipeline::new(vec![mock_orch("s1"), mock_orch("s2")]);
+    let ctx = RunContext::new("t-durable").with_durable_parent(parent.clone());
+    let out = pipe
+        .run_with_context(AgentTask::new("seed"), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(out, "s2:s1:seed:t-durable:t-durable");
+
+    let events = parent.events().await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event.event,
+                crate::durable::RunEventKind::ChildSpawned { .. }
+            ))
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event.event,
+                crate::durable::RunEventKind::ChildFinished { .. }
+            ))
+            .count(),
+        2
+    );
+}
+
 /// P2-3: appended stages take effect.
 #[tokio::test]
 async fn test_pipeline_push_stage() {
@@ -720,6 +765,69 @@ async fn test_supervisor_routes_dynamically_and_feeds_results_back() {
     assert_eq!(
         &**w_traces.lock().unwrap_or_else(|e| e.into_inner()),
         &["sup-1".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn test_supervisor_records_child_runs_with_a_durable_parent() {
+    let (researcher, _, _) = sup_worker("researcher", false);
+    let (writer, _, _) = sup_worker("writer", false);
+    let (router, _) = scripted_router(route_research_then_write, Some("sup-durable"));
+
+    let sup = Supervisor::new(
+        router,
+        vec![
+            ("researcher".to_string(), researcher),
+            ("writer".to_string(), writer),
+        ],
+        5,
+    );
+
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let parent = crate::durable::RunHandle::new(Arc::clone(&journal), "parent-run");
+    parent
+        .append(crate::durable::RunEventKind::RunStarted {
+            input: "做个调研并成稿".to_string(),
+            agent: Some("supervisor".to_string()),
+            fork_of: None,
+        })
+        .await
+        .unwrap();
+
+    let ctx = RunContext::new("sup-durable").with_durable_parent(parent.clone());
+    let out = sup
+        .run_with_context(AgentTask::new("做个调研并成稿"), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(out, "final: writer:draft from research");
+
+    let events = parent.events().await.unwrap();
+    let spawned: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            crate::durable::RunEventKind::ChildSpawned { child_run_id, .. } => {
+                Some(child_run_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spawned.len(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event.event,
+                crate::durable::RunEventKind::ChildFinished { .. }
+            ))
+            .count(),
+        2
+    );
+
+    let child = crate::durable::RunHandle::new(journal, spawned[0].clone());
+    assert_eq!(
+        child.events().await.unwrap()[0].parent_run_id.as_deref(),
+        Some("parent-run")
     );
 }
 

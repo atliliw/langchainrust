@@ -60,9 +60,26 @@ pub enum AgentError {
     #[error("Resume error: {0}")]
     Resume(String),
 
+    /// The supplied durable run id already reached a terminal state. Start a
+    /// new id instead; this is not a resumable condition.
+    #[error("Durable run already finished: {0}")]
+    DurableRunFinished(String),
+
     /// Other error.
     #[error("Agent error: {0}")]
     Other(String),
+}
+
+impl AgentError {
+    /// Returns `true` when a pause/resume condition is the root cause, including
+    /// when a parallel batch wrapped it in [`AgentError::BatchAborted`].
+    pub fn is_resume(&self) -> bool {
+        match self {
+            Self::Resume(_) => true,
+            Self::BatchAborted { cause, .. } => cause.is_resume(),
+            _ => false,
+        }
+    }
 }
 
 /// Internal input key for a request-scoped, serialized chat history.

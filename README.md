@@ -135,6 +135,55 @@ the full state machine, streaming semantics, claim leases, and migration notes.
 
 ---
 
+## Durable runs
+
+0.35.0 makes the whole run a durable object, not only the tool call. Attach a
+`RunJournal` and every planning decision, tool event, applied step, approval
+and child run is recorded under one stable `run_id`:
+
+```rust
+use std::sync::Arc;
+use langchainrust::{AgentExecutor, DurablePolicy, FileRunJournal};
+
+let journal = Arc::new(FileRunJournal::new("./runs")?);
+let executor = AgentExecutor::new(agent, tools)
+    .with_durable_journal(journal.clone())
+    .with_durable_run_id("order-42")
+    .with_durable_policy(DurablePolicy::default());
+```
+
+`RunHandle` can rebuild, branch and compare runs without calling a model or a
+tool:
+
+```rust
+let run = langchainrust::RunHandle::new(journal.clone(), "order-42");
+let replayed = run.replay().await?;   // rebuild from events
+let forked = run.fork(8).await?;      // branch at step 8
+let diff = run.diff(&other).await?;   // first divergence
+```
+
+Policies are caller-selected: which event categories to record
+(`RecordPolicy`), what to do on an unknown outcome (`UnknownPolicy`), payload
+redaction (`Redactor`), and truncation/pruning (`RetentionPolicy`). The
+write-before-side-effect order and the "never guess an unknown" default remain
+fixed guarantees. Multi-agent runs are trees: `SubagentTool` and
+`RunContext::with_durable_parent` record child runs and their results;
+Supervisor, FanOutFanIn, GroupChat, Swarm, PlanExecute, ReWOO, TreeOfThoughts,
+LATS and SelfDiscover are wired to the same model.
+
+For local multi-process durability, enable `sqlite-operation-store` and use
+`SqliteRunJournal` + `SqliteRunScheduler`. `lc-runtime` can mount
+`POST/GET /v1/runs` with a background worker (`RunService` + `RunRunner`), and
+`JournaledCheckpointer` records LangGraph checkpoint saves/deletes in the run
+journal.
+
+Multi-host backends are intentionally not bundled. Implement `RunJournal`,
+`RunScheduler` and `ToolOperationStore` against the shared store you already
+run; the framework ships only memory, file and single-machine SQLite
+implementations, so the default build stays free of database dependencies.
+
+---
+
 ## Agent-task evaluation
 
 Final-answer accuracy is not enough for an agent. 0.34.0 introduced

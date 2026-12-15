@@ -304,17 +304,52 @@ impl Orchestrator for Supervisor {
                     // Each delegation is a fresh sub-agent task; the parent task's
                     // constraints (expected output / tool allowlist) propagate so
                     // the sub-agent stays inside the same contract.
+                    let task_text = task.clone();
                     let mut sub_task = AgentTask::new(task);
                     if let Some(expected) = &input.expected_output {
                         sub_task = sub_task.with_expected_output(expected.clone());
                     }
                     sub_task = sub_task.with_allowed_tools(input.allowed_tools.clone());
 
+                    // 0.35.0: record the delegation as a child run when the caller
+                    // attached a durable parent.
+                    let durable_child = match &ctx.durable_parent {
+                        Some(parent) => {
+                            Some(parent.child(worker.clone(), task_text).await.map_err(
+                                |error| {
+                                    AgentError::Resume(format!(
+                                        "Supervisor could not record child run: {error}"
+                                    ))
+                                },
+                            )?)
+                        }
+                        None => None,
+                    };
+                    // Nested orchestrators record their own children under the
+                    // delegated child run, not the supervisor root.
+                    let worker_ctx = match &durable_child {
+                        Some(child) => worker_ctx.with_durable_parent(child.clone()),
+                        None => worker_ctx,
+                    };
+
                     // The worker runs its own full lifecycle here; only its text
                     // output is folded back into the supervisor scratchpad.
                     let output = match worker_orch.run_with_context(sub_task, &worker_ctx).await {
                         Ok(output) => output,
                         Err(error) => {
+                            if let (Some(parent), Some(child)) =
+                                (&ctx.durable_parent, &durable_child)
+                            {
+                                if let Err(error) = parent
+                                    .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                                    .await
+                                {
+                                    log::warn!(
+                                        target: "lc_agents::durable",
+                                        "failed to record failed child run: {error}"
+                                    );
+                                }
+                            }
                             let message =
                                 format!("Supervisor worker '{worker}' (round {round}): {error}");
                             worker_ctx
@@ -329,6 +364,21 @@ impl Orchestrator for Supervisor {
                             return Err(AgentError::Other(message));
                         }
                     };
+                    if let (Some(parent), Some(child)) = (&ctx.durable_parent, &durable_child) {
+                        if let Err(error) = parent
+                            .finish_child(
+                                child,
+                                crate::durable::ChildStatus::Succeeded,
+                                Some(output.clone()),
+                            )
+                            .await
+                        {
+                            log::warn!(
+                                target: "lc_agents::durable",
+                                "failed to record successful child run: {error}"
+                            );
+                        }
+                    }
                     worker_ctx
                         .record_with(|| {
                             DecisionEvent::new(DecisionKind::Stage)

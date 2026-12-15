@@ -211,9 +211,15 @@ impl TreeOfThoughts {
                 for state_id in &frontier {
                     let path = self.path_of(&states, *state_id);
                     let envelope = tot_generate_envelope(objective, &path, self.config.breadth);
-                    let response = self
-                        .generator
-                        .run_with_context(AgentTask::new(envelope), ctx)
+                    let response = ctx
+                        .run_child_string(
+                            format!("generator-depth-{depth}"),
+                            envelope.clone(),
+                            || {
+                                self.generator
+                                    .run_with_context(AgentTask::new(envelope), ctx)
+                            },
+                        )
                         .await?;
                     let thoughts = parse_thoughts(&response).ok_or_else(|| {
                         AgentError::Other(format!(
@@ -226,9 +232,15 @@ impl TreeOfThoughts {
                             break;
                         }
                         let evaluation = tot_evaluate_envelope(objective, &path, &thought);
-                        let score_text = self
-                            .evaluator
-                            .run_with_context(AgentTask::new(evaluation), ctx)
+                        let score_text = ctx
+                            .run_child_string(
+                                format!("evaluator-depth-{depth}"),
+                                evaluation.clone(),
+                                || {
+                                    self.evaluator
+                                        .run_with_context(AgentTask::new(evaluation), ctx)
+                                },
+                            )
                             .await?;
                         let score = parse_tot_score(&score_text).ok_or_else(|| {
                             AgentError::Other(format!(

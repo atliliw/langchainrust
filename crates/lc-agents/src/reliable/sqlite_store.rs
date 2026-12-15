@@ -354,6 +354,8 @@ mod tests {
             owner: None,
             owner_expires_at_ms: None,
             attempts: 0,
+            first_attempt_at_ms: now_ms(),
+            retry_deadline_at_ms: None,
             version: 0,
             updated_at_ms: now_ms(),
         }

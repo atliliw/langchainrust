@@ -259,9 +259,11 @@ impl SelfDiscoverAgent {
         ctx.check_governor()?;
         let envelope =
             self_discover_envelope(objective, &self.config.modules, self.config.max_structures);
-        let response = match self
-            .composer
-            .run_with_context(AgentTask::new(envelope), ctx)
+        let response = match ctx
+            .run_child_string("composer", envelope.clone(), || {
+                self.composer
+                    .run_with_context(AgentTask::new(envelope), ctx)
+            })
             .await
         {
             Ok(response) => response,
@@ -315,9 +317,11 @@ impl SelfDiscoverAgent {
 
         ctx.check_governor()?;
         let solve_envelope = self_discover_solve_envelope(objective, &used_structure);
-        let answer = match self
-            .solver
-            .run_with_context(AgentTask::new(solve_envelope), ctx)
+        let answer = match ctx
+            .run_child_string("solver", solve_envelope.clone(), || {
+                self.solver
+                    .run_with_context(AgentTask::new(solve_envelope), ctx)
+            })
             .await
         {
             Ok(answer) => answer,

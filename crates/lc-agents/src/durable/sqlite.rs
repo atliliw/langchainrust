@@ -1,0 +1,570 @@
+//! SQLite-backed durable-run journal and scheduler (single machine, multiple
+//! local processes).
+//!
+//! Enable with the `sqlite-store` feature. This is the durable local backend:
+//! WAL + immediate transactions make appends and queue claims atomic across
+//! processes sharing one database file. It is not a multi-host backend.
+
+use super::{
+    retain_events, JournalError, RunEvent, RunEventDraft, RunJournal, RunRequest, RunRequestStatus,
+    RunScheduler, RunSummary, SchedulerError,
+};
+use async_trait::async_trait;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// SQLite-backed run journal.
+#[derive(Debug, Clone)]
+pub struct SqliteRunJournal {
+    path: PathBuf,
+}
+
+impl SqliteRunJournal {
+    /// Opens (or creates) the database and initializes the schema.
+    pub fn new(path: impl Into<PathBuf>) -> Result<Self, JournalError> {
+        let journal = Self { path: path.into() };
+        journal.with_connection(|connection| {
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     PRAGMA synchronous=NORMAL;
+                     CREATE TABLE IF NOT EXISTS run_events (
+                         run_id TEXT NOT NULL,
+                         seq INTEGER NOT NULL,
+                         at_ms INTEGER NOT NULL,
+                         root_run_id TEXT NOT NULL,
+                         parent_run_id TEXT,
+                         data TEXT NOT NULL,
+                         PRIMARY KEY (run_id, seq)
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_run_events_run
+                         ON run_events(run_id);",
+                )
+                .map_err(backend)?;
+            Ok(())
+        })?;
+        Ok(journal)
+    }
+
+    fn with_connection<T>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
+        let mut connection = Connection::open(&self.path).map_err(backend)?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(backend)?;
+        operation(&mut connection)
+    }
+
+    async fn run<T, F>(&self, operation: F) -> Result<T, JournalError>
+    where
+        T: Send + 'static,
+        F: FnOnce(SqliteRunJournal) -> Result<T, JournalError> + Send + 'static,
+    {
+        let journal = self.clone();
+        tokio::task::spawn_blocking(move || operation(journal))
+            .await
+            .map_err(|error| JournalError::Backend(format!("sqlite task failed: {error}")))?
+    }
+}
+
+fn backend(error: rusqlite::Error) -> JournalError {
+    JournalError::Backend(format!("sqlite: {error}"))
+}
+
+fn parse_event(raw: String) -> Result<RunEvent, JournalError> {
+    serde_json::from_str(&raw)
+        .map_err(|error| JournalError::Serde(format!("parse run event: {error}")))
+}
+
+fn load_events(connection: &Connection, run_id: &str) -> Result<Vec<RunEvent>, JournalError> {
+    let mut statement = connection
+        .prepare("SELECT data FROM run_events WHERE run_id = ?1 ORDER BY seq ASC")
+        .map_err(backend)?;
+    let rows = statement
+        .query_map(params![run_id], |row| row.get::<_, String>(0))
+        .map_err(backend)?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(parse_event(row.map_err(backend)?)?);
+    }
+    Ok(events)
+}
+
+#[async_trait]
+impl RunJournal for SqliteRunJournal {
+    async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, JournalError> {
+        self.run(move |journal| {
+            journal.with_connection(|connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(backend)?;
+                let next: i64 = transaction
+                    .query_row(
+                        "SELECT COALESCE(MAX(seq), -1) + 1 FROM run_events WHERE run_id = ?1",
+                        params![draft.run_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(backend)?;
+                let event = draft.clone().into_event(next.max(0) as u64);
+                let data = serde_json::to_string(&event)
+                    .map_err(|error| JournalError::Serde(error.to_string()))?;
+                transaction
+                    .execute(
+                        "INSERT INTO run_events
+                            (run_id, seq, at_ms, root_run_id, parent_run_id, data)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            event.run_id,
+                            event.seq as i64,
+                            event.at_ms as i64,
+                            event.root_run_id,
+                            event.parent_run_id,
+                            data
+                        ],
+                    )
+                    .map_err(backend)?;
+                transaction.commit().map_err(backend)?;
+                Ok(event)
+            })
+        })
+        .await
+    }
+
+    async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, JournalError> {
+        let run_id = run_id.to_string();
+        self.run(move |journal| {
+            journal.with_connection(|connection| load_events(connection, &run_id))
+        })
+        .await
+    }
+
+    async fn list_runs(&self) -> Result<Vec<RunSummary>, JournalError> {
+        self.run(|journal| {
+            journal.with_connection(|connection| {
+                let mut statement = connection
+                    .prepare("SELECT DISTINCT run_id FROM run_events ORDER BY run_id")
+                    .map_err(backend)?;
+                let ids = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(backend)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(backend)?;
+                let mut summaries = Vec::new();
+                for run_id in ids {
+                    let events = load_events(connection, &run_id)?;
+                    if let Some(first) = events.first() {
+                        let last = events.last().expect("non-empty");
+                        summaries.push(RunSummary {
+                            run_id: run_id.clone(),
+                            root_run_id: first.root_run_id.clone(),
+                            parent_run_id: first.parent_run_id.clone(),
+                            status: super::status_from_events(&events),
+                            started_at_ms: first.at_ms,
+                            updated_at_ms: last.at_ms,
+                            event_count: events.len(),
+                        });
+                    }
+                }
+                summaries.sort_by_key(|summary| summary.started_at_ms);
+                Ok(summaries)
+            })
+        })
+        .await
+    }
+
+    async fn prune(&self, run_id: &str, keep: usize) -> Result<(), JournalError> {
+        let run_id = run_id.to_string();
+        self.run(move |journal| {
+            journal.with_connection(|connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(backend)?;
+                let events = load_events(&transaction, &run_id)?;
+                let retained = retain_events(events, keep);
+                transaction
+                    .execute("DELETE FROM run_events WHERE run_id = ?1", params![run_id])
+                    .map_err(backend)?;
+                for event in retained {
+                    let data = serde_json::to_string(&event)
+                        .map_err(|error| JournalError::Serde(error.to_string()))?;
+                    transaction
+                        .execute(
+                            "INSERT INTO run_events
+                                (run_id, seq, at_ms, root_run_id, parent_run_id, data)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![
+                                event.run_id,
+                                event.seq as i64,
+                                event.at_ms as i64,
+                                event.root_run_id,
+                                event.parent_run_id,
+                                data
+                            ],
+                        )
+                        .map_err(backend)?;
+                }
+                transaction.commit().map_err(backend)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+}
+
+/// SQLite-backed run scheduler.
+#[derive(Debug, Clone)]
+pub struct SqliteRunScheduler {
+    path: PathBuf,
+}
+
+impl SqliteRunScheduler {
+    /// Opens (or creates) the database and initializes the schema.
+    pub fn new(path: impl Into<PathBuf>) -> Result<Self, SchedulerError> {
+        let scheduler = Self { path: path.into() };
+        scheduler.with_connection(|connection| {
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     PRAGMA synchronous=NORMAL;
+                     CREATE TABLE IF NOT EXISTS run_queue (
+                         run_id TEXT PRIMARY KEY,
+                         input TEXT NOT NULL,
+                         agent TEXT,
+                         enqueued_at_ms INTEGER NOT NULL,
+                         status TEXT NOT NULL,
+                         worker TEXT,
+                         expires_at_ms INTEGER
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_run_queue_status
+                         ON run_queue(status, enqueued_at_ms);",
+                )
+                .map_err(scheduler_backend)?;
+            Ok(())
+        })?;
+        Ok(scheduler)
+    }
+
+    fn with_connection<T>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, SchedulerError>,
+    ) -> Result<T, SchedulerError> {
+        let mut connection = Connection::open(&self.path).map_err(scheduler_backend)?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(scheduler_backend)?;
+        operation(&mut connection)
+    }
+
+    async fn run<T, F>(&self, operation: F) -> Result<T, SchedulerError>
+    where
+        T: Send + 'static,
+        F: FnOnce(SqliteRunScheduler) -> Result<T, SchedulerError> + Send + 'static,
+    {
+        let scheduler = self.clone();
+        tokio::task::spawn_blocking(move || operation(scheduler))
+            .await
+            .map_err(|error| SchedulerError::Backend(format!("sqlite task failed: {error}")))?
+    }
+}
+
+fn scheduler_backend(error: rusqlite::Error) -> SchedulerError {
+    SchedulerError::Backend(format!("sqlite: {error}"))
+}
+
+#[async_trait]
+impl RunScheduler for SqliteRunScheduler {
+    async fn enqueue(&self, request: RunRequest) -> Result<(), SchedulerError> {
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                connection
+                    .execute(
+                        "INSERT OR IGNORE INTO run_queue
+                            (run_id, input, agent, enqueued_at_ms, status)
+                         VALUES (?1, ?2, ?3, ?4, 'queued')",
+                        params![
+                            request.run_id,
+                            request.input,
+                            request.agent,
+                            request.enqueued_at_ms as i64
+                        ],
+                    )
+                    .map_err(scheduler_backend)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn claim(
+        &self,
+        worker: &str,
+        lease: Duration,
+    ) -> Result<Option<RunRequest>, SchedulerError> {
+        let worker = worker.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let now = now_ms();
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(scheduler_backend)?;
+                let candidate = transaction
+                    .query_row(
+                        "SELECT run_id, input, agent, enqueued_at_ms
+                         FROM run_queue
+                         WHERE status = 'queued'
+                            OR (status = 'leased' AND expires_at_ms <= ?1)
+                         ORDER BY enqueued_at_ms ASC
+                         LIMIT 1",
+                        params![now as i64],
+                        |row| {
+                            Ok(RunRequest {
+                                run_id: row.get(0)?,
+                                input: row.get(1)?,
+                                agent: row.get(2)?,
+                                enqueued_at_ms: row.get::<_, i64>(3)? as u64,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(scheduler_backend)?;
+                let Some(request) = candidate else {
+                    transaction.commit().map_err(scheduler_backend)?;
+                    return Ok(None);
+                };
+                transaction
+                    .execute(
+                        "UPDATE run_queue
+                         SET status = 'leased', worker = ?2, expires_at_ms = ?3
+                         WHERE run_id = ?1",
+                        params![
+                            request.run_id,
+                            worker,
+                            now.saturating_add(lease.as_millis() as u64) as i64
+                        ],
+                    )
+                    .map_err(scheduler_backend)?;
+                transaction.commit().map_err(scheduler_backend)?;
+                Ok(Some(request))
+            })
+        })
+        .await
+    }
+
+    async fn heartbeat(
+        &self,
+        run_id: &str,
+        worker: &str,
+        lease: Duration,
+    ) -> Result<bool, SchedulerError> {
+        let run_id = run_id.to_string();
+        let worker = worker.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE run_queue SET expires_at_ms = ?3
+                         WHERE run_id = ?1 AND worker = ?2 AND status = 'leased'",
+                        params![
+                            run_id,
+                            worker,
+                            now_ms().saturating_add(lease.as_millis() as u64) as i64
+                        ],
+                    )
+                    .map_err(scheduler_backend)?;
+                Ok(changed > 0)
+            })
+        })
+        .await
+    }
+
+    async fn complete(&self, run_id: &str) -> Result<(), SchedulerError> {
+        let run_id = run_id.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE run_queue SET status = 'completed', worker = NULL,
+                            expires_at_ms = NULL WHERE run_id = ?1",
+                        params![run_id],
+                    )
+                    .map_err(scheduler_backend)?;
+                if changed == 0 {
+                    return Err(SchedulerError::NotFound("run not found".to_string()));
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn complete_owned(&self, run_id: &str, worker: &str) -> Result<(), SchedulerError> {
+        let run_id = run_id.to_string();
+        let worker = worker.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE run_queue SET status = 'completed', worker = NULL,
+                            expires_at_ms = NULL
+                         WHERE run_id = ?1 AND (worker = ?2 OR worker IS NULL)",
+                        params![run_id, worker],
+                    )
+                    .map_err(scheduler_backend)?;
+                if changed == 0 {
+                    return Err(SchedulerError::Backend(
+                        "run is not leased by this worker".to_string(),
+                    ));
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn cancel(&self, run_id: &str) -> Result<(), SchedulerError> {
+        let run_id = run_id.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE run_queue SET status = 'cancelled', worker = NULL,
+                            expires_at_ms = NULL WHERE run_id = ?1",
+                        params![run_id],
+                    )
+                    .map_err(scheduler_backend)?;
+                if changed == 0 {
+                    return Err(SchedulerError::NotFound("run not found".to_string()));
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn status(&self, run_id: &str) -> Result<Option<RunRequestStatus>, SchedulerError> {
+        let run_id = run_id.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let row = connection
+                    .query_row(
+                        "SELECT status, worker, expires_at_ms FROM run_queue WHERE run_id = ?1",
+                        params![run_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, Option<i64>>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(scheduler_backend)?;
+                Ok(row.map(|(status, worker, expires)| match status.as_str() {
+                    "queued" => RunRequestStatus::Queued,
+                    "leased" => RunRequestStatus::Leased {
+                        worker: worker.unwrap_or_default(),
+                        expires_at_ms: expires.unwrap_or_default().max(0) as u64,
+                    },
+                    "completed" => RunRequestStatus::Completed,
+                    "cancelled" => RunRequestStatus::Cancelled,
+                    _ => RunRequestStatus::Queued,
+                }))
+            })
+        })
+        .await
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::durable::{RunEventKind, RunHandle};
+
+    #[tokio::test]
+    async fn sqlite_journal_round_trips_and_prunes() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal: std::sync::Arc<dyn RunJournal> =
+            std::sync::Arc::new(SqliteRunJournal::new(dir.path().join("runs.db")).unwrap());
+        let handle = RunHandle::new(std::sync::Arc::clone(&journal), "run-1");
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::Plan {
+                iteration: 0,
+                actions: Vec::new(),
+                output: Some("done".to_string()),
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunFinished {
+                output: "done".to_string(),
+                tool_calls: 0,
+                tokens: None,
+            })
+            .await
+            .unwrap();
+
+        let reopened = SqliteRunJournal::new(dir.path().join("runs.db")).unwrap();
+        assert_eq!(reopened.events("run-1").await.unwrap().len(), 3);
+        reopened.prune("run-1", 1).await.unwrap();
+        let events = reopened.events("run-1").await.unwrap();
+        assert_eq!(events.first().unwrap().seq, 0);
+        assert!(matches!(
+            events.last().unwrap().event,
+            RunEventKind::RunFinished { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_scheduler_claims_and_reclaims() {
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = SqliteRunScheduler::new(dir.path().join("queue.db")).unwrap();
+        scheduler
+            .enqueue(RunRequest::new("r1", "task"))
+            .await
+            .unwrap();
+        let claimed = scheduler
+            .claim("worker-a", Duration::from_millis(50))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.run_id, "r1");
+        assert!(scheduler
+            .claim("worker-b", Duration::from_millis(50))
+            .await
+            .unwrap()
+            .is_none());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            scheduler
+                .claim("worker-b", Duration::from_millis(50))
+                .await
+                .unwrap()
+                .unwrap()
+                .run_id,
+            "r1"
+        );
+        scheduler.complete("r1").await.unwrap();
+        assert_eq!(
+            scheduler.status("r1").await.unwrap(),
+            Some(RunRequestStatus::Completed)
+        );
+    }
+}

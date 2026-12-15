@@ -206,6 +206,9 @@ pub struct RunContext {
     pub governor: Option<Arc<RunGovernor>>,
     /// Optional decision ledger. `None` records nothing.
     pub ledger: Option<Arc<dyn RunLedger>>,
+    /// Optional durable parent run. When set, orchestrators record each
+    /// delegated worker as a child run.
+    pub durable_parent: Option<crate::durable::RunHandle>,
     /// Recording policy for custom event payloads.
     pub decision_policy: DecisionPolicy,
     /// Enclosing decision step, used to build the decision tree.
@@ -223,6 +226,7 @@ impl std::fmt::Debug for RunContext {
             .field("trace_id", &self.trace_id)
             .field("parent_run_id", &self.parent_run_id)
             .field("has_ledger", &self.ledger.is_some())
+            .field("has_durable_parent", &self.durable_parent.is_some())
             .field("parent_step_id", &self.parent_step_id)
             .finish()
     }
@@ -258,6 +262,7 @@ impl RunContext {
             shared_state: None,
             governor: None,
             ledger: None,
+            durable_parent: None,
             decision_policy: DecisionPolicy::default(),
             parent_step_id: None,
             seq: Arc::new(AtomicU64::new(0)),
@@ -310,6 +315,149 @@ impl RunContext {
     pub fn with_ledger(mut self, ledger: Arc<dyn RunLedger>) -> Self {
         self.ledger = Some(ledger);
         self
+    }
+
+    /// Attaches a durable parent run. Orchestrators then record each delegated
+    /// worker as a child run (0.35.0).
+    pub fn with_durable_parent(mut self, parent: crate::durable::RunHandle) -> Self {
+        self.durable_parent = Some(parent);
+        self
+    }
+
+    /// Runs one delegated call under a child run when a durable parent is
+    /// attached; otherwise just runs the closure.
+    pub async fn run_child<F, Fut, T>(
+        &self,
+        agent: impl Into<String>,
+        task: impl Into<String>,
+        run: F,
+    ) -> Result<T, AgentError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, AgentError>>,
+    {
+        let Some(parent) = &self.durable_parent else {
+            return run().await;
+        };
+        let child = parent
+            .child(agent.into(), task.into())
+            .await
+            .map_err(|error| AgentError::Resume(format!("could not record child run: {error}")))?;
+        let result = run().await;
+        let status = if result.is_ok() {
+            crate::durable::ChildStatus::Succeeded
+        } else {
+            crate::durable::ChildStatus::Failed
+        };
+        if let Err(error) = parent.finish_child(&child, status, None).await {
+            log::warn!(
+                target: "lc_agents::durable",
+                "failed to record child run result: {error}"
+            );
+        }
+        result
+    }
+
+    /// String-returning variant that also stores the child's output.
+    pub async fn run_child_string<F, Fut>(
+        &self,
+        agent: impl Into<String>,
+        task: impl Into<String>,
+        run: F,
+    ) -> Result<String, AgentError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, AgentError>>,
+    {
+        let Some(parent) = &self.durable_parent else {
+            return run().await;
+        };
+        let child = parent
+            .child(agent.into(), task.into())
+            .await
+            .map_err(|error| AgentError::Resume(format!("could not record child run: {error}")))?;
+        let result = run().await;
+        match &result {
+            Ok(output) => {
+                if let Err(error) = parent
+                    .finish_child(
+                        &child,
+                        crate::durable::ChildStatus::Succeeded,
+                        Some(output.clone()),
+                    )
+                    .await
+                {
+                    log::warn!(
+                        target: "lc_agents::durable",
+                        "failed to record child run result: {error}"
+                    );
+                }
+            }
+            Err(_) => {
+                if let Err(error) = parent
+                    .finish_child(&child, crate::durable::ChildStatus::Failed, None)
+                    .await
+                {
+                    log::warn!(
+                        target: "lc_agents::durable",
+                        "failed to record child run result: {error}"
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    /// String-returning variant that hands the child context to the closure
+    /// and stores the child's output.
+    pub async fn run_child_string_with<F, Fut>(
+        &self,
+        agent: impl Into<String>,
+        task: impl Into<String>,
+        run: F,
+    ) -> Result<String, AgentError>
+    where
+        F: FnOnce(RunContext) -> Fut,
+        Fut: std::future::Future<Output = Result<String, AgentError>>,
+    {
+        let Some(parent) = &self.durable_parent else {
+            return run(self.clone()).await;
+        };
+        let child = parent
+            .child(agent.into(), task.into())
+            .await
+            .map_err(|error| AgentError::Resume(format!("could not record child run: {error}")))?;
+        let child_ctx = self.clone().with_durable_parent(child.clone());
+        let result = run(child_ctx).await;
+        match &result {
+            Ok(output) => {
+                if let Err(error) = parent
+                    .finish_child(
+                        &child,
+                        crate::durable::ChildStatus::Succeeded,
+                        Some(output.clone()),
+                    )
+                    .await
+                {
+                    log::warn!(
+                        target: "lc_agents::durable",
+                        "failed to record child run result: {error}"
+                    );
+                }
+            }
+            Err(_) => {
+                if let Err(error) = parent
+                    .finish_child(&child, crate::durable::ChildStatus::Failed, None)
+                    .await
+                {
+                    log::warn!(
+                        target: "lc_agents::durable",
+                        "failed to record child run result: {error}"
+                    );
+                }
+            }
+        }
+        result
     }
 
     /// Sets the recording policy for custom event payloads.

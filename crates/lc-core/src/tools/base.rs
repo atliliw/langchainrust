@@ -69,6 +69,17 @@ pub trait BaseTool: Send + Sync {
         self.run(input).await
     }
 
+    /// Executes the tool with the stable id of this logical call (0.35.0).
+    ///
+    /// Unlike [`run_with_operation`](Self::run_with_operation), this is called
+    /// for **every** tool, not only reliable ones. A tool that creates durable
+    /// child runs (for example a sub-agent) can derive a stable child id from
+    /// it, so replaying the same planned call does not dispatch a second child.
+    /// The default ignores the id and delegates to [`run`](Self::run).
+    async fn run_with_call_id(&self, _call_id: &str, input: String) -> Result<String, ToolError> {
+        self.run(input).await
+    }
+
     /// Reconciles an operation whose outcome is unknown.
     ///
     /// Only called for [`ToolReliability::Recoverable`] tools. The default is
@@ -81,6 +92,28 @@ pub trait BaseTool: Send + Sync {
         _input: &str,
     ) -> Result<RecoveryResult, ToolError> {
         Ok(RecoveryResult::Unknown)
+    }
+
+    /// How long the external service remembers an operation id for
+    /// de-duplication (0.35.0).
+    ///
+    /// An `Idempotent` tool whose provider expires its idempotency key after
+    /// this window must declare it: once the window is exhausted, retrying
+    /// with the same id is a new request at the provider and can duplicate the
+    /// side effect. The executor then refuses the retry and keeps the operation
+    /// unknown instead of guessing.
+    ///
+    /// The deadline (`first attempt + window - safety margin`) is computed and
+    /// stored on the operation record when the first attempt starts, so
+    /// changing the returned value later (config, code, corrected provider
+    /// docs) does not change how long a key that was already sent remains
+    /// deduplicated.
+    ///
+    /// `None` keeps the previous behavior: the tool's contract is treated as
+    /// unqualified (the framework assumes the same id is always safe). Declare
+    /// a window whenever the provider has one.
+    fn idempotency_window(&self) -> Option<std::time::Duration> {
+        None
     }
 
     /// Returns `true` only when `error` proves the tool did not reach its

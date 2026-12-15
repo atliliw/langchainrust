@@ -740,7 +740,13 @@ impl GroupChat {
                 .ok_or_else(|| GroupChatError::UnknownSpeaker(speaker.clone()))?;
             let task = self.worker_task(participant, &objective, round, &transcript, &input);
 
-            match participant.agent.run_with_context(task, &speaker_ctx).await {
+            let child_task = task.objective().to_string();
+            match speaker_ctx
+                .run_child_string_with(speaker.clone(), child_task, |child_ctx| async move {
+                    participant.agent.run_with_context(task, &child_ctx).await
+                })
+                .await
+            {
                 Ok(content) => {
                     let message = GroupMessage {
                         round,

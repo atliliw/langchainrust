@@ -33,6 +33,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+/// Metadata key carrying the root run id of a durable run tree.
+pub(crate) const DURABLE_ROOT_RUN_METADATA_KEY: &str = "lc_root_run_id";
+/// Metadata key carrying the direct parent run id of a nested run.
+pub(crate) const DURABLE_PARENT_RUN_METADATA_KEY: &str = "lc_parent_run_id";
+
 /// Keeps a claimed approval's lease fresh for as long as the resumed run is in
 /// flight. Aborted automatically on drop (normal return, error return, panic).
 ///
@@ -218,6 +223,21 @@ pub struct AgentExecutor {
     /// effect. `None` = off (default); ordinary tools are unaffected.
     pub(crate) operation_store: Option<Arc<dyn crate::reliable::ToolOperationStore>>,
 
+    /// Durable runs (0.35.0): append-only event journal. When set, the executor
+    /// records run lifecycle, planning decisions, tool outcomes and applied
+    /// steps so the run can be resumed, replayed, forked and compared.
+    /// `None` = off (default); behavior is unchanged.
+    pub(crate) durable_journal: Option<Arc<dyn crate::durable::RunJournal>>,
+    /// Explicit durable run id. `None` derives it from the run tree so existing
+    /// callers keep their identity.
+    pub(crate) durable_run_id: Option<String>,
+    /// User-selectable recording/unknown/redaction/retention policy.
+    pub(crate) durable_policy: crate::durable::DurablePolicy,
+    /// Root run id for a nested executor (child runs).
+    pub(crate) durable_root_run_id: Option<String>,
+    /// Direct parent run id for a nested executor.
+    pub(crate) durable_parent_run_id: Option<String>,
+
     /// Observability sink (v0.20.2): exports one `AgentMetrics` event per run
     /// (invoke / stream / resume). `None` = off (default). Failures are `warn` only.
     pub(crate) metrics_sink: Option<Arc<dyn MetricsSink>>,
@@ -362,6 +382,11 @@ impl AgentExecutor {
             completed_threads: Arc::new(Mutex::new(HashSet::new())),
             resume_store: None,
             operation_store: None,
+            durable_journal: None,
+            durable_run_id: None,
+            durable_policy: crate::durable::DurablePolicy::default(),
+            durable_root_run_id: None,
+            durable_parent_run_id: None,
             metrics_sink: None,
             cost_tracker: None,
             semantic_memory: None,
@@ -410,6 +435,11 @@ impl AgentExecutor {
             last_cost_usd: Arc::clone(&self.last_cost_usd),
             resume_store: self.resume_store.clone(),
             operation_store: self.operation_store.clone(),
+            durable_journal: self.durable_journal.clone(),
+            durable_run_id: self.durable_run_id.clone(),
+            durable_policy: self.durable_policy.clone(),
+            durable_root_run_id: self.durable_root_run_id.clone(),
+            durable_parent_run_id: self.durable_parent_run_id.clone(),
             metrics_sink: self.metrics_sink.clone(),
             cost_tracker: self.cost_tracker.clone(),
             semantic_memory: self.semantic_memory.clone(),
@@ -788,6 +818,294 @@ impl AgentExecutor {
         self
     }
 
+    /// Attaches an append-only run journal (0.35.0).
+    ///
+    /// When configured, the executor records `RunStarted`, every planning
+    /// decision, tool outcome and applied step, plus the terminal
+    /// `RunFinished` / `RunFailed`. The run can then be replayed, forked and
+    /// compared with [`crate::durable::RunHandle`].
+    ///
+    /// The journal is *not* a replacement for [`Self::with_operation_store`]:
+    /// tool de-duplication and side-effect recovery remain owned by the
+    /// operation store. Without a journal the executor behaves exactly as in
+    /// 0.34.
+    pub fn with_durable_journal(mut self, journal: Arc<dyn crate::durable::RunJournal>) -> Self {
+        self.durable_journal = Some(journal);
+        self
+    }
+
+    /// Sets the stable id used by the durable journal.
+    ///
+    /// Without an explicit id the executor uses the logical run id already
+    /// stamped by the checkpoint / reliable-execution path, so a run keeps one
+    /// identity across recovery. Reuse an id only to resume an unfinished run;
+    /// a terminal run id is rejected instead of being replayed.
+    ///
+    /// The library does not fence two concurrent executors that drive the same
+    /// run id. Serialize them externally (for example with the runtime queue's
+    /// claim lease); otherwise both may write events for the same run.
+    pub fn with_durable_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.durable_run_id = Some(run_id.into());
+        self
+    }
+
+    /// Sets the durable-run policy (0.35.0).
+    ///
+    /// The policy selects which event categories are recorded, how unknown tool
+    /// outcomes are handled, how payloads are redacted/truncated, and whether
+    /// old events are pruned. The write-ahead order and "never guess an
+    /// unknown outcome" default remain fixed guarantees.
+    pub fn with_durable_policy(mut self, policy: crate::durable::DurablePolicy) -> Self {
+        if !policy.record.steps {
+            log::warn!(
+                target: "lc_agents::durable",
+                "RecordPolicy.steps=false disables step reuse during recovery; \
+                 planned tool calls may be replayed"
+            );
+        }
+        self.durable_policy = policy;
+        self
+    }
+
+    /// Marks this executor as a nested run (0.35.0).
+    ///
+    /// Child executors built by an orchestrator use this so their events keep
+    /// the parent's root/parent ids instead of looking like a new root run.
+    pub fn with_durable_run_tree(
+        mut self,
+        root_run_id: impl Into<String>,
+        parent_run_id: Option<String>,
+    ) -> Self {
+        self.durable_root_run_id = Some(root_run_id.into());
+        self.durable_parent_run_id = parent_run_id;
+        self
+    }
+
+    /// Returns `(run_id, root_run_id, parent_run_id)` when a journal is attached.
+    pub(crate) fn durable_identity(
+        &self,
+        root_run: &RunTree,
+    ) -> Option<(String, String, Option<String>)> {
+        self.durable_journal.as_ref()?;
+        let run_id = self
+            .durable_run_id
+            .clone()
+            .or_else(|| {
+                root_run
+                    .metadata
+                    .get(super::agent_loop::RUN_ID_METADATA_KEY)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| root_run.id.to_string());
+        let root = root_run
+            .metadata
+            .get(DURABLE_ROOT_RUN_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| run_id.clone());
+        let parent = root_run
+            .metadata
+            .get(DURABLE_PARENT_RUN_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        Some((run_id, root, parent))
+    }
+
+    /// Starts the durable record for this run, if a journal is attached.
+    ///
+    /// A run already present in the journal (a resume) is not started twice.
+    pub(crate) async fn durable_begin(
+        &self,
+        root_run: &mut RunTree,
+        input: &str,
+    ) -> Result<(), AgentError> {
+        let Some(journal) = &self.durable_journal else {
+            return Ok(());
+        };
+        if let Some(root) = &self.durable_root_run_id {
+            root_run
+                .metadata
+                .insert(DURABLE_ROOT_RUN_METADATA_KEY.to_string(), json!(root));
+        }
+        if let Some(parent) = &self.durable_parent_run_id {
+            root_run
+                .metadata
+                .insert(DURABLE_PARENT_RUN_METADATA_KEY.to_string(), json!(parent));
+        }
+        let (run_id, root, parent) = self
+            .durable_identity(root_run)
+            .expect("journal is attached");
+        root_run.metadata.insert(
+            DURABLE_ROOT_RUN_METADATA_KEY.to_string(),
+            json!(root.clone()),
+        );
+        if let Some(parent) = &parent {
+            root_run.metadata.insert(
+                DURABLE_PARENT_RUN_METADATA_KEY.to_string(),
+                json!(parent.clone()),
+            );
+        }
+        let existing = journal
+            .events(&run_id)
+            .await
+            .map_err(|error| AgentError::Resume(format!("durable journal read failed: {error}")))?;
+        let finished = existing.iter().any(|event| {
+            matches!(
+                &event.event,
+                crate::durable::RunEventKind::RunFinished { .. }
+                    | crate::durable::RunEventKind::RunFailed { .. }
+            )
+        });
+        if finished {
+            // Not `Resume`: a terminal run id is a caller error, so the run
+            // must fail rather than be recorded as paused and later resumed.
+            return Err(AgentError::DurableRunFinished(format!(
+                "durable run '{run_id}' already finished; use a new run id to start again"
+            )));
+        }
+        if existing.is_empty() {
+            let started = self
+                .durable_policy
+                .sanitize(crate::durable::RunEventKind::RunStarted {
+                    input: input.to_string(),
+                    agent: None,
+                    fork_of: None,
+                });
+            journal
+                .append(crate::durable::RunEventDraft::new(
+                    run_id.clone(),
+                    root,
+                    parent,
+                    started,
+                ))
+                .await
+                .map_err(|error| {
+                    AgentError::Resume(format!("durable journal write failed: {error}"))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Applies the record policy, sanitizes the payload, and appends.
+    async fn append_durable_kind(
+        &self,
+        root_run: &RunTree,
+        event: crate::durable::RunEventKind,
+    ) -> Result<(), AgentError> {
+        let Some(journal) = &self.durable_journal else {
+            return Ok(());
+        };
+        if !self.durable_policy.should_record(&event) {
+            return Ok(());
+        }
+        let event = self.durable_policy.sanitize(event);
+        let (run_id, root, parent) = self
+            .durable_identity(root_run)
+            .expect("journal is attached");
+        journal
+            .append(crate::durable::RunEventDraft::new(
+                run_id, root, parent, event,
+            ))
+            .await
+            .map_err(|error| {
+                AgentError::Resume(format!("durable journal write failed: {error}"))
+            })?;
+        Ok(())
+    }
+
+    /// Appends one durable event. A write failure aborts the run: continuing
+    /// would execute work that recovery cannot find.
+    pub(crate) async fn record_durable_event(
+        &self,
+        root_run: &RunTree,
+        event: crate::durable::RunEventKind,
+    ) -> Result<(), AgentError> {
+        self.append_durable_kind(root_run, event).await
+    }
+
+    /// Appends a `StepApplied` event for the last recovered step, when a journal
+    /// is attached. Recovery replays must be visible to a later replay/diff.
+    ///
+    /// Idempotent by tool-call id: a step the live run already journaled is not
+    /// appended twice.
+    pub(crate) async fn record_replayed_step(
+        &self,
+        root_run: &RunTree,
+        steps: &[AgentStep],
+        executed: bool,
+    ) -> Result<(), AgentError> {
+        let Some(journal) = &self.durable_journal else {
+            return Ok(());
+        };
+        let Some(step) = steps.last() else {
+            return Ok(());
+        };
+        let (run_id, _, _) = self
+            .durable_identity(root_run)
+            .expect("journal is attached");
+        if let Some(tool_call_id) = step.action.tool_call_id.as_deref() {
+            let existing = journal.events(&run_id).await.map_err(|error| {
+                AgentError::Resume(format!("durable journal read failed: {error}"))
+            })?;
+            if existing.iter().any(|event| {
+                matches!(
+                    &event.event,
+                    crate::durable::RunEventKind::StepApplied { action, .. }
+                        if action.tool_call_id.as_deref() == Some(tool_call_id)
+                )
+            }) {
+                return Ok(());
+            }
+        }
+        self.append_durable_kind(
+            root_run,
+            crate::durable::RunEventKind::StepApplied {
+                action: step.action.clone(),
+                observation: step.observation.clone(),
+                executed,
+            },
+        )
+        .await
+    }
+
+    /// Appends a terminal event, logging (not propagating) a write failure:
+    /// the answer or error already happened, so it must not be masked.
+    pub(crate) async fn record_durable_terminal(
+        &self,
+        root_run: &RunTree,
+        event: crate::durable::RunEventKind,
+    ) {
+        let prune = matches!(
+            event,
+            crate::durable::RunEventKind::RunFinished { .. }
+                | crate::durable::RunEventKind::RunFailed { .. }
+        );
+        match self.record_durable_event(root_run, event).await {
+            Ok(()) => {
+                // Never prune on `RunPaused`: recovery may still need the steps.
+                if prune {
+                    if let Some(limit) = self.durable_policy.retention.max_events_per_run {
+                        if let Some(journal) = &self.durable_journal {
+                            let (run_id, _, _) = self
+                                .durable_identity(root_run)
+                                .expect("journal is attached");
+                            if let Err(error) = journal.prune(&run_id, limit).await {
+                                log::warn!(
+                                    target: "lc_agents::durable",
+                                    "failed to prune run journal: {error}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!(target: "lc_agents::durable", "failed to record run terminal event: {error}");
+            }
+        }
+    }
+
     /// Tool registration validation (P2-2).
     ///
     /// The Agent declares the tool names it may call via `get_allowed_tools()`; when it
@@ -1018,6 +1336,28 @@ impl AgentExecutor {
         root_run = root_run.with_metadata(GEN_AI_OPERATION_NAME, json!("invoke_agent"));
 
         let started = std::time::Instant::now();
+        // Preserve the run's tree identity across an approval resume; without
+        // this the resumed events would look like a new root run.
+        if let Some(journal) = &self.durable_journal {
+            if let Some(run_id) = pending.run_id.as_deref().or(pending.trace_id.as_deref()) {
+                if let Ok(events) = journal.events(run_id).await {
+                    if let Some(first) = events.first() {
+                        root_run.metadata.insert(
+                            DURABLE_ROOT_RUN_METADATA_KEY.to_string(),
+                            json!(first.root_run_id.clone()),
+                        );
+                        if let Some(parent) = &first.parent_run_id {
+                            root_run.metadata.insert(
+                                DURABLE_PARENT_RUN_METADATA_KEY.to_string(),
+                                json!(parent.clone()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let resume_input = pending.inputs.get("input").cloned().unwrap_or_default();
+        self.durable_begin(&mut root_run, &resume_input).await?;
         let mut metrics = AgentMetrics {
             trace_id: root_run.trace_id.map(|id| id.to_string()),
             // H2 / §4.2: the checkpoint carries the executed-only count. The
@@ -1151,6 +1491,36 @@ impl AgentExecutor {
                 Some(&lease),
             )
             .await;
+
+        match &result {
+            Ok(output) => {
+                self.record_durable_terminal(
+                    &root_run,
+                    crate::durable::RunEventKind::RunFinished {
+                        output: output.clone(),
+                        tool_calls: metrics.tool_calls,
+                        tokens: metrics.total_tokens,
+                    },
+                )
+                .await;
+            }
+            Err(error) => {
+                // A terminal run id was never executed by this call; do not
+                // append a failure event to the original successful ledger.
+                if !matches!(error, AgentError::DurableRunFinished(_)) {
+                    let event = if error.is_resume() {
+                        crate::durable::RunEventKind::RunPaused {
+                            reason: error.to_string(),
+                        }
+                    } else {
+                        crate::durable::RunEventKind::RunFailed {
+                            error: error.to_string(),
+                        }
+                    };
+                    self.record_durable_terminal(&root_run, event).await;
+                }
+            }
+        }
 
         // Retire the approval claim only on success. On failure, fold any
         // durable post-approval progress back into the approval before
@@ -1564,6 +1934,39 @@ impl AgentExecutor {
             )
             .await;
 
+        // 0.35.0: close the durable record. Terminal-write failures are logged,
+        // never propagated: the answer/error already happened and must not be
+        // masked by a journal problem.
+        match &result {
+            Ok(output) => {
+                self.record_durable_terminal(
+                    &root_run,
+                    crate::durable::RunEventKind::RunFinished {
+                        output: output.clone(),
+                        tool_calls: metrics.tool_calls,
+                        tokens: metrics.total_tokens,
+                    },
+                )
+                .await;
+            }
+            Err(error) => {
+                // A terminal run id was never executed by this call; do not
+                // append a failure event to the original successful ledger.
+                if !matches!(error, AgentError::DurableRunFinished(_)) {
+                    let event = if error.is_resume() {
+                        crate::durable::RunEventKind::RunPaused {
+                            reason: error.to_string(),
+                        }
+                    } else {
+                        crate::durable::RunEventKind::RunFailed {
+                            error: error.to_string(),
+                        }
+                    };
+                    self.record_durable_terminal(&root_run, event).await;
+                }
+            }
+        }
+
         // 0.22.0 audit fix (H-A9) reconciled with the F7 error-save contract:
         // the errored round is still part of the conversation — write the user's
         // input back to memory so the next round does not lose it. But the raw
@@ -1725,6 +2128,11 @@ impl AgentExecutor {
             completed_threads: self.completed_threads.clone(),
             resume_store: self.resume_store.clone(),
             operation_store: self.operation_store.clone(),
+            durable_journal: self.durable_journal.clone(),
+            durable_run_id: self.durable_run_id.clone(),
+            durable_policy: self.durable_policy.clone(),
+            durable_root_run_id: self.durable_root_run_id.clone(),
+            durable_parent_run_id: self.durable_parent_run_id.clone(),
             metrics_sink: self.metrics_sink.clone(),
             cost_tracker: self.cost_tracker.clone(),
             semantic_memory: self.semantic_memory.clone(),

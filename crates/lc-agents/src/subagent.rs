@@ -101,6 +101,8 @@ pub struct SubagentTool {
     depth: usize,
     /// Optional parent run context used to record spawn/return decisions.
     run_context: Option<RunContext>,
+    /// Optional durable parent run: each call becomes a child run in the tree.
+    durable_parent: Option<crate::durable::RunHandle>,
 }
 
 impl SubagentTool {
@@ -111,7 +113,18 @@ impl SubagentTool {
             factory,
             depth: 0,
             run_context: None,
+            durable_parent: None,
         }
+    }
+
+    /// Records each delegated call as a child run of `parent` (0.35.0).
+    ///
+    /// The parent journal gets `ChildSpawned` / `ChildFinished`; the returned
+    /// child id is the same one the parent can look up later. A failed factory
+    /// or child is recorded as [`crate::durable::ChildStatus::Failed`].
+    pub fn with_durable_parent(mut self, parent: crate::durable::RunHandle) -> Self {
+        self.durable_parent = Some(parent);
+        self
     }
 
     /// Attaches the parent run context so spawn/return decisions are recorded.
@@ -167,6 +180,27 @@ impl BaseTool for SubagentTool {
     }
 
     async fn run(&self, input: String) -> Result<String, ToolError> {
+        self.run_with_stable_id(None, input).await
+    }
+
+    async fn run_with_call_id(&self, call_id: &str, input: String) -> Result<String, ToolError> {
+        self.run_with_stable_id(Some(call_id), input).await
+    }
+
+    async fn run_with_operation(
+        &self,
+        context: &lc_core::tools::ToolOperationContext,
+        input: String,
+    ) -> Result<String, ToolError> {
+        self.run_with_stable_id(Some(&context.tool_call_id), input)
+            .await
+    }
+
+    async fn run_with_stable_id(
+        &self,
+        call_id: Option<&str>,
+        input: String,
+    ) -> Result<String, ToolError> {
         if self.depth >= self.config.max_depth {
             return Err(ToolError::ExecutionFailed(format!(
                 "subagent '{}' depth limit reached (depth={}, max_depth={})",
@@ -180,6 +214,108 @@ impl BaseTool for SubagentTool {
                 self.config.name
             ))
         })?;
+
+        // 0.35.0: every delegated call is a child run in the durable tree. A stable
+        // call id gives the child a stable id, so replaying the same planned
+        // call adopts the existing child instead of dispatching a second one.
+        let durable_child = match &self.durable_parent {
+            Some(parent) => {
+                let spawned = match call_id {
+                    Some(call_id) => {
+                        let fingerprint = format!("{}:{call_id}", parent.run_id());
+                        let child_id =
+                            format!("child-{}", content_hash(&fingerprint).replace(':', "-"));
+                        parent
+                            .child_with_id(child_id, self.config.name.clone(), args.task.clone())
+                            .await
+                    }
+                    None => {
+                        parent
+                            .child(self.config.name.clone(), args.task.clone())
+                            .await
+                    }
+                };
+                match spawned {
+                    Ok(child) => Some(child),
+                    Err(error) => {
+                        return Err(ToolError::ExecutionFailed(format!(
+                            "subagent '{}' could not record a child run: {error}",
+                            self.config.name
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
+
+        // Replay: if this child already reached a terminal state, reuse it
+        // instead of executing the child agent again.
+        if let Some(child) = &durable_child {
+            let events = child.events().await.map_err(|error| {
+                ToolError::ExecutionFailed(format!(
+                    "subagent '{}' could not read its child run: {error}",
+                    self.config.name
+                ))
+            })?;
+            if let Some(terminal) = events.iter().rev().find(|event| {
+                matches!(
+                    event.event,
+                    crate::durable::RunEventKind::RunFinished { .. }
+                        | crate::durable::RunEventKind::RunFailed { .. }
+                        | crate::durable::RunEventKind::RunPaused { .. }
+                )
+            }) {
+                match &terminal.event {
+                    crate::durable::RunEventKind::RunFinished { output, .. } => {
+                        if let Some(parent) = &self.durable_parent {
+                            let _ = parent
+                                .finish_child(
+                                    child,
+                                    crate::durable::ChildStatus::Succeeded,
+                                    Some(output.clone()),
+                                )
+                                .await;
+                        }
+                        return serde_json::to_string(&SubagentReport {
+                            status: "ok",
+                            summary: output.clone(),
+                        })
+                        .map_err(|error| {
+                            ToolError::ExecutionFailed(format!(
+                                "subagent report encode failed: {error}"
+                            ))
+                        });
+                    }
+                    crate::durable::RunEventKind::RunFailed { error } => {
+                        if let Some(parent) = &self.durable_parent {
+                            let _ = parent
+                                .finish_child(
+                                    child,
+                                    crate::durable::ChildStatus::Failed,
+                                    Some(error.clone()),
+                                )
+                                .await;
+                        }
+                        return Err(ToolError::ExecutionFailed(format!(
+                            "subagent '{}' previously failed: {error}",
+                            self.config.name
+                        )));
+                    }
+                    crate::durable::RunEventKind::RunPaused { reason } => {
+                        if let Some(parent) = &self.durable_parent {
+                            let _ = parent
+                                .finish_child(child, crate::durable::ChildStatus::Unknown, None)
+                                .await;
+                        }
+                        return Err(ToolError::ExecutionFailed(format!(
+                            "subagent '{}' is paused: {reason}",
+                            self.config.name
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         let spawn_step = if let Some(ctx) = &self.run_context {
             let task = args.task.clone();
@@ -207,6 +343,17 @@ impl BaseTool for SubagentTool {
         let child = match (self.factory)(self.depth + 1) {
             Ok(child) => child,
             Err(error) => {
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    if let Err(error) = parent
+                        .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                        .await
+                    {
+                        log::warn!(
+                            target: "lc_agents::durable",
+                            "failed to record failed child run: {error}"
+                        );
+                    }
+                }
                 if let Some(ctx) = &child_ctx {
                     let message = error.to_string();
                     ctx.record_with(|| {
@@ -225,12 +372,52 @@ impl BaseTool for SubagentTool {
         };
 
         if let Some(ctx) = &child_ctx {
-            ctx.check_governor()
-                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            if let Err(error) = ctx.check_governor() {
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    if let Err(error) = parent
+                        .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                        .await
+                    {
+                        log::warn!(
+                            target: "lc_agents::durable",
+                            "failed to record failed child run: {error}"
+                        );
+                    }
+                }
+                return Err(ToolError::ExecutionFailed(error.to_string()));
+            }
         }
         let output = match child.invoke(args.task).await {
-            Ok(output) => output,
+            Ok(output) => {
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    if let Err(error) = parent
+                        .finish_child(
+                            child,
+                            crate::durable::ChildStatus::Succeeded,
+                            Some(output.clone()),
+                        )
+                        .await
+                    {
+                        log::warn!(
+                            target: "lc_agents::durable",
+                            "failed to record successful child run: {error}"
+                        );
+                    }
+                }
+                output
+            }
             Err(error) => {
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    if let Err(error) = parent
+                        .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                        .await
+                    {
+                        log::warn!(
+                            target: "lc_agents::durable",
+                            "failed to record failed child run: {error}"
+                        );
+                    }
+                }
                 if let Some(ctx) = &child_ctx {
                     let message = error.to_string();
                     ctx.record_with(|| {

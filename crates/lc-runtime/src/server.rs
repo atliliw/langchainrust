@@ -39,9 +39,29 @@ pub struct RuntimeState<B: ChatBackend + 'static> {
     pub locks: Arc<SessionLocks>,
     /// Process metrics.
     pub metrics: Arc<Metrics>,
+    /// Optional durable run service (`/v1/runs` is mounted when present).
+    pub runs: Option<Arc<crate::runs::RunService>>,
 }
 
 impl<B: ChatBackend + 'static> RuntimeState<B> {
+    /// Builds the default state (no durable run service attached).
+    pub fn new(backend: Arc<B>, config: RuntimeConfig, sessions: Arc<dyn SessionStore>) -> Self {
+        Self {
+            backend,
+            config: Arc::new(config),
+            sessions,
+            locks: Arc::new(SessionLocks::new()),
+            metrics: Arc::new(Metrics::default()),
+            runs: None,
+        }
+    }
+
+    /// Mounts the durable run API and worker service.
+    pub fn with_runs(mut self, runs: Arc<crate::runs::RunService>) -> Self {
+        self.runs = Some(runs);
+        self
+    }
+
     /// Prefixes a session id with the caller's key scope when enabled.
     fn scoped_session(&self, session_id: &str, key: Option<&AuthKeyId>) -> String {
         if !self.config.session_scope_by_key {
@@ -94,6 +114,7 @@ impl<B: ChatBackend + 'static> Clone for RuntimeState<B> {
             sessions: Arc::clone(&self.sessions),
             locks: Arc::clone(&self.locks),
             metrics: Arc::clone(&self.metrics),
+            runs: self.runs.clone(),
         }
     }
 }
@@ -106,9 +127,10 @@ pub fn router<B: ChatBackend + 'static>(state: RuntimeState<B>) -> Router {
     let mut api = Router::new()
         .route("/v1/models", get(list_models::<B>))
         .route("/v1/chat/completions", post(chat_completions::<B>));
-    if !state.config.api_keys.is_empty() {
+    let api_keys = state.config.api_keys.clone();
+    if !api_keys.is_empty() {
         api = api.layer(middleware::from_fn_with_state(
-            Arc::new(state.config.api_keys.clone()),
+            Arc::new(api_keys.clone()),
             auth::bearer_auth,
         ));
     }
@@ -118,7 +140,21 @@ pub fn router<B: ChatBackend + 'static>(state: RuntimeState<B>) -> Router {
         .route("/readyz", get(readyz::<B>))
         .route("/metrics", get(metrics::<B>));
 
-    api.merge(ops).with_state(state)
+    let runs = state.runs.clone();
+    let mut app = api.merge(ops).with_state(state);
+    if let Some(service) = runs {
+        let mut runs_router = crate::runs::router(service);
+        // The run API is part of `/v1/*`; mount it behind the same Bearer
+        // check as the chat routes.
+        if !api_keys.is_empty() {
+            runs_router = runs_router.layer(middleware::from_fn_with_state(
+                Arc::new(api_keys),
+                auth::bearer_auth,
+            ));
+        }
+        app = app.merge(runs_router);
+    }
+    app
 }
 
 async fn healthz() -> &'static str {
@@ -708,6 +744,7 @@ pub async fn run<B: ChatBackend + 'static>(
         sessions,
         locks: Arc::new(SessionLocks::new()),
         metrics: Arc::new(Metrics::default()),
+        runs: None,
     };
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
@@ -842,6 +879,39 @@ mod tests {
             sessions: Arc::new(MemorySessionStore::new(20)),
             locks: Arc::new(SessionLocks::new()),
             metrics: Arc::new(Metrics::default()),
+            runs: None,
+        })
+    }
+
+    fn app_with_runs(backend: Arc<MockBackend>, api_keys: Vec<String>) -> Router {
+        struct EchoRunner;
+        #[async_trait::async_trait]
+        impl crate::runs::RunRunner for EchoRunner {
+            async fn run(&self, _run_id: &str, input: &str) -> Result<String, String> {
+                Ok(input.to_string())
+            }
+        }
+        let config = RuntimeConfig {
+            bind: "127.0.0.1:0".to_string(),
+            api_keys,
+            model: "mock-model".to_string(),
+            max_messages: 20,
+            max_sessions: 1024,
+            session_scope_by_key: false,
+            request_timeout_secs: 5,
+        };
+        let service = Arc::new(crate::runs::RunService::new(
+            Arc::new(lc_agents::durable::MemoryRunJournal::new()),
+            Arc::new(lc_agents::durable::InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        ));
+        router(RuntimeState {
+            backend,
+            config: Arc::new(config),
+            sessions: Arc::new(MemorySessionStore::new(20)),
+            locks: Arc::new(SessionLocks::new()),
+            metrics: Arc::new(Metrics::default()),
+            runs: Some(service),
         })
     }
 
@@ -922,6 +992,37 @@ mod tests {
         assert!(body.contains("\"usage\""), "{body}");
         assert!(body.contains("\"finish_reason\":\"stop\""), "{body}");
         assert!(body.contains("[DONE]"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_protects_run_routes() {
+        let app = app_with_runs(
+            Arc::new(MockBackend::new("answer")),
+            vec!["secret".to_string()],
+        );
+
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/runs",
+            Some(serde_json::json!({"input": "hello"})),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = call(app.clone(), "GET", "/v1/runs/some-run/events", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = call(
+            app,
+            "POST",
+            "/v1/runs",
+            Some(serde_json::json!({"input": "hello"})),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
     }
 
     #[tokio::test]

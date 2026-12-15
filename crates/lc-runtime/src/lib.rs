@@ -35,10 +35,12 @@ pub mod auth;
 pub mod backend;
 pub mod config;
 pub mod metrics;
+pub mod runs;
 pub mod server;
 pub mod session;
 
 pub use backend::ModelBackend;
 pub use config::RuntimeConfig;
+pub use runs::{BackendRunner, RunError, RunRunner, RunService};
 pub use server::{router, run, RuntimeState};
 pub use session::{MemorySessionStore, SessionError, SessionLocks, SessionStore};

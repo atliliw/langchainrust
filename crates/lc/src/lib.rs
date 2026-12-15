@@ -146,6 +146,20 @@ pub use agents::{
     CONSENSUS_PASS_MARKER, GROUP_CHAT_FINISH, SUPERVISOR_FINISH, SWARM_HANDOFF,
 };
 
+// 0.35.0: durable runs (framework-level run identity, journal, replay/fork/diff).
+#[cfg(feature = "graph")]
+pub use agents::durable::JournaledCheckpointer;
+pub use agents::durable::{
+    ChildStatus, DurablePolicy, Failpoint, FailpointError, FailpointHook, FileRunJournal,
+    InProcessScheduler, JournalError, MemoryRunJournal, NoFailpoints, RecordPolicy, RedactionField,
+    Redactor, ReplayedRun, RetentionPolicy, RunDiff, RunDivergence, RunEvent, RunEventDraft,
+    RunEventKind, RunHandle, RunJournal, RunRequest, RunRequestStatus, RunScheduler, RunStatus,
+    RunSummary, SchedulerError, ToolOutcome, UnknownContext, UnknownDecision, UnknownHandler,
+    UnknownPolicy,
+};
+#[cfg(feature = "sqlite-operation-store")]
+pub use agents::durable::{SqliteRunJournal, SqliteRunScheduler};
+
 pub use core::batch::{
     BatchClient, BatchError, BatchId, BatchProvider, BatchRequest, BatchResult, BatchStatus,
 };

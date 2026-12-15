@@ -19,6 +19,8 @@ struct SimTool {
     reliability: ToolReliability,
     recovery: RecoveryResult,
     seen_operation_id: std::sync::Mutex<Option<String>>,
+    seen_attempt: std::sync::Mutex<Option<u32>>,
+    window: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
 impl SimTool {
@@ -29,7 +31,24 @@ impl SimTool {
             reliability,
             recovery,
             seen_operation_id: std::sync::Mutex::new(None),
+            seen_attempt: std::sync::Mutex::new(None),
+            window: std::sync::Mutex::new(None),
         }
+    }
+
+    fn with_idempotency_window(self, window: std::time::Duration) -> Self {
+        *self
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(window);
+        self
+    }
+
+    fn set_window(&self, window: Option<std::time::Duration>) {
+        *self
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = window;
     }
 
     fn runs(&self) -> usize {
@@ -60,6 +79,13 @@ impl BaseTool for SimTool {
         self.reliability
     }
 
+    fn idempotency_window(&self) -> Option<std::time::Duration> {
+        *self
+            .window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     async fn run_with_operation(
         &self,
         context: &ToolOperationContext,
@@ -69,6 +95,10 @@ impl BaseTool for SimTool {
             .seen_operation_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(context.operation_id.clone());
+        *self
+            .seen_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(context.attempt);
         self.run(input).await
     }
 
@@ -227,7 +257,7 @@ async fn ambiguous_failure_is_unknown_and_recovery_avoids_rerun() {
     let ctx = context();
 
     let first = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await;
-    assert!(matches!(first, Err(ReliableExecutionError::Hard(_))));
+    assert!(matches!(first, Err(ReliableExecutionError::Unknown { .. })));
     assert_eq!(tool.runs(), 1);
     assert_eq!(
         store.load(&ctx.operation_id).await.unwrap().unwrap().state,
@@ -255,7 +285,7 @@ async fn confirmed_not_executed_retries_with_the_same_id() {
 
     assert!(matches!(
         execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await,
-        Err(ReliableExecutionError::Hard(_))
+        Err(ReliableExecutionError::Unknown { .. })
     ));
     assert_eq!(tool.runs(), 1);
 
@@ -279,14 +309,251 @@ async fn still_running_stays_unknown_and_does_not_run() {
 
     assert!(matches!(
         execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await,
-        Err(ReliableExecutionError::Hard(_))
+        Err(ReliableExecutionError::Unknown { .. })
     ));
     let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
-    assert!(matches!(second, Err(ReliableExecutionError::Hard(_))));
+    assert!(matches!(
+        second,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
     assert_eq!(tool.runs(), 1);
     assert_eq!(
         store.load(&ctx.operation_id).await.unwrap().unwrap().state,
         ToolOperationState::Unknown
+    );
+}
+
+#[tokio::test]
+async fn idempotent_retry_within_window_runs_and_advances_attempt() {
+    let tool = SimTool::new(ToolReliability::Idempotent, true, RecoveryResult::Unknown)
+        .with_idempotency_window(std::time::Duration::from_secs(60));
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let first = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await;
+    assert!(matches!(first, Err(ReliableExecutionError::Unknown { .. })));
+    assert_eq!(tool.runs(), 1);
+
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert_eq!(second.unwrap(), "ok");
+    assert_eq!(tool.runs(), 2);
+    assert_eq!(
+        *tool
+            .seen_attempt
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        Some(2),
+        "the retry must see attempt 2, not a hardcoded 1"
+    );
+}
+
+#[tokio::test]
+async fn idempotent_retry_after_window_is_refused() {
+    let tool = SimTool::new(ToolReliability::Idempotent, true, RecoveryResult::Unknown)
+        .with_idempotency_window(std::time::Duration::from_millis(20));
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let first = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await;
+    assert!(matches!(first, Err(ReliableExecutionError::Unknown { .. })));
+    assert_eq!(tool.runs(), 1);
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(
+        second,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
+    assert_eq!(tool.runs(), 1, "an expired window must not be retried");
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Unknown
+    );
+}
+
+#[tokio::test]
+async fn confirmed_not_executed_after_window_is_refused() {
+    let tool = SimTool::new(
+        ToolReliability::Recoverable,
+        true,
+        RecoveryResult::ConfirmedNotExecuted,
+    )
+    .with_idempotency_window(std::time::Duration::from_millis(20));
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let first = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await;
+    assert!(matches!(first, Err(ReliableExecutionError::Unknown { .. })));
+    assert_eq!(tool.runs(), 1);
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(
+        second,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
+    assert_eq!(
+        tool.runs(),
+        1,
+        "confirmed-not-executed is unsafe once the provider key expired"
+    );
+}
+
+#[tokio::test]
+async fn legacy_record_without_first_attempt_is_refused() {
+    let tool = SimTool::new(ToolReliability::Idempotent, false, RecoveryResult::Unknown)
+        .with_idempotency_window(std::time::Duration::from_secs(60));
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".into());
+    record.state = ToolOperationState::Unknown;
+    record.attempts = 1;
+    record.first_attempt_at_ms = 0;
+    store.create(record).await.unwrap();
+
+    let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(
+        result,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
+    assert_eq!(
+        tool.runs(),
+        0,
+        "a record without a first-attempt timestamp has no key age and must not retry"
+    );
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Unknown
+    );
+}
+
+#[tokio::test]
+async fn future_first_attempt_is_refused() {
+    let tool = SimTool::new(ToolReliability::Idempotent, false, RecoveryResult::Unknown)
+        .with_idempotency_window(std::time::Duration::from_secs(60));
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".into());
+    record.state = ToolOperationState::Unknown;
+    record.attempts = 1;
+    record.first_attempt_at_ms = now_ms() + 60_000;
+    store.create(record).await.unwrap();
+
+    let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(
+        result,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
+    assert_eq!(
+        tool.runs(),
+        0,
+        "a first attempt in the future means the clock moved backwards"
+    );
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Unknown
+    );
+}
+
+#[tokio::test]
+async fn zero_window_is_refused() {
+    let tool = SimTool::new(ToolReliability::Idempotent, true, RecoveryResult::Unknown)
+        .with_idempotency_window(std::time::Duration::ZERO);
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let first = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await;
+    assert!(matches!(first, Err(ReliableExecutionError::Unknown { .. })));
+    assert_eq!(tool.runs(), 1);
+
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(
+        second,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
+    assert_eq!(
+        tool.runs(),
+        1,
+        "a window that cannot absorb the safety margin is unusable"
+    );
+    assert_eq!(
+        store.load(&ctx.operation_id).await.unwrap().unwrap().state,
+        ToolOperationState::Unknown
+    );
+}
+
+#[tokio::test]
+async fn later_window_change_does_not_stretch_an_old_key() {
+    let tool = SimTool::new(ToolReliability::Idempotent, true, RecoveryResult::Unknown)
+        .with_idempotency_window(std::time::Duration::from_millis(20));
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let first = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await;
+    assert!(matches!(first, Err(ReliableExecutionError::Unknown { .. })));
+    assert_eq!(tool.runs(), 1);
+
+    // Only our declared view of the provider window changes; the key itself is
+    // already gone. Recovery must use the deadline frozen at the first attempt.
+    tool.set_window(Some(std::time::Duration::from_secs(3600)));
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(
+        second,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
+    assert_eq!(
+        tool.runs(),
+        1,
+        "raising the declared window must not revive an expired key"
+    );
+}
+
+#[tokio::test]
+async fn later_window_change_does_not_shrink_a_live_key() {
+    let tool = SimTool::new(ToolReliability::Idempotent, true, RecoveryResult::Unknown)
+        .with_idempotency_window(std::time::Duration::from_secs(3600));
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let first = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-a", None).await;
+    assert!(matches!(first, Err(ReliableExecutionError::Unknown { .. })));
+    assert_eq!(tool.runs(), 1);
+
+    // Shrinking the declared window must not retroactively expire a key that
+    // was sent while the longer window was in effect.
+    tool.set_window(Some(std::time::Duration::from_millis(20)));
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert_eq!(second.unwrap(), "ok");
+    assert_eq!(tool.runs(), 2);
+}
+
+#[tokio::test]
+async fn record_without_stored_deadline_is_refused() {
+    let tool = SimTool::new(ToolReliability::Idempotent, false, RecoveryResult::Unknown)
+        .with_idempotency_window(std::time::Duration::from_secs(60));
+    let store = MemoryToolOperationStore::new();
+    let ctx = context();
+
+    let mut record = OperationRecord::prepared(&ctx, operation_input_hash("{}"), "{}".into());
+    record.state = ToolOperationState::Unknown;
+    record.attempts = 1;
+    store.create(record).await.unwrap();
+
+    let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
+    assert!(matches!(
+        result,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
+    assert_eq!(
+        tool.runs(),
+        0,
+        "a declared window without a frozen deadline cannot prove the key's age"
     );
 }
 
@@ -329,6 +596,75 @@ async fn store_failure_blocks_execution() {
         execute_reliable(&tool, &context(), "{}".into(), &FailingStore, "owner", None).await;
     assert!(matches!(result, Err(ReliableExecutionError::Hard(_))));
     assert_eq!(tool.runs(), 0);
+}
+
+/// Fails the first CAS (the `InFlight` transition) but otherwise delegates.
+#[derive(Default)]
+struct InFlightFailingStore {
+    inner: MemoryToolOperationStore,
+    cas_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ToolOperationStore for InFlightFailingStore {
+    async fn load(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<OperationRecord>, OperationStoreError> {
+        self.inner.load(operation_id).await
+    }
+
+    async fn create(&self, record: OperationRecord) -> Result<bool, OperationStoreError> {
+        self.inner.create(record).await
+    }
+
+    async fn compare_and_swap(
+        &self,
+        expected_version: u64,
+        next: OperationRecord,
+    ) -> Result<bool, OperationStoreError> {
+        if self.cas_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(OperationStoreError::Backend(
+                "in-flight state write failed".to_string(),
+            ));
+        }
+        self.inner.compare_and_swap(expected_version, next).await
+    }
+
+    async fn claim(&self, operation_id: &str, owner: &str) -> Result<bool, OperationStoreError> {
+        self.inner.claim(operation_id, owner).await
+    }
+
+    async fn release(&self, operation_id: &str, owner: &str) -> Result<(), OperationStoreError> {
+        self.inner.release(operation_id, owner).await
+    }
+
+    async fn unfinished_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<OperationRecord>, OperationStoreError> {
+        self.inner.unfinished_for_run(run_id).await
+    }
+
+    async fn operations_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<OperationRecord>, OperationStoreError> {
+        self.inner.operations_for_run(run_id).await
+    }
+}
+
+#[tokio::test]
+async fn in_flight_write_failure_blocks_the_tool() {
+    let tool = SimTool::new(ToolReliability::Idempotent, false, RecoveryResult::Unknown);
+    let store = InFlightFailingStore::default();
+    let result = execute_reliable(&tool, &context(), "{}".into(), &store, "owner", None).await;
+    assert!(matches!(result, Err(ReliableExecutionError::Hard(_))));
+    assert_eq!(
+        tool.runs(),
+        0,
+        "no tool may run when InFlight cannot be persisted"
+    );
 }
 
 #[tokio::test]
@@ -667,7 +1003,10 @@ async fn tool_error_is_unknown_unless_the_tool_proves_not_executed() {
     let store = MemoryToolOperationStore::new();
     let ctx = context();
     let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner", None).await;
-    assert!(matches!(result, Err(ReliableExecutionError::Hard(_))));
+    assert!(matches!(
+        result,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
     assert_eq!(
         store.load(&ctx.operation_id).await.unwrap().unwrap().state,
@@ -1093,7 +1432,10 @@ async fn recovery_query_times_out_and_stays_unknown() {
     .await
     .expect("recovery must be bounded by the tool timeout");
 
-    assert!(matches!(outcome, Err(ReliableExecutionError::Hard(_))));
+    assert!(matches!(
+        outcome,
+        Err(ReliableExecutionError::Unknown { .. })
+    ));
     assert_eq!(
         store.load(&ctx.operation_id).await.unwrap().unwrap().state,
         ToolOperationState::Unknown

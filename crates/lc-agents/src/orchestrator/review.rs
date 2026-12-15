@@ -197,9 +197,12 @@ impl Orchestrator for ReviewOrchestrator {
                 ctx.trace_id
             );
 
-            last_output = self
-                .worker
-                .run_with_context(task.clone(), ctx)
+            let worker_task = task.objective().to_string();
+            let worker_input = task.clone();
+            last_output = ctx
+                .run_child_string_with("worker", worker_task, |child_ctx| async move {
+                    self.worker.run_with_context(worker_input, &child_ctx).await
+                })
                 .await
                 .map_err(|e| {
                     AgentError::Other(format!(
@@ -208,9 +211,14 @@ impl Orchestrator for ReviewOrchestrator {
                     ))
                 })?;
 
-            let review_text = self
-                .reviewer
-                .run_with_context(review_envelope(&task, &last_output), ctx)
+            let review_task = review_envelope(&task, &last_output);
+            let review_child_task = review_task.clone();
+            let review_text = ctx
+                .run_child_string_with("reviewer", review_child_task, |child_ctx| async move {
+                    self.reviewer
+                        .run_with_context(review_task, &child_ctx)
+                        .await
+                })
                 .await
                 .map_err(|e| {
                     AgentError::Other(format!(

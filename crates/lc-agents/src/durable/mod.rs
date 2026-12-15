@@ -1,0 +1,925 @@
+//! Durable runs (0.35.0).
+//!
+//! A *run* is one logical agent execution. This module turns it into a
+//! framework-level object: a stable id, an append-only event journal, a run
+//! tree for sub-agents, and replay/fork/diff over the recorded events.
+//!
+//! # Ports, not databases
+//!
+//! The core defines [`RunJournal`] and [`RunScheduler`] and ships only
+//! dependency-free backends ([`MemoryRunJournal`], [`FileRunJournal`],
+//! [`InProcessScheduler`]). Database- or queue-backed implementations are
+//! optional adapters; they are not part of the default build.
+//!
+//! # What a journal is *not*
+//!
+//! Tool de-duplication and crash recovery of side effects stay owned by
+//! [`crate::reliable::ToolOperationStore`]. The journal records what happened
+//! so a run can be audited, replayed and compared; it never overrides the
+//! operation store's decision.
+
+pub mod failpoint;
+mod journal;
+#[cfg(feature = "graph")]
+mod langgraph;
+pub mod policy;
+mod scheduler;
+#[cfg(feature = "sqlite-store")]
+mod sqlite;
+
+#[cfg(test)]
+mod tests;
+
+pub use failpoint::{Failpoint, FailpointError, FailpointHook, NoFailpoints};
+pub use journal::{FileRunJournal, MemoryRunJournal};
+#[cfg(feature = "graph")]
+pub use langgraph::JournaledCheckpointer;
+pub use policy::{
+    DurablePolicy, RecordPolicy, RedactionField, Redactor, RetentionPolicy, UnknownContext,
+    UnknownDecision, UnknownHandler, UnknownPolicy,
+};
+pub use scheduler::{
+    InProcessScheduler, RunRequest, RunRequestStatus, RunScheduler, SchedulerError,
+};
+#[cfg(feature = "sqlite-store")]
+pub use sqlite::{SqliteRunJournal, SqliteRunScheduler};
+
+use crate::types::{AgentAction, AgentStep};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Lifecycle state of one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    /// The run is still executing.
+    Running,
+    /// The run finished with an answer.
+    Succeeded,
+    /// The run failed.
+    Failed,
+    /// The run paused for a decision (approval or unknown tool outcome).
+    Paused,
+    /// The recorded outcome could not be established.
+    Unknown,
+}
+
+/// Outcome of one tool execution as recorded in the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcome {
+    /// The tool returned an observation.
+    Ok,
+    /// The tool ran and returned an error.
+    Error,
+    /// The call was refused (approval, policy, or hook).
+    Refused,
+    /// The call was never executed.
+    NotExecuted,
+    /// The outcome could not be established.
+    Unknown,
+}
+
+/// Outcome reported by a finished child run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildStatus {
+    /// The child produced a result.
+    Succeeded,
+    /// The child failed.
+    Failed,
+    /// The child's outcome is unknown.
+    Unknown,
+}
+
+/// One recorded event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunEventKind {
+    /// The run started.
+    RunStarted {
+        /// Task input.
+        input: String,
+        /// Optional agent/worker class.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        /// Set when this run was forked from another run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork_of: Option<String>,
+    },
+    /// One planning round decided an action, a batch, or the final answer.
+    Plan {
+        /// Zero-based iteration index.
+        iteration: usize,
+        /// Actions planned by the model (empty when `output` is set).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<AgentAction>,
+        /// Final answer, when the model finished.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    /// A tool call is about to run.
+    ToolStarted {
+        /// Provider or framework tool-call id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// Tool name.
+        tool: String,
+        /// Serialized input.
+        input: String,
+    },
+    /// A tool call returned.
+    ToolFinished {
+        /// Provider or framework tool-call id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// Tool name.
+        tool: String,
+        /// Recorded outcome.
+        outcome: ToolOutcome,
+        /// Observation, when one was produced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observation: Option<String>,
+        /// Error text, when one was produced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The step was folded into the model context.
+    StepApplied {
+        /// Exact action.
+        action: AgentAction,
+        /// Observation fed back to the model.
+        observation: String,
+        /// Whether a tool actually ran.
+        executed: bool,
+    },
+    /// Approval was requested before a tool call.
+    ApprovalRequested {
+        /// Tool-call id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// Tool name.
+        tool: String,
+    },
+    /// An approval decision was applied.
+    ApprovalDecided {
+        /// Tool-call id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        /// Whether the call was approved.
+        approved: bool,
+    },
+    /// A child run was spawned.
+    ChildSpawned {
+        /// Child run id.
+        child_run_id: String,
+        /// Child agent/worker name.
+        agent: String,
+        /// Delegated task.
+        task: String,
+    },
+    /// A child run finished.
+    ChildFinished {
+        /// Child run id.
+        child_run_id: String,
+        /// Child outcome.
+        status: ChildStatus,
+        /// Child output, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    /// The run paused for an external decision.
+    RunPaused {
+        /// Reason.
+        reason: String,
+    },
+    /// The run returned an answer.
+    RunFinished {
+        /// Final answer.
+        output: String,
+        /// Executed tool calls.
+        #[serde(default)]
+        tool_calls: usize,
+        /// Reported tokens, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<usize>,
+    },
+    /// The run failed.
+    RunFailed {
+        /// Error text.
+        error: String,
+    },
+    /// A user-defined annotation.
+    Custom {
+        /// Event name.
+        name: String,
+        /// Structured payload.
+        payload: Value,
+    },
+}
+
+/// An event before the journal assigns its sequence number.
+#[derive(Debug, Clone)]
+pub struct RunEventDraft {
+    /// Run that owns the event.
+    pub run_id: String,
+    /// Root of the run tree.
+    pub root_run_id: String,
+    /// Direct parent run, when nested.
+    pub parent_run_id: Option<String>,
+    /// Event payload.
+    pub event: RunEventKind,
+}
+
+impl RunEventDraft {
+    /// Builds a draft for a run.
+    pub fn new(
+        run_id: impl Into<String>,
+        root_run_id: impl Into<String>,
+        parent_run_id: Option<String>,
+        event: RunEventKind,
+    ) -> Self {
+        Self {
+            run_id: run_id.into(),
+            root_run_id: root_run_id.into(),
+            parent_run_id,
+            event,
+        }
+    }
+
+    pub(crate) fn into_event(self, seq: u64) -> RunEvent {
+        RunEvent {
+            run_id: self.run_id,
+            root_run_id: self.root_run_id,
+            parent_run_id: self.parent_run_id,
+            seq,
+            at_ms: now_ms(),
+            event: self.event,
+        }
+    }
+}
+
+/// One persisted event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunEvent {
+    /// Run that owns the event.
+    pub run_id: String,
+    /// Root of the run tree.
+    pub root_run_id: String,
+    /// Direct parent run, when nested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    /// Monotonic sequence within the run.
+    pub seq: u64,
+    /// Wall-clock time (Unix ms).
+    pub at_ms: u64,
+    /// Event payload.
+    pub event: RunEventKind,
+}
+
+/// Journal failure.
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    /// Storage failure.
+    #[error("run journal I/O: {0}")]
+    Io(String),
+    /// Serialization failure.
+    #[error("run journal serialization: {0}")]
+    Serde(String),
+    /// Backend contract failure.
+    #[error("run journal backend: {0}")]
+    Backend(String),
+}
+
+/// Append-only event log for runs.
+///
+/// # Implementing a backend
+///
+/// The framework ships [`MemoryRunJournal`], [`FileRunJournal`] and (with the
+/// `sqlite-store` feature) `SqliteRunJournal`. A shared database or object
+/// store is application infrastructure: implement this trait against the store
+/// you already operate. The contract is:
+///
+/// - `append` assigns the next `seq` for that run atomically and durably; two
+///   concurrent writers must never receive the same sequence;
+/// - `events` returns a run's events in ascending `seq` order;
+/// - `list_runs` returns every run, oldest first;
+/// - `prune` may drop old events but must keep the run readable;
+/// - `unfinished_runs` defaults to `list_runs` filtered by status.
+#[async_trait]
+pub trait RunJournal: Send + Sync {
+    /// Appends one event and returns it with its assigned `seq`.
+    async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, JournalError>;
+    /// Loads every event for a run in order.
+    async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, JournalError>;
+    /// Lists every run, oldest first.
+    async fn list_runs(&self) -> Result<Vec<RunSummary>, JournalError>;
+    /// Lists runs whose last event is not terminal.
+    async fn unfinished_runs(&self) -> Result<Vec<RunSummary>, JournalError> {
+        Ok(self
+            .list_runs()
+            .await?
+            .into_iter()
+            .filter(|summary| {
+                summary.status == RunStatus::Running || summary.status == RunStatus::Unknown
+            })
+            .collect())
+    }
+    /// Keeps only the newest `keep` events for a run.
+    ///
+    /// Optional retention: the default is a no-op. Pruning drops replay
+    /// history; callers opt in through
+    /// [`RetentionPolicy::max_events_per_run`](crate::durable::RetentionPolicy).
+    async fn prune(&self, _run_id: &str, _keep: usize) -> Result<(), JournalError> {
+        Ok(())
+    }
+    /// Returns the first unused run id.
+    fn new_run_id(&self) -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+}
+
+/// Summary row for one run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    /// Run id.
+    pub run_id: String,
+    /// Root run id.
+    pub root_run_id: String,
+    /// Parent run id.
+    pub parent_run_id: Option<String>,
+    /// Derived status.
+    pub status: RunStatus,
+    /// First event time.
+    pub started_at_ms: u64,
+    /// Last event time.
+    pub updated_at_ms: u64,
+    /// Number of events.
+    pub event_count: usize,
+}
+
+impl RunSummary {
+    fn from_events(run_id: &str, events: &[RunEvent]) -> Option<Self> {
+        let first = events.first()?;
+        let last = events.last()?;
+        Some(Self {
+            run_id: run_id.to_string(),
+            root_run_id: first.root_run_id.clone(),
+            parent_run_id: first.parent_run_id.clone(),
+            status: status_from_events(events),
+            started_at_ms: first.at_ms,
+            updated_at_ms: last.at_ms,
+            event_count: events.len(),
+        })
+    }
+}
+
+fn status_from_events(events: &[RunEvent]) -> RunStatus {
+    // Terminal state is sticky. Later annotations (a custom event, a child
+    // result restored after the parent finished) must not flip a finished run
+    // back to Running.
+    if events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RunFinished { .. }))
+    {
+        return RunStatus::Succeeded;
+    }
+    if events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RunFailed { .. }))
+    {
+        return RunStatus::Failed;
+    }
+    match events.last().map(|event| &event.event) {
+        Some(RunEventKind::RunPaused { .. }) => RunStatus::Paused,
+        Some(_) => RunStatus::Running,
+        None => RunStatus::Unknown,
+    }
+}
+
+/// Applies count-based retention while keeping run identity and terminal state.
+///
+/// The newest `keep` events are retained (at least one); the first
+/// `RunStarted` and the last terminal event are force-kept even when they fall
+/// outside that window, so a pruned journal still has a run identity and a
+/// status. The result can therefore contain up to `keep + 2` events.
+pub(crate) fn retain_events(mut events: Vec<RunEvent>, keep: usize) -> Vec<RunEvent> {
+    let keep = keep.max(1);
+    if events.len() <= keep {
+        return events;
+    }
+    let first_started = events
+        .iter()
+        .find(|event| matches!(event.event, RunEventKind::RunStarted { .. }))
+        .cloned();
+    let terminal = events
+        .iter()
+        .rev()
+        .find(|event| {
+            matches!(
+                event.event,
+                RunEventKind::RunFinished { .. }
+                    | RunEventKind::RunFailed { .. }
+                    | RunEventKind::RunPaused { .. }
+            )
+        })
+        .cloned();
+    let mut retained: Vec<RunEvent> = events.drain(events.len() - keep..).collect();
+    if let Some(started) = first_started {
+        if retained.first().map(|event| event.seq) != Some(started.seq) {
+            retained.insert(0, started);
+        }
+    }
+    if let Some(terminal) = terminal {
+        if retained.last().map(|event| event.seq) != Some(terminal.seq) {
+            retained.push(terminal);
+        }
+    }
+    retained
+}
+
+/// A run reconstructed from its journal.
+#[derive(Debug, Clone)]
+pub struct ReplayedRun {
+    /// Run id.
+    pub run_id: String,
+    /// Derived status.
+    pub status: RunStatus,
+    /// Steps in execution order.
+    pub steps: Vec<AgentStep>,
+    /// Final answer, when recorded.
+    pub output: Option<String>,
+    /// Every event.
+    pub events: Vec<RunEvent>,
+}
+
+/// One side of a divergence.
+#[derive(Debug, Clone)]
+pub struct RunDivergence {
+    /// Sequence number where the runs differ.
+    pub seq: u64,
+    /// Left event (`None` when the left run ended first).
+    pub left: Option<RunEvent>,
+    /// Right event (`None` when the right run ended first).
+    pub right: Option<RunEvent>,
+}
+
+/// Result of comparing two runs.
+#[derive(Debug, Clone)]
+pub struct RunDiff {
+    /// Number of matching leading events.
+    pub common_prefix: usize,
+    /// Left event count.
+    pub left_len: usize,
+    /// Right event count.
+    pub right_len: usize,
+    /// First differing event.
+    pub first_divergence: Option<RunDivergence>,
+}
+
+/// Handle to one durable run.
+#[derive(Clone)]
+pub struct RunHandle {
+    journal: Arc<dyn RunJournal>,
+    run_id: String,
+    /// Optional policy applied to events appended through this handle.
+    policy: Option<Arc<DurablePolicy>>,
+}
+
+impl std::fmt::Debug for RunHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RunHandle")
+            .field("run_id", &self.run_id)
+            .field("has_policy", &self.policy.is_some())
+            .finish()
+    }
+}
+
+impl RunHandle {
+    /// Creates a handle for an existing or not-yet-started run.
+    pub fn new(journal: Arc<dyn RunJournal>, run_id: impl Into<String>) -> Self {
+        Self {
+            journal,
+            run_id: run_id.into(),
+            policy: None,
+        }
+    }
+
+    /// Applies a durable policy to events appended through this handle
+    /// (redaction, truncation and record filtering for custom events).
+    pub fn with_policy(mut self, policy: Arc<DurablePolicy>) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    fn with_optional_policy(mut self, policy: Option<Arc<DurablePolicy>>) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Returns the run id.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Returns the journal backing this run.
+    pub fn journal(&self) -> Arc<dyn RunJournal> {
+        Arc::clone(&self.journal)
+    }
+
+    /// Appends an event using the identity recorded by the first event.
+    pub async fn append(&self, event: RunEventKind) -> Result<RunEvent, JournalError> {
+        let event = match &self.policy {
+            Some(policy) => policy.sanitize(event),
+            None => event,
+        };
+        let events = self.journal.events(&self.run_id).await?;
+        let (root, parent) = match events.first() {
+            Some(first) => (first.root_run_id.clone(), first.parent_run_id.clone()),
+            None => (self.run_id.clone(), None),
+        };
+        self.journal
+            .append(RunEventDraft::new(self.run_id.clone(), root, parent, event))
+            .await
+    }
+
+    /// Returns the recorded root and parent ids for this run.
+    pub async fn identity(&self) -> Result<Option<(String, Option<String>)>, JournalError> {
+        let events = self.events().await?;
+        Ok(events
+            .first()
+            .map(|event| (event.root_run_id.clone(), event.parent_run_id.clone())))
+    }
+
+    /// Returns the policy attached to this handle, if any.
+    pub fn policy(&self) -> Option<Arc<DurablePolicy>> {
+        self.policy.clone()
+    }
+
+    /// Loads every event.
+    pub async fn events(&self) -> Result<Vec<RunEvent>, JournalError> {
+        self.journal.events(&self.run_id).await
+    }
+
+    /// Returns the derived status.
+    pub async fn status(&self) -> Result<RunStatus, JournalError> {
+        Ok(status_from_events(&self.events().await?))
+    }
+
+    /// Returns the final answer, when recorded.
+    pub async fn output(&self) -> Result<Option<String>, JournalError> {
+        let events = self.events().await?;
+        Ok(events.iter().rev().find_map(|event| match &event.event {
+            RunEventKind::RunFinished { output, .. } => Some(output.clone()),
+            RunEventKind::Plan {
+                output: Some(output),
+                ..
+            } => Some(output.clone()),
+            _ => None,
+        }))
+    }
+
+    /// Reconstructs the applied steps.
+    pub async fn steps(&self) -> Result<Vec<AgentStep>, JournalError> {
+        Ok(self.replay().await?.steps)
+    }
+
+    /// Rebuilds the run without calling a model or a tool.
+    pub async fn replay(&self) -> Result<ReplayedRun, JournalError> {
+        let events = self.events().await?;
+        let mut steps = Vec::new();
+        let mut output = None;
+        for event in &events {
+            match &event.event {
+                RunEventKind::StepApplied {
+                    action,
+                    observation,
+                    ..
+                } => steps.push(AgentStep::new(action.clone(), observation.clone())),
+                RunEventKind::RunFinished { output: answer, .. } => {
+                    output = Some(answer.clone());
+                }
+                RunEventKind::Plan {
+                    output: Some(answer),
+                    ..
+                } => output = Some(answer.clone()),
+                _ => {}
+            }
+        }
+        Ok(ReplayedRun {
+            run_id: self.run_id.clone(),
+            status: status_from_events(&events),
+            steps,
+            output,
+            events,
+        })
+    }
+
+    /// Creates a new run whose applied steps are copied from `from_seq`.
+    ///
+    /// The new run keeps the source root and points `parent_run_id` at the
+    /// source run; callers can then drive it with a different prompt/model.
+    pub async fn fork(&self, from_seq: u64) -> Result<RunHandle, JournalError> {
+        let source = self.events().await?;
+        if source.is_empty() {
+            return Err(JournalError::Backend(format!(
+                "cannot fork run '{}': it has no recorded events",
+                self.run_id
+            )));
+        }
+        let last_seq = source.last().map(|event| event.seq).unwrap_or(0);
+        if from_seq > last_seq {
+            return Err(JournalError::Backend(format!(
+                "cannot fork run '{}' at seq {from_seq}: the last event is seq {last_seq}",
+                self.run_id
+            )));
+        }
+        let first = source.first();
+        let root = first
+            .map(|event| event.root_run_id.clone())
+            .unwrap_or_else(|| self.run_id.clone());
+        let input = source
+            .iter()
+            .find_map(|event| match &event.event {
+                RunEventKind::RunStarted { input, .. } => Some(input.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let agent = source.iter().find_map(|event| match &event.event {
+            RunEventKind::RunStarted { agent, .. } => agent.clone(),
+            _ => None,
+        });
+        let parent = Some(self.run_id.clone());
+        let forked_id = self.journal.new_run_id();
+        self.journal
+            .append(RunEventDraft::new(
+                forked_id.clone(),
+                root.clone(),
+                parent.clone(),
+                RunEventKind::RunStarted {
+                    input,
+                    agent,
+                    fork_of: Some(self.run_id.clone()),
+                },
+            ))
+            .await?;
+        for event in source.iter().filter(|event| event.seq <= from_seq) {
+            if matches!(
+                event.event,
+                RunEventKind::RunStarted { .. }
+                    | RunEventKind::RunFinished { .. }
+                    | RunEventKind::RunFailed { .. }
+                    | RunEventKind::RunPaused { .. }
+                    // Child references point at runs that are not copied by a
+                    // fork; copying them would create dangling links.
+                    | RunEventKind::ChildSpawned { .. }
+                    | RunEventKind::ChildFinished { .. }
+            ) {
+                continue;
+            }
+            self.journal
+                .append(RunEventDraft::new(
+                    forked_id.clone(),
+                    root.clone(),
+                    parent.clone(),
+                    event.event.clone(),
+                ))
+                .await?;
+        }
+        Ok(RunHandle::new(Arc::clone(&self.journal), forked_id)
+            .with_optional_policy(self.policy.clone()))
+    }
+
+    /// Compares this run with another by event content.
+    pub async fn diff(&self, other: &RunHandle) -> Result<RunDiff, JournalError> {
+        let left = self.events().await?;
+        let right = other.events().await?;
+        let shared = left.len().min(right.len());
+        let mut common_prefix = 0;
+        for index in 0..shared {
+            if comparable(&left[index].event) == comparable(&right[index].event) {
+                common_prefix += 1;
+            } else {
+                return Ok(RunDiff {
+                    common_prefix,
+                    left_len: left.len(),
+                    right_len: right.len(),
+                    first_divergence: Some(RunDivergence {
+                        seq: left[index].seq.min(right[index].seq),
+                        left: Some(left[index].clone()),
+                        right: Some(right[index].clone()),
+                    }),
+                });
+            }
+        }
+        let first_divergence = if left.len() != right.len() {
+            Some(RunDivergence {
+                seq: shared as u64,
+                left: left.get(shared).cloned(),
+                right: right.get(shared).cloned(),
+            })
+        } else {
+            None
+        };
+        Ok(RunDiff {
+            common_prefix,
+            left_len: left.len(),
+            right_len: right.len(),
+            first_divergence,
+        })
+    }
+
+    /// Spawns a child run and records the spawn on both sides.
+    pub async fn child(
+        &self,
+        agent: impl Into<String>,
+        task: impl Into<String>,
+    ) -> Result<RunHandle, JournalError> {
+        let child_id = self.journal.new_run_id();
+        self.child_with_id(child_id, agent, task).await
+    }
+
+    /// Spawns (or adopts) a child run with a caller-supplied stable id.
+    ///
+    /// Repeating the same logical delegation with the same id reuses the
+    /// existing child run instead of creating a second one. A child whose
+    /// journal is already non-empty is not restarted.
+    pub async fn child_with_id(
+        &self,
+        child_id: impl Into<String>,
+        agent: impl Into<String>,
+        task: impl Into<String>,
+    ) -> Result<RunHandle, JournalError> {
+        let child_id = child_id.into();
+        let agent = agent.into();
+        let task = task.into();
+        let events = self.events().await?;
+        let root = events
+            .first()
+            .map(|event| event.root_run_id.clone())
+            .unwrap_or_else(|| self.run_id.clone());
+
+        let handle = RunHandle::new(Arc::clone(&self.journal), child_id.clone())
+            .with_optional_policy(self.policy.clone());
+        let already_spawned = events.iter().any(|event| {
+            matches!(
+                &event.event,
+                RunEventKind::ChildSpawned { child_run_id, .. } if child_run_id == &child_id
+            )
+        });
+
+        let child_events = self.journal.events(&child_id).await?;
+        if child_events.is_empty() && !already_spawned {
+            let started = RunEventKind::RunStarted {
+                input: task.clone(),
+                agent: Some(agent.clone()),
+                fork_of: None,
+            };
+            let started = match &self.policy {
+                Some(policy) => policy.sanitize(started),
+                None => started,
+            };
+            self.journal
+                .append(RunEventDraft::new(
+                    child_id.clone(),
+                    root.clone(),
+                    Some(self.run_id.clone()),
+                    started,
+                ))
+                .await?;
+        }
+        if !already_spawned {
+            self.journal
+                .append(RunEventDraft::new(
+                    self.run_id.clone(),
+                    root,
+                    None,
+                    RunEventKind::ChildSpawned {
+                        child_run_id: child_id,
+                        agent,
+                        task,
+                    },
+                ))
+                .await?;
+        }
+        Ok(handle)
+    }
+
+    /// Records a child run's completion on the parent.
+    ///
+    /// The child's own journal is closed first (unless it already has a
+    /// terminal event), so a child spawned by an orchestrator is not left
+    /// permanently "running" after the parent recorded its result.
+    pub async fn finish_child(
+        &self,
+        child: &RunHandle,
+        status: ChildStatus,
+        output: Option<String>,
+    ) -> Result<RunEvent, JournalError> {
+        let parent_events = self.events().await?;
+        if let Some(existing) = parent_events.iter().rev().find(|event| {
+            matches!(
+                &event.event,
+                RunEventKind::ChildFinished { child_run_id, .. }
+                    if child_run_id == &child.run_id
+            )
+        }) {
+            return Ok(existing.clone());
+        }
+        let child_events = self.journal.events(&child.run_id).await?;
+        let has_terminal = child_events.iter().any(|event| {
+            matches!(
+                event.event,
+                RunEventKind::RunFinished { .. } | RunEventKind::RunFailed { .. }
+            )
+        });
+        if !has_terminal {
+            let (root, parent) = match child_events.first() {
+                Some(first) => (first.root_run_id.clone(), first.parent_run_id.clone()),
+                None => (self.run_id.clone(), Some(self.run_id.clone())),
+            };
+            let event = match status {
+                ChildStatus::Succeeded => RunEventKind::RunFinished {
+                    output: output.clone().unwrap_or_default(),
+                    tool_calls: 0,
+                    tokens: None,
+                },
+                ChildStatus::Failed => RunEventKind::RunFailed {
+                    error: output
+                        .clone()
+                        .unwrap_or_else(|| "child run failed".to_string()),
+                },
+                ChildStatus::Unknown => RunEventKind::RunPaused {
+                    reason: "child outcome unknown".to_string(),
+                },
+            };
+            let event = match child.policy.as_ref().or(self.policy.as_ref()) {
+                Some(policy) => policy.sanitize(event),
+                None => event,
+            };
+            self.journal
+                .append(RunEventDraft::new(
+                    child.run_id.clone(),
+                    root,
+                    parent,
+                    event,
+                ))
+                .await?;
+        }
+        self.append(RunEventKind::ChildFinished {
+            child_run_id: child.run_id.clone(),
+            status,
+            output,
+        })
+        .await
+    }
+
+    /// Appends a user-defined event to this run.
+    pub async fn append_custom(
+        &self,
+        name: impl Into<String>,
+        payload: Value,
+    ) -> Result<RunEvent, JournalError> {
+        self.append(RunEventKind::Custom {
+            name: name.into(),
+            payload,
+        })
+        .await
+    }
+}
+
+/// Returns a comparable view of an event kind: identity fields that change
+/// between otherwise identical runs (`tool_call_id`) are dropped.
+fn comparable(kind: &RunEventKind) -> Value {
+    let mut value = serde_json::to_value(kind).unwrap_or(Value::Null);
+    strip_identity(&mut value);
+    value
+}
+
+fn strip_identity(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("tool_call_id");
+            for nested in map.values_mut() {
+                strip_identity(nested);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_identity(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}

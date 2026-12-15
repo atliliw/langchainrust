@@ -208,10 +208,47 @@ impl PlanExecuteAgent {
                     })
                     .collect();
 
-                match self
-                    .execute_step(objective, &step_desc, &prior_results, config)
-                    .await
-                {
+                let durable_child = match ctx.and_then(|context| context.durable_parent.as_ref()) {
+                    Some(parent) => Some(
+                        parent
+                            .child(format!("plan-step-{step_id}"), step_desc.clone())
+                            .await
+                            .map_err(|error| {
+                                PlanExecuteError::StepExecutionError(format!(
+                                    "could not record child run: {error}"
+                                ))
+                            })?,
+                    ),
+                    None => None,
+                };
+                let step_result = self
+                    .execute_step_inner(
+                        objective,
+                        &step_desc,
+                        &prior_results,
+                        config,
+                        durable_child.as_ref(),
+                    )
+                    .await;
+                if let (Some(parent), Some(child)) = (
+                    ctx.and_then(|context| context.durable_parent.as_ref()),
+                    &durable_child,
+                ) {
+                    let (status, output) = match &step_result {
+                        Ok(output) => {
+                            (crate::durable::ChildStatus::Succeeded, Some(output.clone()))
+                        }
+                        Err(_) => (crate::durable::ChildStatus::Failed, None),
+                    };
+                    if let Err(error) = parent.finish_child(child, status, output).await {
+                        log::warn!(
+                            target: "lc_agents::durable",
+                            "failed to record child run result: {error}"
+                        );
+                    }
+                }
+
+                match step_result {
                     Ok(result) => {
                         record_decision(ctx, || {
                             DecisionEvent::new(DecisionKind::Stage)
@@ -348,12 +385,26 @@ impl PlanExecuteAgent {
     /// FA-110: the executor input contains the objective, the results of all
     /// previously completed steps, and the current step, so dependent steps can
     /// build on earlier outputs instead of running blind.
+    #[cfg(test)]
     async fn execute_step(
         &self,
         objective: &str,
         step: &str,
         prior_results: &[(String, String)],
         config: Option<&lc_core::runnables::RunnableConfig>,
+    ) -> Result<String, PlanExecuteError> {
+        self.execute_step_inner(objective, step, prior_results, config, None)
+            .await
+    }
+
+    /// Executes one step, optionally recording it as a durable child run.
+    async fn execute_step_inner(
+        &self,
+        objective: &str,
+        step: &str,
+        prior_results: &[(String, String)],
+        config: Option<&lc_core::runnables::RunnableConfig>,
+        durable_child: Option<&crate::durable::RunHandle>,
     ) -> Result<String, PlanExecuteError> {
         let agent: Arc<dyn BaseAgent> = match &self.agent_factory {
             Some(factory) => factory(),
@@ -363,7 +414,18 @@ impl PlanExecuteAgent {
                 None,
             )) as Arc<dyn BaseAgent>,
         };
-        let executor = AgentExecutor::new(agent, self.tools.clone()).with_max_iterations(5);
+        let mut executor = AgentExecutor::new(agent, self.tools.clone()).with_max_iterations(5);
+        if let Some(child) = durable_child {
+            executor = executor
+                .with_durable_journal(child.journal())
+                .with_durable_run_id(child.run_id());
+            if let Ok(Some((root, parent))) = child.identity().await {
+                executor = executor.with_durable_run_tree(root, parent);
+            }
+            if let Some(policy) = child.policy() {
+                executor = executor.with_durable_policy((*policy).clone());
+            }
+        }
         let input = build_step_input(objective, step, prior_results);
         executor
             .invoke_with_config(input, config.cloned())
@@ -518,5 +580,48 @@ mod tests {
         assert!(input.contains("Objective text"));
         assert!(input.contains("first step"));
         assert!(!input.contains("Completed step results"));
+    }
+
+    #[tokio::test]
+    async fn test_durable_step_executor_records_the_child_run() {
+        let agent = PlanExecuteAgent::new(OpenAIChat::new(OpenAIConfig::default()), vec![])
+            .with_agent_factory(Arc::new(|| Arc::new(FakeAgent) as Arc<dyn BaseAgent>));
+
+        let journal: Arc<dyn crate::durable::RunJournal> =
+            Arc::new(crate::durable::MemoryRunJournal::new());
+        let parent = crate::durable::RunHandle::new(Arc::clone(&journal), "plan-parent");
+        parent
+            .append(crate::durable::RunEventKind::RunStarted {
+                input: "objective".to_string(),
+                agent: Some("plan-execute".to_string()),
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        let child = parent.child("plan-step-0", "step 1").await.unwrap();
+
+        let output = agent
+            .execute_step_inner("objective", "step 1", &[], None, Some(&child))
+            .await
+            .unwrap();
+        assert_eq!(output, "executed by factory");
+
+        let events = child.events().await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event.event,
+            crate::durable::RunEventKind::RunFinished { .. }
+        )));
+        // The step executor keeps the child's tree identity instead of looking
+        // like a new root run.
+        assert!(events
+            .iter()
+            .all(|event| event.root_run_id == "plan-parent"));
+        assert!(events
+            .iter()
+            .all(|event| event.parent_run_id.as_deref() == Some("plan-parent")));
+        assert_eq!(
+            child.replay().await.unwrap().output.as_deref(),
+            Some("executed by factory")
+        );
     }
 }

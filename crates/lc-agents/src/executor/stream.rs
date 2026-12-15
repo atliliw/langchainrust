@@ -9,7 +9,7 @@
 //! stays in `engine.rs`. **Do not let the two paths diverge** — the gates, hooks and
 //! terminal handling here intentionally mirror `run_agent_loop`.
 
-use super::agent_loop::{mark_applied_tool_call, RUN_ID_METADATA_KEY};
+use super::agent_loop::{ensure_tool_call_ids, mark_applied_tool_call, RUN_ID_METADATA_KEY};
 use super::budget::{budget_cost_gate, budget_iteration_gate, budget_token_gate, budget_tool_gate};
 use super::engine::{build_plan_config, AgentExecutor, MaxIterationsPolicy};
 use super::hooks::{run_after_completion_hooks, run_before_completion_hooks};
@@ -350,6 +350,7 @@ impl AgentExecutor {
             Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
             operation_store,
             durable_run_identity,
+            self.durable_policy.unknown.clone(),
         );
 
         // 0.34.0: the detached task owns a lightweight clone so it can reuse the
@@ -561,15 +562,172 @@ impl AgentExecutor {
             if root_run.trace_id.is_none() {
                 root_run.trace_id = Some(root_run.id);
             }
-            let run_id = resumed_run_id.unwrap_or_else(|| root_run.id.to_string());
+            let run_id = task_executor
+                .durable_run_id
+                .clone()
+                .unwrap_or_else(|| resumed_run_id.unwrap_or_else(|| root_run.id.to_string()));
             root_run
                 .metadata
                 .insert(RUN_ID_METADATA_KEY.to_string(), json!(run_id.clone()));
+
+            // 0.35.0: open the durable record before planning or any side effect.
+            let journal_input = inputs.get("input").cloned().unwrap_or_default();
+            if let Err(error) = task_executor
+                .durable_begin(&mut root_run, &journal_input)
+                .await
+            {
+                emit_stream_resume_error(
+                    &tx,
+                    &callbacks,
+                    &mut root_run,
+                    &memory,
+                    &inputs,
+                    &hooks,
+                    error,
+                )
+                .await;
+                return;
+            }
+
+            // 0.35.0: without a checkpoint, the journal is the recovery source.
+            // Only a non-terminal run is resumed; a finished run must not replay.
+            let mut recovered_output: Option<String> = None;
+            if !resumed {
+                if let Some(journal) = &task_executor.durable_journal {
+                    let events = match journal.events(&run_id).await {
+                        Ok(events) => events,
+                        Err(error) => {
+                            let error =
+                                AgentError::Resume(format!("durable journal read failed: {error}"));
+                            record_stream_paused(&task_executor, &root_run, &error.to_string())
+                                .await;
+                            emit_stream_resume_error(
+                                &tx,
+                                &callbacks,
+                                &mut root_run,
+                                &memory,
+                                &inputs,
+                                &hooks,
+                                error,
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    let terminal = events.last().is_some_and(|event| {
+                        matches!(
+                            event.event,
+                            crate::durable::RunEventKind::RunFinished { .. }
+                                | crate::durable::RunEventKind::RunFailed { .. }
+                        )
+                    });
+                    if !terminal {
+                        let mut journal_steps = Vec::new();
+                        let mut last_iteration = 0usize;
+                        let mut last_plan_actions: Vec<AgentAction> = Vec::new();
+                        for event in &events {
+                            match &event.event {
+                                crate::durable::RunEventKind::StepApplied {
+                                    action,
+                                    observation,
+                                    ..
+                                } => {
+                                    journal_steps
+                                        .push(AgentStep::new(action.clone(), observation.clone()));
+                                    mark_applied_tool_call(
+                                        &mut applied_tool_calls,
+                                        action.tool_call_id.as_deref(),
+                                    );
+                                }
+                                crate::durable::RunEventKind::Plan {
+                                    iteration,
+                                    actions,
+                                    output,
+                                } => {
+                                    last_iteration = last_iteration.max(*iteration);
+                                    last_plan_actions = actions.clone();
+                                    if let Some(answer) = output {
+                                        recovered_output = Some(answer.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !journal_steps.is_empty() {
+                            intermediate_steps = journal_steps;
+                            start_iteration = last_iteration.saturating_add(1);
+                        }
+                        let pending: Vec<AgentAction> = last_plan_actions
+                            .into_iter()
+                            .filter(|action| {
+                                action.tool_call_id.as_deref().is_none_or(|id| {
+                                    !applied_tool_calls.iter().any(|applied| applied == id)
+                                })
+                            })
+                            .collect();
+                        if !pending.is_empty() {
+                            match task_executor
+                                .resume_pending_actions(
+                                    &pending,
+                                    &root_run,
+                                    &mut intermediate_steps,
+                                    &mut metrics,
+                                    &mut applied_tool_calls,
+                                )
+                                .await
+                            {
+                                Ok(processed) => {
+                                    if processed {
+                                        start_iteration = last_iteration.saturating_add(1);
+                                    }
+                                }
+                                Err(error) => {
+                                    record_stream_paused(
+                                        &task_executor,
+                                        &root_run,
+                                        &error.to_string(),
+                                    )
+                                    .await;
+                                    emit_stream_resume_error(
+                                        &tx,
+                                        &callbacks,
+                                        &mut root_run,
+                                        &memory,
+                                        &inputs,
+                                        &hooks,
+                                        error,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(output) = recovered_output {
+                task_executor
+                    .record_durable_terminal(
+                        &root_run,
+                        crate::durable::RunEventKind::RunFinished {
+                            output: output.clone(),
+                            tool_calls: metrics.tool_calls,
+                            tokens: metrics.total_tokens,
+                        },
+                    )
+                    .await;
+                let _ = tx
+                    .send(Ok(AgentStreamEvent::FinalAnswer { content: output }))
+                    .await;
+                return;
+            }
 
             if resumed {
                 // A consumer that already dropped the stream must not start
                 // recovery tool calls it will never observe.
                 if *cancel_rx.borrow() {
+                    record_stream_paused(&task_executor, &root_run, "consumer cancelled").await;
                     return;
                 }
                 let processed_pending = if pending_actions.is_empty() {
@@ -587,6 +745,8 @@ impl AgentExecutor {
                     {
                         Ok(processed) => processed,
                         Err(error) => {
+                            record_stream_paused(&task_executor, &root_run, &error.to_string())
+                                .await;
                             emit_stream_resume_error(
                                 &tx,
                                 &callbacks,
@@ -605,6 +765,7 @@ impl AgentExecutor {
                     match task_executor
                         .reconcile_pending_operations(
                             &run_id,
+                            &root_run,
                             &mut intermediate_steps,
                             &mut metrics,
                             &mut applied_tool_calls,
@@ -613,6 +774,8 @@ impl AgentExecutor {
                     {
                         Ok(processed) => processed,
                         Err(error) => {
+                            record_stream_paused(&task_executor, &root_run, &error.to_string())
+                                .await;
                             emit_stream_resume_error(
                                 &tx,
                                 &callbacks,
@@ -649,6 +812,7 @@ impl AgentExecutor {
                 // plan. Any tool already in flight is allowed to finish (cooperative
                 // cancellation), but no new plan / tool starts.
                 if *cancel_rx.borrow() {
+                    record_stream_paused(&task_executor, &root_run, "consumer cancelled").await;
                     return;
                 }
 
@@ -668,6 +832,7 @@ impl AgentExecutor {
                         applied_tool_calls: applied_tool_calls.clone(),
                     };
                     if let Err(error) = task_executor.persist_run_state(&state).await {
+                        record_stream_paused(&task_executor, &root_run, &error.to_string()).await;
                         emit_stream_resume_error(
                             &tx,
                             &callbacks,
@@ -687,6 +852,7 @@ impl AgentExecutor {
                 if let Some(err) =
                     budget_iteration_gate(budget.as_ref(), max_iterations, iteration, loop_start)
                 {
+                    record_stream_failed(&task_executor, &root_run, &err.to_string()).await;
                     emit_stream_failure(
                         &callbacks,
                         &mut root_run,
@@ -704,6 +870,7 @@ impl AgentExecutor {
                 // the streaming path).
                 if let Err(e) = run_before_completion_hooks(&hooks, &inputs) {
                     let msg = e.to_string();
+                    record_stream_failed(&task_executor, &root_run, &msg).await;
                     emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg).await;
                     publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
                     let _ = tx.send(Err(AgentError::Other(msg))).await;
@@ -769,10 +936,11 @@ impl AgentExecutor {
                 if let Some(u) = &usage {
                     metrics.add_token_usage(u);
                 }
-                let output = match plan_result {
+                let mut output = match plan_result {
                     Ok(output) => output,
                     Err(error) => {
                         let msg = error.to_string();
+                        record_stream_failed(&task_executor, &root_run, &msg).await;
                         emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
                             .await;
                         for hook in &hooks {
@@ -783,10 +951,49 @@ impl AgentExecutor {
                         return;
                     }
                 };
+                ensure_tool_call_ids(&mut output, &run_id, iteration);
                 run_after_completion_hooks(&hooks, &output, usage.as_ref());
+
+                // 0.35.0: record the planning decision before tools run.
+                if let Err(error) = task_executor
+                    .record_durable_event(
+                        &root_run,
+                        match &output {
+                            AgentOutput::Finish(finish) => crate::durable::RunEventKind::Plan {
+                                iteration,
+                                actions: Vec::new(),
+                                output: Some(finish.output().unwrap_or("").to_string()),
+                            },
+                            AgentOutput::Action(action) => crate::durable::RunEventKind::Plan {
+                                iteration,
+                                actions: vec![action.clone()],
+                                output: None,
+                            },
+                            AgentOutput::Actions(actions) => crate::durable::RunEventKind::Plan {
+                                iteration,
+                                actions: actions.clone(),
+                                output: None,
+                            },
+                        },
+                    )
+                    .await
+                {
+                    emit_stream_resume_error(
+                        &tx,
+                        &callbacks,
+                        &mut root_run,
+                        &memory,
+                        &inputs,
+                        &hooks,
+                        error,
+                    )
+                    .await;
+                    return;
+                }
                 // Budget gate: cumulative tokens after the LLM call. Over the limit →
                 // send Err and stop.
                 if let Some(err) = budget_token_gate(budget.as_ref(), &metrics) {
+                    record_stream_failed(&task_executor, &root_run, &err.to_string()).await;
                     emit_stream_failure(
                         &callbacks,
                         &mut root_run,
@@ -807,6 +1014,7 @@ impl AgentExecutor {
                     if let Some(err) =
                         budget_cost_gate(budget.as_ref(), tracker.run_cost_usd(&scope).await)
                     {
+                        record_stream_failed(&task_executor, &root_run, &err.to_string()).await;
                         emit_stream_failure(
                             &callbacks,
                             &mut root_run,
@@ -861,6 +1069,16 @@ impl AgentExecutor {
                                 log::warn!("Hook on_agent_end error: {}", e);
                             }
                         }
+                        task_executor
+                            .record_durable_terminal(
+                                &root_run,
+                                crate::durable::RunEventKind::RunFinished {
+                                    output: content.clone(),
+                                    tool_calls: metrics.tool_calls,
+                                    tokens: metrics.total_tokens,
+                                },
+                            )
+                            .await;
                         complete_stream_run_checkpoint(&task_executor, &metrics).await;
                         // P1-8 streaming fusion: the model text was already emitted piece
                         // by piece by plan_stream through on_token (Text events); here
@@ -901,6 +1119,11 @@ impl AgentExecutor {
                         if let Some(policy) = &tool_policy {
                             if let Err(e) = policy.check(&action.tool) {
                                 let msg = e.to_string();
+                                if e.is_resume() {
+                                    record_stream_paused(&task_executor, &root_run, &msg).await;
+                                } else {
+                                    record_stream_failed(&task_executor, &root_run, &msg).await;
+                                }
                                 emit_stream_failure(
                                     &callbacks,
                                     &mut root_run,
@@ -936,6 +1159,7 @@ impl AgentExecutor {
                         // executed-only (no pre-increment), so a denied / not-found call
                         // never trips the gate prematurely.
                         if let Some(err) = budget_tool_gate(budget.as_ref(), &metrics, loop_start) {
+                            record_stream_failed(&task_executor, &root_run, &err.to_string()).await;
                             emit_stream_failure(
                                 &callbacks,
                                 &mut root_run,
@@ -968,6 +1192,8 @@ impl AgentExecutor {
                                 applied_tool_calls: applied_tool_calls.clone(),
                             };
                             if let Err(error) = task_executor.persist_run_state(&state).await {
+                                record_stream_paused(&task_executor, &root_run, &error.to_string())
+                                    .await;
                                 emit_stream_resume_error(
                                     &tx,
                                     &callbacks,
@@ -982,6 +1208,30 @@ impl AgentExecutor {
                             }
                         }
 
+                        if let Err(error) = task_executor
+                            .record_durable_event(
+                                &root_run,
+                                crate::durable::RunEventKind::ToolStarted {
+                                    tool_call_id: action.tool_call_id.clone(),
+                                    tool: tool_name.clone(),
+                                    input: tool_input_str.clone(),
+                                },
+                            )
+                            .await
+                        {
+                            emit_stream_resume_error(
+                                &tx,
+                                &callbacks,
+                                &mut root_run,
+                                &memory,
+                                &inputs,
+                                &hooks,
+                                error,
+                            )
+                            .await;
+                            return;
+                        }
+
                         let _ = tx
                             .send(Ok(AgentStreamEvent::ToolStart {
                                 name: tool_name.clone(),
@@ -991,6 +1241,8 @@ impl AgentExecutor {
 
                         // 0.20.0 A-H2: dropped mid-iteration → do not start a new tool.
                         if *cancel_rx.borrow() {
+                            record_stream_paused(&task_executor, &root_run, "consumer cancelled")
+                                .await;
                             return;
                         }
 
@@ -1024,6 +1276,11 @@ impl AgentExecutor {
                                 }
                                 Err(e) => {
                                     let msg = e.to_string();
+                                    if e.is_resume() {
+                                        record_stream_paused(&task_executor, &root_run, &msg).await;
+                                    } else {
+                                        record_stream_failed(&task_executor, &root_run, &msg).await;
+                                    }
                                     emit_stream_failure(
                                         &callbacks,
                                         &mut root_run,
@@ -1044,6 +1301,34 @@ impl AgentExecutor {
                                 }
                             };
 
+                        if let Err(error) = task_executor
+                            .record_durable_event(
+                                &root_run,
+                                crate::durable::RunEventKind::ToolFinished {
+                                    tool_call_id: action.tool_call_id.clone(),
+                                    tool: tool_name.clone(),
+                                    outcome: super::agent_loop::classify_tool_observation(
+                                        &observation,
+                                    ),
+                                    observation: Some(observation.clone()),
+                                    error: None,
+                                },
+                            )
+                            .await
+                        {
+                            emit_stream_resume_error(
+                                &tx,
+                                &callbacks,
+                                &mut root_run,
+                                &memory,
+                                &inputs,
+                                &hooks,
+                                error,
+                            )
+                            .await;
+                            return;
+                        }
+
                         // stage-G G6 / H2: count only a real execution (typed outcome;
                         // tool output cannot spoof it).
                         if executed {
@@ -1057,6 +1342,30 @@ impl AgentExecutor {
                             }))
                             .await;
 
+                        if let Err(error) = task_executor
+                            .record_durable_event(
+                                &root_run,
+                                crate::durable::RunEventKind::StepApplied {
+                                    action: action.clone(),
+                                    observation: observation.clone(),
+                                    executed,
+                                },
+                            )
+                            .await
+                        {
+                            emit_stream_resume_error(
+                                &tx,
+                                &callbacks,
+                                &mut root_run,
+                                &memory,
+                                &inputs,
+                                &hooks,
+                                error,
+                            )
+                            .await;
+                            return;
+                        }
+
                         let applied_id = action.tool_call_id.clone();
                         intermediate_steps.push(AgentStep::new(action, observation));
                         mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());
@@ -1068,6 +1377,7 @@ impl AgentExecutor {
                             for action in &actions {
                                 if let Err(e) = policy.check(&action.tool) {
                                     let msg = e.to_string();
+                                    record_stream_failed(&task_executor, &root_run, &msg).await;
                                     emit_stream_failure(
                                         &callbacks,
                                         &mut root_run,
@@ -1094,6 +1404,7 @@ impl AgentExecutor {
                         // batch whose denied / not-found members would be refunded does
                         // not trip the gate before anything runs.
                         if let Some(err) = budget_tool_gate(budget.as_ref(), &metrics, loop_start) {
+                            record_stream_failed(&task_executor, &root_run, &err.to_string()).await;
                             emit_stream_failure(
                                 &callbacks,
                                 &mut root_run,
@@ -1126,6 +1437,8 @@ impl AgentExecutor {
                                 applied_tool_calls: applied_tool_calls.clone(),
                             };
                             if let Err(error) = task_executor.persist_run_state(&state).await {
+                                record_stream_paused(&task_executor, &root_run, &error.to_string())
+                                    .await;
                                 emit_stream_resume_error(
                                     &tx,
                                     &callbacks,
@@ -1149,6 +1462,30 @@ impl AgentExecutor {
                                 }
                             };
 
+                            if let Err(error) = task_executor
+                                .record_durable_event(
+                                    &root_run,
+                                    crate::durable::RunEventKind::ToolStarted {
+                                        tool_call_id: action.tool_call_id.clone(),
+                                        tool: tool_name.clone(),
+                                        input: tool_input_str.clone(),
+                                    },
+                                )
+                                .await
+                            {
+                                emit_stream_resume_error(
+                                    &tx,
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &hooks,
+                                    error,
+                                )
+                                .await;
+                                return;
+                            }
+
                             let _ = tx
                                 .send(Ok(AgentStreamEvent::ToolStart {
                                     name: tool_name.clone(),
@@ -1159,6 +1496,8 @@ impl AgentExecutor {
 
                         // 0.20.0 A-H2: dropped mid-iteration → do not start a new batch.
                         if *cancel_rx.borrow() {
+                            record_stream_paused(&task_executor, &root_run, "consumer cancelled")
+                                .await;
                             return;
                         }
 
@@ -1191,6 +1530,11 @@ impl AgentExecutor {
                                             output: format!("[batch aborted: {msg}]"),
                                         }))
                                         .await;
+                                }
+                                if e.is_resume() {
+                                    record_stream_paused(&task_executor, &root_run, &msg).await;
+                                } else {
+                                    record_stream_failed(&task_executor, &root_run, &msg).await;
                                 }
                                 emit_stream_failure(
                                     &callbacks,
@@ -1225,6 +1569,57 @@ impl AgentExecutor {
                                 }))
                                 .await;
 
+                            let outcome =
+                                super::agent_loop::classify_tool_observation(&observation);
+                            if let Err(error) = task_executor
+                                .record_durable_event(
+                                    &root_run,
+                                    crate::durable::RunEventKind::ToolFinished {
+                                        tool_call_id: action.tool_call_id.clone(),
+                                        tool: action.tool.clone(),
+                                        outcome,
+                                        observation: Some(observation.clone()),
+                                        error: None,
+                                    },
+                                )
+                                .await
+                            {
+                                emit_stream_resume_error(
+                                    &tx,
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &hooks,
+                                    error,
+                                )
+                                .await;
+                                return;
+                            }
+                            if let Err(error) = task_executor
+                                .record_durable_event(
+                                    &root_run,
+                                    crate::durable::RunEventKind::StepApplied {
+                                        action: action.clone(),
+                                        observation: observation.clone(),
+                                        executed: outcome == crate::durable::ToolOutcome::Ok,
+                                    },
+                                )
+                                .await
+                            {
+                                emit_stream_resume_error(
+                                    &tx,
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &hooks,
+                                    error,
+                                )
+                                .await;
+                                return;
+                            }
+
                             let applied_id = action.tool_call_id.clone();
                             intermediate_steps.push(AgentStep::new(action, observation));
                             mark_applied_tool_call(&mut applied_tool_calls, applied_id.as_deref());
@@ -1240,6 +1635,14 @@ impl AgentExecutor {
                 on_max_iterations
             );
             if on_max_iterations == MaxIterationsPolicy::Error {
+                task_executor
+                    .record_durable_terminal(
+                        &root_run,
+                        crate::durable::RunEventKind::RunFailed {
+                            error: "max iterations reached".to_string(),
+                        },
+                    )
+                    .await;
                 emit_stream_failure(
                     &callbacks,
                     &mut root_run,
@@ -1291,6 +1694,16 @@ impl AgentExecutor {
                     .send(Ok(AgentStreamEvent::Text { content: flushed }))
                     .await;
             }
+            task_executor
+                .record_durable_terminal(
+                    &root_run,
+                    crate::durable::RunEventKind::RunFinished {
+                        output: content.clone(),
+                        tool_calls: metrics.tool_calls,
+                        tokens: metrics.total_tokens,
+                    },
+                )
+                .await;
             complete_stream_run_checkpoint(&task_executor, &metrics).await;
             publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
             let _ = tx.send(Ok(AgentStreamEvent::FinalAnswer { content })).await;
@@ -1388,6 +1801,30 @@ async fn emit_stream_resume_error(
         hook.on_error(&HookError::Other(message.clone()));
     }
     let _ = tx.send(Err(error)).await;
+}
+
+/// Records a terminal failure on the durable journal, best-effort.
+async fn record_stream_failed(executor: &AgentExecutor, root_run: &RunTree, message: &str) {
+    executor
+        .record_durable_terminal(
+            root_run,
+            crate::durable::RunEventKind::RunFailed {
+                error: message.to_string(),
+            },
+        )
+        .await;
+}
+
+/// Records a terminal pause on the durable journal, best-effort.
+async fn record_stream_paused(executor: &AgentExecutor, root_run: &RunTree, reason: &str) {
+    executor
+        .record_durable_terminal(
+            root_run,
+            crate::durable::RunEventKind::RunPaused {
+                reason: reason.to_string(),
+            },
+        )
+        .await;
 }
 
 /// 0.22.0 audit fix (H-A1): dispatches the chain-error callbacks on the stream

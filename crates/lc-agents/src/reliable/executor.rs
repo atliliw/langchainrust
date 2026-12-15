@@ -1,5 +1,5 @@
 use super::{
-    OperationRecord, OperationStoreError, ReliableExecutionError, ToolOperationState,
+    now_ms, OperationRecord, OperationStoreError, ReliableExecutionError, ToolOperationState,
     ToolOperationStore,
 };
 use lc_core::tools::{BaseTool, RecoveryResult, ToolError, ToolOperationContext, ToolReliability};
@@ -133,7 +133,7 @@ pub async fn execute_reliable(
             });
         }
         ToolOperationState::NeedsReview => {
-            return Err(hard(format!(
+            return Err(unknown(format!(
                 "operation {} needs operator review{}",
                 context.operation_id,
                 record
@@ -261,8 +261,16 @@ async fn run_claimed(
     ) {
         match tool.reliability() {
             ToolReliability::Recoverable => {
+                // Recovery sees the prior attempt count, not a hardcoded 1.
+                let mut recovery_context = context.clone();
+                recovery_context.attempt = record.attempts;
                 let recovery = match recover_with_heartbeat(
-                    tool, context, &input, store, owner, timeout,
+                    tool,
+                    &recovery_context,
+                    &input,
+                    store,
+                    owner,
+                    timeout,
                 )
                 .await
                 {
@@ -284,7 +292,7 @@ async fn run_claimed(
                                 context.operation_id
                             );
                         }
-                        return Err(hard(format!(
+                        return Err(unknown(format!(
                             "recovery query for operation {} did not complete: {message}",
                             context.operation_id
                         )));
@@ -300,7 +308,21 @@ async fn run_claimed(
                         cas(store, &mut next).await?;
                         return Ok(observation);
                     }
-                    RecoveryResult::ConfirmedNotExecuted => {}
+                    RecoveryResult::ConfirmedNotExecuted => {
+                        // The provider confirmed it did not run, but its
+                        // idempotency key may already be outside the retention
+                        // window. Retrying then is a new request at the
+                        // provider; keep the operation unknown instead.
+                        if let Some(reason) = retry_window_exhausted(tool, &record, now_ms()) {
+                            let mut next = record.with_state(
+                                ToolOperationState::Unknown,
+                                None,
+                                Some(reason.clone()),
+                            );
+                            cas(store, &mut next).await?;
+                            return Err(unknown(reason));
+                        }
+                    }
                     RecoveryResult::ConfirmedFailed {
                         retryable,
                         partial_effect,
@@ -313,7 +335,7 @@ async fn run_claimed(
                                 Some(message.clone()),
                             );
                             cas(store, &mut next).await?;
-                            return Err(hard(format!(
+                            return Err(unknown(format!(
                                 "operation {} failed with a possible partial effect: {message}",
                                 context.operation_id
                             )));
@@ -340,7 +362,7 @@ async fn run_claimed(
                             Some("recovery query says the operation is still running".to_string()),
                         );
                         cas(store, &mut next).await?;
-                        return Err(hard(format!(
+                        return Err(unknown(format!(
                             "operation {} is still running; retry after it settles",
                             context.operation_id
                         )));
@@ -352,7 +374,7 @@ async fn run_claimed(
                             Some("recovery query could not determine the outcome".to_string()),
                         );
                         cas(store, &mut next).await?;
-                        return Err(hard(format!(
+                        return Err(unknown(format!(
                             "operation {} has an unknown result; no automatic retry",
                             context.operation_id
                         )));
@@ -360,7 +382,15 @@ async fn run_claimed(
                 }
             }
             ToolReliability::Idempotent => {
-                // The tool's contract says the same id is safe to retry.
+                // The tool's contract says the same id is safe to retry — but
+                // only while the provider still remembers the id. Once its
+                // declared window is exhausted, a retry is a new operation.
+                if let Some(reason) = retry_window_exhausted(tool, &record, now_ms()) {
+                    let mut next =
+                        record.with_state(ToolOperationState::Unknown, None, Some(reason.clone()));
+                    cas(store, &mut next).await?;
+                    return Err(unknown(reason));
+                }
             }
             ToolReliability::Ordinary => {
                 return Err(hard(format!(
@@ -369,6 +399,15 @@ async fn run_claimed(
                 )));
             }
         }
+    }
+
+    // Freeze the retry deadline when the first attempt starts. Computing it
+    // during recovery instead would let a later config/tool change
+    // retroactively stretch or shrink a key that was already sent.
+    if record.attempts == 0 {
+        record.retry_deadline_at_ms = tool
+            .idempotency_window()
+            .map(|window| compute_retry_deadline_ms(now_ms(), window));
     }
 
     // Persist the intent to call before the side effect. A failure here must
@@ -428,7 +467,7 @@ async fn run_claimed(
             // Losing this transition is not recoverable by the executor; the
             // record stays in flight and a later recovery treats it as unknown.
             cas(store, &mut next).await?;
-            Err(hard(message))
+            Err(unknown(message))
         }
     }
 }
@@ -513,7 +552,7 @@ async fn recover_with_heartbeat(
     };
     match run_with_heartbeat(query, store, context, owner).await? {
         Ok(recovery) => Ok(recovery),
-        Err(error) => Err(hard(format!(
+        Err(error) => Err(unknown(format!(
             "recovery query for operation {} failed: {error}",
             context.operation_id
         ))),
@@ -560,6 +599,84 @@ fn store_error(error: OperationStoreError) -> ReliableExecutionError {
     hard(format!("tool operation store failed: {error}"))
 }
 
+/// Safety margin subtracted from a tool's idempotency window to absorb clock
+/// skew and request latency: at most 10% of the window, capped at 5 minutes.
+const MAX_IDEMPOTENCY_MARGIN: Duration = Duration::from_secs(300);
+
+fn idempotency_margin(window: Duration) -> Duration {
+    (window / 10).min(MAX_IDEMPOTENCY_MARGIN)
+}
+
+/// Returns the absolute instant (Unix ms) after which retrying with the same
+/// operation id is no longer safe.
+///
+/// `attempt_at_ms` is when this first attempt starts, not when recovery runs:
+/// the provider's retention window starts when the request is sent, so the
+/// deadline must be frozen then. A window too large for Unix ms saturates,
+/// which keeps the retry allowed rather than misreporting an age.
+fn compute_retry_deadline_ms(attempt_at_ms: u64, window: Duration) -> u64 {
+    let margin = idempotency_margin(window);
+    let effective = window.checked_sub(margin).unwrap_or_default();
+    let effective_ms = u64::try_from(effective.as_millis()).unwrap_or(u64::MAX);
+    attempt_at_ms.saturating_add(effective_ms)
+}
+
+/// Returns a reason when retrying the same operation id is no longer safe.
+///
+/// Only retries (`attempts > 0`) are checked. The verdict uses the deadline
+/// stored on the record at the first attempt, never the tool's current window:
+/// a later config or tool change must not change how long a key that was
+/// already sent remains deduplicated. Records without a stored deadline are
+/// refused whenever the tool declares a window, and keep the legacy
+/// "unqualified idempotency" behavior only while the tool declares none.
+fn retry_window_exhausted(
+    tool: &dyn BaseTool,
+    record: &OperationRecord,
+    now_ms: u64,
+) -> Option<String> {
+    if record.attempts == 0 {
+        return None;
+    }
+    let first = record.first_attempt_at_ms;
+    if first != 0 && now_ms < first {
+        return Some(format!(
+            "operation {} first-attempt timestamp is in the future; clock moved \
+             backwards, refusing an idempotent retry",
+            record.operation_id
+        ));
+    }
+    match record.retry_deadline_at_ms {
+        Some(deadline) => {
+            if now_ms >= deadline {
+                Some(format!(
+                    "operation {} retry deadline {deadline} ms has passed (now \
+                     {now_ms} ms); the provider may no longer de-duplicate the \
+                     original id",
+                    record.operation_id
+                ))
+            } else {
+                None
+            }
+        }
+        None => {
+            if tool.idempotency_window().is_none() {
+                None
+            } else {
+                Some(format!(
+                    "operation {} has no stored retry deadline although the tool \
+                     declares an idempotency window; refusing an idempotent retry \
+                     with an unknown key age",
+                    record.operation_id
+                ))
+            }
+        }
+    }
+}
+
 fn hard(message: String) -> ReliableExecutionError {
     ReliableExecutionError::Hard(message)
+}
+
+fn unknown(message: String) -> ReliableExecutionError {
+    ReliableExecutionError::Unknown { message }
 }

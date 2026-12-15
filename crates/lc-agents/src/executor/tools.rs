@@ -86,10 +86,11 @@ pub(crate) fn is_non_execution_observation(obs: &str) -> bool {
 /// Shared by both the non-streaming and streaming execution paths.
 pub(crate) async fn run_tool_with_timeout(
     tool: &Arc<dyn BaseTool>,
+    call_id: &str,
     input: String,
     timeout: Option<Duration>,
 ) -> Result<String, ToolError> {
-    let fut = tool.run(input);
+    let fut = tool.run_with_call_id(call_id, input);
     match timeout {
         Some(d) => match tokio::time::timeout(d, fut).await {
             Ok(result) => result,

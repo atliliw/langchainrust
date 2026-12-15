@@ -407,9 +407,15 @@ impl Swarm {
 
             let envelope = swarm_envelope(objective, agent, &context_variables, &handoffs);
             let envelope_hash = ctx.ledger.is_some().then(|| content_hash(&envelope));
-            let reply = match agent
-                .agent
-                .run_with_context(AgentTask::new(envelope), &current_ctx)
+            let child_task = envelope.clone();
+            let child_agent = agent.name.clone();
+            let reply = match current_ctx
+                .run_child_string_with(child_agent, child_task, |child_ctx| async move {
+                    agent
+                        .agent
+                        .run_with_context(AgentTask::new(envelope), &child_ctx)
+                        .await
+                })
                 .await
             {
                 Ok(reply) => reply,

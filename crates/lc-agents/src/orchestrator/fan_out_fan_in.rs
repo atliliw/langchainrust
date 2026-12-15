@@ -109,8 +109,11 @@ impl Orchestrator for FanOutFanIn {
                     .await
                     .map_err(|e| AgentError::Other(format!("FanOutFanIn semaphore: {e}")))?;
                 ctx.check_governor()?;
-                let output = worker
-                    .run_with_context(input, &ctx)
+                let task = input.objective.clone();
+                let output = ctx
+                    .run_child_string_with(format!("worker-{i}"), task, |child_ctx| async move {
+                        worker.run_with_context(input, &child_ctx).await
+                    })
                     .await
                     .map_err(|e| AgentError::Other(format!("worker {i} failed: {e}")))?;
                 ctx.record_with(|| {

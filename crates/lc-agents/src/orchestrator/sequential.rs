@@ -53,7 +53,13 @@ impl Orchestrator for SequentialPipeline {
                 "SequentialPipeline stage {i} trace_id = {}",
                 ctx.trace_id
             );
-            let output = match stage.run_with_context(current.clone(), ctx).await {
+            let stage_input = current.clone();
+            let output = match ctx
+                .run_child_string_with(format!("stage-{i}"), current.objective.clone(), |child_ctx| async move {
+                    stage.run_with_context(stage_input, &child_ctx).await
+                })
+                .await
+            {
                 Ok(output) => output,
                 Err(error) => {
                     let message = format!("SequentialPipeline stage {i}: {error}");
