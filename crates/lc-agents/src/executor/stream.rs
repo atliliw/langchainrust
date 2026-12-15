@@ -572,22 +572,25 @@ impl AgentExecutor {
 
             // 0.35.0: open the durable record before planning or any side effect.
             let journal_input = inputs.get("input").cloned().unwrap_or_default();
-            if let Err(error) = task_executor
+            let created_run = match task_executor
                 .durable_begin(&mut root_run, &journal_input)
                 .await
             {
-                emit_stream_resume_error(
-                    &tx,
-                    &callbacks,
-                    &mut root_run,
-                    &memory,
-                    &inputs,
-                    &hooks,
-                    error,
-                )
-                .await;
-                return;
-            }
+                Ok(created) => created,
+                Err(error) => {
+                    emit_stream_resume_error(
+                        &tx,
+                        &callbacks,
+                        &mut root_run,
+                        &memory,
+                        &inputs,
+                        &hooks,
+                        error,
+                    )
+                    .await;
+                    return;
+                }
+            };
 
             // 0.35.0: without a checkpoint, the journal is the recovery source.
             // Only a non-terminal run is resumed; a finished run must not replay.
@@ -614,6 +617,25 @@ impl AgentExecutor {
                             return;
                         }
                     };
+                    let readiness = crate::durable::readiness_from_events(&events);
+                    if !created_run && !readiness.complete {
+                        let error = AgentError::Resume(format!(
+                            "durable journal for run '{run_id}' is not recovery-complete: {}",
+                            readiness.warnings.join("; ")
+                        ));
+                        record_stream_paused(&task_executor, &root_run, &error.to_string()).await;
+                        emit_stream_resume_error(
+                            &tx,
+                            &callbacks,
+                            &mut root_run,
+                            &memory,
+                            &inputs,
+                            &hooks,
+                            error,
+                        )
+                        .await;
+                        return;
+                    }
                     let terminal = events.last().is_some_and(|event| {
                         matches!(
                             event.event,

@@ -362,7 +362,8 @@ async fn idempotent_retry_after_window_is_refused() {
     let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
     assert!(matches!(
         second,
-        Err(ReliableExecutionError::Unknown { .. })
+        Err(ReliableExecutionError::RetryRefused(ref refusal))
+            if refusal.reason == RetryRefusalReason::DeadlinePassed
     ));
     assert_eq!(tool.runs(), 1, "an expired window must not be retried");
     assert_eq!(
@@ -390,7 +391,8 @@ async fn confirmed_not_executed_after_window_is_refused() {
     let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
     assert!(matches!(
         second,
-        Err(ReliableExecutionError::Unknown { .. })
+        Err(ReliableExecutionError::RetryRefused(ref refusal))
+            if refusal.reason == RetryRefusalReason::DeadlinePassed
     ));
     assert_eq!(
         tool.runs(),
@@ -415,7 +417,8 @@ async fn legacy_record_without_first_attempt_is_refused() {
     let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
     assert!(matches!(
         result,
-        Err(ReliableExecutionError::Unknown { .. })
+        Err(ReliableExecutionError::RetryRefused(ref refusal))
+            if refusal.reason == RetryRefusalReason::MissingDeadline
     ));
     assert_eq!(
         tool.runs(),
@@ -444,7 +447,8 @@ async fn future_first_attempt_is_refused() {
     let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
     assert!(matches!(
         result,
-        Err(ReliableExecutionError::Unknown { .. })
+        Err(ReliableExecutionError::RetryRefused(ref refusal))
+            if refusal.reason == RetryRefusalReason::FirstAttemptInFuture
     ));
     assert_eq!(
         tool.runs(),
@@ -471,7 +475,8 @@ async fn zero_window_is_refused() {
     let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
     assert!(matches!(
         second,
-        Err(ReliableExecutionError::Unknown { .. })
+        Err(ReliableExecutionError::RetryRefused(ref refusal))
+            if refusal.reason == RetryRefusalReason::DeadlinePassed
     ));
     assert_eq!(
         tool.runs(),
@@ -503,7 +508,8 @@ async fn later_window_change_does_not_stretch_an_old_key() {
     let second = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
     assert!(matches!(
         second,
-        Err(ReliableExecutionError::Unknown { .. })
+        Err(ReliableExecutionError::RetryRefused(ref refusal))
+            if refusal.reason == RetryRefusalReason::DeadlinePassed
     ));
     assert_eq!(
         tool.runs(),
@@ -548,13 +554,70 @@ async fn record_without_stored_deadline_is_refused() {
     let result = execute_reliable(&tool, &ctx, "{}".into(), &store, "owner-b", None).await;
     assert!(matches!(
         result,
-        Err(ReliableExecutionError::Unknown { .. })
+        Err(ReliableExecutionError::RetryRefused(ref refusal))
+            if refusal.reason == RetryRefusalReason::MissingDeadline
     ));
     assert_eq!(
         tool.runs(),
         0,
         "a declared window without a frozen deadline cannot prove the key's age"
     );
+    let record = store.load(&ctx.operation_id).await.unwrap().unwrap();
+    assert_eq!(record.state, ToolOperationState::Unknown);
+    assert!(
+        record
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no stored retry deadline"),
+        "the persisted note must stay human-readable"
+    );
+}
+
+#[test]
+fn retry_refusal_codes_are_stable() {
+    assert_eq!(
+        RetryRefusalReason::DeadlinePassed.as_str(),
+        "deadline_passed"
+    );
+    assert_eq!(
+        RetryRefusalReason::MissingDeadline.as_str(),
+        "missing_deadline"
+    );
+    assert_eq!(
+        RetryRefusalReason::FirstAttemptInFuture.as_str(),
+        "first_attempt_in_future"
+    );
+}
+
+#[test]
+fn retry_refusal_display_keeps_operator_context() {
+    let refusal = RetryRefused {
+        operation_id: "op-test".to_string(),
+        run_id: "run-test".to_string(),
+        tool_name: "send_message".to_string(),
+        reason: RetryRefusalReason::DeadlinePassed,
+        first_attempt_at_ms: 1_000,
+        retry_deadline_at_ms: Some(2_000),
+        now_ms: 3_000,
+    };
+    let text = refusal.to_string();
+    assert!(text.contains("op-test"));
+    assert!(text.contains("2000 ms"));
+    assert!(text.contains("3000 ms"));
+
+    let missing = RetryRefused {
+        reason: RetryRefusalReason::MissingDeadline,
+        retry_deadline_at_ms: None,
+        ..refusal.clone()
+    };
+    assert!(missing.to_string().contains("no stored retry deadline"));
+
+    let future = RetryRefused {
+        reason: RetryRefusalReason::FirstAttemptInFuture,
+        ..refusal
+    };
+    assert!(future.to_string().contains("clock moved backwards"));
 }
 
 #[tokio::test]

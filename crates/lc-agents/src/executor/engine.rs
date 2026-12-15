@@ -912,16 +912,34 @@ impl AgentExecutor {
         Some((run_id, root, parent))
     }
 
+    /// Returns the explicit durable run id, if configured.
+    pub fn durable_run_id(&self) -> Option<&str> {
+        self.durable_run_id.as_deref()
+    }
+
+    /// Returns whether a durable journal is attached.
+    pub fn has_durable_journal(&self) -> bool {
+        self.durable_journal.is_some()
+    }
+
+    /// Returns the store id of the attached journal, if any.
+    pub fn durable_journal_store_id(&self) -> Option<String> {
+        self.durable_journal
+            .as_ref()
+            .map(|journal| journal.store_id())
+    }
+
     /// Starts the durable record for this run, if a journal is attached.
     ///
-    /// A run already present in the journal (a resume) is not started twice.
+    /// Returns `true` when this call created the run (the journal was empty);
+    /// `false` when it opened an existing journal for recovery.
     pub(crate) async fn durable_begin(
         &self,
         root_run: &mut RunTree,
         input: &str,
-    ) -> Result<(), AgentError> {
+    ) -> Result<bool, AgentError> {
         let Some(journal) = &self.durable_journal else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(root) = &self.durable_root_run_id {
             root_run
@@ -955,6 +973,7 @@ impl AgentExecutor {
                 &event.event,
                 crate::durable::RunEventKind::RunFinished { .. }
                     | crate::durable::RunEventKind::RunFailed { .. }
+                    | crate::durable::RunEventKind::RunCancelled { .. }
             )
         });
         if finished {
@@ -965,26 +984,69 @@ impl AgentExecutor {
             )));
         }
         if existing.is_empty() {
-            let started = self
-                .durable_policy
-                .sanitize(crate::durable::RunEventKind::RunStarted {
-                    input: input.to_string(),
-                    agent: None,
-                    fork_of: None,
-                });
+            // If the record policy omits events recovery needs, this journal
+            // cannot rebuild the run on its own. Mark it before the run starts
+            // so a crash cannot leave an unmarked, unrecoverable journal.
+            let recovery_events_disabled = !self.durable_policy.record.plans
+                || !self.durable_policy.record.tool_events
+                || !self.durable_policy.record.steps;
+            if recovery_events_disabled {
+                journal
+                    .append(crate::durable::RunEventDraft::new(
+                        run_id.clone(),
+                        root.clone(),
+                        parent.clone(),
+                        crate::durable::RunEventKind::RecoveryDataIncomplete {
+                            reason: "recovery-required events are disabled by RecordPolicy"
+                                .to_string(),
+                        },
+                    ))
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?;
+            }
+            let started = crate::durable::RunEventKind::RunStarted {
+                input: input.to_string(),
+                agent: None,
+                fork_of: None,
+            };
+            let original = serde_json::to_string(&started).ok();
+            let started = self.durable_policy.sanitize(started);
+            let changed = original.is_some() && serde_json::to_string(&started).ok() != original;
+            if changed {
+                // Marker first: a crash between the two writes is conservative.
+                journal
+                    .append(crate::durable::RunEventDraft::new(
+                        run_id.clone(),
+                        root.clone(),
+                        parent.clone(),
+                        crate::durable::RunEventKind::RecoveryDataIncomplete {
+                            reason: "run input redacted or truncated".to_string(),
+                        },
+                    ))
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?;
+            }
             journal
-                .append(crate::durable::RunEventDraft::new(
-                    run_id.clone(),
-                    root,
-                    parent,
-                    started,
+                .append_if_no_terminal(crate::durable::RunEventDraft::new(
+                    run_id, root, parent, started,
                 ))
                 .await
                 .map_err(|error| {
                     AgentError::Resume(format!("durable journal write failed: {error}"))
+                })?
+                .ok_or_else(|| {
+                    AgentError::DurableRunFinished(
+                        "run was cancelled or finished before its start event could be written"
+                            .to_string(),
+                    )
                 })?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Applies the record policy, sanitizes the payload, and appends.
@@ -999,10 +1061,34 @@ impl AgentExecutor {
         if !self.durable_policy.should_record(&event) {
             return Ok(());
         }
+        let original = serde_json::to_string(&event).ok();
         let event = self.durable_policy.sanitize(event);
+        let changed = original.is_some()
+            && serde_json::to_string(&event).ok() != original
+            && !matches!(
+                event,
+                crate::durable::RunEventKind::Custom { .. }
+                    | crate::durable::RunEventKind::RecoveryDataIncomplete { .. }
+            );
         let (run_id, root, parent) = self
             .durable_identity(root_run)
             .expect("journal is attached");
+        if changed {
+            // Marker first: a crash between the two writes is conservative.
+            journal
+                .append(crate::durable::RunEventDraft::new(
+                    run_id.clone(),
+                    root.clone(),
+                    parent.clone(),
+                    crate::durable::RunEventKind::RecoveryDataIncomplete {
+                        reason: "payload redacted or truncated".to_string(),
+                    },
+                ))
+                .await
+                .map_err(|error| {
+                    AgentError::Resume(format!("durable journal write failed: {error}"))
+                })?;
+        }
         journal
             .append(crate::durable::RunEventDraft::new(
                 run_id, root, parent, event,
@@ -1076,12 +1162,27 @@ impl AgentExecutor {
         root_run: &RunTree,
         event: crate::durable::RunEventKind,
     ) {
+        let terminal = crate::durable::is_terminal_kind(&event);
         let prune = matches!(
             event,
             crate::durable::RunEventKind::RunFinished { .. }
                 | crate::durable::RunEventKind::RunFailed { .. }
         );
-        match self.record_durable_event(root_run, event).await {
+        let result = if terminal {
+            self.append_durable_terminal_conditional(root_run, event)
+                .await
+                .map(|won| {
+                    if !won {
+                        log::info!(
+                            target: "lc_agents::durable",
+                            "run already has a terminal event; skipping duplicate"
+                        );
+                    }
+                })
+        } else {
+            self.record_durable_event(root_run, event).await
+        };
+        match result {
             Ok(()) => {
                 // Never prune on `RunPaused`: recovery may still need the steps.
                 if prune {
@@ -1104,6 +1205,51 @@ impl AgentExecutor {
                 log::warn!(target: "lc_agents::durable", "failed to record run terminal event: {error}");
             }
         }
+    }
+
+    /// Appends a terminal event only when the run has none. Returns whether
+    /// this caller won the terminal transition.
+    async fn append_durable_terminal_conditional(
+        &self,
+        root_run: &RunTree,
+        event: crate::durable::RunEventKind,
+    ) -> Result<bool, AgentError> {
+        let Some(journal) = &self.durable_journal else {
+            return Ok(true);
+        };
+        if !self.durable_policy.should_record(&event) {
+            return Ok(true);
+        }
+        let original = serde_json::to_string(&event).ok();
+        let event = self.durable_policy.sanitize(event);
+        let changed = original.is_some() && serde_json::to_string(&event).ok() != original;
+        let (run_id, root, parent) = self
+            .durable_identity(root_run)
+            .expect("journal is attached");
+        if changed {
+            journal
+                .append(crate::durable::RunEventDraft::new(
+                    run_id.clone(),
+                    root.clone(),
+                    parent.clone(),
+                    crate::durable::RunEventKind::RecoveryDataIncomplete {
+                        reason: "terminal payload redacted or truncated".to_string(),
+                    },
+                ))
+                .await
+                .map_err(|error| {
+                    AgentError::Resume(format!("durable journal write failed: {error}"))
+                })?;
+        }
+        let appended = journal
+            .append_if_no_terminal(crate::durable::RunEventDraft::new(
+                run_id, root, parent, event,
+            ))
+            .await
+            .map_err(|error| {
+                AgentError::Resume(format!("durable journal write failed: {error}"))
+            })?;
+        Ok(appended.is_some())
     }
 
     /// Tool registration validation (P2-2).
@@ -1357,7 +1503,7 @@ impl AgentExecutor {
             }
         }
         let resume_input = pending.inputs.get("input").cloned().unwrap_or_default();
-        self.durable_begin(&mut root_run, &resume_input).await?;
+        let _ = self.durable_begin(&mut root_run, &resume_input).await?;
         let mut metrics = AgentMetrics {
             trace_id: root_run.trace_id.map(|id| id.to_string()),
             // H2 / §4.2: the checkpoint carries the executed-only count. The

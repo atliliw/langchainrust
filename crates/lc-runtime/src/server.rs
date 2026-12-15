@@ -123,6 +123,10 @@ impl<B: ChatBackend + 'static> Clone for RuntimeState<B> {
 ///
 /// `/v1/*` is protected by Bearer auth when `config.api_keys` is non-empty;
 /// `/healthz`, `/readyz`, and `/metrics` stay unauthenticated for probes.
+///
+/// The keys are service-wide administrator credentials: every accepted key can
+/// inspect, stream and cancel any run id. They are not tenant identities; run a
+/// separate service per tenant if keys represent different users.
 pub fn router<B: ChatBackend + 'static>(state: RuntimeState<B>) -> Router {
     let mut api = Router::new()
         .route("/v1/models", get(list_models::<B>))

@@ -19,6 +19,9 @@ pub struct RunRequest {
     pub input: String,
     /// Optional agent/worker class name.
     pub agent: Option<String>,
+    /// Fencing generation of the current lease. `claim` increments it; a worker
+    /// that stalls past its lease can no longer complete or pause the run.
+    pub fence: u64,
     /// Enqueue time (Unix ms).
     pub enqueued_at_ms: u64,
 }
@@ -30,6 +33,7 @@ impl RunRequest {
             run_id: run_id.into(),
             input: input.into(),
             agent: None,
+            fence: 0,
             enqueued_at_ms: now_ms(),
         }
     }
@@ -55,6 +59,8 @@ pub enum RunRequestStatus {
     },
     /// Finished successfully.
     Completed,
+    /// Paused until an external condition changes; not claimable.
+    Paused,
     /// Cancelled by the caller.
     Cancelled,
 }
@@ -97,11 +103,13 @@ pub trait RunScheduler: Send + Sync {
         worker: &str,
         lease: Duration,
     ) -> Result<Option<RunRequest>, SchedulerError>;
-    /// Extends the lease. Returns `false` when `worker` no longer owns it.
+    /// Extends the lease. Returns `false` when `worker` no longer owns it or its
+    /// lease already expired.
     async fn heartbeat(
         &self,
         run_id: &str,
         worker: &str,
+        fence: u64,
         lease: Duration,
     ) -> Result<bool, SchedulerError>;
     /// Marks a run completed.
@@ -111,9 +119,34 @@ pub trait RunScheduler: Send + Sync {
     /// Backends that do not model ownership keep the old behavior; durable
     /// backends should reject a stale worker instead of overwriting the new
     /// owner's state.
-    async fn complete_owned(&self, run_id: &str, worker: &str) -> Result<(), SchedulerError> {
-        let _ = worker;
+    async fn complete_owned(
+        &self,
+        run_id: &str,
+        worker: &str,
+        fence: u64,
+    ) -> Result<(), SchedulerError> {
+        let _ = (worker, fence);
         self.complete(run_id).await
+    }
+    /// Marks a run paused while `worker` still holds an unexpired lease with
+    /// the given fencing generation.
+    async fn pause_owned(
+        &self,
+        run_id: &str,
+        worker: &str,
+        fence: u64,
+    ) -> Result<(), SchedulerError> {
+        let _ = (run_id, worker, fence);
+        Err(SchedulerError::Backend(
+            "pausing is not supported by this scheduler".to_string(),
+        ))
+    }
+    /// Moves a paused run back to the queue.
+    async fn resume(&self, run_id: &str) -> Result<(), SchedulerError> {
+        let _ = run_id;
+        Err(SchedulerError::Backend(
+            "resume is not supported by this scheduler".to_string(),
+        ))
     }
     /// Cancels a run (even while leased).
     async fn cancel(&self, run_id: &str) -> Result<(), SchedulerError>;
@@ -156,7 +189,12 @@ impl InProcessScheduler {
 impl RunScheduler for InProcessScheduler {
     async fn enqueue(&self, request: RunRequest) -> Result<(), SchedulerError> {
         let mut entries = self.entries();
-        match entries.get(&request.run_id) {
+        match entries.get_mut(&request.run_id) {
+            Some((_, status @ RunRequestStatus::Paused)) => {
+                // Recovery/resume re-enqueues a paused run.
+                *status = RunRequestStatus::Queued;
+                return Ok(());
+            }
             Some((_, RunRequestStatus::Completed | RunRequestStatus::Cancelled)) => return Ok(()),
             Some(_) => return Ok(()),
             None => {}
@@ -179,7 +217,9 @@ impl RunScheduler for InProcessScheduler {
             let claimable = match status {
                 RunRequestStatus::Queued => true,
                 RunRequestStatus::Leased { expires_at_ms, .. } => *expires_at_ms <= now,
-                RunRequestStatus::Completed | RunRequestStatus::Cancelled => false,
+                RunRequestStatus::Completed
+                | RunRequestStatus::Cancelled
+                | RunRequestStatus::Paused => false,
             };
             if claimable {
                 match &chosen {
@@ -197,6 +237,7 @@ impl RunScheduler for InProcessScheduler {
             return Ok(None);
         };
         let entry = entries.get_mut(&run_id).expect("chosen run exists");
+        entry.0.fence = entry.0.fence.saturating_add(1);
         entry.1 = RunRequestStatus::Leased {
             worker: worker.to_string(),
             expires_at_ms: now.saturating_add(lease.as_millis() as u64),
@@ -208,20 +249,22 @@ impl RunScheduler for InProcessScheduler {
         &self,
         run_id: &str,
         worker: &str,
+        fence: u64,
         lease: Duration,
     ) -> Result<bool, SchedulerError> {
         hit(&self.failpoints, Failpoint::SchedulerHeartbeat)
             .map_err(|error| SchedulerError::Backend(error.to_string()))?;
+        let now = now_ms();
         let mut entries = self.entries();
-        let Some((_, status)) = entries.get_mut(run_id) else {
+        let Some((request, status)) = entries.get_mut(run_id) else {
             return Err(SchedulerError::NotFound(run_id.to_string()));
         };
         match status {
             RunRequestStatus::Leased {
                 worker: owner,
                 expires_at_ms,
-            } if owner == worker => {
-                *expires_at_ms = now_ms().saturating_add(lease.as_millis() as u64);
+            } if owner == worker && request.fence == fence && *expires_at_ms > now => {
+                *expires_at_ms = now.saturating_add(lease.as_millis() as u64);
                 Ok(true)
             }
             _ => Ok(false),
@@ -237,21 +280,85 @@ impl RunScheduler for InProcessScheduler {
         Ok(())
     }
 
-    async fn complete_owned(&self, run_id: &str, worker: &str) -> Result<(), SchedulerError> {
+    async fn complete_owned(
+        &self,
+        run_id: &str,
+        worker: &str,
+        fence: u64,
+    ) -> Result<(), SchedulerError> {
+        let now = now_ms();
+        let mut entries = self.entries();
+        let Some((request, status)) = entries.get_mut(run_id) else {
+            return Err(SchedulerError::NotFound(run_id.to_string()));
+        };
+        match status {
+            RunRequestStatus::Leased {
+                worker: owner,
+                expires_at_ms,
+            } if owner == worker && request.fence == fence && *expires_at_ms > now => {
+                *status = RunRequestStatus::Completed;
+                Ok(())
+            }
+            // Idempotent: already completed.
+            RunRequestStatus::Completed => Ok(()),
+            RunRequestStatus::Leased { .. } => Err(SchedulerError::Leased {
+                run_id: run_id.to_string(),
+            }),
+            RunRequestStatus::Paused | RunRequestStatus::Cancelled => Err(SchedulerError::Backend(
+                format!("run '{run_id}' is not leased by this worker"),
+            )),
+            RunRequestStatus::Queued => Err(SchedulerError::Backend(format!(
+                "run '{run_id}' is queued, not leased"
+            ))),
+        }
+    }
+
+    async fn pause_owned(
+        &self,
+        run_id: &str,
+        worker: &str,
+        fence: u64,
+    ) -> Result<(), SchedulerError> {
+        let now = now_ms();
+        let mut entries = self.entries();
+        let Some((request, status)) = entries.get_mut(run_id) else {
+            return Err(SchedulerError::NotFound(run_id.to_string()));
+        };
+        match status {
+            RunRequestStatus::Leased {
+                worker: owner,
+                expires_at_ms,
+            } if owner == worker && request.fence == fence && *expires_at_ms > now => {
+                *status = RunRequestStatus::Paused;
+                Ok(())
+            }
+            RunRequestStatus::Paused => Ok(()),
+            RunRequestStatus::Leased { .. } => Err(SchedulerError::Leased {
+                run_id: run_id.to_string(),
+            }),
+            RunRequestStatus::Completed | RunRequestStatus::Cancelled => Err(
+                SchedulerError::Backend(format!("run '{run_id}' is already terminal")),
+            ),
+            RunRequestStatus::Queued => Err(SchedulerError::Backend(format!(
+                "run '{run_id}' is queued, not leased"
+            ))),
+        }
+    }
+
+    async fn resume(&self, run_id: &str) -> Result<(), SchedulerError> {
         let mut entries = self.entries();
         let Some((_, status)) = entries.get_mut(run_id) else {
             return Err(SchedulerError::NotFound(run_id.to_string()));
         };
-        if matches!(
-            status,
-            RunRequestStatus::Leased { worker: owner, .. } if owner != worker
-        ) {
-            return Err(SchedulerError::Leased {
-                run_id: run_id.to_string(),
-            });
+        match status {
+            RunRequestStatus::Paused => {
+                *status = RunRequestStatus::Queued;
+                Ok(())
+            }
+            _ => Err(SchedulerError::Backend(format!(
+                "run '{run_id}' is not paused"
+            ))),
         }
-        *status = RunRequestStatus::Completed;
-        Ok(())
     }
 
     async fn cancel(&self, run_id: &str) -> Result<(), SchedulerError> {
@@ -259,8 +366,14 @@ impl RunScheduler for InProcessScheduler {
         let Some((_, status)) = entries.get_mut(run_id) else {
             return Err(SchedulerError::NotFound(run_id.to_string()));
         };
-        *status = RunRequestStatus::Cancelled;
-        Ok(())
+        // Terminal states are never overwritten.
+        match status {
+            RunRequestStatus::Completed | RunRequestStatus::Cancelled => Ok(()),
+            _ => {
+                *status = RunRequestStatus::Cancelled;
+                Ok(())
+            }
+        }
     }
 
     async fn status(&self, run_id: &str) -> Result<Option<RunRequestStatus>, SchedulerError> {

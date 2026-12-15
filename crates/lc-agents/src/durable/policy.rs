@@ -10,6 +10,7 @@
 //! - [`RetentionPolicy`]: payload truncation and event pruning.
 
 use super::RunEventKind;
+use crate::reliable::RetryRefused;
 use crate::types::{AgentAction, ToolInput};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -54,6 +55,9 @@ impl RecordPolicy {
             | RunEventKind::RunFinished { .. }
             | RunEventKind::RunFailed { .. }
             | RunEventKind::RunPaused { .. }
+            | RunEventKind::RunCancelled { .. }
+            | RunEventKind::RunResumed { .. }
+            | RunEventKind::RecoveryDataIncomplete { .. }
             | RunEventKind::Custom { .. } => true,
             RunEventKind::Plan { .. } => self.plans,
             RunEventKind::ToolStarted { .. } | RunEventKind::ToolFinished { .. } => {
@@ -81,6 +85,13 @@ pub struct UnknownContext<'a> {
     pub operation_id: &'a str,
     /// Human-readable reason.
     pub message: &'a str,
+    /// Typed evidence when the unknown outcome is a refused retry-window reuse.
+    ///
+    /// Present for
+    /// [`ReliableExecutionError::RetryRefused`](crate::reliable::ReliableExecutionError::RetryRefused);
+    /// handlers can use [`RetryRefused::reason`] as a metric label without
+    /// parsing `message`.
+    pub refusal: Option<&'a RetryRefused>,
 }
 
 /// Decision returned by an [`UnknownHandler`].
@@ -296,6 +307,17 @@ impl DurablePolicy {
             RunEventKind::RunPaused { reason } => RunEventKind::RunPaused {
                 reason: self.string(RedactionField::Error, reason),
             },
+            RunEventKind::RunCancelled { reason } => RunEventKind::RunCancelled {
+                reason: self.string(RedactionField::Error, reason),
+            },
+            RunEventKind::RunResumed { reason } => RunEventKind::RunResumed {
+                reason: self.string(RedactionField::Error, reason),
+            },
+            RunEventKind::RecoveryDataIncomplete { reason } => {
+                RunEventKind::RecoveryDataIncomplete {
+                    reason: self.string(RedactionField::Error, reason),
+                }
+            }
             RunEventKind::RunFinished {
                 output,
                 tool_calls,

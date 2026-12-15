@@ -206,8 +206,97 @@ pub trait ToolOperationStore: Send + Sync {
     }
 }
 
+/// Why the executor refused to reuse an operation id.
+///
+/// A refusal is a conservative decision: the framework cannot prove that the
+/// provider still de-duplicates the original request. Applications can use
+/// [`RetryRefusalReason::as_str`] as a stable metric label; the framework does
+/// not aggregate or report these counts itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RetryRefusalReason {
+    /// The stored retry deadline has passed.
+    DeadlinePassed,
+    /// The tool declares an idempotency window, but the record has no stored
+    /// deadline (a record written before 0.36.0, or a hand-built record).
+    MissingDeadline,
+    /// `first_attempt_at_ms` is in the future: the clock moved backwards.
+    FirstAttemptInFuture,
+}
+
+impl RetryRefusalReason {
+    /// Stable, machine-readable code suitable for logs and metric labels.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeadlinePassed => "deadline_passed",
+            Self::MissingDeadline => "missing_deadline",
+            Self::FirstAttemptInFuture => "first_attempt_in_future",
+        }
+    }
+}
+
+/// Evidence for one refused idempotent retry.
+///
+/// The executor returns [`ReliableExecutionError::RetryRefused`] with this value
+/// instead of a plain message so callers can count refusals without parsing
+/// English text. The persisted record keeps only the human-readable
+/// [`fmt::Display`] form in its error note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryRefused {
+    /// Stable operation id whose retry was refused.
+    pub operation_id: String,
+    /// Run that owns the operation.
+    pub run_id: String,
+    /// Tool name at execution time.
+    pub tool_name: String,
+    /// Why the retry was refused.
+    pub reason: RetryRefusalReason,
+    /// First attempt timestamp stored on the record (Unix ms; `0` means unknown).
+    pub first_attempt_at_ms: u64,
+    /// Deadline frozen on the record at the first attempt (Unix ms).
+    pub retry_deadline_at_ms: Option<u64>,
+    /// Instant at which recovery evaluated the record (Unix ms).
+    pub now_ms: u64,
+}
+
+impl fmt::Display for RetryRefused {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.reason {
+            RetryRefusalReason::FirstAttemptInFuture => write!(
+                formatter,
+                "operation {} first-attempt timestamp is in the future; clock moved \
+                 backwards, refusing an idempotent retry",
+                self.operation_id
+            ),
+            RetryRefusalReason::DeadlinePassed => match self.retry_deadline_at_ms {
+                Some(deadline) => write!(
+                    formatter,
+                    "operation {} retry deadline {deadline} ms has passed (now \
+                     {} ms); the provider may no longer de-duplicate the \
+                     original id",
+                    self.operation_id, self.now_ms
+                ),
+                None => write!(
+                    formatter,
+                    "operation {} retry deadline has passed (now {} ms); the \
+                     provider may no longer de-duplicate the original id",
+                    self.operation_id, self.now_ms
+                ),
+            },
+            RetryRefusalReason::MissingDeadline => write!(
+                formatter,
+                "operation {} has no stored retry deadline although the tool \
+                 declares an idempotency window; refusing an idempotent retry \
+                 with an unknown key age",
+                self.operation_id
+            ),
+        }
+    }
+}
+
 /// Failure from the reliable executor.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ReliableExecutionError {
     /// A tool failure. `definitely_not_executed` is true only when the tool
     /// contract proves no external side effect happened; otherwise the caller
@@ -224,6 +313,10 @@ pub enum ReliableExecutionError {
         /// Human-readable reason.
         message: String,
     },
+    /// The executor refused to reuse an operation id because the provider may
+    /// no longer de-duplicate it. This is still an unknown outcome; callers
+    /// apply their [`DurablePolicy`](crate::durable::DurablePolicy).
+    RetryRefused(RetryRefused),
     /// Store failure, ownership conflict, parameter mismatch, or a
     /// needs-review state. Callers must not automatically retry.
     Hard(String),
@@ -234,6 +327,7 @@ impl fmt::Display for ReliableExecutionError {
         match self {
             Self::Tool { error, .. } => write!(formatter, "{error}"),
             Self::Unknown { message } => formatter.write_str(message),
+            Self::RetryRefused(refusal) => refusal.fmt(formatter),
             Self::Hard(message) => formatter.write_str(message),
         }
     }

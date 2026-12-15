@@ -229,7 +229,7 @@ impl AgentExecutor {
         // 0.35.0: open the durable record before any planning/tool work. A
         // journal write failure aborts here, before a side effect can run.
         let journal_input = inputs.get("input").cloned().unwrap_or_default();
-        self.durable_begin(root_run, &journal_input).await?;
+        let created_run = self.durable_begin(root_run, &journal_input).await?;
 
         // 0.35.0: without a run checkpoint, the journal is the recovery source.
         // Only a non-terminal run is resumed; a finished run must not replay.
@@ -239,6 +239,15 @@ impl AgentExecutor {
                 let events = journal.events(&run_id).await.map_err(|error| {
                     AgentError::Resume(format!("durable journal read failed: {error}"))
                 })?;
+                let readiness = crate::durable::readiness_from_events(&events);
+                if !created_run && !readiness.complete {
+                    // Never rebuild steps from a journal whose recovery data was
+                    // redacted, truncated or pruned.
+                    return Err(AgentError::Resume(format!(
+                        "durable journal for run '{run_id}' is not recovery-complete: {}",
+                        readiness.warnings.join("; ")
+                    )));
+                }
                 let terminal = events.last().is_some_and(|event| {
                     matches!(
                         event.event,
@@ -532,6 +541,29 @@ impl AgentExecutor {
                         tool: &record.tool_name,
                         operation_id: &record.operation_id,
                         message: &message,
+                        refusal: None,
+                    })
+                    .await;
+                let text = format!(
+                    "unfinished reliable operation {} could not be resolved: {message}",
+                    record.operation_id
+                );
+                return match decision {
+                    crate::durable::UnknownDecision::Pause => Err(AgentError::Resume(text)),
+                    crate::durable::UnknownDecision::Fail => Err(AgentError::Other(text)),
+                };
+            }
+            Err(ReliableExecutionError::RetryRefused(refusal)) => {
+                let message = refusal.to_string();
+                let decision = self
+                    .durable_policy
+                    .unknown
+                    .decide(&crate::durable::UnknownContext {
+                        run_id: &record.run_id,
+                        tool: &record.tool_name,
+                        operation_id: &record.operation_id,
+                        message: &message,
+                        refusal: Some(&refusal),
                     })
                     .await;
                 let text = format!(

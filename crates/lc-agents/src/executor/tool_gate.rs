@@ -592,6 +592,40 @@ impl ToolGate {
                             tool: &tool_name,
                             operation_id: &context.operation_id,
                             message: &message,
+                            refusal: None,
+                        })
+                        .await;
+                    tool_run.end_with_error(message.clone());
+                    let error_ctx = ToolErrorContext {
+                        name: tool_name.clone(),
+                        tool_id: tool_ctx.tool_id.clone(),
+                        error: message.clone(),
+                        definitely_not_executed: false,
+                    };
+                    for hook in &self.hooks {
+                        hook.on_tool_error(&error_ctx);
+                    }
+                    if let Some(ref callbacks) = self.callbacks {
+                        for handler in callbacks.handlers() {
+                            handler.on_tool_error(&tool_run, &message).await;
+                        }
+                    }
+                    return match decision {
+                        crate::durable::UnknownDecision::Pause => Err(AgentError::Resume(message)),
+                        crate::durable::UnknownDecision::Fail => Err(AgentError::Other(message)),
+                    };
+                }
+                Err(ReliableExecutionError::RetryRefused(refusal)) => {
+                    let message = refusal.to_string();
+                    let run_id = super::agent_loop::current_run_id(root_run);
+                    let decision = self
+                        .unknown_policy
+                        .decide(&crate::durable::UnknownContext {
+                            run_id: &run_id,
+                            tool: &tool_name,
+                            operation_id: &context.operation_id,
+                            message: &message,
+                            refusal: Some(&refusal),
                         })
                         .await;
                     tool_run.end_with_error(message.clone());

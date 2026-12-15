@@ -41,6 +41,8 @@ pub mod session;
 
 pub use backend::ModelBackend;
 pub use config::RuntimeConfig;
-pub use runs::{BackendRunner, RunError, RunRunner, RunService};
+pub use runs::{
+    AgentExecutorFactory, AgentExecutorRunner, BackendRunner, RunError, RunRunner, RunService,
+};
 pub use server::{router, run, RuntimeState};
 pub use session::{MemorySessionStore, SessionError, SessionLocks, SessionStore};

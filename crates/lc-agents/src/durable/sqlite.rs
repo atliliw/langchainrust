@@ -28,7 +28,7 @@ impl SqliteRunJournal {
             connection
                 .execute_batch(
                     "PRAGMA journal_mode=WAL;
-                     PRAGMA synchronous=NORMAL;
+                     PRAGMA synchronous=FULL;
                      CREATE TABLE IF NOT EXISTS run_events (
                          run_id TEXT NOT NULL,
                          seq INTEGER NOT NULL,
@@ -95,6 +95,14 @@ fn load_events(connection: &Connection, run_id: &str) -> Result<Vec<RunEvent>, J
 
 #[async_trait]
 impl RunJournal for SqliteRunJournal {
+    fn store_id(&self) -> String {
+        let path = self
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| self.path.clone());
+        format!("sqlite:{}", path.display())
+    }
+
     async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, JournalError> {
         self.run(move |journal| {
             journal.with_connection(|connection| {
@@ -128,6 +136,49 @@ impl RunJournal for SqliteRunJournal {
                     .map_err(backend)?;
                 transaction.commit().map_err(backend)?;
                 Ok(event)
+            })
+        })
+        .await
+    }
+
+    async fn append_if_no_terminal(
+        &self,
+        draft: RunEventDraft,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        self.run(move |journal| {
+            journal.with_connection(|connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(backend)?;
+                let events = load_events(&transaction, &draft.run_id)?;
+                if events
+                    .iter()
+                    .any(|event| super::is_terminal_kind(&event.event))
+                {
+                    transaction.commit().map_err(backend)?;
+                    return Ok(None);
+                }
+                let next = events.last().map(|event| event.seq + 1).unwrap_or(0);
+                let event = draft.clone().into_event(next);
+                let data = serde_json::to_string(&event)
+                    .map_err(|error| JournalError::Serde(error.to_string()))?;
+                transaction
+                    .execute(
+                        "INSERT INTO run_events
+                            (run_id, seq, at_ms, root_run_id, parent_run_id, data)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            event.run_id,
+                            event.seq as i64,
+                            event.at_ms as i64,
+                            event.root_run_id,
+                            event.parent_run_id,
+                            data
+                        ],
+                    )
+                    .map_err(backend)?;
+                transaction.commit().map_err(backend)?;
+                Ok(Some(event))
             })
         })
         .await
@@ -228,7 +279,7 @@ impl SqliteRunScheduler {
             connection
                 .execute_batch(
                     "PRAGMA journal_mode=WAL;
-                     PRAGMA synchronous=NORMAL;
+                     PRAGMA synchronous=FULL;
                      CREATE TABLE IF NOT EXISTS run_queue (
                          run_id TEXT PRIMARY KEY,
                          input TEXT NOT NULL,
@@ -236,12 +287,18 @@ impl SqliteRunScheduler {
                          enqueued_at_ms INTEGER NOT NULL,
                          status TEXT NOT NULL,
                          worker TEXT,
-                         expires_at_ms INTEGER
+                         expires_at_ms INTEGER,
+                         fence INTEGER NOT NULL DEFAULT 0
                      );
                      CREATE INDEX IF NOT EXISTS idx_run_queue_status
                          ON run_queue(status, enqueued_at_ms);",
                 )
                 .map_err(scheduler_backend)?;
+            // Pre-0.35 databases do not have the fencing column.
+            let _ = connection.execute(
+                "ALTER TABLE run_queue ADD COLUMN fence INTEGER NOT NULL DEFAULT 0",
+                [],
+            );
             Ok(())
         })?;
         Ok(scheduler)
@@ -292,6 +349,14 @@ impl RunScheduler for SqliteRunScheduler {
                         ],
                     )
                     .map_err(scheduler_backend)?;
+                // Recovery/resume moves a paused row back to the queue.
+                connection
+                    .execute(
+                        "UPDATE run_queue SET status = 'queued'
+                         WHERE run_id = ?1 AND status = 'paused'",
+                        params![request.run_id],
+                    )
+                    .map_err(scheduler_backend)?;
                 Ok(())
             })
         })
@@ -312,7 +377,7 @@ impl RunScheduler for SqliteRunScheduler {
                     .map_err(scheduler_backend)?;
                 let candidate = transaction
                     .query_row(
-                        "SELECT run_id, input, agent, enqueued_at_ms
+                        "SELECT run_id, input, agent, enqueued_at_ms, fence
                          FROM run_queue
                          WHERE status = 'queued'
                             OR (status = 'leased' AND expires_at_ms <= ?1)
@@ -324,20 +389,22 @@ impl RunScheduler for SqliteRunScheduler {
                                 run_id: row.get(0)?,
                                 input: row.get(1)?,
                                 agent: row.get(2)?,
+                                fence: row.get::<_, i64>(4)? as u64,
                                 enqueued_at_ms: row.get::<_, i64>(3)? as u64,
                             })
                         },
                     )
                     .optional()
                     .map_err(scheduler_backend)?;
-                let Some(request) = candidate else {
+                let Some(mut request) = candidate else {
                     transaction.commit().map_err(scheduler_backend)?;
                     return Ok(None);
                 };
                 transaction
                     .execute(
                         "UPDATE run_queue
-                         SET status = 'leased', worker = ?2, expires_at_ms = ?3
+                         SET status = 'leased', worker = ?2, expires_at_ms = ?3,
+                             fence = fence + 1
                          WHERE run_id = ?1",
                         params![
                             request.run_id,
@@ -346,6 +413,7 @@ impl RunScheduler for SqliteRunScheduler {
                         ],
                     )
                     .map_err(scheduler_backend)?;
+                request.fence = request.fence.saturating_add(1);
                 transaction.commit().map_err(scheduler_backend)?;
                 Ok(Some(request))
             })
@@ -357,20 +425,25 @@ impl RunScheduler for SqliteRunScheduler {
         &self,
         run_id: &str,
         worker: &str,
+        fence: u64,
         lease: Duration,
     ) -> Result<bool, SchedulerError> {
         let run_id = run_id.to_string();
         let worker = worker.to_string();
         self.run(move |scheduler| {
             scheduler.with_connection(|connection| {
+                let now = now_ms();
                 let changed = connection
                     .execute(
-                        "UPDATE run_queue SET expires_at_ms = ?3
-                         WHERE run_id = ?1 AND worker = ?2 AND status = 'leased'",
+                        "UPDATE run_queue SET expires_at_ms = ?5
+                         WHERE run_id = ?1 AND worker = ?2 AND status = 'leased'
+                           AND fence = ?3 AND expires_at_ms > ?4",
                         params![
                             run_id,
                             worker,
-                            now_ms().saturating_add(lease.as_millis() as u64) as i64
+                            fence as i64,
+                            now as i64,
+                            now.saturating_add(lease.as_millis() as u64) as i64
                         ],
                     )
                     .map_err(scheduler_backend)?;
@@ -400,7 +473,12 @@ impl RunScheduler for SqliteRunScheduler {
         .await
     }
 
-    async fn complete_owned(&self, run_id: &str, worker: &str) -> Result<(), SchedulerError> {
+    async fn complete_owned(
+        &self,
+        run_id: &str,
+        worker: &str,
+        fence: u64,
+    ) -> Result<(), SchedulerError> {
         let run_id = run_id.to_string();
         let worker = worker.to_string();
         self.run(move |scheduler| {
@@ -409,14 +487,91 @@ impl RunScheduler for SqliteRunScheduler {
                     .execute(
                         "UPDATE run_queue SET status = 'completed', worker = NULL,
                             expires_at_ms = NULL
-                         WHERE run_id = ?1 AND (worker = ?2 OR worker IS NULL)",
-                        params![run_id, worker],
+                         WHERE run_id = ?1 AND status = 'leased' AND worker = ?2
+                           AND fence = ?3 AND expires_at_ms > ?4",
+                        params![run_id, worker, fence as i64, now_ms() as i64],
                     )
                     .map_err(scheduler_backend)?;
                 if changed == 0 {
-                    return Err(SchedulerError::Backend(
-                        "run is not leased by this worker".to_string(),
-                    ));
+                    let current: Option<String> = connection
+                        .query_row(
+                            "SELECT status FROM run_queue WHERE run_id = ?1",
+                            params![run_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(scheduler_backend)?;
+                    match current.as_deref() {
+                        Some("completed") => Ok(()),
+                        Some(_) => Err(SchedulerError::Backend(
+                            "run is not leased by this worker".to_string(),
+                        )),
+                        None => Err(SchedulerError::NotFound("run not found".to_string())),
+                    }
+                } else {
+                    Ok(())
+                }
+            })
+        })
+        .await
+    }
+
+    async fn pause_owned(
+        &self,
+        run_id: &str,
+        worker: &str,
+        fence: u64,
+    ) -> Result<(), SchedulerError> {
+        let run_id = run_id.to_string();
+        let worker = worker.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE run_queue SET status = 'paused', worker = NULL,
+                            expires_at_ms = NULL
+                         WHERE run_id = ?1 AND status = 'leased' AND worker = ?2
+                           AND fence = ?3 AND expires_at_ms > ?4",
+                        params![run_id, worker, fence as i64, now_ms() as i64],
+                    )
+                    .map_err(scheduler_backend)?;
+                if changed == 0 {
+                    let current: Option<String> = connection
+                        .query_row(
+                            "SELECT status FROM run_queue WHERE run_id = ?1",
+                            params![run_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(scheduler_backend)?;
+                    match current.as_deref() {
+                        Some("paused") => Ok(()),
+                        Some(_) => Err(SchedulerError::Backend(
+                            "run is not leased by this worker".to_string(),
+                        )),
+                        None => Err(SchedulerError::NotFound("run not found".to_string())),
+                    }
+                } else {
+                    Ok(())
+                }
+            })
+        })
+        .await
+    }
+
+    async fn resume(&self, run_id: &str) -> Result<(), SchedulerError> {
+        let run_id = run_id.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE run_queue SET status = 'queued'
+                         WHERE run_id = ?1 AND status = 'paused'",
+                        params![run_id],
+                    )
+                    .map_err(scheduler_backend)?;
+                if changed == 0 {
+                    return Err(SchedulerError::Backend("run is not paused".to_string()));
                 }
                 Ok(())
             })
@@ -431,12 +586,26 @@ impl RunScheduler for SqliteRunScheduler {
                 let changed = connection
                     .execute(
                         "UPDATE run_queue SET status = 'cancelled', worker = NULL,
-                            expires_at_ms = NULL WHERE run_id = ?1",
+                            expires_at_ms = NULL
+                         WHERE run_id = ?1
+                           AND status NOT IN ('completed', 'cancelled')",
                         params![run_id],
                     )
                     .map_err(scheduler_backend)?;
                 if changed == 0 {
-                    return Err(SchedulerError::NotFound("run not found".to_string()));
+                    let current: Option<String> = connection
+                        .query_row(
+                            "SELECT status FROM run_queue WHERE run_id = ?1",
+                            params![run_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(scheduler_backend)?;
+                    return match current.as_deref() {
+                        Some("completed" | "cancelled") => Ok(()),
+                        Some(_) => Ok(()),
+                        None => Err(SchedulerError::NotFound("run not found".to_string())),
+                    };
                 }
                 Ok(())
             })
@@ -469,6 +638,7 @@ impl RunScheduler for SqliteRunScheduler {
                         expires_at_ms: expires.unwrap_or_default().max(0) as u64,
                     },
                     "completed" => RunRequestStatus::Completed,
+                    "paused" => RunRequestStatus::Paused,
                     "cancelled" => RunRequestStatus::Cancelled,
                     _ => RunRequestStatus::Queued,
                 }))
@@ -530,6 +700,46 @@ mod tests {
             events.last().unwrap().event,
             RunEventKind::RunFinished { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_scheduler_rejects_expired_and_stale_fences() {
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = SqliteRunScheduler::new(dir.path().join("queue.db")).unwrap();
+        scheduler
+            .enqueue(RunRequest::new("r1", "task"))
+            .await
+            .unwrap();
+        let stale = scheduler
+            .claim("worker-a", Duration::from_millis(10))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert!(scheduler
+            .complete_owned("r1", "worker-a", stale.fence)
+            .await
+            .is_err());
+        assert!(scheduler
+            .pause_owned("r1", "worker-a", stale.fence)
+            .await
+            .is_err());
+
+        let fresh = scheduler
+            .claim("worker-b", Duration::from_millis(500))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fresh.fence > stale.fence);
+        assert!(scheduler
+            .complete_owned("r1", "worker-a", stale.fence)
+            .await
+            .is_err());
+        scheduler
+            .complete_owned("r1", "worker-b", fresh.fence)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

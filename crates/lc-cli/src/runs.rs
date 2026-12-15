@@ -143,6 +143,7 @@ fn status_label(status: RunStatus) -> &'static str {
         RunStatus::Succeeded => "succeeded",
         RunStatus::Failed => "failed",
         RunStatus::Paused => "paused",
+        RunStatus::Cancelled => "cancelled",
         RunStatus::Unknown => "unknown",
     }
 }
@@ -159,6 +160,9 @@ fn event_label(event: &RunEventKind) -> &'static str {
         RunEventKind::ChildSpawned { .. } => "child_spawned",
         RunEventKind::ChildFinished { .. } => "child_finished",
         RunEventKind::RunPaused { .. } => "run_paused",
+        RunEventKind::RunCancelled { .. } => "run_cancelled",
+        RunEventKind::RunResumed { .. } => "run_resumed",
+        RunEventKind::RecoveryDataIncomplete { .. } => "recovery_data_incomplete",
         RunEventKind::RunFinished { .. } => "run_finished",
         RunEventKind::RunFailed { .. } => "run_failed",
         RunEventKind::Custom { .. } => "custom",
@@ -211,6 +215,9 @@ fn event_summary(event: &RunEventKind) -> String {
             ..
         } => format!("child={child_run_id} status={status:?}"),
         RunEventKind::RunPaused { reason } => format!("reason={reason}"),
+        RunEventKind::RunCancelled { reason } => format!("reason={reason}"),
+        RunEventKind::RunResumed { reason } => format!("reason={reason}"),
+        RunEventKind::RecoveryDataIncomplete { reason } => format!("reason={reason}"),
         RunEventKind::RunFinished {
             output, tool_calls, ..
         } => format!("tool_calls={tool_calls} output={output:?}"),

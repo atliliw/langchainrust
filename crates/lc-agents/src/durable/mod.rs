@@ -63,6 +63,8 @@ pub enum RunStatus {
     Failed,
     /// The run paused for a decision (approval or unknown tool outcome).
     Paused,
+    /// The run was cancelled by the caller.
+    Cancelled,
     /// The recorded outcome could not be established.
     Unknown,
 }
@@ -196,6 +198,24 @@ pub enum RunEventKind {
         /// Reason.
         reason: String,
     },
+    /// The run was cancelled by the caller. Terminal for recovery.
+    RunCancelled {
+        /// Reason.
+        reason: String,
+    },
+    /// A paused run was explicitly resumed. Lifecycle event: a later resume
+    /// marker returns the run to `Running`.
+    RunResumed {
+        /// Reason.
+        reason: String,
+    },
+    /// The journal no longer holds recovery-complete data (redaction,
+    /// truncation or pruning). Written by the append path when sanitization
+    /// changes an event.
+    RecoveryDataIncomplete {
+        /// Reason.
+        reason: String,
+    },
     /// The run returned an answer.
     RunFinished {
         /// Final answer.
@@ -313,8 +333,29 @@ pub enum JournalError {
 pub trait RunJournal: Send + Sync {
     /// Appends one event and returns it with its assigned `seq`.
     async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, JournalError>;
+    /// Appends `draft` only when the run has no terminal event yet.
+    ///
+    /// Returns `None` when a terminal (`RunFinished` / `RunFailed` /
+    /// `RunCancelled`) already exists. **Backends must implement this
+    /// atomically**; the default fails closed so a backend that cannot provide
+    /// the guarantee does not silently race.
+    async fn append_if_no_terminal(
+        &self,
+        draft: RunEventDraft,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        let _ = draft;
+        Err(JournalError::Backend(
+            "this journal backend does not implement an atomic terminal append".to_string(),
+        ))
+    }
     /// Loads every event for a run in order.
     async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, JournalError>;
+    /// Stable identifier of the backing store.
+    ///
+    /// Two handles with the same id refer to the same storage. The runtime uses
+    /// it to verify that an executor and the run service share one journal
+    /// (otherwise cancellation and recovery would read different histories).
+    fn store_id(&self) -> String;
     /// Lists every run, oldest first.
     async fn list_runs(&self) -> Result<Vec<RunSummary>, JournalError>;
     /// Lists runs whose last event is not terminal.
@@ -377,7 +418,81 @@ impl RunSummary {
     }
 }
 
-fn status_from_events(events: &[RunEvent]) -> RunStatus {
+pub(crate) fn is_terminal_kind(kind: &RunEventKind) -> bool {
+    matches!(
+        kind,
+        RunEventKind::RunFinished { .. }
+            | RunEventKind::RunFailed { .. }
+            | RunEventKind::RunCancelled { .. }
+    )
+}
+
+/// Returns `true` when the run has history that recovery would need to
+/// rebuild. A run whose only events are `RunStarted` (and annotations) has
+/// nothing to replay, so it can proceed even if its input was redacted.
+pub fn has_recovery_history(events: &[RunEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event.event,
+            RunEventKind::Plan { .. }
+                | RunEventKind::ToolStarted { .. }
+                | RunEventKind::ToolFinished { .. }
+                | RunEventKind::StepApplied { .. }
+                | RunEventKind::ChildSpawned { .. }
+        )
+    })
+}
+
+/// Reports whether a recorded event stream is complete enough to rebuild a
+/// run. Empty histories are complete (the run has not started).
+pub fn readiness_from_events(events: &[RunEvent]) -> RecoveryReadiness {
+    let mut warnings = Vec::new();
+    if events.is_empty() {
+        // A not-yet-started run has no history to be incomplete about.
+        return RecoveryReadiness {
+            complete: true,
+            warnings,
+        };
+    }
+    if events.first().map(|event| event.seq) != Some(0) {
+        warnings.push("journal was pruned: the first recorded event is not seq 0".to_string());
+    }
+    if !events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RunStarted { .. }))
+    {
+        warnings.push("run journal has no RunStarted event".to_string());
+    }
+    if events.windows(2).any(|pair| pair[1].seq != pair[0].seq + 1) {
+        warnings.push("journal has sequence gaps: events were pruned".to_string());
+    }
+    if events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RecoveryDataIncomplete { .. }))
+    {
+        warnings.push(
+            "journal contains redacted or truncated recovery data; a full replay is not possible"
+                .to_string(),
+        );
+    }
+    let truncated = events.iter().any(|event| {
+        serde_json::to_string(&event.event)
+            .map(|text| text.contains("[truncated]"))
+            .unwrap_or(false)
+    });
+    if truncated {
+        warnings.push("one or more payloads were truncated by retention".to_string());
+    }
+    RecoveryReadiness {
+        complete: warnings.is_empty(),
+        warnings,
+    }
+}
+
+/// Derives a run's status from its event stream. Terminal events are sticky;
+/// lifecycle events ignore later annotations. This is the single status
+/// derivation used by `RunHandle`, summaries and the runtime.
+pub fn status_from_events(events: &[RunEvent]) -> RunStatus {
     // Terminal state is sticky. Later annotations (a custom event, a child
     // result restored after the parent finished) must not flip a finished run
     // back to Running.
@@ -393,11 +508,29 @@ fn status_from_events(events: &[RunEvent]) -> RunStatus {
     {
         return RunStatus::Failed;
     }
-    match events.last().map(|event| &event.event) {
-        Some(RunEventKind::RunPaused { .. }) => RunStatus::Paused,
-        Some(_) => RunStatus::Running,
-        None => RunStatus::Unknown,
+    if events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RunCancelled { .. }))
+    {
+        return RunStatus::Cancelled;
     }
+    lifecycle_status(events)
+}
+
+/// Derives status from lifecycle events only, ignoring annotations written
+/// after them (custom events, integrity markers).
+fn lifecycle_status(events: &[RunEvent]) -> RunStatus {
+    for event in events.iter().rev() {
+        match &event.event {
+            RunEventKind::RunPaused { .. } => return RunStatus::Paused,
+            RunEventKind::RunResumed { .. } => return RunStatus::Running,
+            RunEventKind::Custom { .. } | RunEventKind::RecoveryDataIncomplete { .. } => {
+                continue;
+            }
+            _ => return RunStatus::Running,
+        }
+    }
+    RunStatus::Unknown
 }
 
 /// Applies count-based retention while keeping run identity and terminal state.
@@ -424,6 +557,9 @@ pub(crate) fn retain_events(mut events: Vec<RunEvent>, keep: usize) -> Vec<RunEv
                 RunEventKind::RunFinished { .. }
                     | RunEventKind::RunFailed { .. }
                     | RunEventKind::RunPaused { .. }
+                    | RunEventKind::RunCancelled { .. }
+                    | RunEventKind::RunResumed { .. }
+                    | RunEventKind::RecoveryDataIncomplete { .. }
             )
         })
         .cloned();
@@ -441,6 +577,15 @@ pub(crate) fn retain_events(mut events: Vec<RunEvent>, keep: usize) -> Vec<RunEv
     retained
 }
 
+/// Whether a journal is complete enough for replay/fork/recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryReadiness {
+    /// `false` when required history is missing or payloads were truncated.
+    pub complete: bool,
+    /// Human-readable reasons; empty when `complete`.
+    pub warnings: Vec<String>,
+}
+
 /// A run reconstructed from its journal.
 #[derive(Debug, Clone)]
 pub struct ReplayedRun {
@@ -454,6 +599,10 @@ pub struct ReplayedRun {
     pub output: Option<String>,
     /// Every event.
     pub events: Vec<RunEvent>,
+    /// Whether the journal is complete enough to trust as a full replay.
+    pub complete: bool,
+    /// Reasons the replay may be incomplete.
+    pub warnings: Vec<String>,
 }
 
 /// One side of a divergence.
@@ -533,18 +682,44 @@ impl RunHandle {
 
     /// Appends an event using the identity recorded by the first event.
     pub async fn append(&self, event: RunEventKind) -> Result<RunEvent, JournalError> {
+        let original = serde_json::to_string(&event).ok();
         let event = match &self.policy {
             Some(policy) => policy.sanitize(event),
             None => event,
         };
+        let changed = original.is_some()
+            && serde_json::to_string(&event).ok() != original
+            && !matches!(
+                event,
+                RunEventKind::Custom { .. } | RunEventKind::RecoveryDataIncomplete { .. }
+            );
         let events = self.journal.events(&self.run_id).await?;
         let (root, parent) = match events.first() {
             Some(first) => (first.root_run_id.clone(), first.parent_run_id.clone()),
             None => (self.run_id.clone(), None),
         };
-        self.journal
-            .append(RunEventDraft::new(self.run_id.clone(), root, parent, event))
-            .await
+        let appended = if changed {
+            // Marker first: a crash after the marker but before the changed
+            // event is conservative (false "incomplete"), never the reverse.
+            self.journal
+                .append(RunEventDraft::new(
+                    self.run_id.clone(),
+                    root.clone(),
+                    parent.clone(),
+                    RunEventKind::RecoveryDataIncomplete {
+                        reason: "payload redacted or truncated".to_string(),
+                    },
+                ))
+                .await?;
+            self.journal
+                .append(RunEventDraft::new(self.run_id.clone(), root, parent, event))
+                .await?
+        } else {
+            self.journal
+                .append(RunEventDraft::new(self.run_id.clone(), root, parent, event))
+                .await?
+        };
+        Ok(appended)
     }
 
     /// Returns the recorded root and parent ids for this run.
@@ -591,6 +766,7 @@ impl RunHandle {
     /// Rebuilds the run without calling a model or a tool.
     pub async fn replay(&self) -> Result<ReplayedRun, JournalError> {
         let events = self.events().await?;
+        let readiness = readiness_from_events(&events);
         let mut steps = Vec::new();
         let mut output = None;
         for event in &events {
@@ -616,7 +792,14 @@ impl RunHandle {
             steps,
             output,
             events,
+            complete: readiness.complete,
+            warnings: readiness.warnings,
         })
+    }
+
+    /// Reports whether the journal is complete enough to replay, fork or resume.
+    pub async fn recovery_readiness(&self) -> Result<RecoveryReadiness, JournalError> {
+        Ok(readiness_from_events(&self.events().await?))
     }
 
     /// Creates a new run whose applied steps are copied from `from_seq`.
@@ -625,6 +808,14 @@ impl RunHandle {
     /// source run; callers can then drive it with a different prompt/model.
     pub async fn fork(&self, from_seq: u64) -> Result<RunHandle, JournalError> {
         let source = self.events().await?;
+        let readiness = readiness_from_events(&source);
+        if !readiness.complete {
+            return Err(JournalError::Backend(format!(
+                "cannot fork run '{}': {}",
+                self.run_id,
+                readiness.warnings.join("; ")
+            )));
+        }
         if source.is_empty() {
             return Err(JournalError::Backend(format!(
                 "cannot fork run '{}': it has no recorded events",
@@ -674,6 +865,9 @@ impl RunHandle {
                     | RunEventKind::RunFinished { .. }
                     | RunEventKind::RunFailed { .. }
                     | RunEventKind::RunPaused { .. }
+                    | RunEventKind::RunCancelled { .. }
+                    | RunEventKind::RunResumed { .. }
+                    | RunEventKind::RecoveryDataIncomplete { .. }
                     // Child references point at runs that are not copied by a
                     // fork; copying them would create dangling links.
                     | RunEventKind::ChildSpawned { .. }
@@ -834,7 +1028,9 @@ impl RunHandle {
         let has_terminal = child_events.iter().any(|event| {
             matches!(
                 event.event,
-                RunEventKind::RunFinished { .. } | RunEventKind::RunFailed { .. }
+                RunEventKind::RunFinished { .. }
+                    | RunEventKind::RunFailed { .. }
+                    | RunEventKind::RunCancelled { .. }
             )
         });
         if !has_terminal {

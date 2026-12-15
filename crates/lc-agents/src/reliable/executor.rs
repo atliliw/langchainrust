@@ -1,6 +1,6 @@
 use super::{
-    now_ms, OperationRecord, OperationStoreError, ReliableExecutionError, ToolOperationState,
-    ToolOperationStore,
+    now_ms, OperationRecord, OperationStoreError, ReliableExecutionError, RetryRefusalReason,
+    RetryRefused, ToolOperationState, ToolOperationStore,
 };
 use lc_core::tools::{BaseTool, RecoveryResult, ToolError, ToolOperationContext, ToolReliability};
 use lc_shared::decision::content_hash;
@@ -313,14 +313,14 @@ async fn run_claimed(
                         // idempotency key may already be outside the retention
                         // window. Retrying then is a new request at the
                         // provider; keep the operation unknown instead.
-                        if let Some(reason) = retry_window_exhausted(tool, &record, now_ms()) {
+                        if let Some(refusal) = retry_window_exhausted(tool, &record, now_ms()) {
                             let mut next = record.with_state(
                                 ToolOperationState::Unknown,
                                 None,
-                                Some(reason.clone()),
+                                Some(refusal.to_string()),
                             );
                             cas(store, &mut next).await?;
-                            return Err(unknown(reason));
+                            return Err(ReliableExecutionError::RetryRefused(refusal));
                         }
                     }
                     RecoveryResult::ConfirmedFailed {
@@ -385,11 +385,14 @@ async fn run_claimed(
                 // The tool's contract says the same id is safe to retry — but
                 // only while the provider still remembers the id. Once its
                 // declared window is exhausted, a retry is a new operation.
-                if let Some(reason) = retry_window_exhausted(tool, &record, now_ms()) {
-                    let mut next =
-                        record.with_state(ToolOperationState::Unknown, None, Some(reason.clone()));
+                if let Some(refusal) = retry_window_exhausted(tool, &record, now_ms()) {
+                    let mut next = record.with_state(
+                        ToolOperationState::Unknown,
+                        None,
+                        Some(refusal.to_string()),
+                    );
                     cas(store, &mut next).await?;
-                    return Err(unknown(reason));
+                    return Err(ReliableExecutionError::RetryRefused(refusal));
                 }
             }
             ToolReliability::Ordinary => {
@@ -621,7 +624,7 @@ fn compute_retry_deadline_ms(attempt_at_ms: u64, window: Duration) -> u64 {
     attempt_at_ms.saturating_add(effective_ms)
 }
 
-/// Returns a reason when retrying the same operation id is no longer safe.
+/// Returns typed evidence when retrying the same operation id is no longer safe.
 ///
 /// Only retries (`attempts > 0`) are checked. The verdict uses the deadline
 /// stored on the record at the first attempt, never the tool's current window:
@@ -633,26 +636,25 @@ fn retry_window_exhausted(
     tool: &dyn BaseTool,
     record: &OperationRecord,
     now_ms: u64,
-) -> Option<String> {
+) -> Option<RetryRefused> {
     if record.attempts == 0 {
         return None;
     }
     let first = record.first_attempt_at_ms;
     if first != 0 && now_ms < first {
-        return Some(format!(
-            "operation {} first-attempt timestamp is in the future; clock moved \
-             backwards, refusing an idempotent retry",
-            record.operation_id
+        return Some(retry_refused(
+            record,
+            RetryRefusalReason::FirstAttemptInFuture,
+            now_ms,
         ));
     }
     match record.retry_deadline_at_ms {
         Some(deadline) => {
             if now_ms >= deadline {
-                Some(format!(
-                    "operation {} retry deadline {deadline} ms has passed (now \
-                     {now_ms} ms); the provider may no longer de-duplicate the \
-                     original id",
-                    record.operation_id
+                Some(retry_refused(
+                    record,
+                    RetryRefusalReason::DeadlinePassed,
+                    now_ms,
                 ))
             } else {
                 None
@@ -662,14 +664,29 @@ fn retry_window_exhausted(
             if tool.idempotency_window().is_none() {
                 None
             } else {
-                Some(format!(
-                    "operation {} has no stored retry deadline although the tool \
-                     declares an idempotency window; refusing an idempotent retry \
-                     with an unknown key age",
-                    record.operation_id
+                Some(retry_refused(
+                    record,
+                    RetryRefusalReason::MissingDeadline,
+                    now_ms,
                 ))
             }
         }
+    }
+}
+
+fn retry_refused(
+    record: &OperationRecord,
+    reason: RetryRefusalReason,
+    now_ms: u64,
+) -> RetryRefused {
+    RetryRefused {
+        operation_id: record.operation_id.clone(),
+        run_id: record.run_id.clone(),
+        tool_name: record.tool_name.clone(),
+        reason,
+        first_attempt_at_ms: record.first_attempt_at_ms,
+        retry_deadline_at_ms: record.retry_deadline_at_ms,
+        now_ms,
     }
 }
 

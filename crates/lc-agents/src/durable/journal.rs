@@ -13,10 +13,22 @@ use std::time::Duration;
 ///
 /// Nothing survives a process restart; use [`FileRunJournal`] when the run
 /// must be recovered after a crash.
-#[derive(Default)]
 pub struct MemoryRunJournal {
     runs: Mutex<HashMap<String, Vec<RunEvent>>>,
     failpoints: SharedFailpoints,
+    id: u64,
+}
+
+impl Default for MemoryRunJournal {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            runs: Mutex::new(HashMap::new()),
+            failpoints: None,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        }
+    }
 }
 
 impl MemoryRunJournal {
@@ -43,6 +55,10 @@ impl MemoryRunJournal {
 
 #[async_trait]
 impl RunJournal for MemoryRunJournal {
+    fn store_id(&self) -> String {
+        format!("memory:{}", self.id)
+    }
+
     async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, super::JournalError> {
         hit(&self.failpoints, Failpoint::JournalAppendBeforeWrite).map_err(failpoint_error)?;
         let mut event = draft.into_event(0);
@@ -59,6 +75,27 @@ impl RunJournal for MemoryRunJournal {
 
     async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, super::JournalError> {
         Ok(self.runs().get(run_id).cloned().unwrap_or_default())
+    }
+
+    async fn append_if_no_terminal(
+        &self,
+        draft: RunEventDraft,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
+        hit(&self.failpoints, Failpoint::JournalAppendBeforeWrite).map_err(failpoint_error)?;
+        let mut event = draft.into_event(0);
+        let mut runs = self.runs();
+        let events = runs.entry(event.run_id.clone()).or_default();
+        if events
+            .iter()
+            .any(|event| super::is_terminal_kind(&event.event))
+        {
+            return Ok(None);
+        }
+        event.seq = events.last().map(|event| event.seq + 1).unwrap_or(0);
+        events.push(event.clone());
+        drop(runs);
+        hit(&self.failpoints, Failpoint::JournalAppendAfterWrite).map_err(failpoint_error)?;
+        Ok(Some(event))
     }
 
     async fn list_runs(&self) -> Result<Vec<RunSummary>, super::JournalError> {
@@ -176,6 +213,7 @@ impl FileRunJournal {
             }
         };
         let text = String::from_utf8_lossy(&bytes);
+        let ends_with_newline = text.ends_with('\n');
         let lines: Vec<&str> = text
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -184,8 +222,10 @@ impl FileRunJournal {
         for (index, line) in lines.iter().enumerate() {
             match serde_json::from_str::<RunEvent>(line) {
                 Ok(event) => events.push(event),
-                // A crash can leave a torn trailing line; it is not an event.
-                Err(_) if index + 1 == lines.len() => break,
+                // Only a trailing fragment **without** a newline is a torn
+                // write. A newline-terminated corrupt line is data corruption,
+                // not an interrupted append, and must be reported.
+                Err(_) if index + 1 == lines.len() && !ends_with_newline => break,
                 Err(error) => {
                     return Err(super::JournalError::Serde(format!(
                         "parse {} line {}: {error}",
@@ -239,6 +279,10 @@ impl FileRunJournal {
             file.flush().await.map_err(|error| {
                 super::JournalError::Io(format!("flush {}: {error}", path.display()))
             })?;
+            // Durability for power loss: flush only reaches the OS cache.
+            file.sync_all().await.map_err(|error| {
+                super::JournalError::Io(format!("fsync {}: {error}", path.display()))
+            })?;
             return Ok(());
         }
 
@@ -256,14 +300,24 @@ impl FileRunJournal {
     }
 }
 
-#[async_trait]
-impl RunJournal for FileRunJournal {
-    async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, super::JournalError> {
+impl FileRunJournal {
+    async fn append_inner(
+        &self,
+        draft: RunEventDraft,
+        require_no_terminal: bool,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
         hit(&self.failpoints, Failpoint::JournalAppendBeforeWrite).map_err(failpoint_error)?;
         let path = self.path(&draft.run_id)?;
         let _lock = self.lock().await?;
         self.ensure_append_boundary(&path).await?;
         let existing = self.read_path(&path).await?;
+        if require_no_terminal
+            && existing
+                .iter()
+                .any(|event| super::is_terminal_kind(&event.event))
+        {
+            return Ok(None);
+        }
         let seq = existing.last().map(|event| event.seq + 1).unwrap_or(0);
         let event = draft.into_event(seq);
 
@@ -285,10 +339,36 @@ impl RunJournal for FileRunJournal {
         file.flush().await.map_err(|error| {
             super::JournalError::Io(format!("flush {}: {error}", path.display()))
         })?;
+        file.sync_all().await.map_err(|error| {
+            super::JournalError::Io(format!("fsync {}: {error}", path.display()))
+        })?;
         drop(file);
 
         hit(&self.failpoints, Failpoint::JournalAppendAfterWrite).map_err(failpoint_error)?;
-        Ok(event)
+        Ok(Some(event))
+    }
+}
+
+#[async_trait]
+impl RunJournal for FileRunJournal {
+    fn store_id(&self) -> String {
+        // Canonicalize so two handles opened with different relative paths
+        // still compare equal.
+        let dir = self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone());
+        format!("file:{}", dir.display())
+    }
+
+    async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, super::JournalError> {
+        self.append_inner(draft, false)
+            .await?
+            .ok_or_else(|| super::JournalError::Backend("append unexpectedly skipped".to_string()))
+    }
+
+    async fn append_if_no_terminal(
+        &self,
+        draft: RunEventDraft,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
+        self.append_inner(draft, true).await
     }
 
     async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, super::JournalError> {
@@ -346,6 +426,16 @@ impl RunJournal for FileRunJournal {
         tokio::fs::write(&tmp, &bytes).await.map_err(|error| {
             super::JournalError::Io(format!("write {}: {error}", tmp.display()))
         })?;
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .await
+            .map_err(|error| super::JournalError::Io(format!("open {}: {error}", tmp.display())))?
+            .sync_all()
+            .await
+            .map_err(|error| {
+                super::JournalError::Io(format!("fsync {}: {error}", tmp.display()))
+            })?;
         tokio::fs::rename(&tmp, &path).await.map_err(|error| {
             super::JournalError::Io(format!("publish {}: {error}", path.display()))
         })?;

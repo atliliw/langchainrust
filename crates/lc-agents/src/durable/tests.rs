@@ -90,7 +90,7 @@ async fn file_journal_skips_a_torn_trailing_line() {
         .append(true)
         .open(&path)
         .unwrap();
-    writeln!(file, "{{\"run_id\":\"run-1\",\"torn").unwrap();
+    write!(file, "{{\"run_id\":\"run-1\",\"torn").unwrap();
     drop(file);
     let journal: Arc<dyn RunJournal> = Arc::new(FileRunJournal::new(dir.path()).unwrap());
     let events = RunHandle::new(journal, "run-1").events().await.unwrap();
@@ -195,7 +195,7 @@ async fn scheduler_claims_leases_and_reclaims() {
         .unwrap()
         .is_none());
     assert!(!scheduler
-        .heartbeat("r1", "worker-b", Duration::from_millis(50))
+        .heartbeat("r1", "worker-b", claimed.fence, Duration::from_millis(50))
         .await
         .unwrap());
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -206,11 +206,17 @@ async fn scheduler_claims_leases_and_reclaims() {
         .unwrap();
     assert_eq!(reclaimed.run_id, "r1");
     assert!(scheduler
-        .heartbeat("r1", "worker-b", Duration::from_millis(50))
+        .heartbeat("r1", "worker-b", reclaimed.fence, Duration::from_millis(50))
         .await
         .unwrap());
-    assert!(scheduler.complete_owned("r1", "worker-a").await.is_err());
-    scheduler.complete_owned("r1", "worker-b").await.unwrap();
+    assert!(scheduler
+        .complete_owned("r1", "worker-a", claimed.fence)
+        .await
+        .is_err());
+    scheduler
+        .complete_owned("r1", "worker-b", reclaimed.fence)
+        .await
+        .unwrap();
     assert_eq!(
         scheduler.status("r1").await.unwrap(),
         Some(RunRequestStatus::Completed)
@@ -238,6 +244,105 @@ async fn failpoint_aborts_the_append() {
         .await;
     assert!(result.is_err());
     assert!(journal.events("r1").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scheduler_pause_resume_and_terminal_protection() {
+    let scheduler = InProcessScheduler::new();
+    scheduler
+        .enqueue(RunRequest::new("r1", "task"))
+        .await
+        .unwrap();
+    let first = scheduler
+        .claim("worker-a", Duration::from_millis(500))
+        .await
+        .unwrap()
+        .unwrap();
+
+    scheduler
+        .pause_owned("r1", "worker-a", first.fence)
+        .await
+        .unwrap();
+    assert_eq!(
+        scheduler.status("r1").await.unwrap(),
+        Some(RunRequestStatus::Paused)
+    );
+    assert!(scheduler
+        .claim("worker-b", Duration::from_millis(500))
+        .await
+        .unwrap()
+        .is_none());
+
+    scheduler.resume("r1").await.unwrap();
+    let resumed = scheduler
+        .claim("worker-c", Duration::from_millis(500))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.run_id, "r1");
+    scheduler.cancel("r1").await.unwrap();
+    assert!(
+        scheduler
+            .complete_owned("r1", "worker-c", resumed.fence)
+            .await
+            .is_err(),
+        "a cancelled run must not be overwritten as completed"
+    );
+    assert_eq!(
+        scheduler.status("r1").await.unwrap(),
+        Some(RunRequestStatus::Cancelled)
+    );
+}
+
+#[tokio::test]
+async fn expired_lease_cannot_complete_or_pause() {
+    let scheduler = InProcessScheduler::new();
+    scheduler
+        .enqueue(RunRequest::new("r1", "task"))
+        .await
+        .unwrap();
+    let stale = scheduler
+        .claim("worker-a", Duration::from_millis(10))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    assert!(
+        scheduler
+            .complete_owned("r1", "worker-a", stale.fence)
+            .await
+            .is_err(),
+        "an expired lease must not complete the run"
+    );
+    assert!(
+        scheduler
+            .pause_owned("r1", "worker-a", stale.fence)
+            .await
+            .is_err(),
+        "an expired lease must not pause the run"
+    );
+    assert!(!scheduler
+        .heartbeat("r1", "worker-a", stale.fence, Duration::from_millis(50))
+        .await
+        .unwrap());
+
+    let fresh = scheduler
+        .claim("worker-b", Duration::from_millis(500))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        scheduler
+            .complete_owned("r1", "worker-a", stale.fence)
+            .await
+            .is_err(),
+        "a stale fencing generation must not complete the new lease"
+    );
+    scheduler
+        .complete_owned("r1", "worker-b", fresh.fence)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -837,9 +942,13 @@ async fn record_policy_filters_event_categories_but_keeps_lifecycle() {
         .events()
         .await
         .unwrap();
-    assert_eq!(events.len(), 2);
-    assert!(matches!(events[0].event, RunEventKind::RunStarted { .. }));
-    assert!(matches!(events[1].event, RunEventKind::RunFinished { .. }));
+    assert_eq!(events.len(), 3);
+    assert!(matches!(
+        events[0].event,
+        RunEventKind::RecoveryDataIncomplete { .. }
+    ));
+    assert!(matches!(events[1].event, RunEventKind::RunStarted { .. }));
+    assert!(matches!(events[2].event, RunEventKind::RunFinished { .. }));
 }
 
 #[tokio::test]
@@ -1059,6 +1168,34 @@ async fn file_journal_recovers_from_a_torn_line_without_newline() {
 }
 
 #[tokio::test]
+async fn file_journal_rejects_a_corrupt_newline_terminated_line() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal: Arc<dyn RunJournal> = Arc::new(FileRunJournal::new(dir.path()).unwrap());
+    seeded(Arc::clone(&journal)).await;
+
+    // A newline-terminated corrupt line is data corruption, not a torn append.
+    let path = dir.path().join("run-1.jsonl");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(file, "{{\"run_id\":\"run-1\",\"corrupt\":true}}").unwrap();
+    drop(file);
+
+    let reopened: Arc<dyn RunJournal> = Arc::new(FileRunJournal::new(dir.path()).unwrap());
+    assert!(reopened.events("run-1").await.is_err());
+    let handle = RunHandle::new(reopened, "run-1");
+    assert!(handle
+        .append(RunEventKind::RunPaused {
+            reason: "should not append".to_string(),
+        })
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn memory_journal_seq_stays_monotonic_after_prune() {
     let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
     seeded(Arc::clone(&journal)).await;
@@ -1086,6 +1223,53 @@ async fn terminal_status_is_sticky_after_later_annotations() {
         .unwrap();
     assert_eq!(handle.status().await.unwrap(), RunStatus::Succeeded);
     assert!(journal.unfinished_runs().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pruned_journal_reports_incomplete_and_fork_refuses() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let handle = seeded(Arc::clone(&journal)).await;
+    journal.prune("run-1", 2).await.unwrap();
+
+    let readiness = handle.recovery_readiness().await.unwrap();
+    assert!(!readiness.complete);
+    assert!(readiness
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("sequence gaps")));
+    assert!(!handle.replay().await.unwrap().complete);
+    assert!(handle.fork(0).await.is_err());
+}
+
+#[tokio::test]
+async fn truncated_payloads_mark_replay_incomplete() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let executor = crate::executor::AgentExecutor::new(
+        Arc::new(SecretAgent),
+        vec![Arc::new(EchoTool {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })],
+    )
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("truncated-run")
+    .with_durable_policy(DurablePolicy {
+        retention: RetentionPolicy {
+            max_payload_chars: Some(5),
+            max_events_per_run: None,
+        },
+        ..Default::default()
+    });
+
+    executor.invoke("hi".to_string()).await.unwrap();
+    let replay = RunHandle::new(journal, "truncated-run")
+        .replay()
+        .await
+        .unwrap();
+    assert!(!replay.complete);
+    assert!(replay
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("truncated")));
 }
 
 #[tokio::test]
@@ -1148,6 +1332,277 @@ async fn planned_actions_without_a_provider_id_get_a_stable_one() {
     )));
 }
 
+#[tokio::test]
+async fn recovery_rejects_an_incomplete_journal() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let handle = RunHandle::new(Arc::clone(&journal), "incomplete-run");
+    handle
+        .append(RunEventKind::RunStarted {
+            input: "secret input".to_string(),
+            agent: None,
+            fork_of: None,
+        })
+        .await
+        .unwrap();
+    handle
+        .append(RunEventKind::RecoveryDataIncomplete {
+            reason: "test marker".to_string(),
+        })
+        .await
+        .unwrap();
+    // Recovery history that would have to be rebuilt from redacted data.
+    handle
+        .append(RunEventKind::Plan {
+            iteration: 0,
+            actions: vec![action("echo", "hi")],
+            output: None,
+        })
+        .await
+        .unwrap();
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executor = crate::executor::AgentExecutor::new(
+        Arc::new(ScriptedAgent),
+        vec![Arc::new(EchoTool {
+            calls: Arc::clone(&calls),
+        })],
+    )
+    .with_durable_journal(journal)
+    .with_durable_run_id("incomplete-run");
+
+    let result = executor.invoke("hi".to_string()).await;
+    assert!(matches!(
+        result,
+        Err(crate::executor::AgentError::Resume(_))
+    ));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn append_if_no_terminal_has_one_winner() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    RunHandle::new(Arc::clone(&journal), "atomic-run")
+        .append(RunEventKind::RunStarted {
+            input: "x".to_string(),
+            agent: None,
+            fork_of: None,
+        })
+        .await
+        .unwrap();
+
+    let finished = RunEventDraft::new(
+        "atomic-run",
+        "atomic-run",
+        None,
+        RunEventKind::RunFinished {
+            output: "ok".to_string(),
+            tool_calls: 0,
+            tokens: None,
+        },
+    );
+    let failed = RunEventDraft::new(
+        "atomic-run",
+        "atomic-run",
+        None,
+        RunEventKind::RunFailed {
+            error: "boom".to_string(),
+        },
+    );
+    let (left, right) = tokio::join!(
+        journal.append_if_no_terminal(finished),
+        journal.append_if_no_terminal(failed)
+    );
+    let winners = [left.unwrap().is_some(), right.unwrap().is_some()]
+        .into_iter()
+        .filter(|won| *won)
+        .count();
+    assert_eq!(winners, 1);
+}
+
+#[tokio::test]
+async fn annotation_after_pause_does_not_change_status() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let handle = RunHandle::new(Arc::clone(&journal), "paused-run");
+    handle
+        .append(RunEventKind::RunStarted {
+            input: "x".to_string(),
+            agent: None,
+            fork_of: None,
+        })
+        .await
+        .unwrap();
+    handle
+        .append(RunEventKind::RunPaused {
+            reason: "waiting".to_string(),
+        })
+        .await
+        .unwrap();
+    handle
+        .append(RunEventKind::RecoveryDataIncomplete {
+            reason: "marker".to_string(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(handle.status().await.unwrap(), RunStatus::Paused);
+    assert!(journal
+        .unfinished_runs()
+        .await
+        .unwrap()
+        .iter()
+        .all(|summary| summary.run_id != "paused-run"));
+}
+
+#[tokio::test]
+async fn executor_does_not_append_a_second_terminal_event() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let handle = RunHandle::new(Arc::clone(&journal), "cancelled-run");
+    handle
+        .append(RunEventKind::RunStarted {
+            input: "x".to_string(),
+            agent: None,
+            fork_of: None,
+        })
+        .await
+        .unwrap();
+    handle
+        .append(RunEventKind::RunCancelled {
+            reason: "caller cancelled".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let executor = crate::executor::AgentExecutor::new(
+        Arc::new(ScriptedAgent),
+        vec![Arc::new(EchoTool {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })],
+    )
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("cancelled-run");
+    assert!(executor.invoke("hi".to_string()).await.is_err());
+
+    let events = handle.events().await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event.event,
+                RunEventKind::RunFinished { .. }
+                    | RunEventKind::RunFailed { .. }
+                    | RunEventKind::RunCancelled { .. }
+            ))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn marker_only_journal_is_not_treated_as_fresh() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let handle = RunHandle::new(Arc::clone(&journal), "marker-only");
+    handle
+        .append(RunEventKind::RunStarted {
+            input: "secret".to_string(),
+            agent: None,
+            fork_of: None,
+        })
+        .await
+        .unwrap();
+    handle
+        .append(RunEventKind::RecoveryDataIncomplete {
+            reason: "input redacted".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executor = crate::executor::AgentExecutor::new(
+        Arc::new(ScriptedAgent),
+        vec![Arc::new(EchoTool {
+            calls: Arc::clone(&calls),
+        })],
+    )
+    .with_durable_journal(journal)
+    .with_durable_run_id("marker-only");
+
+    let result = executor.invoke("hi".to_string()).await;
+    assert!(matches!(
+        result,
+        Err(crate::executor::AgentError::Resume(_))
+    ));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn disabling_recovery_events_marks_the_journal_incomplete() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let executor = crate::executor::AgentExecutor::new(
+        Arc::new(ScriptedAgent),
+        vec![Arc::new(EchoTool {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })],
+    )
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("filtered-run")
+    .with_durable_policy(DurablePolicy {
+        record: RecordPolicy {
+            plans: false,
+            tool_events: false,
+            steps: false,
+            approvals: true,
+            child_runs: true,
+        },
+        ..Default::default()
+    });
+
+    executor.invoke("hi".to_string()).await.unwrap();
+    let readiness = RunHandle::new(journal, "filtered-run")
+        .recovery_readiness()
+        .await
+        .unwrap();
+    assert!(!readiness.complete);
+    assert!(readiness
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("redacted or truncated")));
+}
+
+#[tokio::test]
+async fn cancellation_before_run_start_blocks_the_start_event() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let cancelled = journal
+        .append_if_no_terminal(RunEventDraft::new(
+            "race-run",
+            "race-run",
+            None,
+            RunEventKind::RunCancelled {
+                reason: "cancelled before start".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(cancelled.is_some());
+
+    let started = journal
+        .append_if_no_terminal(RunEventDraft::new(
+            "race-run",
+            "race-run",
+            None,
+            RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(started.is_none(), "a cancelled run must not start");
+    let events = journal.events("race-run").await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0].event, RunEventKind::RunCancelled { .. }));
+}
+
 struct FailHandler;
 
 #[async_trait::async_trait]
@@ -1164,6 +1619,7 @@ async fn unknown_policy_decides_pause_fail_or_callback() {
         tool: "t",
         operation_id: "o",
         message: "m",
+        refusal: None,
     };
     assert_eq!(
         UnknownPolicy::Pause.decide(&context).await,
@@ -1178,6 +1634,49 @@ async fn unknown_policy_decides_pause_fail_or_callback() {
             .decide(&context)
             .await,
         UnknownDecision::Fail
+    );
+}
+
+struct RefusalHandler;
+
+#[async_trait::async_trait]
+impl UnknownHandler for RefusalHandler {
+    async fn on_unknown(&self, context: &UnknownContext<'_>) -> UnknownDecision {
+        let refusal = context
+            .refusal
+            .expect("a typed retry refusal must reach the policy");
+        assert_eq!(
+            refusal.reason,
+            crate::reliable::RetryRefusalReason::DeadlinePassed
+        );
+        UnknownDecision::Pause
+    }
+}
+
+#[tokio::test]
+async fn unknown_context_carries_a_typed_retry_refusal() {
+    let refusal = crate::reliable::RetryRefused {
+        operation_id: "o".to_string(),
+        run_id: "r".to_string(),
+        tool_name: "t".to_string(),
+        reason: crate::reliable::RetryRefusalReason::DeadlinePassed,
+        first_attempt_at_ms: 1_000,
+        retry_deadline_at_ms: Some(2_000),
+        now_ms: 3_000,
+    };
+    let message = refusal.to_string();
+    let context = UnknownContext {
+        run_id: "r",
+        tool: "t",
+        operation_id: "o",
+        message: &message,
+        refusal: Some(&refusal),
+    };
+    assert_eq!(
+        UnknownPolicy::Callback(Arc::new(RefusalHandler))
+            .decide(&context)
+            .await,
+        UnknownDecision::Pause
     );
 }
 
