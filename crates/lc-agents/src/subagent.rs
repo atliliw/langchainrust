@@ -195,7 +195,9 @@ impl BaseTool for SubagentTool {
         self.run_with_stable_id(Some(&context.tool_call_id), input)
             .await
     }
+}
 
+impl SubagentTool {
     async fn run_with_stable_id(
         &self,
         call_id: Option<&str>,
