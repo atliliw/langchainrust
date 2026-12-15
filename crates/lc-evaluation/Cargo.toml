@@ -22,9 +22,9 @@ regex = "1"
 # B9 (0.22.4): auto-generated eval run id (join key to traces).
 uuid = { version = "1.10", features = ["v4"] }
 # Optional: flags low-confidence spans in a generated answer from its token
-# logprobs (`HallucinationSpanEvaluator`). Needs rustc >= 1.88, so it stays
-# behind a feature like the other dependencies above the 1.85 MSRV.
-llm-token-visualizer = { version = "0.6", default-features = false, optional = true }
+# logprobs (`HallucinationSpanEvaluator`). Optional; llm-token-visualizer 0.7.2+
+# builds on the 1.85 MSRV.
+llm-token-visualizer = { version = "0.7.2", default-features = false, optional = true }
 
 [features]
 default = []

@@ -49,7 +49,7 @@ sse-server = ["dep:axum", "dep:tower-http", "dep:tower"]
 # OpenAI-compatible HTTP surface: `/v1/models` + `/v1/chat/completions`.
 openai-server = ["dep:axum", "dep:tower"]
 # Zero-extra-call CRAG answer confidence from token logprobs (forwards
-# `lc-rag/hallucination-spans`; needs rustc >= 1.88 for llm-token-visualizer).
+# `lc-rag/hallucination-spans`; builds on the 1.85 MSRV).
 hallucination-spans = ["lc-rag/hallucination-spans"]
 # SQLite-backed ToolOperationStore for multi-process recovery on one host.
 sqlite-store = ["dep:rusqlite"]

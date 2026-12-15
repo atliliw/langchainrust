@@ -41,7 +41,7 @@ futures-util = "0.3"
 
 # Optional: zero-extra-call answer confidence from the answer's own token
 # logprobs (`RAGPipeline::query_with_confidence`). Pulls lc-evaluation's
-# `hallucination-spans` feature (llm-token-visualizer, rustc >= 1.88).
+# `hallucination-spans` feature (llm-token-visualizer; builds on the 1.85 MSRV).
 lc-evaluation = { path = "../lc-evaluation", version = "0.35.0", default-features = false, optional = true }
 
 [features]
