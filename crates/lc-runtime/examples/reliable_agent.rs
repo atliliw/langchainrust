@@ -29,7 +29,7 @@ use lc_core::{
 use lc_runtime::{AgentExecutorFactory, AgentExecutorRunner, RunService};
 
 const CHILD_DIR: &str = "LC_RELIABLE_AGENT_EXAMPLE_CHILD_DIR";
-// Run checkpoint recovery currently requires UUID-formatted run ids.
+// Fixed IDs make the two independent example runs easy to distinguish.
 const NORMAL_RUN: &str = "00000000-0000-4000-8000-000000000001";
 const CRASH_RUN: &str = "00000000-0000-4000-8000-000000000002";
 // Short leases make this local demo finish quickly; choose production values
