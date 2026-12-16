@@ -145,24 +145,13 @@ rustdoc_gate() {
 run "rustdoc -D warnings --no-deps" rustdoc_gate
 
 # ---- 6. semver-checks -----------------------------------------------------
-# Local mode uses --default-features: cargo-semver-checks re-resolves deps in a
-# temporary project outside the repo (ignoring Cargo.lock), so the
-# feature-gated sqlx may jump to 0.9.0 (rustc ≥ 1.94) and fail to build on the
-# local 1.93 toolchain. --default-features avoids pgvector-storage→sqlx and
-# local-embeddings→ort-sys, sidestepping the local toolchain blind spot.
-# CI (cd.yml pre-publish, ubuntu + new stable) runs --all-features to cover
-# feature-gated APIs.
+# cargo-semver-checks 0.50 removed --exclude-features. Use default features in
+# both local and CI runs: the default graph avoids pgvector-storage → sqlx 0.8
+# rustdoc E0277 and computer-native → libdbus-sys, neither of which is a semver
+# concern. Feature-gated API coverage is provided by clippy/doc's all-features
+# gate instead.
 SEMVER_FEATURES=(--default-features)
-if [ "$ALL_FEATURES" = true ]; then SEMVER_FEATURES=(--all-features); fi
-# Under all-features, semver-checks docs every crate and trips on features that
-# cannot build on the runner / break rustdoc, none of which is semver-relevant:
-#   - pgvector-storage / checkpoint-postgres → sqlx-postgres 0.8.0 rustdoc E0277
-#     (sqlx cannot be pinned higher; same exclusion policy as the rustdoc step);
-#   - computer-native → libdbus-sys build fails (needs system dbus dev libs).
 SEMVER_EXCLUDE=()
-if [ "$ALL_FEATURES" = true ]; then
-  SEMVER_EXCLUDE=(--exclude-features pgvector-storage,checkpoint-postgres,computer-native)
-fi
 
 if [ "${SKIP_SEMVER:-0}" = "1" ]; then
   warn "SKIP_SEMVER=1: skipping semver-checks"
