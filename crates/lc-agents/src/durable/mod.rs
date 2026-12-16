@@ -112,6 +112,13 @@ pub enum RunEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fork_of: Option<String>,
     },
+    /// A worker claimed the run with a fencing generation.
+    RunClaimed {
+        /// Worker that owns the lease.
+        worker: String,
+        /// Fencing generation returned by `claim`.
+        fence: u64,
+    },
     /// One planning round decided an action, a batch, or the final answer.
     Plan {
         /// Zero-based iteration index.
@@ -348,6 +355,30 @@ pub trait RunJournal: Send + Sync {
             "this journal backend does not implement an atomic terminal append".to_string(),
         ))
     }
+    /// Appends an event only when the latest `RunClaimed` event carries `fence`
+    /// and no terminal event exists. This binds a worker's write to its lease.
+    async fn append_fenced(
+        &self,
+        draft: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        let _ = (draft, fence);
+        Err(JournalError::Backend(
+            "this journal backend does not implement fenced appends".to_string(),
+        ))
+    }
+    /// Records a claim only when its fencing generation is newer than every
+    /// claim already in the journal. Returns `None` for a stale worker.
+    async fn append_claim(
+        &self,
+        draft: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        let _ = (draft, fence);
+        Err(JournalError::Backend(
+            "this journal backend does not implement claim fencing".to_string(),
+        ))
+    }
     /// Loads every event for a run in order.
     async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, JournalError>;
     /// Stable identifier of the backing store.
@@ -425,6 +456,14 @@ pub(crate) fn is_terminal_kind(kind: &RunEventKind) -> bool {
             | RunEventKind::RunFailed { .. }
             | RunEventKind::RunCancelled { .. }
     )
+}
+
+/// Fencing generation of the most recent claim, if any.
+pub(crate) fn latest_claim_fence(events: &[RunEvent]) -> Option<u64> {
+    events.iter().rev().find_map(|event| match &event.event {
+        RunEventKind::RunClaimed { fence, .. } => Some(*fence),
+        _ => None,
+    })
 }
 
 /// Returns `true` when the run has history that recovery would need to
@@ -548,6 +587,8 @@ pub(crate) fn retain_events(mut events: Vec<RunEvent>, keep: usize) -> Vec<RunEv
         .iter()
         .find(|event| matches!(event.event, RunEventKind::RunStarted { .. }))
         .cloned();
+    // Only real terminal states may define the run outcome. Integrity markers
+    // and pause/resume events are annotations, not a successful end.
     let terminal = events
         .iter()
         .rev()
@@ -556,12 +597,14 @@ pub(crate) fn retain_events(mut events: Vec<RunEvent>, keep: usize) -> Vec<RunEv
                 event.event,
                 RunEventKind::RunFinished { .. }
                     | RunEventKind::RunFailed { .. }
-                    | RunEventKind::RunPaused { .. }
                     | RunEventKind::RunCancelled { .. }
-                    | RunEventKind::RunResumed { .. }
-                    | RunEventKind::RecoveryDataIncomplete { .. }
             )
         })
+        .cloned();
+    let incomplete = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.event, RunEventKind::RecoveryDataIncomplete { .. }))
         .cloned();
     let mut retained: Vec<RunEvent> = events.drain(events.len() - keep..).collect();
     if let Some(started) = first_started {
@@ -570,10 +613,17 @@ pub(crate) fn retain_events(mut events: Vec<RunEvent>, keep: usize) -> Vec<RunEv
         }
     }
     if let Some(terminal) = terminal {
-        if retained.last().map(|event| event.seq) != Some(terminal.seq) {
+        if !retained.iter().any(|event| event.seq == terminal.seq) {
             retained.push(terminal);
         }
     }
+    if let Some(incomplete) = incomplete {
+        if !retained.iter().any(|event| event.seq == incomplete.seq) {
+            retained.push(incomplete);
+        }
+    }
+    retained.sort_by_key(|event| event.seq);
+    retained.dedup_by_key(|event| event.seq);
     retained
 }
 

@@ -98,6 +98,52 @@ impl RunJournal for MemoryRunJournal {
         Ok(Some(event))
     }
 
+    async fn append_fenced(
+        &self,
+        draft: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
+        hit(&self.failpoints, Failpoint::JournalAppendBeforeWrite).map_err(failpoint_error)?;
+        let mut event = draft.into_event(0);
+        let mut runs = self.runs();
+        let events = runs.entry(event.run_id.clone()).or_default();
+        if super::latest_claim_fence(events) != Some(fence)
+            || events
+                .iter()
+                .any(|event| super::is_terminal_kind(&event.event))
+        {
+            return Ok(None);
+        }
+        event.seq = events.last().map(|event| event.seq + 1).unwrap_or(0);
+        events.push(event.clone());
+        drop(runs);
+        hit(&self.failpoints, Failpoint::JournalAppendAfterWrite).map_err(failpoint_error)?;
+        Ok(Some(event))
+    }
+
+    async fn append_claim(
+        &self,
+        draft: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
+        hit(&self.failpoints, Failpoint::JournalAppendBeforeWrite).map_err(failpoint_error)?;
+        let mut event = draft.into_event(0);
+        let mut runs = self.runs();
+        let events = runs.entry(event.run_id.clone()).or_default();
+        if super::latest_claim_fence(events).is_some_and(|current| fence <= current)
+            || events
+                .iter()
+                .any(|event| super::is_terminal_kind(&event.event))
+        {
+            return Ok(None);
+        }
+        event.seq = events.last().map(|event| event.seq + 1).unwrap_or(0);
+        events.push(event.clone());
+        drop(runs);
+        hit(&self.failpoints, Failpoint::JournalAppendAfterWrite).map_err(failpoint_error)?;
+        Ok(Some(event))
+    }
+
     async fn list_runs(&self) -> Result<Vec<RunSummary>, super::JournalError> {
         let runs = self.runs();
         let mut summaries: Vec<RunSummary> = runs
@@ -305,6 +351,8 @@ impl FileRunJournal {
         &self,
         draft: RunEventDraft,
         require_no_terminal: bool,
+        fence: Option<u64>,
+        newer_fence: bool,
     ) -> Result<Option<RunEvent>, super::JournalError> {
         hit(&self.failpoints, Failpoint::JournalAppendBeforeWrite).map_err(failpoint_error)?;
         let path = self.path(&draft.run_id)?;
@@ -317,6 +365,17 @@ impl FileRunJournal {
                 .any(|event| super::is_terminal_kind(&event.event))
         {
             return Ok(None);
+        }
+        if let Some(fence) = fence {
+            let latest = super::latest_claim_fence(&existing);
+            let accepted = if newer_fence {
+                latest.is_none_or(|current| fence > current)
+            } else {
+                latest == Some(fence)
+            };
+            if !accepted {
+                return Ok(None);
+            }
         }
         let seq = existing.last().map(|event| event.seq + 1).unwrap_or(0);
         let event = draft.into_event(seq);
@@ -359,7 +418,7 @@ impl RunJournal for FileRunJournal {
     }
 
     async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, super::JournalError> {
-        self.append_inner(draft, false)
+        self.append_inner(draft, false, None, false)
             .await?
             .ok_or_else(|| super::JournalError::Backend("append unexpectedly skipped".to_string()))
     }
@@ -368,7 +427,23 @@ impl RunJournal for FileRunJournal {
         &self,
         draft: RunEventDraft,
     ) -> Result<Option<RunEvent>, super::JournalError> {
-        self.append_inner(draft, true).await
+        self.append_inner(draft, true, None, false).await
+    }
+
+    async fn append_fenced(
+        &self,
+        draft: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
+        self.append_inner(draft, true, Some(fence), false).await
+    }
+
+    async fn append_claim(
+        &self,
+        draft: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
+        self.append_inner(draft, true, Some(fence), true).await
     }
 
     async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, super::JournalError> {

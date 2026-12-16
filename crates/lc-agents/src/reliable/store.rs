@@ -265,12 +265,32 @@ impl FileToolOperationStore {
         tokio::fs::write(&tmp, &bytes).await.map_err(|error| {
             OperationStoreError::Backend(format!("write {}: {error}", tmp.display()))
         })?;
+        // A successful return must survive power loss, not only a process kill.
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .await
+            .map_err(|error| {
+                OperationStoreError::Backend(format!("open {}: {error}", tmp.display()))
+            })?
+            .sync_all()
+            .await
+            .map_err(|error| {
+                OperationStoreError::Backend(format!("fsync {}: {error}", tmp.display()))
+            })?;
         if let Err(error) = tokio::fs::rename(&tmp, &path).await {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(OperationStoreError::Backend(format!(
                 "publish {}: {error}",
                 path.display()
             )));
+        }
+        // Persist the directory entry on platforms that support it.
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = tokio::fs::File::open(&self.dir).await {
+                let _ = dir.sync_all().await;
+            }
         }
         Ok(())
     }

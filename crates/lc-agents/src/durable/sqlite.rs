@@ -184,6 +184,97 @@ impl RunJournal for SqliteRunJournal {
         .await
     }
 
+    async fn append_fenced(
+        &self,
+        draft: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        self.run(move |journal| {
+            journal.with_connection(|connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(backend)?;
+                let events = load_events(&transaction, &draft.run_id)?;
+                if super::latest_claim_fence(&events) != Some(fence)
+                    || events
+                        .iter()
+                        .any(|event| super::is_terminal_kind(&event.event))
+                {
+                    transaction.commit().map_err(backend)?;
+                    return Ok(None);
+                }
+                let next = events.last().map(|event| event.seq + 1).unwrap_or(0);
+                let event = draft.clone().into_event(next);
+                let data = serde_json::to_string(&event)
+                    .map_err(|error| JournalError::Serde(error.to_string()))?;
+                transaction
+                    .execute(
+                        "INSERT INTO run_events
+                            (run_id, seq, at_ms, root_run_id, parent_run_id, data)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            event.run_id,
+                            event.seq as i64,
+                            event.at_ms as i64,
+                            event.root_run_id,
+                            event.parent_run_id,
+                            data
+                        ],
+                    )
+                    .map_err(backend)?;
+                transaction.commit().map_err(backend)?;
+                Ok(Some(event))
+            })
+        })
+        .await
+    }
+
+    async fn append_claim(
+        &self,
+        draft: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        self.run(move |journal| {
+            journal.with_connection(|connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(backend)?;
+                let events = load_events(&transaction, &draft.run_id)?;
+                let latest = super::latest_claim_fence(&events);
+                if latest.is_some_and(|current| fence <= current)
+                    || events
+                        .iter()
+                        .any(|event| super::is_terminal_kind(&event.event))
+                {
+                    transaction.commit().map_err(backend)?;
+                    return Ok(None);
+                }
+                let next = events.last().map(|event| event.seq + 1).unwrap_or(0);
+                let event = draft.clone().into_event(next);
+                let data = serde_json::to_string(&event)
+                    .map_err(|error| JournalError::Serde(error.to_string()))?;
+                transaction
+                    .execute(
+                        "INSERT INTO run_events
+                            (run_id, seq, at_ms, root_run_id, parent_run_id, data)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            event.run_id,
+                            event.seq as i64,
+                            event.at_ms as i64,
+                            event.root_run_id,
+                            event.parent_run_id,
+                            data
+                        ],
+                    )
+                    .map_err(backend)?;
+                transaction.commit().map_err(backend)?;
+                Ok(Some(event))
+            })
+        })
+        .await
+    }
+
     async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, JournalError> {
         let run_id = run_id.to_string();
         self.run(move |journal| {

@@ -105,7 +105,45 @@ local processes.
 
 `RunRunner` is the extension point: implement it to execute an
 `AgentExecutor` (with the run id as its durable run id) instead of a bare
-`ChatBackend`.
+`ChatBackend`. For an agent-backed run, use `AgentExecutorRunner`:
+
+```rust
+use std::sync::Arc;
+use lc_agents::durable::FileRunJournal;
+use lc_runtime::{AgentExecutorRunner, RunService};
+
+let journal = Arc::new(FileRunJournal::new("./runs")?);
+let runner = Arc::new(AgentExecutorRunner::new(
+    journal.clone(),
+    Arc::new(|run_id: &str| {
+        Ok(Arc::new(
+            AgentExecutor::new(agent.clone(), tools.clone())
+                .with_durable_journal(Arc::clone(&journal))
+                .with_durable_run_id(run_id),
+        ))
+    }),
+));
+let service = Arc::new(RunService::try_new(journal, scheduler, runner)?);
+```
+
+The factory must return a fresh executor that uses the **same journal and run
+id**; the runner validates both and attaches the scheduler's fencing generation
+before the agent starts. `RunService::try_new` also rejects a runner whose
+journal store id differs from the service's journal.
+
+`/v1/runs` is opt-in: `RuntimeState::new` starts with no run service. Attach one
+with `.with_runs(service)` and start a worker with `spawn_worker()`. Submitting,
+cancelling and resuming follow these rules:
+
+- `submit_with_id` rejects an id that is already queued, leased or terminal.
+- `cancel` returns `NotFound` when neither the journal nor the queue knows the
+  id; it persists `RunCancelled` even before `RunStarted`.
+- `resume` only accepts a paused queue entry and updates the queue before
+  writing `RunResumed`.
+
+SSE streams deliver the first event (`seq = 0`) when no cursor is supplied, and
+close when the run reaches a terminal status even if annotations were appended
+after it.
 
 ## Sessions
 

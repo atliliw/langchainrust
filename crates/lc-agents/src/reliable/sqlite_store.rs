@@ -40,7 +40,7 @@ impl SqliteToolOperationStore {
             connection
                 .execute_batch(
                     "PRAGMA journal_mode=WAL;
-                     PRAGMA synchronous=NORMAL;
+                     PRAGMA synchronous=FULL;
                      CREATE TABLE IF NOT EXISTS tool_operations (
                          operation_id TEXT PRIMARY KEY,
                          run_id TEXT NOT NULL,

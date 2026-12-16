@@ -1603,6 +1603,157 @@ async fn cancellation_before_run_start_blocks_the_start_event() {
     assert!(matches!(events[0].event, RunEventKind::RunCancelled { .. }));
 }
 
+#[tokio::test]
+async fn stale_fencing_generation_cannot_start_or_finish() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let claim = |fence: u64| {
+        RunEventDraft::new(
+            "fenced-run",
+            "fenced-run",
+            None,
+            RunEventKind::RunClaimed {
+                worker: "worker-a".to_string(),
+                fence,
+            },
+        )
+    };
+    assert!(journal.append_claim(claim(1), 1).await.unwrap().is_some());
+    assert!(journal
+        .append_fenced(
+            RunEventDraft::new(
+                "fenced-run",
+                "fenced-run",
+                None,
+                RunEventKind::RunStarted {
+                    input: "x".to_string(),
+                    agent: None,
+                    fork_of: None,
+                },
+            ),
+            1,
+        )
+        .await
+        .unwrap()
+        .is_some());
+    // A new worker takes over with a higher fence.
+    assert!(journal.append_claim(claim(2), 2).await.unwrap().is_some());
+    assert!(journal
+        .append_fenced(
+            RunEventDraft::new(
+                "fenced-run",
+                "fenced-run",
+                None,
+                RunEventKind::RunFinished {
+                    output: "stale".to_string(),
+                    tool_calls: 0,
+                    tokens: None,
+                },
+            ),
+            1,
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(journal.append_claim(claim(1), 1).await.unwrap().is_none());
+    assert!(journal
+        .append_fenced(
+            RunEventDraft::new(
+                "fenced-run",
+                "fenced-run",
+                None,
+                RunEventKind::RunFinished {
+                    output: "fresh".to_string(),
+                    tool_calls: 0,
+                    tokens: None,
+                },
+            ),
+            2,
+        )
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn pruning_after_a_terminal_keeps_the_terminal_and_marker() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let handle = RunHandle::new(Arc::clone(&journal), "pruned-terminal");
+    handle
+        .append(RunEventKind::RunStarted {
+            input: "x".to_string(),
+            agent: None,
+            fork_of: None,
+        })
+        .await
+        .unwrap();
+    handle
+        .append(RunEventKind::RunFinished {
+            output: "ok".to_string(),
+            tool_calls: 0,
+            tokens: None,
+        })
+        .await
+        .unwrap();
+    for index in 0..3 {
+        handle
+            .append(RunEventKind::Custom {
+                name: format!("note-{index}"),
+                payload: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+    }
+    handle
+        .append(RunEventKind::RecoveryDataIncomplete {
+            reason: "marker".to_string(),
+        })
+        .await
+        .unwrap();
+
+    journal.prune("pruned-terminal", 1).await.unwrap();
+    let events = journal.events("pruned-terminal").await.unwrap();
+    assert_eq!(handle.status().await.unwrap(), RunStatus::Succeeded);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RunFinished { .. })));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RecoveryDataIncomplete { .. })));
+}
+
+#[tokio::test]
+async fn an_executor_with_a_stale_fence_does_not_start() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let claim = |fence: u64| {
+        RunEventDraft::new(
+            "stale-executor",
+            "stale-executor",
+            None,
+            RunEventKind::RunClaimed {
+                worker: "worker".to_string(),
+                fence,
+            },
+        )
+    };
+    journal.append_claim(claim(1), 1).await.unwrap();
+    journal.append_claim(claim(2), 2).await.unwrap();
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executor = crate::executor::AgentExecutor::new(
+        Arc::new(ScriptedAgent),
+        vec![Arc::new(EchoTool {
+            calls: Arc::clone(&calls),
+        })],
+    )
+    .with_durable_journal(journal)
+    .with_durable_run_id("stale-executor")
+    .with_durable_fence(1);
+
+    let result = executor.invoke("hi".to_string()).await;
+    assert!(result.is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 struct FailHandler;
 
 #[async_trait::async_trait]

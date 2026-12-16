@@ -644,7 +644,8 @@ Stores:
 
 - `MemoryToolOperationStore` is process-local and intended for tests.
 - `FileToolOperationStore` is durable on one machine; its `fs4` lock is not a
-  multi-host protocol.
+  multi-host protocol. It fsyncs the temp file before rename and (on Unix) the
+  directory afterwards, so a successful save survives power loss.
 - `SqliteToolOperationStore` (`lc-agents/sqlite-store`, facade
   `sqlite-operation-store`) uses WAL + immediate transactions and supports
   multiple local processes sharing one database. It is not a multi-instance
@@ -718,6 +719,19 @@ let forked = run.fork(8).await?;           // branch from step 8
 let diff = run.diff(&other).await?;        // first divergence
 ```
 
+### Lease fencing
+
+When a runtime owns the run, every claim is recorded as `RunClaimed { worker,
+fence }`. Writes that must belong to the live lease (`RunStarted`, plans, tool
+events, pause and the terminal event) use `append_fenced`; a stale worker — one
+whose lease expired or was re-claimed — gets `None` and must stop instead of
+overwriting the new worker's result. Standalone library executors have no queue
+and use fence 0, keeping the conditional-terminal guarantee.
+
+Custom `RunJournal` backends must implement `append_claim` and `append_fenced`
+atomically; the defaults fail closed. `RunService::try_new` also checks that the
+runner and service use the same journal `store_id`.
+
 ### Policies
 
 The framework fixes two guarantees: write the intent before the side effect,
@@ -731,7 +745,8 @@ and never guess an unknown outcome. Everything else is configurable through
 - `Redactor`: sanitize inputs, observations, errors, outputs, tasks and custom
   payloads.
 - `RetentionPolicy`: truncate payloads and prune old events after the terminal
-  event (run identity and terminal state are preserved).
+  event (run identity, the true terminal state and the last
+  `RecoveryDataIncomplete` marker are preserved).
 - `RunEventKind::Custom` / `RunHandle::append_custom`: user-defined events.
 
 ### Multi-agent runs

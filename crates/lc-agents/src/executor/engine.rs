@@ -231,6 +231,8 @@ pub struct AgentExecutor {
     /// Explicit durable run id. `None` derives it from the run tree so existing
     /// callers keep their identity.
     pub(crate) durable_run_id: Option<String>,
+    /// Lease fencing generation for this run (0 = unfenced/library use).
+    pub(crate) durable_fence: u64,
     /// User-selectable recording/unknown/redaction/retention policy.
     pub(crate) durable_policy: crate::durable::DurablePolicy,
     /// Root run id for a nested executor (child runs).
@@ -384,6 +386,7 @@ impl AgentExecutor {
             operation_store: None,
             durable_journal: None,
             durable_run_id: None,
+            durable_fence: 0,
             durable_policy: crate::durable::DurablePolicy::default(),
             durable_root_run_id: None,
             durable_parent_run_id: None,
@@ -437,6 +440,7 @@ impl AgentExecutor {
             operation_store: self.operation_store.clone(),
             durable_journal: self.durable_journal.clone(),
             durable_run_id: self.durable_run_id.clone(),
+            durable_fence: self.durable_fence,
             durable_policy: self.durable_policy.clone(),
             durable_root_run_id: self.durable_root_run_id.clone(),
             durable_parent_run_id: self.durable_parent_run_id.clone(),
@@ -849,6 +853,17 @@ impl AgentExecutor {
         self
     }
 
+    /// Sets the lease fencing generation for journal writes.
+    pub fn with_durable_fence(mut self, fence: u64) -> Self {
+        self.durable_fence = fence;
+        self
+    }
+
+    /// Sets the lease fencing generation in place.
+    pub fn set_durable_fence(&mut self, fence: u64) {
+        self.durable_fence = fence;
+    }
+
     /// Sets the durable-run policy (0.35.0).
     ///
     /// The policy selects which event categories are recorded, how unknown tool
@@ -983,7 +998,17 @@ impl AgentExecutor {
                 "durable run '{run_id}' already finished; use a new run id to start again"
             )));
         }
-        if existing.is_empty() {
+        if self.durable_fence > 0
+            && crate::durable::latest_claim_fence(&existing) != Some(self.durable_fence)
+        {
+            return Err(AgentError::DurableRunFinished(
+                "lease was lost before the run started".to_string(),
+            ));
+        }
+        let has_started = existing
+            .iter()
+            .any(|event| matches!(event.event, crate::durable::RunEventKind::RunStarted { .. }));
+        if !has_started {
             // If the record policy omits events recovery needs, this journal
             // cannot rebuild the run on its own. Mark it before the run starts
             // so a crash cannot leave an unmarked, unrecoverable journal.
@@ -1030,20 +1055,28 @@ impl AgentExecutor {
                         AgentError::Resume(format!("durable journal write failed: {error}"))
                     })?;
             }
-            journal
-                .append_if_no_terminal(crate::durable::RunEventDraft::new(
-                    run_id, root, parent, started,
-                ))
-                .await
-                .map_err(|error| {
-                    AgentError::Resume(format!("durable journal write failed: {error}"))
-                })?
-                .ok_or_else(|| {
-                    AgentError::DurableRunFinished(
-                        "run was cancelled or finished before its start event could be written"
-                            .to_string(),
-                    )
-                })?;
+            let draft = crate::durable::RunEventDraft::new(run_id, root, parent, started);
+            let appended = if self.durable_fence > 0 {
+                journal
+                    .append_fenced(draft, self.durable_fence)
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?
+            } else {
+                journal
+                    .append_if_no_terminal(draft)
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?
+            };
+            appended.ok_or_else(|| {
+                AgentError::DurableRunFinished(
+                    "run was cancelled or finished before its start event could be written"
+                        .to_string(),
+                )
+            })?;
             return Ok(true);
         }
         Ok(false)
@@ -1089,14 +1122,24 @@ impl AgentExecutor {
                     AgentError::Resume(format!("durable journal write failed: {error}"))
                 })?;
         }
-        journal
-            .append(crate::durable::RunEventDraft::new(
-                run_id, root, parent, event,
-            ))
-            .await
-            .map_err(|error| {
+        let draft = crate::durable::RunEventDraft::new(run_id, root, parent, event);
+        if self.durable_fence > 0 {
+            journal
+                .append_fenced(draft, self.durable_fence)
+                .await
+                .map_err(|error| {
+                    AgentError::Resume(format!("durable journal write failed: {error}"))
+                })?
+                .ok_or_else(|| {
+                    AgentError::DurableRunFinished(
+                        "lease was lost while recording a run event".to_string(),
+                    )
+                })?;
+        } else {
+            journal.append(draft).await.map_err(|error| {
                 AgentError::Resume(format!("durable journal write failed: {error}"))
             })?;
+        }
         Ok(())
     }
 
@@ -1241,14 +1284,22 @@ impl AgentExecutor {
                     AgentError::Resume(format!("durable journal write failed: {error}"))
                 })?;
         }
-        let appended = journal
-            .append_if_no_terminal(crate::durable::RunEventDraft::new(
-                run_id, root, parent, event,
-            ))
-            .await
-            .map_err(|error| {
-                AgentError::Resume(format!("durable journal write failed: {error}"))
-            })?;
+        let draft = crate::durable::RunEventDraft::new(run_id, root, parent, event);
+        let appended = if self.durable_fence > 0 {
+            journal
+                .append_fenced(draft, self.durable_fence)
+                .await
+                .map_err(|error| {
+                    AgentError::Resume(format!("durable journal write failed: {error}"))
+                })?
+        } else {
+            journal
+                .append_if_no_terminal(draft)
+                .await
+                .map_err(|error| {
+                    AgentError::Resume(format!("durable journal write failed: {error}"))
+                })?
+        };
         Ok(appended.is_some())
     }
 
@@ -2276,6 +2327,7 @@ impl AgentExecutor {
             operation_store: self.operation_store.clone(),
             durable_journal: self.durable_journal.clone(),
             durable_run_id: self.durable_run_id.clone(),
+            durable_fence: self.durable_fence,
             durable_policy: self.durable_policy.clone(),
             durable_root_run_id: self.durable_root_run_id.clone(),
             durable_parent_run_id: self.durable_parent_run_id.clone(),

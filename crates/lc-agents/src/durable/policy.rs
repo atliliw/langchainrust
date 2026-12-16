@@ -57,6 +57,7 @@ impl RecordPolicy {
             | RunEventKind::RunPaused { .. }
             | RunEventKind::RunCancelled { .. }
             | RunEventKind::RunResumed { .. }
+            | RunEventKind::RunClaimed { .. }
             | RunEventKind::RecoveryDataIncomplete { .. }
             | RunEventKind::Custom { .. } => true,
             RunEventKind::Plan { .. } => self.plans,
@@ -312,6 +313,10 @@ impl DurablePolicy {
             },
             RunEventKind::RunResumed { reason } => RunEventKind::RunResumed {
                 reason: self.string(RedactionField::Error, reason),
+            },
+            RunEventKind::RunClaimed { worker, fence } => RunEventKind::RunClaimed {
+                worker: self.string(RedactionField::Error, worker),
+                fence,
             },
             RunEventKind::RecoveryDataIncomplete { reason } => {
                 RunEventKind::RecoveryDataIncomplete {
