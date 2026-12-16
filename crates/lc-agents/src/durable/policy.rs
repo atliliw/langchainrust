@@ -314,9 +314,14 @@ impl DurablePolicy {
             RunEventKind::RunResumed { reason } => RunEventKind::RunResumed {
                 reason: self.string(RedactionField::Error, reason),
             },
-            RunEventKind::RunClaimed { worker, fence } => RunEventKind::RunClaimed {
+            RunEventKind::RunClaimed {
+                worker,
+                fence,
+                expires_at_ms,
+            } => RunEventKind::RunClaimed {
                 worker: self.string(RedactionField::Error, worker),
                 fence,
+                expires_at_ms,
             },
             RunEventKind::RecoveryDataIncomplete { reason } => {
                 RunEventKind::RecoveryDataIncomplete {

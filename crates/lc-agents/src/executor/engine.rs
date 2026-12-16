@@ -1016,20 +1016,31 @@ impl AgentExecutor {
                 || !self.durable_policy.record.tool_events
                 || !self.durable_policy.record.steps;
             if recovery_events_disabled {
-                journal
-                    .append(crate::durable::RunEventDraft::new(
-                        run_id.clone(),
-                        root.clone(),
-                        parent.clone(),
-                        crate::durable::RunEventKind::RecoveryDataIncomplete {
-                            reason: "recovery-required events are disabled by RecordPolicy"
-                                .to_string(),
-                        },
-                    ))
-                    .await
-                    .map_err(|error| {
+                let draft = crate::durable::RunEventDraft::new(
+                    run_id.clone(),
+                    root.clone(),
+                    parent.clone(),
+                    crate::durable::RunEventKind::RecoveryDataIncomplete {
+                        reason: "recovery-required events are disabled by RecordPolicy".to_string(),
+                    },
+                );
+                if self.durable_fence > 0 {
+                    journal
+                        .append_fenced(draft, self.durable_fence)
+                        .await
+                        .map_err(|error| {
+                            AgentError::Resume(format!("durable journal write failed: {error}"))
+                        })?
+                        .ok_or_else(|| {
+                            AgentError::DurableRunFinished(
+                                "lease was lost before the run started".to_string(),
+                            )
+                        })?;
+                } else {
+                    journal.append(draft).await.map_err(|error| {
                         AgentError::Resume(format!("durable journal write failed: {error}"))
                     })?;
+                }
             }
             let started = crate::durable::RunEventKind::RunStarted {
                 input: input.to_string(),
@@ -1039,31 +1050,55 @@ impl AgentExecutor {
             let original = serde_json::to_string(&started).ok();
             let started = self.durable_policy.sanitize(started);
             let changed = original.is_some() && serde_json::to_string(&started).ok() != original;
-            if changed {
-                // Marker first: a crash between the two writes is conservative.
-                journal
-                    .append(crate::durable::RunEventDraft::new(
-                        run_id.clone(),
-                        root.clone(),
-                        parent.clone(),
-                        crate::durable::RunEventKind::RecoveryDataIncomplete {
-                            reason: "run input redacted or truncated".to_string(),
-                        },
-                    ))
-                    .await
-                    .map_err(|error| {
-                        AgentError::Resume(format!("durable journal write failed: {error}"))
-                    })?;
-            }
-            let draft = crate::durable::RunEventDraft::new(run_id, root, parent, started);
+            let draft = crate::durable::RunEventDraft::new(
+                run_id.clone(),
+                root.clone(),
+                parent.clone(),
+                started,
+            );
             let appended = if self.durable_fence > 0 {
-                journal
-                    .append_fenced(draft, self.durable_fence)
-                    .await
-                    .map_err(|error| {
-                        AgentError::Resume(format!("durable journal write failed: {error}"))
-                    })?
+                if changed {
+                    journal
+                        .append_fenced_pair(
+                            crate::durable::RunEventDraft::new(
+                                run_id,
+                                root,
+                                parent,
+                                crate::durable::RunEventKind::RecoveryDataIncomplete {
+                                    reason: "run input redacted or truncated".to_string(),
+                                },
+                            ),
+                            draft,
+                            self.durable_fence,
+                        )
+                        .await
+                        .map_err(|error| {
+                            AgentError::Resume(format!("durable journal write failed: {error}"))
+                        })?
+                } else {
+                    journal
+                        .append_fenced(draft, self.durable_fence)
+                        .await
+                        .map_err(|error| {
+                            AgentError::Resume(format!("durable journal write failed: {error}"))
+                        })?
+                }
             } else {
+                if changed {
+                    journal
+                        .append(crate::durable::RunEventDraft::new(
+                            run_id.clone(),
+                            root.clone(),
+                            parent.clone(),
+                            crate::durable::RunEventKind::RecoveryDataIncomplete {
+                                reason: "run input redacted or truncated".to_string(),
+                            },
+                        ))
+                        .await
+                        .map_err(|error| {
+                            AgentError::Resume(format!("durable journal write failed: {error}"))
+                        })?;
+                }
                 journal
                     .append_if_no_terminal(draft)
                     .await
@@ -1106,39 +1141,63 @@ impl AgentExecutor {
         let (run_id, root, parent) = self
             .durable_identity(root_run)
             .expect("journal is attached");
-        if changed {
-            // Marker first: a crash between the two writes is conservative.
+        if self.durable_fence > 0 {
+            let draft = crate::durable::RunEventDraft::new(run_id, root, parent, event);
+            let appended = if changed {
+                journal
+                    .append_fenced_pair(
+                        crate::durable::RunEventDraft::new(
+                            draft.run_id.clone(),
+                            draft.root_run_id.clone(),
+                            draft.parent_run_id.clone(),
+                            crate::durable::RunEventKind::RecoveryDataIncomplete {
+                                reason: "payload redacted or truncated".to_string(),
+                            },
+                        ),
+                        draft,
+                        self.durable_fence,
+                    )
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?
+            } else {
+                journal
+                    .append_fenced(draft, self.durable_fence)
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?
+            };
+            appended.ok_or_else(|| {
+                AgentError::DurableRunFinished(
+                    "lease was lost while recording a run event".to_string(),
+                )
+            })?;
+        } else {
+            if changed {
+                journal
+                    .append(crate::durable::RunEventDraft::new(
+                        run_id.clone(),
+                        root.clone(),
+                        parent.clone(),
+                        crate::durable::RunEventKind::RecoveryDataIncomplete {
+                            reason: "payload redacted or truncated".to_string(),
+                        },
+                    ))
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?;
+            }
             journal
                 .append(crate::durable::RunEventDraft::new(
-                    run_id.clone(),
-                    root.clone(),
-                    parent.clone(),
-                    crate::durable::RunEventKind::RecoveryDataIncomplete {
-                        reason: "payload redacted or truncated".to_string(),
-                    },
+                    run_id, root, parent, event,
                 ))
                 .await
                 .map_err(|error| {
                     AgentError::Resume(format!("durable journal write failed: {error}"))
                 })?;
-        }
-        let draft = crate::durable::RunEventDraft::new(run_id, root, parent, event);
-        if self.durable_fence > 0 {
-            journal
-                .append_fenced(draft, self.durable_fence)
-                .await
-                .map_err(|error| {
-                    AgentError::Resume(format!("durable journal write failed: {error}"))
-                })?
-                .ok_or_else(|| {
-                    AgentError::DurableRunFinished(
-                        "lease was lost while recording a run event".to_string(),
-                    )
-                })?;
-        } else {
-            journal.append(draft).await.map_err(|error| {
-                AgentError::Resume(format!("durable journal write failed: {error}"))
-            })?;
         }
         Ok(())
     }
@@ -1269,30 +1328,51 @@ impl AgentExecutor {
         let (run_id, root, parent) = self
             .durable_identity(root_run)
             .expect("journal is attached");
-        if changed {
-            journal
-                .append(crate::durable::RunEventDraft::new(
-                    run_id.clone(),
-                    root.clone(),
-                    parent.clone(),
-                    crate::durable::RunEventKind::RecoveryDataIncomplete {
-                        reason: "terminal payload redacted or truncated".to_string(),
-                    },
-                ))
-                .await
-                .map_err(|error| {
-                    AgentError::Resume(format!("durable journal write failed: {error}"))
-                })?;
-        }
-        let draft = crate::durable::RunEventDraft::new(run_id, root, parent, event);
+        let draft =
+            crate::durable::RunEventDraft::new(run_id.clone(), root.clone(), parent.clone(), event);
         let appended = if self.durable_fence > 0 {
-            journal
-                .append_fenced(draft, self.durable_fence)
-                .await
-                .map_err(|error| {
-                    AgentError::Resume(format!("durable journal write failed: {error}"))
-                })?
+            if changed {
+                journal
+                    .append_fenced_pair(
+                        crate::durable::RunEventDraft::new(
+                            run_id,
+                            root,
+                            parent,
+                            crate::durable::RunEventKind::RecoveryDataIncomplete {
+                                reason: "terminal payload redacted or truncated".to_string(),
+                            },
+                        ),
+                        draft,
+                        self.durable_fence,
+                    )
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?
+            } else {
+                journal
+                    .append_fenced(draft, self.durable_fence)
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?
+            }
         } else {
+            if changed {
+                journal
+                    .append(crate::durable::RunEventDraft::new(
+                        run_id.clone(),
+                        root.clone(),
+                        parent.clone(),
+                        crate::durable::RunEventKind::RecoveryDataIncomplete {
+                            reason: "terminal payload redacted or truncated".to_string(),
+                        },
+                    ))
+                    .await
+                    .map_err(|error| {
+                        AgentError::Resume(format!("durable journal write failed: {error}"))
+                    })?;
+            }
             journal
                 .append_if_no_terminal(draft)
                 .await

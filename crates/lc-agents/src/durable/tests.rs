@@ -194,10 +194,11 @@ async fn scheduler_claims_leases_and_reclaims() {
         .await
         .unwrap()
         .is_none());
-    assert!(!scheduler
+    assert!(scheduler
         .heartbeat("r1", "worker-b", claimed.fence, Duration::from_millis(50))
         .await
-        .unwrap());
+        .unwrap()
+        .is_none());
     tokio::time::sleep(Duration::from_millis(80)).await;
     let reclaimed = scheduler
         .claim("worker-b", Duration::from_millis(50))
@@ -208,7 +209,8 @@ async fn scheduler_claims_leases_and_reclaims() {
     assert!(scheduler
         .heartbeat("r1", "worker-b", reclaimed.fence, Duration::from_millis(50))
         .await
-        .unwrap());
+        .unwrap()
+        .is_some());
     assert!(scheduler
         .complete_owned("r1", "worker-a", claimed.fence)
         .await
@@ -322,10 +324,11 @@ async fn expired_lease_cannot_complete_or_pause() {
             .is_err(),
         "an expired lease must not pause the run"
     );
-    assert!(!scheduler
+    assert!(scheduler
         .heartbeat("r1", "worker-a", stale.fence, Duration::from_millis(50))
         .await
-        .unwrap());
+        .unwrap()
+        .is_none());
 
     let fresh = scheduler
         .claim("worker-b", Duration::from_millis(500))
@@ -1614,6 +1617,7 @@ async fn stale_fencing_generation_cannot_start_or_finish() {
             RunEventKind::RunClaimed {
                 worker: "worker-a".to_string(),
                 fence,
+                expires_at_ms: u64::MAX,
             },
         )
     };
@@ -1732,6 +1736,7 @@ async fn an_executor_with_a_stale_fence_does_not_start() {
             RunEventKind::RunClaimed {
                 worker: "worker".to_string(),
                 fence,
+                expires_at_ms: u64::MAX,
             },
         )
     };
@@ -1752,6 +1757,164 @@ async fn an_executor_with_a_stale_fence_does_not_start() {
     let result = executor.invoke("hi".to_string()).await;
     assert!(result.is_err());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_expired_claim_cannot_write_even_if_it_is_latest() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let expired = RunEventDraft::new(
+        "expired-run",
+        "expired-run",
+        None,
+        RunEventKind::RunClaimed {
+            worker: "worker".to_string(),
+            fence: 1,
+            expires_at_ms: 1,
+        },
+    );
+    assert!(journal.append_claim(expired, 1).await.unwrap().is_some());
+    assert!(journal
+        .append_fenced(
+            RunEventDraft::new(
+                "expired-run",
+                "expired-run",
+                None,
+                RunEventKind::RunStarted {
+                    input: "x".to_string(),
+                    agent: None,
+                    fork_of: None,
+                },
+            ),
+            1,
+        )
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_claim_written_late_still_uses_the_granted_expiry() {
+    let scheduler = InProcessScheduler::new();
+    scheduler
+        .enqueue(RunRequest::new("granted-expiry", "task"))
+        .await
+        .unwrap();
+    let request = scheduler
+        .claim("worker", Duration::from_millis(10))
+        .await
+        .unwrap()
+        .unwrap();
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    // The process is paused after the claim; writing the claim later must not
+    // extend the lease beyond what the scheduler granted.
+    journal
+        .append_claim(
+            RunEventDraft::new(
+                "granted-expiry",
+                "granted-expiry",
+                None,
+                RunEventKind::RunClaimed {
+                    worker: "worker".to_string(),
+                    fence: request.fence,
+                    expires_at_ms: request.expires_at_ms,
+                },
+            ),
+            request.fence,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(journal
+        .append_fenced(
+            RunEventDraft::new(
+                "granted-expiry",
+                "granted-expiry",
+                None,
+                RunEventKind::RunStarted {
+                    input: "task".to_string(),
+                    agent: None,
+                    fork_of: None,
+                },
+            ),
+            request.fence,
+        )
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_claim_renewal_does_not_change_a_paused_status() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let handle = RunHandle::new(Arc::clone(&journal), "paused-renewal");
+    for event in [
+        RunEventKind::RunStarted {
+            input: "x".to_string(),
+            agent: None,
+            fork_of: None,
+        },
+        RunEventKind::RunPaused {
+            reason: "waiting".to_string(),
+        },
+        RunEventKind::RunClaimed {
+            worker: "worker".to_string(),
+            fence: 1,
+            expires_at_ms: u64::MAX,
+        },
+    ] {
+        handle.append(event).await.unwrap();
+    }
+    assert_eq!(handle.status().await.unwrap(), RunStatus::Paused);
+    assert!(journal
+        .unfinished_runs()
+        .await
+        .unwrap()
+        .iter()
+        .all(|summary| summary.run_id != "paused-renewal"));
+}
+
+#[tokio::test]
+async fn a_stale_fenced_redacted_event_leaves_no_marker() {
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let claim = |fence: u64| {
+        RunEventDraft::new(
+            "stale-marker",
+            "stale-marker",
+            None,
+            RunEventKind::RunClaimed {
+                worker: "worker".to_string(),
+                fence,
+                expires_at_ms: u64::MAX,
+            },
+        )
+    };
+    journal.append_claim(claim(1), 1).await.unwrap();
+    journal.append_claim(claim(2), 2).await.unwrap();
+    let handle =
+        RunHandle::new(Arc::clone(&journal), "stale-marker").with_policy(Arc::new(DurablePolicy {
+            redactor: Some(Arc::new(TestRedactor)),
+            ..Default::default()
+        }));
+
+    let result = handle
+        .append_fenced(
+            RunEventKind::RunStarted {
+                input: "secret".to_string(),
+                agent: None,
+                fork_of: None,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(result.is_none());
+    let events = journal.events("stale-marker").await.unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RecoveryDataIncomplete { .. })));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event.event, RunEventKind::RunStarted { .. })));
 }
 
 struct FailHandler;

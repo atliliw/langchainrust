@@ -22,6 +22,9 @@ pub struct RunRequest {
     /// Fencing generation of the current lease. `claim` increments it; a worker
     /// that stalls past its lease can no longer complete or pause the run.
     pub fence: u64,
+    /// Lease expiry granted by the scheduler (Unix ms); 0 when not leased.
+    /// The journal claim uses this exact value, not a recomputed one.
+    pub expires_at_ms: u64,
     /// Enqueue time (Unix ms).
     pub enqueued_at_ms: u64,
 }
@@ -34,8 +37,16 @@ impl RunRequest {
             input: input.into(),
             agent: None,
             fence: 0,
+            expires_at_ms: 0,
             enqueued_at_ms: now_ms(),
         }
+    }
+
+    /// Sets the fencing generation (used when recovery seeds a fresh queue
+    /// from a persistent journal).
+    pub fn with_fence(mut self, fence: u64) -> Self {
+        self.fence = fence;
+        self
     }
 
     /// Sets the agent/worker class name.
@@ -97,21 +108,29 @@ pub enum SchedulerError {
 pub trait RunScheduler: Send + Sync {
     /// Enqueues a run. Re-enqueuing a completed or cancelled run is a no-op.
     async fn enqueue(&self, request: RunRequest) -> Result<(), SchedulerError>;
+    /// Enqueues a run only when the id does not exist. Returns `true` when this
+    /// call inserted it; implementations must make the check atomic.
+    async fn enqueue_if_absent(&self, request: RunRequest) -> Result<bool, SchedulerError> {
+        let _ = request;
+        Err(SchedulerError::Backend(
+            "this scheduler does not implement atomic insert".to_string(),
+        ))
+    }
     /// Claims the oldest run whose lease is free or expired.
     async fn claim(
         &self,
         worker: &str,
         lease: Duration,
     ) -> Result<Option<RunRequest>, SchedulerError>;
-    /// Extends the lease. Returns `false` when `worker` no longer owns it or its
-    /// lease already expired.
+    /// Extends the lease. Returns the new expiry when `worker` still owns an
+    /// unexpired lease with `fence`; `None` otherwise.
     async fn heartbeat(
         &self,
         run_id: &str,
         worker: &str,
         fence: u64,
         lease: Duration,
-    ) -> Result<bool, SchedulerError>;
+    ) -> Result<Option<u64>, SchedulerError>;
     /// Marks a run completed.
     async fn complete(&self, run_id: &str) -> Result<(), SchedulerError>;
     /// Marks a run completed only while `worker` still holds its lease.
@@ -152,6 +171,13 @@ pub trait RunScheduler: Send + Sync {
     async fn cancel(&self, run_id: &str) -> Result<(), SchedulerError>;
     /// Returns the current state.
     async fn status(&self, run_id: &str) -> Result<Option<RunRequestStatus>, SchedulerError>;
+    /// Returns the stored request (input and fence), when the backend keeps it.
+    async fn request(&self, run_id: &str) -> Result<Option<RunRequest>, SchedulerError> {
+        let _ = run_id;
+        Err(SchedulerError::Backend(
+            "this scheduler does not expose queued requests".to_string(),
+        ))
+    }
 }
 
 /// In-process scheduler for tests and single-process workers.
@@ -190,17 +216,32 @@ impl RunScheduler for InProcessScheduler {
     async fn enqueue(&self, request: RunRequest) -> Result<(), SchedulerError> {
         let mut entries = self.entries();
         match entries.get_mut(&request.run_id) {
-            Some((_, status @ RunRequestStatus::Paused)) => {
+            Some((stored, status @ RunRequestStatus::Paused)) => {
                 // Recovery/resume re-enqueues a paused run.
+                stored.fence = stored.fence.max(request.fence);
                 *status = RunRequestStatus::Queued;
                 return Ok(());
             }
+            Some((stored, RunRequestStatus::Queued | RunRequestStatus::Leased { .. })) => {
+                // A restarted queue may need to catch up with the journal's
+                // fencing generation.
+                stored.fence = stored.fence.max(request.fence);
+                return Ok(());
+            }
             Some((_, RunRequestStatus::Completed | RunRequestStatus::Cancelled)) => return Ok(()),
-            Some(_) => return Ok(()),
             None => {}
         }
         entries.insert(request.run_id.clone(), (request, RunRequestStatus::Queued));
         Ok(())
+    }
+
+    async fn enqueue_if_absent(&self, request: RunRequest) -> Result<bool, SchedulerError> {
+        let mut entries = self.entries();
+        if entries.contains_key(&request.run_id) {
+            return Ok(false);
+        }
+        entries.insert(request.run_id.clone(), (request, RunRequestStatus::Queued));
+        Ok(true)
     }
 
     async fn claim(
@@ -238,9 +279,10 @@ impl RunScheduler for InProcessScheduler {
         };
         let entry = entries.get_mut(&run_id).expect("chosen run exists");
         entry.0.fence = entry.0.fence.saturating_add(1);
+        entry.0.expires_at_ms = now.saturating_add(lease.as_millis() as u64);
         entry.1 = RunRequestStatus::Leased {
             worker: worker.to_string(),
-            expires_at_ms: now.saturating_add(lease.as_millis() as u64),
+            expires_at_ms: entry.0.expires_at_ms,
         };
         Ok(Some(entry.0.clone()))
     }
@@ -251,7 +293,7 @@ impl RunScheduler for InProcessScheduler {
         worker: &str,
         fence: u64,
         lease: Duration,
-    ) -> Result<bool, SchedulerError> {
+    ) -> Result<Option<u64>, SchedulerError> {
         hit(&self.failpoints, Failpoint::SchedulerHeartbeat)
             .map_err(|error| SchedulerError::Backend(error.to_string()))?;
         let now = now_ms();
@@ -264,10 +306,12 @@ impl RunScheduler for InProcessScheduler {
                 worker: owner,
                 expires_at_ms,
             } if owner == worker && request.fence == fence && *expires_at_ms > now => {
-                *expires_at_ms = now.saturating_add(lease.as_millis() as u64);
-                Ok(true)
+                let renewed = now.saturating_add(lease.as_millis() as u64);
+                request.expires_at_ms = renewed;
+                *expires_at_ms = renewed;
+                Ok(Some(renewed))
             }
-            _ => Ok(false),
+            _ => Ok(None),
         }
     }
 
@@ -378,6 +422,13 @@ impl RunScheduler for InProcessScheduler {
 
     async fn status(&self, run_id: &str) -> Result<Option<RunRequestStatus>, SchedulerError> {
         Ok(self.entries().get(run_id).map(|(_, status)| status.clone()))
+    }
+
+    async fn request(&self, run_id: &str) -> Result<Option<RunRequest>, SchedulerError> {
+        Ok(self
+            .entries()
+            .get(run_id)
+            .map(|(request, _)| request.clone()))
     }
 }
 

@@ -218,7 +218,11 @@ fn event_summary(event: &RunEventKind) -> String {
         RunEventKind::RunPaused { reason } => format!("reason={reason}"),
         RunEventKind::RunCancelled { reason } => format!("reason={reason}"),
         RunEventKind::RunResumed { reason } => format!("reason={reason}"),
-        RunEventKind::RunClaimed { worker, fence } => format!("worker={worker} fence={fence}"),
+        RunEventKind::RunClaimed {
+            worker,
+            fence,
+            expires_at_ms,
+        } => format!("worker={worker} fence={fence} expires_at_ms={expires_at_ms}"),
         RunEventKind::RecoveryDataIncomplete { reason } => format!("reason={reason}"),
         RunEventKind::RunFinished {
             output, tool_calls, ..

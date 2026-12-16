@@ -118,6 +118,9 @@ pub enum RunEventKind {
         worker: String,
         /// Fencing generation returned by `claim`.
         fence: u64,
+        /// Lease expiry (Unix ms). Fenced writes are rejected after it.
+        #[serde(default)]
+        expires_at_ms: u64,
     },
     /// One planning round decided an action, a batch, or the final answer.
     Plan {
@@ -379,6 +382,19 @@ pub trait RunJournal: Send + Sync {
             "this journal backend does not implement claim fencing".to_string(),
         ))
     }
+    /// Appends an integrity marker and its target event atomically under
+    /// `fence`. Returns the target event, or `None` when the claim is stale.
+    async fn append_fenced_pair(
+        &self,
+        marker: RunEventDraft,
+        event: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        let _ = (marker, event, fence);
+        Err(JournalError::Backend(
+            "this journal backend does not implement atomic fenced pairs".to_string(),
+        ))
+    }
     /// Loads every event for a run in order.
     async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, JournalError>;
     /// Stable identifier of the backing store.
@@ -458,12 +474,21 @@ pub(crate) fn is_terminal_kind(kind: &RunEventKind) -> bool {
     )
 }
 
-/// Fencing generation of the most recent claim, if any.
-pub(crate) fn latest_claim_fence(events: &[RunEvent]) -> Option<u64> {
+/// Fencing generation and expiry of the most recent claim, if any.
+pub fn latest_claim(events: &[RunEvent]) -> Option<(u64, u64)> {
     events.iter().rev().find_map(|event| match &event.event {
-        RunEventKind::RunClaimed { fence, .. } => Some(*fence),
+        RunEventKind::RunClaimed {
+            fence,
+            expires_at_ms,
+            ..
+        } => Some((*fence, *expires_at_ms)),
         _ => None,
     })
+}
+
+/// Fencing generation of the most recent claim, if any.
+pub fn latest_claim_fence(events: &[RunEvent]) -> Option<u64> {
+    latest_claim(events).map(|(fence, _)| fence)
 }
 
 /// Returns `true` when the run has history that recovery would need to
@@ -499,7 +524,10 @@ pub fn readiness_from_events(events: &[RunEvent]) -> RecoveryReadiness {
     if !events
         .iter()
         .any(|event| matches!(event.event, RunEventKind::RunStarted { .. }))
+        && has_recovery_history(events)
     {
+        // A journal that only contains a claim (crash before RunStarted) has
+        // no history to rebuild; the queue's input can start it safely.
         warnings.push("run journal has no RunStarted event".to_string());
     }
     if events.windows(2).any(|pair| pair[1].seq != pair[0].seq + 1) {
@@ -563,7 +591,10 @@ fn lifecycle_status(events: &[RunEvent]) -> RunStatus {
         match &event.event {
             RunEventKind::RunPaused { .. } => return RunStatus::Paused,
             RunEventKind::RunResumed { .. } => return RunStatus::Running,
-            RunEventKind::Custom { .. } | RunEventKind::RecoveryDataIncomplete { .. } => {
+            RunEventKind::Custom { .. }
+            | RunEventKind::RecoveryDataIncomplete { .. }
+            | RunEventKind::RunClaimed { .. } => {
+                // Lease renewals and annotations do not change lifecycle state.
                 continue;
             }
             _ => return RunStatus::Running,
@@ -770,6 +801,54 @@ impl RunHandle {
                 .await?
         };
         Ok(appended)
+    }
+
+    /// Appends an event only if the live claim matches `fence`. Applies the
+    /// same redaction/marker handling as [`RunHandle::append`].
+    pub async fn append_fenced(
+        &self,
+        event: RunEventKind,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        let original = serde_json::to_string(&event).ok();
+        let event = match &self.policy {
+            Some(policy) => policy.sanitize(event),
+            None => event,
+        };
+        let changed = original.is_some()
+            && serde_json::to_string(&event).ok() != original
+            && !matches!(
+                event,
+                RunEventKind::Custom { .. } | RunEventKind::RecoveryDataIncomplete { .. }
+            );
+        let events = self.journal.events(&self.run_id).await?;
+        let (root, parent) = match events.first() {
+            Some(first) => (first.root_run_id.clone(), first.parent_run_id.clone()),
+            None => (self.run_id.clone(), None),
+        };
+        if changed {
+            return self
+                .journal
+                .append_fenced_pair(
+                    RunEventDraft::new(
+                        self.run_id.clone(),
+                        root.clone(),
+                        parent.clone(),
+                        RunEventKind::RecoveryDataIncomplete {
+                            reason: "payload redacted or truncated".to_string(),
+                        },
+                    ),
+                    RunEventDraft::new(self.run_id.clone(), root, parent, event),
+                    fence,
+                )
+                .await;
+        }
+        self.journal
+            .append_fenced(
+                RunEventDraft::new(self.run_id.clone(), root, parent, event),
+                fence,
+            )
+            .await
     }
 
     /// Returns the recorded root and parent ids for this run.

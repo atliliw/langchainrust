@@ -138,8 +138,29 @@ cancelling and resuming follow these rules:
 - `submit_with_id` rejects an id that is already queued, leased or terminal.
 - `cancel` returns `NotFound` when neither the journal nor the queue knows the
   id; it persists `RunCancelled` even before `RunStarted`.
-- `resume` only accepts a paused queue entry and updates the queue before
-  writing `RunResumed`.
+- `resume` only accepts a paused queue entry, writes `RunResumed` while the
+  queue is still paused, then flips the queue; a worker can only claim after
+  the marker exists.
+
+Each claim records the scheduler's granted expiry in the journal
+(`RunRequest::expires_at_ms`) and the worker heartbeat renews it with the
+expiry returned by the scheduler. Writes are rejected once the claim expires or
+a newer claim exists. `RunClaimed` renewals do not change lifecycle status, so a paused run stays
+paused across heartbeats and is not re-enqueued on restart. A worker that
+claims an expired lease for a paused run uses the same status derivation and
+re-pauses the queue instead of executing it. The queue is only marked paused
+after the journal contains the matching `RunPaused` event; a failed pause write
+leaves the queue leased and returns an error. Integrity markers are written
+atomically with the event they describe (`append_fenced_pair`), so a stale
+worker cannot leave a redaction marker for the next owner. A plain runner's
+`RunStarted` is fenced, and the lease is renewed immediately before the runner
+is invoked.
+
+A terminal append rejected by the fence is only treated as "already finished"
+after reloading the journal and finding the matching terminal event; otherwise
+the queue entry is not completed. If a crash happens between `RunClaimed` and
+`RunStarted`, recovery takes the original input from the persisted queue and
+writes the start event on the next attempt.
 
 SSE streams deliver the first event (`seq = 0`) when no cursor is supplied, and
 close when the run reaches a terminal status even if annotations were appended

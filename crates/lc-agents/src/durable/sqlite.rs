@@ -195,7 +195,11 @@ impl RunJournal for SqliteRunJournal {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(backend)?;
                 let events = load_events(&transaction, &draft.run_id)?;
-                if super::latest_claim_fence(&events) != Some(fence)
+                let live_claim = matches!(
+                    super::latest_claim(&events),
+                    Some((current, expires)) if current == fence && expires > super::now_ms()
+                );
+                if !live_claim
                     || events
                         .iter()
                         .any(|event| super::is_terminal_kind(&event.event))
@@ -240,8 +244,17 @@ impl RunJournal for SqliteRunJournal {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(backend)?;
                 let events = load_events(&transaction, &draft.run_id)?;
-                let latest = super::latest_claim_fence(&events);
-                if latest.is_some_and(|current| fence <= current)
+                let new_expiry = match &draft.event {
+                    super::RunEventKind::RunClaimed { expires_at_ms, .. } => *expires_at_ms,
+                    _ => 0,
+                };
+                let accepted = match super::latest_claim(&events) {
+                    None => true,
+                    Some((current, current_expiry)) => {
+                        fence > current || (fence == current && new_expiry >= current_expiry)
+                    }
+                };
+                if !accepted
                     || events
                         .iter()
                         .any(|event| super::is_terminal_kind(&event.event))
@@ -268,6 +281,57 @@ impl RunJournal for SqliteRunJournal {
                         ],
                     )
                     .map_err(backend)?;
+                transaction.commit().map_err(backend)?;
+                Ok(Some(event))
+            })
+        })
+        .await
+    }
+
+    async fn append_fenced_pair(
+        &self,
+        marker: RunEventDraft,
+        event: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, JournalError> {
+        self.run(move |journal| {
+            journal.with_connection(|connection| {
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(backend)?;
+                let events = load_events(&transaction, &event.run_id)?;
+                if !matches!(
+                    super::latest_claim(&events),
+                    Some((current, expires)) if current == fence && expires > super::now_ms()
+                ) || events
+                    .iter()
+                    .any(|event| super::is_terminal_kind(&event.event))
+                {
+                    transaction.commit().map_err(backend)?;
+                    return Ok(None);
+                }
+                let first_seq = events.last().map(|event| event.seq + 1).unwrap_or(0);
+                let marker = marker.into_event(first_seq);
+                let event = event.into_event(first_seq + 1);
+                for item in [&marker, &event] {
+                    let data = serde_json::to_string(item)
+                        .map_err(|error| JournalError::Serde(error.to_string()))?;
+                    transaction
+                        .execute(
+                            "INSERT INTO run_events
+                                (run_id, seq, at_ms, root_run_id, parent_run_id, data)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![
+                                item.run_id,
+                                item.seq as i64,
+                                item.at_ms as i64,
+                                item.root_run_id,
+                                item.parent_run_id,
+                                data
+                            ],
+                        )
+                        .map_err(backend)?;
+                }
                 transaction.commit().map_err(backend)?;
                 Ok(Some(event))
             })
@@ -430,13 +494,14 @@ impl RunScheduler for SqliteRunScheduler {
                 connection
                     .execute(
                         "INSERT OR IGNORE INTO run_queue
-                            (run_id, input, agent, enqueued_at_ms, status)
-                         VALUES (?1, ?2, ?3, ?4, 'queued')",
+                            (run_id, input, agent, enqueued_at_ms, status, fence)
+                         VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
                         params![
                             request.run_id,
                             request.input,
                             request.agent,
-                            request.enqueued_at_ms as i64
+                            request.enqueued_at_ms as i64,
+                            request.fence as i64
                         ],
                     )
                     .map_err(scheduler_backend)?;
@@ -448,7 +513,38 @@ impl RunScheduler for SqliteRunScheduler {
                         params![request.run_id],
                     )
                     .map_err(scheduler_backend)?;
+                // A fresh in-process queue can be behind a persistent journal.
+                connection
+                    .execute(
+                        "UPDATE run_queue SET fence = MAX(fence, ?2)
+                         WHERE run_id = ?1",
+                        params![request.run_id, request.fence as i64],
+                    )
+                    .map_err(scheduler_backend)?;
                 Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn enqueue_if_absent(&self, request: RunRequest) -> Result<bool, SchedulerError> {
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let changed = connection
+                    .execute(
+                        "INSERT OR IGNORE INTO run_queue
+                            (run_id, input, agent, enqueued_at_ms, status, fence)
+                         VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
+                        params![
+                            request.run_id,
+                            request.input,
+                            request.agent,
+                            request.enqueued_at_ms as i64,
+                            request.fence as i64
+                        ],
+                    )
+                    .map_err(scheduler_backend)?;
+                Ok(changed > 0)
             })
         })
         .await
@@ -481,6 +577,7 @@ impl RunScheduler for SqliteRunScheduler {
                                 input: row.get(1)?,
                                 agent: row.get(2)?,
                                 fence: row.get::<_, i64>(4)? as u64,
+                                expires_at_ms: 0,
                                 enqueued_at_ms: row.get::<_, i64>(3)? as u64,
                             })
                         },
@@ -505,6 +602,7 @@ impl RunScheduler for SqliteRunScheduler {
                     )
                     .map_err(scheduler_backend)?;
                 request.fence = request.fence.saturating_add(1);
+                request.expires_at_ms = now.saturating_add(lease.as_millis() as u64);
                 transaction.commit().map_err(scheduler_backend)?;
                 Ok(Some(request))
             })
@@ -518,27 +616,22 @@ impl RunScheduler for SqliteRunScheduler {
         worker: &str,
         fence: u64,
         lease: Duration,
-    ) -> Result<bool, SchedulerError> {
+    ) -> Result<Option<u64>, SchedulerError> {
         let run_id = run_id.to_string();
         let worker = worker.to_string();
         self.run(move |scheduler| {
             scheduler.with_connection(|connection| {
                 let now = now_ms();
+                let renewed = now.saturating_add(lease.as_millis() as u64);
                 let changed = connection
                     .execute(
                         "UPDATE run_queue SET expires_at_ms = ?5
                          WHERE run_id = ?1 AND worker = ?2 AND status = 'leased'
                            AND fence = ?3 AND expires_at_ms > ?4",
-                        params![
-                            run_id,
-                            worker,
-                            fence as i64,
-                            now as i64,
-                            now.saturating_add(lease.as_millis() as u64) as i64
-                        ],
+                        params![run_id, worker, fence as i64, now as i64, renewed as i64],
                     )
                     .map_err(scheduler_backend)?;
-                Ok(changed > 0)
+                Ok((changed > 0).then_some(renewed))
             })
         })
         .await
@@ -737,6 +830,36 @@ impl RunScheduler for SqliteRunScheduler {
         })
         .await
     }
+
+    async fn request(&self, run_id: &str) -> Result<Option<RunRequest>, SchedulerError> {
+        let run_id = run_id.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                connection
+                    .query_row(
+                        "SELECT run_id, input, agent, enqueued_at_ms, fence, expires_at_ms
+                         FROM run_queue WHERE run_id = ?1",
+                        params![run_id],
+                        |row| {
+                            Ok(RunRequest {
+                                run_id: row.get(0)?,
+                                input: row.get(1)?,
+                                agent: row.get(2)?,
+                                enqueued_at_ms: row.get::<_, i64>(3)? as u64,
+                                fence: row.get::<_, i64>(4)? as u64,
+                                expires_at_ms: row
+                                    .get::<_, Option<i64>>(5)?
+                                    .unwrap_or_default()
+                                    .max(0) as u64,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(scheduler_backend)
+            })
+        })
+        .await
+    }
 }
 
 fn now_ms() -> u64 {
@@ -831,6 +954,27 @@ mod tests {
             .complete_owned("r1", "worker-b", fresh.fence)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_enqueue_if_absent_and_request_are_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = SqliteRunScheduler::new(dir.path().join("queue.db")).unwrap();
+        scheduler
+            .enqueue(RunRequest::new("r1", "task").with_fence(3))
+            .await
+            .unwrap();
+        let stored = scheduler.request("r1").await.unwrap().unwrap();
+        assert_eq!(stored.input, "task");
+        assert_eq!(stored.fence, 3);
+        assert!(!scheduler
+            .enqueue_if_absent(RunRequest::new("r1", "other"))
+            .await
+            .unwrap());
+        assert!(scheduler
+            .enqueue_if_absent(RunRequest::new("r2", "other"))
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

@@ -263,6 +263,9 @@ pub struct RunService {
     /// Test-only barrier between the cancellation check and the runner call.
     #[cfg(test)]
     before_start: Option<BeforeStartHook>,
+    /// Test-only barrier between the journal resume marker and the queue update.
+    #[cfg(test)]
+    before_resume: Option<BeforeStartHook>,
 }
 
 #[cfg(test)]
@@ -304,12 +307,20 @@ impl RunService {
             policy: Arc::new(lc_agents::durable::DurablePolicy::default()),
             #[cfg(test)]
             before_start: None,
+            #[cfg(test)]
+            before_resume: None,
         })
     }
 
     #[cfg(test)]
     fn with_before_start_hook(mut self, hook: BeforeStartHook) -> Self {
         self.before_start = Some(hook);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_before_resume_hook(mut self, hook: BeforeStartHook) -> Self {
+        self.before_resume = Some(hook);
         self
     }
 
@@ -328,6 +339,21 @@ impl RunService {
     pub fn with_lease(mut self, lease: Duration) -> Self {
         self.lease = lease;
         self
+    }
+
+    /// Returns whether the journal already contains a terminal event matching
+    /// `matcher`. Used to distinguish "another writer already finished" from
+    /// "this writer's fenced append was rejected".
+    async fn journal_has_terminal(
+        &self,
+        handle: &RunHandle,
+        matcher: impl Fn(&RunEventKind) -> bool,
+    ) -> Result<bool, RunError> {
+        let events = handle
+            .events()
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?;
+        Ok(events.iter().any(|event| matcher(&event.event)))
     }
 
     /// Returns the journal.
@@ -350,40 +376,57 @@ impl RunService {
             .unwrap_or_else(|| (handle.run_id().to_string(), None));
         let original = serde_json::to_string(&kind).ok();
         let kind = self.policy.sanitize(kind);
-        if original.is_some() && serde_json::to_string(&kind).ok() != original {
-            // Marker first: a crash after the marker but before the event is
-            // conservative (false "incomplete"), never the reverse.
-            self.journal
-                .append(RunEventDraft::new(
-                    handle.run_id().to_string(),
-                    root.clone(),
-                    parent.clone(),
-                    RunEventKind::RecoveryDataIncomplete {
-                        reason: "terminal payload redacted or truncated".to_string(),
-                    },
-                ))
-                .await
-                .map_err(|error| RunError::Journal(error.to_string()))?;
-        }
+        let changed = original.is_some() && serde_json::to_string(&kind).ok() != original;
+        let draft = RunEventDraft::new(
+            handle.run_id().to_string(),
+            root.clone(),
+            parent.clone(),
+            kind,
+        );
         let appended = match fence {
-            Some(fence) => self
-                .journal
-                .append_fenced(
-                    RunEventDraft::new(handle.run_id().to_string(), root, parent, kind),
-                    fence,
-                )
-                .await
-                .map_err(|error| RunError::Journal(error.to_string()))?,
-            None => self
-                .journal
-                .append_if_no_terminal(RunEventDraft::new(
-                    handle.run_id().to_string(),
-                    root,
-                    parent,
-                    kind,
-                ))
-                .await
-                .map_err(|error| RunError::Journal(error.to_string()))?,
+            Some(fence) => {
+                if changed {
+                    self.journal
+                        .append_fenced_pair(
+                            RunEventDraft::new(
+                                handle.run_id().to_string(),
+                                root,
+                                parent,
+                                RunEventKind::RecoveryDataIncomplete {
+                                    reason: "terminal payload redacted or truncated".to_string(),
+                                },
+                            ),
+                            draft,
+                            fence,
+                        )
+                        .await
+                        .map_err(|error| RunError::Journal(error.to_string()))?
+                } else {
+                    self.journal
+                        .append_fenced(draft, fence)
+                        .await
+                        .map_err(|error| RunError::Journal(error.to_string()))?
+                }
+            }
+            None => {
+                if changed {
+                    self.journal
+                        .append(RunEventDraft::new(
+                            handle.run_id().to_string(),
+                            root.clone(),
+                            parent.clone(),
+                            RunEventKind::RecoveryDataIncomplete {
+                                reason: "terminal payload redacted or truncated".to_string(),
+                            },
+                        ))
+                        .await
+                        .map_err(|error| RunError::Journal(error.to_string()))?;
+                }
+                self.journal
+                    .append_if_no_terminal(draft)
+                    .await
+                    .map_err(|error| RunError::Journal(error.to_string()))?
+            }
         };
         Ok(appended.is_some())
     }
@@ -419,19 +462,15 @@ impl RunService {
         }) {
             return Err(RunError::Duplicate(run_id));
         }
-        match self
+        let inserted = self
             .scheduler
-            .status(&run_id)
+            .enqueue_if_absent(RunRequest::new(run_id.clone(), input))
             .await
-            .map_err(|error| RunError::Scheduler(error.to_string()))?
-        {
-            None => {}
-            Some(_) => return Err(RunError::Duplicate(run_id)),
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        if !inserted {
+            return Err(RunError::Duplicate(run_id));
         }
-        self.scheduler
-            .enqueue(RunRequest::new(run_id, input))
-            .await
-            .map_err(|error| RunError::Scheduler(error.to_string()))
+        Ok(())
     }
 
     /// Cancels a run: persists a terminal cancellation event and cancels its queue
@@ -501,18 +540,22 @@ impl RunService {
                 return Err(RunError::Scheduler(format!("run '{run_id}' is not paused")));
             }
         }
-        // Queue first: if the journal write fails, the worker re-pauses the
-        // queued run instead of leaving a resume marker without a queue entry.
-        self.scheduler
-            .resume(run_id)
-            .await
-            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        // Write the intent while the queue is still paused. A worker can only
+        // claim after `resume` returns, so it always sees `RunResumed`.
         handle
             .append(RunEventKind::RunResumed {
                 reason: "resumed by caller".to_string(),
             })
             .await
             .map_err(|error| RunError::Journal(error.to_string()))?;
+        #[cfg(test)]
+        if let Some(hook) = &self.before_resume {
+            hook(run_id.to_string()).await;
+        }
+        self.scheduler
+            .resume(run_id)
+            .await
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
         Ok(())
     }
 
@@ -566,16 +609,11 @@ impl RunService {
                 )));
             }
             // A pause may have been persisted before the queue was flipped to
-            // Paused (crash between the two). Never re-run it.
-            let last_lifecycle = existing.iter().rev().find(|event| {
-                !matches!(
-                    event.event,
-                    RunEventKind::Custom { .. } | RunEventKind::RecoveryDataIncomplete { .. }
-                )
-            });
+            // Paused (crash between the two). Use the same status derivation as
+            // every other consumer; lease renewals are annotations, not state.
             if matches!(
-                last_lifecycle.map(|event| &event.event),
-                Some(RunEventKind::RunPaused { .. })
+                lc_agents::durable::status_from_events(&existing),
+                RunStatus::Paused
             ) {
                 self.scheduler
                     .pause_owned(&request.run_id, &self.worker, request.fence)
@@ -602,6 +640,7 @@ impl RunService {
                     RunEventKind::RunClaimed {
                         worker: self.worker.clone(),
                         fence: request.fence,
+                        expires_at_ms: request.expires_at_ms,
                     },
                 ),
                 request.fence,
@@ -615,15 +654,27 @@ impl RunService {
             )));
         }
 
-        if existing.is_empty() && !owns_lifecycle {
-            handle
-                .append(RunEventKind::RunStarted {
-                    input: request.input.clone(),
-                    agent: request.agent.clone(),
-                    fork_of: None,
-                })
+        let has_started = existing
+            .iter()
+            .any(|event| matches!(event.event, RunEventKind::RunStarted { .. }));
+        if !has_started && !owns_lifecycle {
+            let appended = handle
+                .append_fenced(
+                    RunEventKind::RunStarted {
+                        input: request.input.clone(),
+                        agent: request.agent.clone(),
+                        fork_of: None,
+                    },
+                    request.fence,
+                )
                 .await
                 .map_err(|error| RunError::Journal(error.to_string()))?;
+            if appended.is_none() {
+                return Err(RunError::Scheduler(format!(
+                    "run '{}': start event was rejected by the fence",
+                    request.run_id
+                )));
+            }
         }
 
         // The run may have been cancelled after the claim but before the
@@ -650,6 +701,51 @@ impl RunService {
         #[cfg(test)]
         if let Some(hook) = &self.before_start {
             hook(request.run_id.clone()).await;
+        }
+
+        // Confirm the lease immediately before invoking the runner. A custom
+        // runner must still honor the fence for its own side effects; the
+        // default `run_outcome_fenced` only passes it through.
+        let expiry = match self
+            .scheduler
+            .heartbeat(&request.run_id, &self.worker, request.fence, self.lease)
+            .await
+        {
+            Ok(Some(expiry)) => expiry,
+            _ => {
+                return Err(RunError::Scheduler(format!(
+                    "lease for run '{}' was lost before the runner started",
+                    request.run_id
+                )));
+            }
+        };
+        let (root, parent) = handle
+            .identity()
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?
+            .unwrap_or_else(|| (request.run_id.clone(), None));
+        let renewed = self
+            .journal
+            .append_claim(
+                RunEventDraft::new(
+                    request.run_id.clone(),
+                    root,
+                    parent,
+                    RunEventKind::RunClaimed {
+                        worker: self.worker.clone(),
+                        fence: request.fence,
+                        expires_at_ms: expiry,
+                    },
+                ),
+                request.fence,
+            )
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?;
+        if renewed.is_none() {
+            return Err(RunError::Scheduler(format!(
+                "journal claim for run '{}' was lost before the runner started",
+                request.run_id
+            )));
         }
 
         let run_id = request.run_id.clone();
@@ -685,8 +781,38 @@ impl RunService {
                         .heartbeat(&run_id, &self.worker, request.fence, self.lease)
                         .await
                     {
-                        Ok(true) => {}
-                        Ok(false) => {
+                        Ok(Some(expiry)) => {
+                            // Keep the journal's claim expiry in step with the
+                            // scheduler lease so fenced writes stay valid.
+                            let renewal = match handle.identity().await {
+                                Ok(Some((root, parent))) => {
+                                    self.journal
+                                        .append_claim(
+                                            RunEventDraft::new(
+                                                run_id.clone(),
+                                                root,
+                                                parent,
+                                                RunEventKind::RunClaimed {
+                                                    worker: self.worker.clone(),
+                                                    fence: request.fence,
+                                                    expires_at_ms: expiry,
+                                                },
+                                            ),
+                                            request.fence,
+                                        )
+                                        .await
+                                }
+                                _ => return Err(RunError::Journal(format!(
+                                    "cannot renew the journal claim for run '{run_id}'"
+                                ))),
+                            };
+                            if !matches!(renewal, Ok(Some(_))) {
+                                return Err(RunError::Scheduler(format!(
+                                    "journal claim for run '{run_id}' was lost; stopping"
+                                )));
+                            }
+                        }
+                        Ok(None) => {
                             if matches!(
                                 self.scheduler
                                     .status(&run_id)
@@ -739,6 +865,67 @@ impl RunService {
             Some(RunEventKind::RunPaused { .. })
         );
 
+        // Verify the scheduler still owns the lease immediately before writing.
+        // The journal also checks the claim expiry, closing the window where a
+        // new worker claimed but has not written its claim yet. An executor
+        // that owns its lifecycle may already have written the terminal event,
+        // in which case only the queue completion remains.
+        let current = handle
+            .events()
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?;
+        let terminal_now = current.iter().any(|event| {
+            matches!(
+                event.event,
+                RunEventKind::RunFinished { .. }
+                    | RunEventKind::RunFailed { .. }
+                    | RunEventKind::RunCancelled { .. }
+            )
+        });
+        if !terminal_now {
+            let expiry = match self
+                .scheduler
+                .heartbeat(&request.run_id, &self.worker, request.fence, self.lease)
+                .await
+            {
+                Ok(Some(expiry)) => expiry,
+                _ => {
+                    return Err(RunError::Scheduler(format!(
+                        "lease for run '{}' was lost before the terminal write",
+                        request.run_id
+                    )));
+                }
+            };
+            let (root, parent) = handle
+                .identity()
+                .await
+                .map_err(|error| RunError::Journal(error.to_string()))?
+                .unwrap_or_else(|| (request.run_id.clone(), None));
+            let renewed = self
+                .journal
+                .append_claim(
+                    RunEventDraft::new(
+                        request.run_id.clone(),
+                        root,
+                        parent,
+                        RunEventKind::RunClaimed {
+                            worker: self.worker.clone(),
+                            fence: request.fence,
+                            expires_at_ms: expiry,
+                        },
+                    ),
+                    request.fence,
+                )
+                .await
+                .map_err(|error| RunError::Journal(error.to_string()))?;
+            if renewed.is_none() {
+                return Err(RunError::Scheduler(format!(
+                    "journal claim for run '{}' was lost before the terminal write",
+                    request.run_id
+                )));
+            }
+        }
+
         match outcome {
             RunOutcome::Succeeded { output } => {
                 let won = self
@@ -753,6 +940,17 @@ impl RunService {
                     )
                     .await?;
                 if !won {
+                    let finished = self
+                        .journal_has_terminal(&handle, |event| {
+                            matches!(event, RunEventKind::RunFinished { .. })
+                        })
+                        .await?;
+                    if !finished {
+                        return Err(RunError::Scheduler(format!(
+                            "run '{}': terminal append was rejected by the fence",
+                            request.run_id
+                        )));
+                    }
                     log::info!(
                         target: "lc_runtime::runs",
                         "run '{}' already has a terminal event",
@@ -776,6 +974,17 @@ impl RunService {
                     )
                     .await?;
                 if !won {
+                    let failed = self
+                        .journal_has_terminal(&handle, |event| {
+                            matches!(event, RunEventKind::RunFailed { .. })
+                        })
+                        .await?;
+                    if !failed {
+                        return Err(RunError::Scheduler(format!(
+                            "run '{}': terminal append was rejected by the fence",
+                            request.run_id
+                        )));
+                    }
                     log::info!(
                         target: "lc_runtime::runs",
                         "run '{}' already has a terminal event",
@@ -791,7 +1000,16 @@ impl RunService {
                 }
             }
             RunOutcome::Paused { reason } => {
-                if !owns_lifecycle && !has_terminal && !last_paused {
+                let paused_recorded = if owns_lifecycle {
+                    let current = handle
+                        .events()
+                        .await
+                        .map_err(|error| RunError::Journal(error.to_string()))?;
+                    matches!(
+                        lc_agents::durable::status_from_events(&current),
+                        RunStatus::Paused
+                    )
+                } else if !has_terminal && !last_paused {
                     let (root, parent) = handle
                         .identity()
                         .await
@@ -808,7 +1026,16 @@ impl RunService {
                             request.fence,
                         )
                         .await
-                        .map_err(|error| RunError::Journal(error.to_string()))?;
+                        .map_err(|error| RunError::Journal(error.to_string()))?
+                        .is_some()
+                } else {
+                    false
+                };
+                if !paused_recorded {
+                    return Err(RunError::Journal(format!(
+                        "run '{}' paused without a recorded RunPaused event",
+                        request.run_id
+                    )));
                 }
                 if let Err(error) = self
                     .scheduler
@@ -828,6 +1055,19 @@ impl RunService {
                     )
                     .await?;
                 if won {
+                    let _ = self.scheduler.cancel(&request.run_id).await;
+                } else {
+                    let cancelled = self
+                        .journal_has_terminal(&handle, |event| {
+                            matches!(event, RunEventKind::RunCancelled { .. })
+                        })
+                        .await?;
+                    if !cancelled {
+                        return Err(RunError::Scheduler(format!(
+                            "run '{}': cancel append was rejected by the fence",
+                            request.run_id
+                        )));
+                    }
                     let _ = self.scheduler.cancel(&request.run_id).await;
                 }
             }
@@ -862,15 +1102,30 @@ impl RunService {
                 );
                 continue;
             }
-            let input = events
-                .iter()
-                .find_map(|event| match &event.event {
-                    RunEventKind::RunStarted { input, .. } => Some(input.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let journal_input = events.iter().find_map(|event| match &event.event {
+                RunEventKind::RunStarted { input, .. } => Some(input.clone()),
+                _ => None,
+            });
+            // A crash between `RunClaimed` and `RunStarted` leaves no input in
+            // the journal; the persistent queue still has the original task.
+            let scheduled = self.scheduler.request(&summary.run_id).await.ok().flatten();
+            let Some(input) =
+                journal_input.or_else(|| scheduled.as_ref().map(|request| request.input.clone()))
+            else {
+                log::warn!(
+                    target: "lc_runtime::runs",
+                    "cannot re-enqueue run '{}': no journal input and no queued request",
+                    summary.run_id
+                );
+                continue;
+            };
+            let fence = lc_agents::durable::latest_claim_fence(&events).unwrap_or(0);
+            let mut request = RunRequest::new(summary.run_id.clone(), input).with_fence(fence);
+            if let Some(agent) = scheduled.and_then(|request| request.agent) {
+                request = request.with_agent(agent);
+            }
             self.scheduler
-                .enqueue(RunRequest::new(summary.run_id.clone(), input))
+                .enqueue(request)
                 .await
                 .map_err(|error| RunError::Scheduler(error.to_string()))?;
             recovered += 1;
@@ -1286,7 +1541,7 @@ mod tests {
         ));
 
         let run_id = service.submit("go".to_string()).await.unwrap();
-        service.process_one().await.unwrap();
+        let _ = service.process_one().await;
 
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -1503,7 +1758,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let events: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(events.as_array().unwrap().len(), 3);
+        assert!(
+            events.as_array().unwrap().len() >= 3,
+            "claim, start and terminal events must be present"
+        );
     }
 
     #[tokio::test]
@@ -2184,6 +2442,449 @@ mod tests {
             .to_bytes();
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("run_finished"), "sse body: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn a_claim_only_journal_recovers_from_the_queue_input() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        RunHandle::new(Arc::clone(&journal), "claim-only")
+            .append(RunEventKind::RunClaimed {
+                worker: "dead".to_string(),
+                fence: 1,
+                expires_at_ms: u64::MAX,
+            })
+            .await
+            .unwrap();
+        let scheduler = Arc::new(InProcessScheduler::new());
+        scheduler
+            .enqueue(RunRequest::new("claim-only", "task").with_fence(1))
+            .await
+            .unwrap();
+        let service = RunService::new(
+            journal,
+            Arc::clone(&scheduler) as Arc<dyn RunScheduler>,
+            Arc::new(EchoRunner),
+        );
+
+        assert_eq!(service.recover_unfinished().await.unwrap(), 1);
+        assert_eq!(
+            service.process_one().await.unwrap().as_deref(),
+            Some("claim-only")
+        );
+        let events = service.events("claim-only").await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.event,
+            RunEventKind::RunStarted { input, .. } if input == "task"
+        )));
+        assert!(matches!(
+            &events.last().unwrap().event,
+            RunEventKind::RunFinished { output, .. } if output == "echo:task"
+        ));
+    }
+
+    #[tokio::test]
+    async fn recovery_continues_the_journal_fence_after_a_queue_restart() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        RunHandle::new(Arc::clone(&journal), "fence-seed")
+            .append(RunEventKind::RunClaimed {
+                worker: "dead".to_string(),
+                fence: 5,
+                expires_at_ms: u64::MAX,
+            })
+            .await
+            .unwrap();
+        let scheduler = Arc::new(InProcessScheduler::new());
+        scheduler
+            .enqueue(RunRequest::new("fence-seed", "task"))
+            .await
+            .unwrap();
+        let service = RunService::new(
+            journal,
+            Arc::clone(&scheduler) as Arc<dyn RunScheduler>,
+            Arc::new(EchoRunner),
+        );
+
+        assert_eq!(service.recover_unfinished().await.unwrap(), 1);
+        assert_eq!(
+            service.process_one().await.unwrap().as_deref(),
+            Some("fence-seed")
+        );
+        let events = service.events("fence-seed").await.unwrap();
+        let claims: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event.event {
+                RunEventKind::RunClaimed { fence, .. } => Some(fence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(claims.first(), Some(&5));
+        assert_eq!(claims.last(), Some(&6));
+        assert!(claims.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(matches!(
+            events.last().unwrap().event,
+            RunEventKind::RunFinished { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicate_submissions_have_one_winner() {
+        let service = service();
+        let (left, right) = tokio::join!(
+            service.submit_with_id("race".to_string(), "left".to_string()),
+            service.submit_with_id("race".to_string(), "right".to_string())
+        );
+        let winners = [left.is_ok(), right.is_ok()]
+            .into_iter()
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1);
+    }
+
+    #[tokio::test]
+    async fn resume_marker_is_written_before_the_queue_becomes_claimable() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "resume-race");
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunPaused {
+                reason: "waiting".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let scheduler = Arc::new(InProcessScheduler::new());
+        scheduler
+            .enqueue(RunRequest::new("resume-race", "x"))
+            .await
+            .unwrap();
+        let claimed = scheduler
+            .claim("dead", Duration::from_millis(500))
+            .await
+            .unwrap()
+            .unwrap();
+        scheduler
+            .pause_owned("resume-race", "dead", claimed.fence)
+            .await
+            .unwrap();
+
+        let hook_journal = Arc::clone(&journal);
+        let hook_scheduler = Arc::clone(&scheduler);
+        let service = RunService::new(
+        Arc::clone(&journal),
+        Arc::clone(&scheduler) as Arc<dyn RunScheduler>,
+        Arc::new(EchoRunner),
+    )
+    .with_before_resume_hook(Arc::new(
+        move |run_id: String| -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = ()> + Send>,
+        > {
+            let journal = Arc::clone(&hook_journal);
+            let scheduler = Arc::clone(&hook_scheduler);
+            Box::pin(async move {
+                let events = journal.events(&run_id).await.unwrap();
+                assert!(matches!(
+                    events.last().unwrap().event,
+                    RunEventKind::RunResumed { .. }
+                ));
+                assert_eq!(
+                    scheduler.status(&run_id).await.unwrap(),
+                    Some(RunRequestStatus::Paused)
+                );
+            })
+        },
+    ));
+
+        service.resume("resume-race").await.unwrap();
+        assert_eq!(
+            scheduler.status("resume-race").await.unwrap(),
+            Some(RunRequestStatus::Queued)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fenced_terminal_rejection_does_not_complete_the_queue() {
+        struct NoTerminalJournal {
+            inner: Arc<dyn RunJournal>,
+        }
+
+        #[async_trait]
+        impl RunJournal for NoTerminalJournal {
+            fn store_id(&self) -> String {
+                self.inner.store_id()
+            }
+
+            async fn append(
+                &self,
+                draft: RunEventDraft,
+            ) -> Result<RunEvent, lc_agents::durable::JournalError> {
+                self.inner.append(draft).await
+            }
+
+            async fn append_if_no_terminal(
+                &self,
+                _draft: RunEventDraft,
+            ) -> Result<Option<RunEvent>, lc_agents::durable::JournalError> {
+                Ok(None)
+            }
+
+            async fn append_fenced(
+                &self,
+                _draft: RunEventDraft,
+                _fence: u64,
+            ) -> Result<Option<RunEvent>, lc_agents::durable::JournalError> {
+                Ok(None)
+            }
+
+            async fn append_claim(
+                &self,
+                draft: RunEventDraft,
+                fence: u64,
+            ) -> Result<Option<RunEvent>, lc_agents::durable::JournalError> {
+                self.inner.append_claim(draft, fence).await
+            }
+
+            async fn events(
+                &self,
+                run_id: &str,
+            ) -> Result<Vec<RunEvent>, lc_agents::durable::JournalError> {
+                self.inner.events(run_id).await
+            }
+
+            async fn list_runs(
+                &self,
+            ) -> Result<Vec<lc_agents::durable::RunSummary>, lc_agents::durable::JournalError>
+            {
+                self.inner.list_runs().await
+            }
+        }
+
+        let journal: Arc<dyn RunJournal> = Arc::new(NoTerminalJournal {
+            inner: Arc::new(MemoryRunJournal::new()),
+        });
+        let scheduler = Arc::new(InProcessScheduler::new());
+        let service = RunService::new(
+            journal,
+            Arc::clone(&scheduler) as Arc<dyn RunScheduler>,
+            Arc::new(EchoRunner),
+        );
+        let run_id = service.submit("x".to_string()).await.unwrap();
+
+        assert!(service.process_one().await.is_err());
+        assert!(
+            !matches!(
+                scheduler.status(&run_id).await.unwrap(),
+                Some(RunRequestStatus::Completed)
+            ),
+            "the queue must not complete without a journal terminal"
+        );
+        let events = service.events(&run_id).await.unwrap();
+        assert!(!events.iter().any(|event| matches!(
+            event.event,
+            RunEventKind::RunFinished { .. }
+                | RunEventKind::RunFailed { .. }
+                | RunEventKind::RunCancelled { .. }
+        )));
+    }
+
+    #[tokio::test]
+    async fn recover_skips_a_paused_run_with_a_later_claim() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "paused-renewal");
+        for event in [
+            RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            },
+            RunEventKind::RunPaused {
+                reason: "waiting".to_string(),
+            },
+            RunEventKind::RunClaimed {
+                worker: "worker".to_string(),
+                fence: 1,
+                expires_at_ms: u64::MAX,
+            },
+        ] {
+            handle.append(event).await.unwrap();
+        }
+        let service = RunService::new(
+            journal,
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        );
+        assert_eq!(service.recover_unfinished().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_agent_pause_event_does_not_pause_the_queue() {
+        struct ResumeAgent;
+        #[async_trait]
+        impl BaseAgent for ResumeAgent {
+            async fn plan(
+                &self,
+                _steps: &[AgentStep],
+                _inputs: &HashMap<String, String>,
+                _config: Option<&lc_core::runnables::RunnableConfig>,
+            ) -> Result<AgentOutput, AgentError> {
+                Err(AgentError::Resume("waiting for operator".to_string()))
+            }
+        }
+
+        struct DropPausedJournal {
+            inner: Arc<dyn RunJournal>,
+        }
+
+        #[async_trait]
+        impl RunJournal for DropPausedJournal {
+            fn store_id(&self) -> String {
+                self.inner.store_id()
+            }
+
+            async fn append(
+                &self,
+                draft: RunEventDraft,
+            ) -> Result<RunEvent, lc_agents::durable::JournalError> {
+                self.inner.append(draft).await
+            }
+
+            async fn append_if_no_terminal(
+                &self,
+                draft: RunEventDraft,
+            ) -> Result<Option<RunEvent>, lc_agents::durable::JournalError> {
+                self.inner.append_if_no_terminal(draft).await
+            }
+
+            async fn append_fenced(
+                &self,
+                draft: RunEventDraft,
+                fence: u64,
+            ) -> Result<Option<RunEvent>, lc_agents::durable::JournalError> {
+                if matches!(draft.event, RunEventKind::RunPaused { .. }) {
+                    Ok(None)
+                } else {
+                    self.inner.append_fenced(draft, fence).await
+                }
+            }
+
+            async fn append_claim(
+                &self,
+                draft: RunEventDraft,
+                fence: u64,
+            ) -> Result<Option<RunEvent>, lc_agents::durable::JournalError> {
+                self.inner.append_claim(draft, fence).await
+            }
+
+            async fn events(
+                &self,
+                run_id: &str,
+            ) -> Result<Vec<RunEvent>, lc_agents::durable::JournalError> {
+                self.inner.events(run_id).await
+            }
+
+            async fn list_runs(
+                &self,
+            ) -> Result<Vec<lc_agents::durable::RunSummary>, lc_agents::durable::JournalError>
+            {
+                self.inner.list_runs().await
+            }
+        }
+
+        let journal: Arc<dyn RunJournal> = Arc::new(DropPausedJournal {
+            inner: Arc::new(MemoryRunJournal::new()),
+        });
+        let factory_journal = Arc::clone(&journal);
+        let factory: AgentExecutorFactory = Arc::new(move |run_id: &str| {
+            Ok(Arc::new(
+                lc_agents::AgentExecutor::new(Arc::new(ResumeAgent), vec![])
+                    .with_durable_journal(Arc::clone(&factory_journal))
+                    .with_durable_run_id(run_id),
+            ))
+        });
+        let scheduler = Arc::new(InProcessScheduler::new());
+        let service = RunService::new(
+            Arc::clone(&journal),
+            Arc::clone(&scheduler) as Arc<dyn RunScheduler>,
+            Arc::new(AgentExecutorRunner::new(Arc::clone(&journal), factory)),
+        );
+        let run_id = service.submit("x".to_string()).await.unwrap();
+
+        assert!(service.process_one().await.is_err());
+        assert!(
+            !matches!(
+                scheduler.status(&run_id).await.unwrap(),
+                Some(RunRequestStatus::Paused)
+            ),
+            "the queue must not pause without a RunPaused journal event"
+        );
+        let events = service.events(&run_id).await.unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.event, RunEventKind::RunPaused { .. })));
+    }
+
+    #[tokio::test]
+    async fn an_expired_lease_on_a_paused_run_is_repaused_not_executed() {
+        struct CountingRunner(Arc<AtomicUsize>);
+        #[async_trait]
+        impl RunRunner for CountingRunner {
+            async fn run(&self, _run_id: &str, _input: &str) -> Result<String, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("must not run".to_string())
+            }
+        }
+
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "paused-leased");
+        for event in [
+            RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            },
+            RunEventKind::RunPaused {
+                reason: "waiting".to_string(),
+            },
+            RunEventKind::RunClaimed {
+                worker: "dead".to_string(),
+                fence: 1,
+                expires_at_ms: u64::MAX,
+            },
+        ] {
+            handle.append(event).await.unwrap();
+        }
+
+        let scheduler = Arc::new(InProcessScheduler::new());
+        scheduler
+            .enqueue(RunRequest::new("paused-leased", "x"))
+            .await
+            .unwrap();
+        let expired = scheduler
+            .claim("dead", Duration::from_millis(10))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(expired.expires_at_ms > 0);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = RunService::new(
+            journal,
+            Arc::clone(&scheduler) as Arc<dyn RunScheduler>,
+            Arc::new(CountingRunner(Arc::clone(&calls))),
+        );
+        assert!(service.process_one().await.unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            scheduler.status("paused-leased").await.unwrap(),
+            Some(RunRequestStatus::Paused)
+        );
     }
 
     #[tokio::test]

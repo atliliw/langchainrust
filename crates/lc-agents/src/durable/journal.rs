@@ -107,7 +107,8 @@ impl RunJournal for MemoryRunJournal {
         let mut event = draft.into_event(0);
         let mut runs = self.runs();
         let events = runs.entry(event.run_id.clone()).or_default();
-        if super::latest_claim_fence(events) != Some(fence)
+        if super::latest_claim(events).map(|(current, _)| current) != Some(fence)
+            || super::latest_claim(events).is_some_and(|(_, expires)| expires <= super::now_ms())
             || events
                 .iter()
                 .any(|event| super::is_terminal_kind(&event.event))
@@ -130,7 +131,18 @@ impl RunJournal for MemoryRunJournal {
         let mut event = draft.into_event(0);
         let mut runs = self.runs();
         let events = runs.entry(event.run_id.clone()).or_default();
-        if super::latest_claim_fence(events).is_some_and(|current| fence <= current)
+        let new_expiry = match &event.event {
+            super::RunEventKind::RunClaimed { expires_at_ms, .. } => *expires_at_ms,
+            _ => 0,
+        };
+        let latest = super::latest_claim(events);
+        let accepted = match latest {
+            None => true,
+            Some((current, current_expiry)) => {
+                fence > current || (fence == current && new_expiry >= current_expiry)
+            }
+        };
+        if !accepted
             || events
                 .iter()
                 .any(|event| super::is_terminal_kind(&event.event))
@@ -138,6 +150,36 @@ impl RunJournal for MemoryRunJournal {
             return Ok(None);
         }
         event.seq = events.last().map(|event| event.seq + 1).unwrap_or(0);
+        events.push(event.clone());
+        drop(runs);
+        hit(&self.failpoints, Failpoint::JournalAppendAfterWrite).map_err(failpoint_error)?;
+        Ok(Some(event))
+    }
+
+    async fn append_fenced_pair(
+        &self,
+        marker: RunEventDraft,
+        event: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
+        hit(&self.failpoints, Failpoint::JournalAppendBeforeWrite).map_err(failpoint_error)?;
+        let mut marker = marker.into_event(0);
+        let mut event = event.into_event(0);
+        let mut runs = self.runs();
+        let events = runs.entry(event.run_id.clone()).or_default();
+        if !matches!(
+            super::latest_claim(events),
+            Some((current, expires)) if current == fence && expires > super::now_ms()
+        ) || events
+            .iter()
+            .any(|event| super::is_terminal_kind(&event.event))
+        {
+            return Ok(None);
+        }
+        let marker_seq = events.last().map(|event| event.seq + 1).unwrap_or(0);
+        marker.seq = marker_seq;
+        event.seq = marker_seq + 1;
+        events.push(marker);
         events.push(event.clone());
         drop(runs);
         hit(&self.failpoints, Failpoint::JournalAppendAfterWrite).map_err(failpoint_error)?;
@@ -367,11 +409,20 @@ impl FileRunJournal {
             return Ok(None);
         }
         if let Some(fence) = fence {
-            let latest = super::latest_claim_fence(&existing);
+            let latest = super::latest_claim(&existing);
+            let new_expiry = match &draft.event {
+                super::RunEventKind::RunClaimed { expires_at_ms, .. } => *expires_at_ms,
+                _ => 0,
+            };
             let accepted = if newer_fence {
-                latest.is_none_or(|current| fence > current)
+                match latest {
+                    None => true,
+                    Some((current, current_expiry)) => {
+                        fence > current || (fence == current && new_expiry >= current_expiry)
+                    }
+                }
             } else {
-                latest == Some(fence)
+                matches!(latest, Some((current, expires)) if current == fence && expires > super::now_ms())
             };
             if !accepted {
                 return Ok(None);
@@ -444,6 +495,61 @@ impl RunJournal for FileRunJournal {
         fence: u64,
     ) -> Result<Option<RunEvent>, super::JournalError> {
         self.append_inner(draft, true, Some(fence), true).await
+    }
+
+    async fn append_fenced_pair(
+        &self,
+        marker: RunEventDraft,
+        event: RunEventDraft,
+        fence: u64,
+    ) -> Result<Option<RunEvent>, super::JournalError> {
+        hit(&self.failpoints, Failpoint::JournalAppendBeforeWrite).map_err(failpoint_error)?;
+        let path = self.path(&event.run_id)?;
+        let _lock = self.lock().await?;
+        self.ensure_append_boundary(&path).await?;
+        let existing = self.read_path(&path).await?;
+        if !matches!(
+            super::latest_claim(&existing),
+            Some((current, expires)) if current == fence && expires > super::now_ms()
+        ) || existing
+            .iter()
+            .any(|event| super::is_terminal_kind(&event.event))
+        {
+            return Ok(None);
+        }
+        let marker_seq = existing.last().map(|event| event.seq + 1).unwrap_or(0);
+        let mut marker = marker.into_event(marker_seq);
+        let mut event = event.into_event(marker_seq + 1);
+        marker.seq = marker_seq;
+        event.seq = marker_seq + 1;
+        let mut bytes = Vec::new();
+        for item in [&marker, &event] {
+            let mut line = serde_json::to_vec(item)
+                .map_err(|error| super::JournalError::Serde(error.to_string()))?;
+            line.push(b'\n');
+            bytes.extend_from_slice(&line);
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await
+            .map_err(|error| {
+                super::JournalError::Io(format!("open {}: {error}", path.display()))
+            })?;
+        use tokio::io::AsyncWriteExt;
+        file.write_all(&bytes).await.map_err(|error| {
+            super::JournalError::Io(format!("append {}: {error}", path.display()))
+        })?;
+        file.flush().await.map_err(|error| {
+            super::JournalError::Io(format!("flush {}: {error}", path.display()))
+        })?;
+        file.sync_all().await.map_err(|error| {
+            super::JournalError::Io(format!("fsync {}: {error}", path.display()))
+        })?;
+        drop(file);
+        hit(&self.failpoints, Failpoint::JournalAppendAfterWrite).map_err(failpoint_error)?;
+        Ok(Some(event))
     }
 
     async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, super::JournalError> {

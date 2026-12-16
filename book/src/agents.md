@@ -722,11 +722,19 @@ let diff = run.diff(&other).await?;        // first divergence
 ### Lease fencing
 
 When a runtime owns the run, every claim is recorded as `RunClaimed { worker,
-fence }`. Writes that must belong to the live lease (`RunStarted`, plans, tool
-events, pause and the terminal event) use `append_fenced`; a stale worker — one
-whose lease expired or was re-claimed — gets `None` and must stop instead of
-overwriting the new worker's result. Standalone library executors have no queue
-and use fence 0, keeping the conditional-terminal guarantee.
+fence, expires_at_ms }`, using the expiry the scheduler granted. Writes that
+must belong to the live lease (`RunStarted`, plans, tool events, pause and the
+terminal event) use `append_fenced`; a stale worker — one whose lease expired,
+whose claim was renewed away, or whose fence was superseded — gets `None` and
+must stop instead of overwriting the new worker's result. The heartbeat renews
+the claim expiry; `RunClaimed` renewals are annotations and do not change a
+paused run back to running. A claim-only journal (crash before `RunStarted`) is
+recoverable from the persisted queue input, and the start event is written on
+the next attempt. A pause is only reflected in the queue after the journal has
+a `RunPaused` event. Integrity markers are written atomically with their target
+event (`append_fenced_pair`), so a rejected fence leaves neither. Standalone
+library executors have no queue and use fence 0, keeping the
+conditional-terminal guarantee.
 
 Custom `RunJournal` backends must implement `append_claim` and `append_fenced`
 atomically; the defaults fail closed. `RunService::try_new` also checks that the
