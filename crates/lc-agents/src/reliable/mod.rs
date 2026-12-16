@@ -15,7 +15,7 @@
 //! [`lc_core::tools::BaseTool::reliability`].
 //!
 //! The memory store is for tests; [`crate::reliable::FileToolOperationStore`]
-//! is the single-machine durable backend; [`crate::reliable::SqliteToolOperationStore`]
+//! is the single-machine durable backend; `crate::reliable::SqliteToolOperationStore`
 //! (feature `sqlite-store`) supports multiple local processes on one host. A
 //! backend can implement [`crate::reliable::ToolOperationStore`] without
 //! changing the tool contract.

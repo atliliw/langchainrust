@@ -144,7 +144,7 @@ async fn lost_response_is_unknown_then_recovered_without_recharging() {
     tool.lose_response.store(true, Ordering::SeqCst);
 
     let first = execute_reliable(&tool, &ctx, "amount=10".into(), &store, "worker-a", None).await;
-    assert!(matches!(first, Err(ReliableExecutionError::Hard(_))));
+    assert!(matches!(first, Err(ReliableExecutionError::Unknown { .. })));
     let recorded = store.load(&ctx.operation_id).await.unwrap().unwrap();
     assert_eq!(
         recorded.state,
