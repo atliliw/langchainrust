@@ -140,7 +140,11 @@ cancelling and resuming follow these rules:
   id; it persists `RunCancelled` even before `RunStarted`.
 - `resume` only accepts a paused queue entry, writes `RunResumed` while the
   queue is still paused, then flips the queue; a worker can only claim after
-  the marker exists.
+  the marker exists. If the queue update fails after the marker is durable, the
+  call returns `RunError::ResumePending`; `recover_unfinished` enqueues the run
+  on the next worker start.
+- Caller-supplied run ids use the same `[A-Za-z0-9_-]+` contract as checkpoint
+  recovery, so an id such as `order-42` survives a crash and resume.
 
 Each claim records the scheduler's granted expiry in the journal
 (`RunRequest::expires_at_ms`) and the worker heartbeat renews it with the

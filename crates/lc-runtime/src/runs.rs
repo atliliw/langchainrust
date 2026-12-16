@@ -58,6 +58,10 @@ pub enum RunError {
     /// The service and runner are configured with different journals.
     #[error("run configuration error: {0}")]
     Configuration(String),
+    /// The resume marker is recorded, but the queue update failed. Recovery
+    /// will enqueue the run on the next worker start.
+    #[error("resume intent recorded; queue update pending: {0}")]
+    ResumePending(String),
 }
 
 /// Typed result of one run.
@@ -440,11 +444,7 @@ impl RunService {
 
     /// Enqueues a run with a caller-supplied id.
     pub async fn submit_with_id(&self, run_id: String, input: String) -> Result<(), RunError> {
-        if run_id.is_empty()
-            || !run_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if !lc_agents::durable::is_valid_run_id(&run_id) {
             return Err(RunError::Scheduler(format!("invalid run id: {run_id:?}")));
         }
         let handle = RunHandle::new(Arc::clone(&self.journal), run_id.clone());
@@ -552,10 +552,13 @@ impl RunService {
         if let Some(hook) = &self.before_resume {
             hook(run_id.to_string()).await;
         }
-        self.scheduler
-            .resume(run_id)
-            .await
-            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        self.scheduler.resume(run_id).await.map_err(|error| {
+            // The journal intent is durable; the queue can be repaired by
+            // `recover_unfinished` on the next worker start.
+            RunError::ResumePending(format!(
+                "run '{run_id}' has a resume marker, but the queue update failed: {error}"
+            ))
+        })?;
         Ok(())
     }
 
@@ -2884,6 +2887,157 @@ mod tests {
         assert_eq!(
             scheduler.status("paused-leased").await.unwrap(),
             Some(RunRequestStatus::Paused)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_queue_update_keeps_the_resume_intent_for_recovery() {
+        struct FailingResume(Arc<InProcessScheduler>);
+
+        #[async_trait]
+        impl RunScheduler for FailingResume {
+            async fn enqueue(
+                &self,
+                request: RunRequest,
+            ) -> Result<(), lc_agents::durable::SchedulerError> {
+                self.0.enqueue(request).await
+            }
+
+            async fn enqueue_if_absent(
+                &self,
+                request: RunRequest,
+            ) -> Result<bool, lc_agents::durable::SchedulerError> {
+                self.0.enqueue_if_absent(request).await
+            }
+
+            async fn claim(
+                &self,
+                worker: &str,
+                lease: Duration,
+            ) -> Result<Option<RunRequest>, lc_agents::durable::SchedulerError> {
+                self.0.claim(worker, lease).await
+            }
+
+            async fn heartbeat(
+                &self,
+                run_id: &str,
+                worker: &str,
+                fence: u64,
+                lease: Duration,
+            ) -> Result<Option<u64>, lc_agents::durable::SchedulerError> {
+                self.0.heartbeat(run_id, worker, fence, lease).await
+            }
+
+            async fn complete(
+                &self,
+                run_id: &str,
+            ) -> Result<(), lc_agents::durable::SchedulerError> {
+                self.0.complete(run_id).await
+            }
+
+            async fn complete_owned(
+                &self,
+                run_id: &str,
+                worker: &str,
+                fence: u64,
+            ) -> Result<(), lc_agents::durable::SchedulerError> {
+                self.0.complete_owned(run_id, worker, fence).await
+            }
+
+            async fn pause_owned(
+                &self,
+                run_id: &str,
+                worker: &str,
+                fence: u64,
+            ) -> Result<(), lc_agents::durable::SchedulerError> {
+                self.0.pause_owned(run_id, worker, fence).await
+            }
+
+            async fn resume(
+                &self,
+                _run_id: &str,
+            ) -> Result<(), lc_agents::durable::SchedulerError> {
+                Err(lc_agents::durable::SchedulerError::Backend(
+                    "simulated queue failure".to_string(),
+                ))
+            }
+
+            async fn cancel(&self, run_id: &str) -> Result<(), lc_agents::durable::SchedulerError> {
+                self.0.cancel(run_id).await
+            }
+
+            async fn status(
+                &self,
+                run_id: &str,
+            ) -> Result<Option<RunRequestStatus>, lc_agents::durable::SchedulerError> {
+                self.0.status(run_id).await
+            }
+
+            async fn request(
+                &self,
+                run_id: &str,
+            ) -> Result<Option<RunRequest>, lc_agents::durable::SchedulerError> {
+                self.0.request(run_id).await
+            }
+        }
+
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "resume-fail");
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunPaused {
+                reason: "waiting".to_string(),
+            })
+            .await
+            .unwrap();
+        let inner = Arc::new(InProcessScheduler::new());
+        inner
+            .enqueue(RunRequest::new("resume-fail", "x"))
+            .await
+            .unwrap();
+        let claimed = inner
+            .claim("dead", Duration::from_millis(500))
+            .await
+            .unwrap()
+            .unwrap();
+        inner
+            .pause_owned("resume-fail", "dead", claimed.fence)
+            .await
+            .unwrap();
+
+        let service = RunService::new(
+            Arc::clone(&journal),
+            Arc::new(FailingResume(Arc::clone(&inner))),
+            Arc::new(EchoRunner),
+        );
+        let result = service.resume("resume-fail").await;
+        assert!(matches!(result, Err(RunError::ResumePending(_))));
+        assert!(matches!(
+            journal
+                .events("resume-fail")
+                .await
+                .unwrap()
+                .last()
+                .unwrap()
+                .event,
+            RunEventKind::RunResumed { .. }
+        ));
+        assert_eq!(
+            inner.status("resume-fail").await.unwrap(),
+            Some(RunRequestStatus::Paused)
+        );
+
+        assert_eq!(service.recover_unfinished().await.unwrap(), 1);
+        assert_eq!(
+            inner.status("resume-fail").await.unwrap(),
+            Some(RunRequestStatus::Queued)
         );
     }
 

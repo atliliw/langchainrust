@@ -28,6 +28,8 @@ toml = "0.8"
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+lc-agents = { path = "../lc-agents", version = "0.35.0", features = ["sqlite-store"] }
+tempfile = "3"
 
 [[bin]]
 name = "lc-runtime"

@@ -918,6 +918,46 @@ impl BaseAgent for FinishIfStepAgent {
     }
 }
 
+struct AlwaysFinish;
+
+#[async_trait]
+impl BaseAgent for AlwaysFinish {
+    async fn plan(
+        &self,
+        _steps: &[AgentStep],
+        _inputs: &HashMap<String, String>,
+        _config: Option<&lc_core::runnables::RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_resume_accepts_a_runtime_style_run_id() {
+    let checkpointer = Arc::new(MemoryRunCheckpointer::new());
+    checkpointer
+        .save(
+            "thread",
+            &AgentRunState {
+                run_id: Some("order-42".to_string()),
+                inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
+                steps: Vec::new(),
+                iteration: 0,
+                tool_calls: 0,
+                tokens: None,
+                completed: false,
+                pending_actions: Vec::new(),
+                applied_tool_calls: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let executor = AgentExecutor::new(Arc::new(AlwaysFinish), vec![])
+        .with_run_checkpointer(checkpointer, "thread");
+    assert_eq!(executor.invoke("goal".to_string()).await.unwrap(), "done");
+}
+
 /// 0.34.0: a run checkpoint carries a stable run id; an in-flight reliable
 /// operation is reconciled before the model plans again, so a crash during the
 /// tool call cannot be bypassed by a new tool-call id.

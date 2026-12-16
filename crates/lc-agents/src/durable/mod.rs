@@ -324,6 +324,15 @@ pub enum JournalError {
     Backend(String),
 }
 
+/// Returns `true` when `run_id` is a stable id accepted by the runtime and by
+/// checkpoint recovery. Keep the two layers on one contract.
+pub fn is_valid_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// Append-only event log for runs.
 ///
 /// # Implementing a backend

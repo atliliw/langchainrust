@@ -707,6 +707,10 @@ let executor = AgentExecutor::new(agent, tools)
     .with_durable_policy(DurablePolicy::default());
 ```
 
+A checkpoint carries the run's stable id. Any id accepted by
+`is_valid_run_id` (`[A-Za-z0-9_-]+`, including runtime ids such as `order-42`)
+can be resumed; the id is matched against reliable-operation records.
+
 `RunHandle` reads the journal:
 
 ```rust

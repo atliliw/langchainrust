@@ -183,12 +183,12 @@ impl AgentExecutor {
                                 )));
                             }
                             if let Some(run_id) = &state.run_id {
-                                uuid::Uuid::parse_str(run_id).map_err(|_| {
-                                    AgentError::Resume(format!(
+                                if !crate::durable::is_valid_run_id(run_id) {
+                                    return Err(AgentError::Resume(format!(
                                         "run checkpoint for thread '{thread}' has an invalid run_id \
                                          '{run_id}'; refusing to resume"
-                                    ))
-                                })?;
+                                    )));
+                                }
                                 resumed_run_id = Some(run_id.clone());
                             }
                             resumed = true;
