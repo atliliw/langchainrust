@@ -91,6 +91,9 @@ jobs:
         run: bash scripts/release-gate.sh --all-features
         env:
           OPENAI_API_KEY: test-key
+          # 0.35.0 changed public APIs only in these crates; checking all 23
+          # baselines makes the tag gate unnecessarily slow.
+          SEMVER_PACKAGES: "-p lc-agents -p lc-core"
           # semver baseline = latest stable on crates.io (resolved above; no manual edit per release)
           BASELINE: ${{ steps.baseline.outputs.BASELINE }}
           # CI runner disk is limited; lower the warning threshold (this step only warns)

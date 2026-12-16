@@ -35,6 +35,8 @@
 # Env overrides:
 #   BASELINE=0.19.0    semver baseline (default 0.19.0)
 #   SKIP_SEMVER=1      skip semver-checks (when cargo-semver-checks is not installed locally)
+#   SEMVER_PACKAGES    package selector for semver-checks (default: --workspace);
+#                      use "-p lc-agents -p lc-core" to check only changed crates
 #   STRICT_LINT=1      make fmt/clippy blocking again (default 0, soft gates)
 #   MIN_FREE_GB=10     disk warning threshold in GB
 #   JOBS=4             cargo -j parallelism (default 4; on a 16-core/16G machine
@@ -153,10 +155,15 @@ run "rustdoc -D warnings --no-deps" rustdoc_gate
 SEMVER_FEATURES=(--default-features)
 SEMVER_EXCLUDE=()
 
+SEMVER_TARGETS=(--workspace)
+if [ -n "${SEMVER_PACKAGES:-}" ]; then
+  read -r -a SEMVER_TARGETS <<< "$SEMVER_PACKAGES"
+fi
+
 if [ "${SKIP_SEMVER:-0}" = "1" ]; then
   warn "SKIP_SEMVER=1: skipping semver-checks"
 elif command -v cargo-semver-checks >/dev/null 2>&1; then
-  run "semver-checks --baseline ${BASELINE}" cargo semver-checks --workspace --exclude langchainrust-cli --exclude lc-runtime --baseline-version "$BASELINE" "${SEMVER_FEATURES[@]}" "${SEMVER_EXCLUDE[@]}"
+  run "semver-checks --baseline ${BASELINE}" cargo semver-checks "${SEMVER_TARGETS[@]}" --exclude langchainrust-cli --exclude lc-runtime --baseline-version "$BASELINE" "${SEMVER_FEATURES[@]}" "${SEMVER_EXCLUDE[@]}"
 else
   warn "cargo-semver-checks is not installed; skipping locally (CI pre-publish runs it). Install it or confirm with SKIP_SEMVER=1"
 fi
