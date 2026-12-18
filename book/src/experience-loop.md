@@ -264,6 +264,29 @@ incorrect experience (including negative transfer), saves and reopens a
 regression case, branches a checkpoint into an isolated workspace, and finally
 revokes the experience. No model, network, or real side effect is used.
 
+## Real-model acceptance tests (opt-in)
+
+The offline suite proves framework behaviour. To measure real-model behaviour —
+whether experience changes the pass rate, whether the model follows a task
+constraint, whether a regression case still passes, and real token usage — run
+the ignored tests against an OpenAI-compatible endpoint:
+
+```bash
+LANGCHAINRUST_REAL_MODEL_API_KEY=... \
+LANGCHAINRUST_REAL_MODEL_BASE_URL=https://api.deepseek.com/v1 \
+LANGCHAINRUST_REAL_MODEL=deepseek-chat \
+cargo test -p langchainrust \
+  --features "experience,experiment,regression,branch" \
+  --lib real_model -- --ignored --nocapture
+```
+
+Optional: `LANGCHAINRUST_REAL_PRICE_INPUT_PER_M` and
+`LANGCHAINRUST_REAL_PRICE_OUTPUT_PER_M` (USD per million tokens) fill
+`cost_usd`; without them cost stays unknown. Without an API key the tests print
+a skip message and return. They report per-case results and token usage; they do
+not assert a quality threshold, because small samples are not statistical
+evidence.
+
 ## Safety boundaries
 
 - Feedback and experience carry provenance, but never grant tool permission or

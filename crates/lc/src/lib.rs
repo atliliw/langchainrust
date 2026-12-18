@@ -28,6 +28,16 @@ extern crate tempfile;
 ))]
 mod loop_e2e;
 
+// Opt-in real-model acceptance tests (`#[ignore]`; need an API key).
+#[cfg(all(
+    test,
+    feature = "experience",
+    feature = "experiment",
+    feature = "regression",
+    feature = "branch"
+))]
+mod real_model_e2e;
+
 // === Core Modules ===
 
 /// Core abstractions: Runnable, BaseTool, BaseLanguageModel, etc.
