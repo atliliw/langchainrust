@@ -3569,6 +3569,7 @@ dependencies = [
  "chrono",
  "hmac 0.12.1",
  "lc-schema",
+ "llm-prices",
  "log",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4119,6 +4120,12 @@ name = "litrs"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
+
+[[package]]
+name = "llm-prices"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6267e30cc3db46159e392bdb0e8642793f366a5eaa4402e7b9c17672c5326e20"
 
 [[package]]
 name = "llm-token-visualizer"

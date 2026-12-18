@@ -8,6 +8,8 @@ repository = "https://github.com/atliliw/langchainrust"
 rust-version.workspace = true
 
 [dependencies]
+# Exact model rates for tracing, compiled into the binary without an HTTP client.
+llm-prices = { version = "1.10", default-features = false, optional = true }
 lc-schema = { path = "../lc-schema", version = "0.35.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -22,6 +24,7 @@ hmac = "0.12"
 
 [features]
 default = []
+catalog-pricing = ["dep:llm-prices"]
 opentelemetry = ["dep:opentelemetry"]
 # B9: OTLP export pipeline (HTTP/JSON over reqwest). Pulls the OTel SDK; the API-only
 # `opentelemetry` feature stays dependency-light for in-process attribute recording.
