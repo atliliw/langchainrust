@@ -184,12 +184,30 @@ const PRICE_TABLE: &[(&str, ModelPrice)] = &[
     ),
 ];
 
-/// Looks up the list price for a model name by most-specific substring match.
+/// Looks up the list price for a model name.
+///
+/// With `catalog-pricing`, exact OpenAI and Anthropic IDs and documented aliases
+/// use the offline catalog before the substring table. For example, GPT-4.1 mini
+/// and GPT-4.1 have different rates. Custom deployment names still use the
+/// ordered fallback table. Estimates assume uncached input and standard output.
 ///
 /// Returns `None` for unknown models (the caller should treat an unknown rate as unknown
 /// cost, not mint one).
 pub fn price_for(model: &str) -> Option<ModelPrice> {
     let lower = model.to_ascii_lowercase();
+    #[cfg(feature = "catalog-pricing")]
+    if let Some(price) = llm_prices::lookup(&lower) {
+        // Only accept an exact id or alias. Do not turn provider-prefixed
+        // deployments or fuzzy matches into model-maker quotes.
+        if matches!(price.provider, "anthropic" | "openai")
+            && (price.model == lower || price.aliases.contains(&lower.as_str()))
+        {
+            return Some(ModelPrice {
+                input_usd_per_1m: price.input?,
+                output_usd_per_1m: price.output?,
+            });
+        }
+    }
     PRICE_TABLE
         .iter()
         .find(|(pattern, _)| lower.contains(pattern))
@@ -214,6 +232,28 @@ pub fn estimate_cost_usd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "catalog-pricing")]
+    #[test]
+    fn catalog_distinguishes_mini_from_the_base_model() {
+        let mini = price_for("GPT-4.1-mini").unwrap();
+        assert_eq!(mini.input_usd_per_1m, 0.4);
+        assert_eq!(mini.output_usd_per_1m, 1.6);
+        assert_eq!(
+            estimate_cost_usd(1_000_000, 1_000_000, "gpt-4.1-mini"),
+            Some(2.0)
+        );
+        assert_eq!(
+            estimate_cost_usd(1_000_000, 1_000_000, "gpt-4.1"),
+            Some(10.0)
+        );
+    }
+
+    #[test]
+    fn custom_deployment_preserves_the_existing_substring_fallback() {
+        let deployment = price_for("tenant-gpt-4o-mini-west").unwrap();
+        assert_eq!(deployment.input_usd_per_1m, 0.15);
+    }
 
     #[test]
     fn specific_beats_generic_claude() {
