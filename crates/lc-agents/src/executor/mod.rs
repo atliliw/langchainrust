@@ -253,6 +253,7 @@ const DEFAULT_MAX_CONCURRENCY: usize = 8;
 mod agent_loop;
 mod budget;
 mod compaction;
+mod constraints;
 mod engine;
 mod file_memory_tool;
 mod hooks;
@@ -270,6 +271,7 @@ pub use budget::{BudgetConfig, BudgetExceeded};
 pub use compaction::{
     estimate_step_tokens, CompactionConfig, CompactionStrategy, CompactionTrigger,
 };
+pub use constraints::{TaskConstraint, TaskConstraintSet, CONSTRAINT_STEP_TOOL};
 pub use engine::AgentExecutor;
 pub use file_memory_tool::{mount, FileMemoryTool};
 pub use run_checkpoint::{

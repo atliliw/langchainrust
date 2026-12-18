@@ -96,15 +96,19 @@ impl BaseTool for EffectTool {
 }
 
 fn executor(dir: &std::path::Path) -> AgentExecutor {
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
     let checkpointer = FileRunCheckpointer::new(dir.join("checkpoints")).unwrap();
     let operations = FileToolOperationStore::new(dir.join("operations"))
         .unwrap()
         .with_claim_ttl(Duration::from_millis(100));
     AgentExecutor::new(
         Arc::new(OneAction),
-        vec![Arc::new(EffectTool(dir.to_owned()))],
+        vec![Arc::new(EffectTool(workspace.clone()))],
     )
     .with_run_checkpointer(Arc::new(checkpointer), "thread")
+    .with_workspace_directory(&workspace)
+    .unwrap()
     .with_operation_store(Arc::new(operations))
     .with_tool_timeout(Duration::from_secs(5))
 }
@@ -114,8 +118,8 @@ async fn recovery_child() {
     let Some(dir) = std::env::var_os(CHILD_DIR) else {
         return;
     };
-    let _ = executor(&PathBuf::from(dir)).invoke("task".into()).await;
-    panic!("child returned before parent terminated it");
+    let result = executor(&PathBuf::from(dir)).invoke("task".into()).await;
+    panic!("child returned before parent terminated it: {result:?}");
 }
 
 #[tokio::test]
@@ -128,7 +132,7 @@ async fn process_restart_reconciles_effect_without_reexecution() {
         .unwrap();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while !dir.path().join("effect_id").exists() {
+    while !dir.path().join("workspace/effect_id").exists() {
         if let Some(status) = child.try_wait().unwrap() {
             panic!("child exited before the external effect: {status}");
         }
@@ -146,7 +150,7 @@ async fn process_restart_reconciles_effect_without_reexecution() {
     let answer = executor(dir.path()).invoke("task".into()).await.unwrap();
     assert_eq!(answer, "done");
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("effect_count")).unwrap(),
+        std::fs::read_to_string(dir.path().join("workspace/effect_count")).unwrap(),
         "1"
     );
 }

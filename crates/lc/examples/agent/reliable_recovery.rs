@@ -113,6 +113,8 @@ impl BaseTool for ChargeCard {
 }
 
 fn executor(dir: &Path) -> AgentExecutor {
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
     let checkpointer = FileRunCheckpointer::new(dir.join("checkpoints")).unwrap();
     let operations =
         langchainrust::agents::reliable::FileToolOperationStore::new(dir.join("operations"))
@@ -120,9 +122,11 @@ fn executor(dir: &Path) -> AgentExecutor {
             .with_claim_ttl(Duration::from_millis(100));
     AgentExecutor::new(
         Arc::new(OneAction),
-        vec![Arc::new(ChargeCard(dir.to_path_buf()))],
+        vec![Arc::new(ChargeCard(workspace.clone()))],
     )
     .with_run_checkpointer(Arc::new(checkpointer), "demo-thread")
+    .with_workspace_directory(&workspace)
+    .unwrap()
     .with_operation_store(Arc::new(operations))
 }
 
@@ -148,7 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .spawn()?;
 
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !dir.join("effect_id").exists() {
+    while !dir.join("workspace/effect_id").exists() {
         if let Some(status) = child.try_wait()? {
             return Err(format!("child exited before the effect: {status}").into());
         }
@@ -166,7 +170,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let answer = executor(&dir).invoke("buy".into()).await?;
-    let count = std::fs::read_to_string(dir.join("effect_count"))?;
+    let count = std::fs::read_to_string(dir.join("workspace/effect_count"))?;
     println!("recovered answer: {answer}");
     println!("external effect count: {count}");
     println!("demo directory: {}", dir.display());

@@ -166,6 +166,10 @@ fn apply_approval_decision(
     }
 }
 
+/// Maximum number of `Modify` rewrites one approval may apply before it is
+/// rejected. Bounds the re-approval loop so a handler cannot spin forever.
+const MAX_APPROVAL_MODIFICATIONS: usize = 2;
+
 /// The shared tool-execution gate.
 ///
 /// `Clone` shares cheaply-reusable pieces (the tool index lives behind an `Arc`),
@@ -197,12 +201,17 @@ pub(crate) struct ToolGate {
     durable_run_identity: bool,
     /// User policy for unknown tool outcomes (0.35.0).
     unknown_policy: crate::durable::UnknownPolicy,
+    /// 0.36.0: durable journal used to record approval decisions.
+    durable_journal: Option<Arc<dyn crate::durable::RunJournal>>,
+    durable_run_id: Option<String>,
+    durable_policy: crate::durable::DurablePolicy,
+    durable_fence: u64,
 }
 
 impl ToolGate {
     /// Builds a gate from the executor's shared configuration.
     pub(crate) fn from_executor(ex: &AgentExecutor) -> Self {
-        Self::from_parts(
+        let mut gate = Self::from_parts(
             ex.tools_by_name.clone(),
             ex.hooks.clone(),
             ex.approval.clone(),
@@ -217,7 +226,27 @@ impl ToolGate {
             ex.operation_store.clone(),
             ex.run_checkpointer.is_some() && ex.thread_id.is_some(),
             ex.durable_policy.unknown.clone(),
-        )
+        );
+        gate.durable_journal = ex.durable_journal.clone();
+        gate.durable_run_id = ex.durable_run_id.clone();
+        gate.durable_policy = ex.durable_policy.clone();
+        gate.durable_fence = ex.durable_fence;
+        gate
+    }
+
+    /// Attaches the durable journal for approval-decision recording.
+    pub(crate) fn with_durable(
+        mut self,
+        journal: Option<Arc<dyn crate::durable::RunJournal>>,
+        run_id: Option<String>,
+        policy: crate::durable::DurablePolicy,
+        fence: u64,
+    ) -> Self {
+        self.durable_journal = journal;
+        self.durable_run_id = run_id;
+        self.durable_policy = policy;
+        self.durable_fence = fence;
+        self
     }
 
     /// Explicit construction (used by the stream task, which holds the executor's
@@ -254,6 +283,10 @@ impl ToolGate {
             operation_store,
             durable_run_identity,
             unknown_policy,
+            durable_journal: None,
+            durable_run_id: None,
+            durable_policy: crate::durable::DurablePolicy::default(),
+            durable_fence: 0,
         }
     }
 
@@ -276,6 +309,124 @@ impl ToolGate {
                     "failed to clear pending approval: {}",
                     e
                 );
+            }
+        }
+    }
+
+    /// Records an approval decision in the durable journal (0.36.0).
+    async fn record_approval(
+        &self,
+        root_run: &RunTree,
+        tool_ctx: &ToolCallContext,
+        decision: &ApprovalDecision,
+    ) -> Result<(), AgentError> {
+        let Some(journal) = &self.durable_journal else {
+            return Ok(());
+        };
+        let run_id = self
+            .durable_run_id
+            .clone()
+            .or_else(|| {
+                root_run
+                    .metadata
+                    .get(super::agent_loop::RUN_ID_METADATA_KEY)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| root_run.id.to_string());
+        let event = crate::durable::RunEventKind::ApprovalDecided {
+            tool_call_id: (!tool_ctx.tool_id.is_empty()).then(|| tool_ctx.tool_id.clone()),
+            approved: !matches!(decision, ApprovalDecision::Deny { .. }),
+            decision: Some(decision.clone()),
+        };
+        let handle = crate::durable::RunHandle::new(journal.clone(), run_id)
+            .with_policy(std::sync::Arc::new(self.durable_policy.clone()));
+        if self.durable_fence > 0 {
+            handle
+                .append_fenced(event, self.durable_fence)
+                .await
+                .map_err(|error| {
+                    AgentError::Resume(format!("failed to record approval decision: {error}"))
+                })?
+                .ok_or_else(|| {
+                    AgentError::DurableRunFinished(
+                        "lease was lost while recording an approval decision".to_string(),
+                    )
+                })?;
+        } else {
+            handle.append(event).await.map_err(|error| {
+                AgentError::Resume(format!("failed to record approval decision: {error}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Asks the approval handler once, applying the configured timeout and
+    /// cancellation token.
+    async fn approve_once(
+        &self,
+        handler: &Arc<dyn ApprovalHandler>,
+        tool_ctx: &ToolCallContext,
+    ) -> Result<ApprovalDecision, AgentError> {
+        let approval = async {
+            match self.approval_timeout {
+                Some(timeout) => {
+                    match tokio::time::timeout(timeout, handler.approve(tool_ctx)).await {
+                        Ok(decision) => Ok(decision),
+                        Err(_) => Err(AgentError::Other(format!(
+                            "approval timed out after {timeout:?} for tool '{}'",
+                            tool_ctx.name
+                        ))),
+                    }
+                }
+                None => Ok(handler.approve(tool_ctx).await),
+            }
+        };
+        match &self.cancellation_token {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => Err(AgentError::Other(format!(
+                    "approval cancelled for tool '{}'",
+                    tool_ctx.name
+                ))),
+                decision = approval => decision,
+            },
+            None => approval.await,
+        }
+    }
+
+    /// 0.36.0: re-asks for approval after a `Modify`, so the handler always
+    /// approves the final arguments. The rewrite count is bounded: a handler
+    /// that keeps changing the call is rejected instead of looping forever.
+    async fn approve_with_reapproval(
+        &self,
+        root_run: &RunTree,
+        handler: &Arc<dyn ApprovalHandler>,
+        tool_ctx: &mut ToolCallContext,
+    ) -> Result<ApprovalDecision, AgentError> {
+        let mut modifications = 0;
+        loop {
+            let decision = self.approve_once(handler, tool_ctx).await?;
+            // Record every round: a rewrite is part of the audit trail, and the
+            // final Allow/Deny is bound to the final arguments.
+            self.record_approval(root_run, tool_ctx, &decision).await?;
+            match decision {
+                ApprovalDecision::Modify { arguments, note } => {
+                    log::info!(
+                        target: "lc_agents::approval",
+                        "tool_call arguments modified by approval handler name={} note={}",
+                        tool_ctx.name,
+                        note
+                    );
+                    tool_ctx.arguments = arguments;
+                    modifications += 1;
+                    if modifications > MAX_APPROVAL_MODIFICATIONS {
+                        return Err(AgentError::Other(format!(
+                            "approval handler modified tool '{}' more than {MAX_APPROVAL_MODIFICATIONS} times; refusing to execute",
+                            tool_ctx.name
+                        )));
+                    }
+                }
+                decision => return Ok(decision),
             }
         }
     }
@@ -362,6 +513,7 @@ impl ToolGate {
         //    yields `ToolOutcome::Denied`.
         let mut resume_token = None;
         let deny_reason = if let Some(pre) = pre_decided {
+            self.record_approval(root_run, &tool_ctx, &pre).await?;
             apply_approval_decision(pre, &mut tool_ctx)
         } else if let Some(handler) = &self.approval {
             if let Some(ctx) = resume {
@@ -376,32 +528,11 @@ impl ToolGate {
                         .map_err(|e| AgentError::Resume(e.to_string()))?,
                 );
             }
-            let approval = async {
-                match self.approval_timeout {
-                    Some(timeout) => {
-                        match tokio::time::timeout(timeout, handler.approve(&tool_ctx)).await {
-                            Ok(decision) => Ok(decision),
-                            Err(_) => Err(AgentError::Other(format!(
-                                "approval timed out after {timeout:?} for tool '{}'",
-                                tool_ctx.name
-                            ))),
-                        }
-                    }
-                    None => Ok(handler.approve(&tool_ctx).await),
-                }
-            };
-            let decision = match &self.cancellation_token {
-                Some(token) => tokio::select! {
-                    _ = token.cancelled() => {
-                        return Err(AgentError::Other(format!(
-                            "approval cancelled for tool '{}'",
-                            tool_ctx.name
-                        )));
-                    }
-                    decision = approval => decision?,
-                },
-                None => approval.await?,
-            };
+            // 0.36.0: a Modify decision rewrites the call, so the handler must
+            // approve the rewritten arguments before anything executes.
+            let decision = self
+                .approve_with_reapproval(root_run, handler, &mut tool_ctx)
+                .await?;
             apply_approval_decision(decision, &mut tool_ctx)
         } else {
             None

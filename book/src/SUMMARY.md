@@ -47,6 +47,7 @@
 - [Guardrails](./guardrails.md)
 - [Security](./security.md)
 - [Evaluation](./evaluation.md)
+- [Feedback, Experience & Regression](./experience-loop.md)
 - [Tracing & Callbacks](./tracing.md)
 - [Observability](./observability.md)
 - [Caching](./caching.md)
@@ -56,6 +57,7 @@
 # Reference
 
 - [Multimodal](./multimodal.md)
+- [0.36.0 Upgrade & Operations](./migration/v0.35-to-v0.36.md)
 - [0.35.0 Upgrade & Operations](./migration/v0.34-to-v0.35.md)
 - [0.34.0 Upgrade & Operations](./migration/v0.33-to-v0.34.md)
 - [0.33.0 Upgrade & Operations](./migration/v0.32-to-v0.33.md)

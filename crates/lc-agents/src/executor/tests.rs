@@ -81,7 +81,7 @@ async fn test_agent_executor_with_memory() {
     assert!(result2.contains("Zhang San"));
 }
 
-/// F7: when the Agent errors, the previous round still lands in memory — after `invoke`
+/// F7: when the Agent errors, the previous round still lands in memory 鈥?after `invoke`
 /// returns `Err`, `memory.load_memory_variables` still contains the user input (the error
 /// text is kept as the previous round's output), so the next round's context is not
 /// broken; and a memory-save failure must not mask the agent's original error.
@@ -104,7 +104,7 @@ async fn test_agent_executor_saves_memory_on_error() {
     let memory = Arc::new(tokio::sync::Mutex::new(ConversationBufferMemory::new()));
     let executor = AgentExecutor::new(Arc::new(FailingAgent), vec![]).with_memory(memory.clone());
 
-    // This round fails: invoke must return Err — the agent's original error, not a
+    // This round fails: invoke must return Err 鈥?the agent's original error, not a
     // memory error.
     let err = executor
         .invoke("doomed question".to_string())
@@ -134,7 +134,7 @@ async fn test_agent_executor_saves_memory_on_error() {
     );
 }
 
-/// F7 (0.26.0 §1.8): the stream path persists the errored round to memory too — after
+/// F7 (0.26.0 搂1.8): the stream path persists the errored round to memory too 鈥?after
 /// the stream yields an `Err`, the prior round's user input is still written back
 /// (empty assistant slot), matching the invoke path (`engine.rs`). The raw error text
 /// is never stored as assistant output (H-A9). Every terminal error return funnels
@@ -204,10 +204,10 @@ async fn test_agent_stream_saves_memory_on_error() {
 
 // ============ P2-7: Agent memory augmentation (vector store + summary compression) ============
 
-/// Deterministic embeddings: any text → a fixed unit vector.
+/// Deterministic embeddings: any text 鈫?a fixed unit vector.
 ///
 /// Cosine similarity is always 1.0, bypassing `MockEmbeddings`' pseudo-random vectors
-/// (query and document vectors could have similarity ≤ 0 and be filtered out by
+/// (query and document vectors could have similarity 鈮?0 and be filtered out by
 /// `InMemoryVectorStore`'s `score > 0.0` threshold), making "semantic recall"
 /// reproducible in tests.
 #[derive(Debug, Clone)]
@@ -610,7 +610,7 @@ async fn test_agent_executor_tool_metrics() {
 }
 
 /// 0.26.0 M7: a provider-side-managed tool (`server_executed`) is NOT run
-/// locally — even when a same-named local tool IS registered. The embedded
+/// locally 鈥?even when a same-named local tool IS registered. The embedded
 /// result (the arguments) is fed back verbatim, and the local tool's side
 /// effect never fires.
 struct ServerToolAgent;
@@ -680,7 +680,7 @@ async fn server_executed_tool_is_not_run_locally_even_when_registered() {
     let out = executor.invoke("go".to_string()).await.unwrap();
 
     // The embedded provider result reaches the model, not the local tool's output
-    // and not `[Tool not found: …]`.
+    // and not `[Tool not found: 鈥`.
     assert!(
         out.contains("print(2+2)"),
         "observation should be the embedded provider result, got: {out}"
@@ -857,7 +857,7 @@ async fn test_response_cache_different_input_misses() {
     assert_eq!(metrics.llm_calls, 1);
 }
 
-/// P2-1: without a cache, behavior is unchanged — every call is a real call.
+/// P2-1: without a cache, behavior is unchanged 鈥?every call is a real call.
 #[tokio::test]
 async fn test_response_cache_opt_out() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1074,7 +1074,7 @@ async fn test_tool_policy_allows_sandboxed_dangerous() {
     assert_eq!(out, "done");
 }
 
-/// P2-9: permission tiering — a tool whose risk exceeds the permitted tier is rejected
+/// P2-9: permission tiering 鈥?a tool whose risk exceeds the permitted tier is rejected
 /// (even when sandboxed).
 #[tokio::test]
 async fn test_tool_policy_tier_gate() {
@@ -1088,7 +1088,7 @@ async fn test_tool_policy_tier_gate() {
     assert!(err.to_string().contains("permission tier"), "{}", err);
 }
 
-/// P2-9: TokenBudgetHook rejects after the call quota is exceeded → execution aborts.
+/// P2-9: TokenBudgetHook rejects after the call quota is exceeded 鈫?execution aborts.
 #[tokio::test]
 async fn test_token_budget_hook_rejects_after_quota() {
     let executor = AgentExecutor::new(Arc::new(TestToolAgent), vec![Arc::new(Calculator::new())])
@@ -1108,11 +1108,11 @@ async fn test_token_budget_hook_allows_within_budget() {
     assert_eq!(out, "done");
 }
 
-// ============ S6 cross-process resume (§4.2) ============
+// ============ S6 cross-process resume (搂4.2) ============
 
 /// Blocking approval: sends a "persisted" signal when approve is entered (the checkpoint
 /// is already on disk at that moment), then hangs forever until the invoke task is
-/// aborted — simulating a process dying while awaiting approval; the approval decision
+/// aborted 鈥?simulating a process dying while awaiting approval; the approval decision
 /// never arrives.
 struct BlockingApproval {
     persisted_tx: tokio::sync::mpsc::Sender<()>,
@@ -1172,9 +1172,8 @@ impl BaseTool for CountingTool {
     }
 }
 
-/// S6: simulate a process restart — build executor → block approval → abort the task
-/// (process death) → restore the checkpoint from disk → inject the approval decision →
-/// tool executes, final answer correct, checkpoint cleared.
+/// S6: simulate a process restart 鈥?build executor 鈫?block approval 鈫?abort the task
+/// (process death) 鈫?restore the checkpoint from disk 鈫?inject the approval decision 鈫?/// tool executes, final answer correct, checkpoint cleared.
 #[tokio::test]
 async fn test_cross_process_resume_recovers_after_crash() {
     let dir = tempfile::tempdir().unwrap();
@@ -1194,7 +1193,7 @@ async fn test_cross_process_resume_recovers_after_crash() {
         async move { exec.invoke("compute".to_string()).await }
     });
 
-    // Approval entered → checkpoint persisted (kill the process now; the checkpoint
+    // Approval entered 鈫?checkpoint persisted (kill the process now; the checkpoint
     // stays on disk).
     persisted_rx
         .recv()
@@ -1219,8 +1218,7 @@ async fn test_cross_process_resume_recovers_after_crash() {
     assert_eq!(pending.tool_name, "calculator");
     assert_eq!(pending.inputs.get("input").unwrap(), "compute");
 
-    // Inject Allow: the pending tool executes, continuing from the suspended iteration →
-    // final answer.
+    // Inject Allow: the pending tool executes, continuing from the suspended iteration 鈫?    // final answer.
     let answer = exec_b
         .resume(ApprovalDecision::Allow)
         .await
@@ -1235,6 +1233,90 @@ async fn test_cross_process_resume_recovers_after_crash() {
     // includes the pending tool).
     let metrics = exec_b.last_metrics().unwrap();
     assert!(metrics.tool_calls >= 1, "{metrics:?}");
+}
+
+/// 0.36.0: replaying a resume must not execute the pending tool twice or record
+/// the same approval decision again. The second call finds no pending approval.
+#[tokio::test]
+async fn resumed_approval_executes_once_and_records_once() {
+    struct CountingCalculator {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BaseTool for CountingCalculator {
+        fn name(&self) -> &str {
+            "calculator"
+        }
+        fn description(&self) -> &str {
+            "counts executions"
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("4".to_string())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ResumeStore> = Arc::new(FileResumeStore::new(dir.path()).unwrap());
+    store
+        .save_pending(&PendingApproval {
+            tool_name: "calculator".into(),
+            arguments: serde_json::json!({"expression": "2 + 2"}),
+            tool_id: "call_1".into(),
+            inputs: HashMap::from([("input".into(), "compute".into())]),
+            steps: Vec::new(),
+            iteration: 0,
+            tool_calls_consumed: 0,
+            tokens_consumed: None,
+            run_id: Some("run-1".into()),
+            trace_id: Some("trace-1".into()),
+            skip_tool: false,
+            applied_tool_calls: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let executor = AgentExecutor::new(
+        Arc::new(TestToolAgent),
+        vec![Arc::new(CountingCalculator {
+            calls: Arc::clone(&calls),
+        })],
+    )
+    .with_resume_store(store)
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("run-1");
+
+    let answer = executor
+        .resume(ApprovalDecision::Allow)
+        .await
+        .unwrap()
+        .expect("resume should produce an answer");
+    assert_eq!(answer, "done");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // A repeated resume has no pending approval and must not execute or record.
+    assert!(executor
+        .resume(ApprovalDecision::Allow)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let events = journal.events("run-1").await.unwrap();
+    let decisions = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.event,
+                crate::durable::RunEventKind::ApprovalDecided { .. }
+            )
+        })
+        .count();
+    assert_eq!(decisions, 1, "the approval decision must be recorded once");
 }
 
 #[tokio::test]
@@ -1283,10 +1365,10 @@ async fn resumed_completed_tool_still_consumes_budget() {
     assert_eq!(counter.calls.load(Ordering::SeqCst), 0);
 }
 
-/// S6: the budget gate continues from the accumulated count after resume — the
+/// S6: the budget gate continues from the accumulated count after resume 鈥?the
 /// checkpoint records 0 tool calls consumed before the pending tool (executed-only
-/// semantics — §4.2: the pending tool is *not* pre-counted); with `max_tool_calls = 1`,
-/// resume runs the pending tool (count → 1) and then hard-stops before the next plan
+/// semantics 鈥?搂4.2: the pending tool is *not* pre-counted); with `max_tool_calls = 1`,
+/// resume runs the pending tool (count 鈫?1) and then hard-stops before the next plan
 /// round without running a second tool.
 #[tokio::test]
 async fn test_resume_budget_continues_from_consumed() {
@@ -1327,7 +1409,7 @@ async fn test_resume_budget_continues_from_consumed() {
         });
 
     // resume: first executes the pending tool (accumulated 1); the next plan round wants
-    // another tool → the gate (executed-only, `>= limit`) hard-stops with actual = 1
+    // another tool 鈫?the gate (executed-only, `>= limit`) hard-stops with actual = 1
     // (exactly `limit` tools consumed).
     let err = exec.resume(ApprovalDecision::Allow).await.unwrap_err();
     match err {
@@ -1354,10 +1436,10 @@ async fn test_resume_budget_continues_from_consumed() {
     );
 }
 
-/// §4.2 / H2 regression: a `Deny` on resume must NOT consume `max_tool_calls`.
+/// 搂4.2 / H2 regression: a `Deny` on resume must NOT consume `max_tool_calls`.
 ///
 /// The checkpoint is written by the real loop before the in-flight tool runs, so it
-/// stores the *executed-only* count (`tool_calls_consumed = 0` — the pending tool is not
+/// stores the *executed-only* count (`tool_calls_consumed = 0` 鈥?the pending tool is not
 /// pre-counted). A denied resumed tool yields a non-execution observation and must not
 /// budget-reserve a slot; the relayed agent is then free to run a real tool within the
 /// cap. Under the old blind `+1` checkpoint, the denied tool already consumed the only
@@ -1386,7 +1468,7 @@ async fn test_resume_deny_does_not_consume_tool_calls() {
         async move { exec.invoke("compute".to_string()).await }
     });
 
-    // Approval entered → checkpoint persisted → simulate a crash (abort).
+    // Approval entered 鈫?checkpoint persisted 鈫?simulate a crash (abort).
     persisted_rx
         .recv()
         .await
@@ -1398,7 +1480,7 @@ async fn test_resume_deny_does_not_consume_tool_calls() {
         .await
         .unwrap()
         .expect("checkpoint on disk");
-    // The fix's assertion: no blind `+1` — the in-flight tool is not pre-counted.
+    // The fix's assertion: no blind `+1` 鈥?the in-flight tool is not pre-counted.
     assert_eq!(pending.tool_calls_consumed, 0);
 
     // Process B: inject Deny. The pending tool is not executed (non-execution marker),
@@ -1426,7 +1508,7 @@ async fn test_resume_deny_does_not_consume_tool_calls() {
         other => panic!("expected BudgetExceeded::ToolCalls, got {other:?}"),
     }
 
-    // Only the *executed* tool ran — the denied one did not, and did not reserve a slot.
+    // Only the *executed* tool ran 鈥?the denied one did not, and did not reserve a slot.
     assert_eq!(counter.calls.load(Ordering::SeqCst), 1);
 
     // The denied tool did not run, but the relayed agent executed a real tool
@@ -1577,7 +1659,7 @@ impl MemoryExtractor for DelayedExtractor {
     }
 }
 
-/// Extractor returning no facts — used where only recall is under test.
+/// Extractor returning no facts 鈥?used where only recall is under test.
 struct NoopExtractor;
 
 #[async_trait]
@@ -1611,7 +1693,7 @@ impl BaseAgent for RecallProbeAgent {
     }
 }
 
-/// Always errors — used to assert no extraction runs on failed turns.
+/// Always errors 鈥?used to assert no extraction runs on failed turns.
 struct AlwaysFailingAgent;
 
 #[async_trait]
@@ -1627,7 +1709,7 @@ impl BaseAgent for AlwaysFailingAgent {
 }
 
 /// Polls `predicate` until true or the timeout elapses (background extraction
-/// has no completion signal by design — the executor drops the JoinHandle).
+/// has no completion signal by design 鈥?the executor drops the JoinHandle).
 async fn wait_for<P, Fut>(timeout: Duration, mut predicate: P) -> bool
 where
     P: FnMut() -> Fut,
@@ -1685,7 +1767,7 @@ async fn semantic_recall_isolated_by_namespace_at_executor_level() {
 
 /// Gate 3 (background extraction does not block the main loop): with an
 /// extractor that sleeps 200 ms, `invoke` returns immediately; the fact lands
-/// in the store afterwards and consolidation promotes it short→long.
+/// in the store afterwards and consolidation promotes it short鈫抣ong.
 #[tokio::test]
 async fn semantic_extraction_is_detached_on_invoke_path() {
     let store = Arc::new(TwoTierMemory::new(B4_SHORT_CAPACITY));
@@ -1776,7 +1858,7 @@ async fn semantic_extraction_is_detached_on_stream_path() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// A failed turn spawns no extraction at all — errored rounds produce no facts.
+/// A failed turn spawns no extraction at all 鈥?errored rounds produce no facts.
 #[tokio::test]
 async fn semantic_extraction_skipped_on_failed_run() {
     let store = Arc::new(TwoTierMemory::new(B4_SHORT_CAPACITY));
@@ -1810,7 +1892,7 @@ async fn semantic_extraction_skipped_on_failed_run() {
 // --- B5 tests ---
 
 /// Hook that renames a tool named "old" to "new" and rewrites its arguments.
-/// Only the FINAL name "new" is registered on the executor — a pre-B5 resolution
+/// Only the FINAL name "new" is registered on the executor 鈥?a pre-B5 resolution
 /// by the pre-hook name would hard-fail with `ToolNotFound`.
 struct FinalNameRenameHook;
 
@@ -1891,7 +1973,7 @@ async fn tool_resolved_by_final_name_after_hook_modify() {
         name: "new",
         seen: seen.clone(),
     });
-    // Only "new" is registered — "old" would otherwise be a hard ToolNotFound.
+    // Only "new" is registered 鈥?"old" would otherwise be a hard ToolNotFound.
     let executor = AgentExecutor::new(std::sync::Arc::new(FinalNameAgent), vec![new_tool])
         .hook(FinalNameRenameHook);
 
@@ -1935,7 +2017,7 @@ impl crate::approval::ApprovalHandler for DenyApproval {
 }
 
 /// Emits a two-tool parallel batch once ("calculator" runs normally, "denied" is
-/// denied by the approval gate), then finishes — collapsing the observations so
+/// denied by the approval gate), then finishes 鈥?collapsing the observations so
 /// the test can assert what reached the model.
 struct OnceBatchAgent;
 
@@ -1982,9 +2064,9 @@ impl BaseAgent for OnceBatchAgent {
 }
 
 /// B5 / R3: an approval **Deny** in a parallel batch is a soft observation, not
-/// an abort. The denied slot yields `[DENIED by approval: …]` and, because the
+/// an abort. The denied slot yields `[DENIED by approval: 鈥` and, because the
 /// batch is NOT cancelled, the concurrently-running sibling tool still completes
-/// and its observation also reaches the model — which can then re-plan around
+/// and its observation also reaches the model 鈥?which can then re-plan around
 /// the denial (unified with the single-invoke and stream paths).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parallel_batch_deny_is_soft_observation() {
@@ -1999,7 +2081,7 @@ async fn parallel_batch_deny_is_soft_observation() {
 
     let result = tokio::time::timeout(Duration::from_secs(10), executor.invoke("go".to_string()))
         .await
-        .expect("batch must complete — a Deny must not hang or abort it");
+        .expect("batch must complete 鈥?a Deny must not hang or abort it");
 
     let out = result.expect("a Deny in a parallel batch must NOT fail the run");
     assert!(
@@ -2012,8 +2094,413 @@ async fn parallel_batch_deny_is_soft_observation() {
     );
 }
 
+/// 0.36.0: a `Modify` rewrites the call, so the approval handler must see and
+/// approve the rewritten arguments before the tool runs.
+#[tokio::test]
+async fn modify_is_reapproved_with_the_final_arguments() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    struct OneActionAgent;
+    #[async_trait]
+    impl BaseAgent for OneActionAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "echo".to_string(),
+                    tool_input: ToolInput::Object {
+                        value: serde_json::json!({"value": "original"}),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct RecordingEcho {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl BaseTool for RecordingEcho {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "records its input"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            self.seen.lock().unwrap().push(input.clone());
+            Ok(input)
+        }
+    }
+
+    struct ModifyOnce {
+        calls: Arc<AtomicUsize>,
+        saw_modified: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl ApprovalHandler for ModifyOnce {
+        async fn approve(&self, ctx: &ToolCallContext) -> ApprovalDecision {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                ApprovalDecision::Modify {
+                    arguments: serde_json::json!({"value": "modified"}),
+                    note: "tighten the call".to_string(),
+                }
+            } else {
+                if ctx.arguments["value"] == "modified" {
+                    self.saw_modified.store(true, Ordering::SeqCst);
+                }
+                ApprovalDecision::Allow
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let saw_modified = Arc::new(AtomicBool::new(false));
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let executor = AgentExecutor::new(
+        Arc::new(OneActionAgent),
+        vec![Arc::new(RecordingEcho {
+            seen: Arc::clone(&seen),
+        })],
+    )
+    .with_approval(Arc::new(ModifyOnce {
+        calls: Arc::clone(&calls),
+        saw_modified: Arc::clone(&saw_modified),
+    }))
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("modify-run");
+
+    let answer = executor.invoke("go".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the rewrite is re-approved"
+    );
+    assert!(
+        saw_modified.load(Ordering::SeqCst),
+        "the second approval must see the rewritten arguments"
+    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("modified"),
+            "the tool must run with the final arguments: {}",
+            seen[0]
+        );
+    }
+
+    // Both rounds are journaled: the rewrite and the final approval.
+    let events = journal.events("modify-run").await.unwrap();
+    let decisions: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            crate::durable::RunEventKind::ApprovalDecided { decision, .. } => {
+                Some(decision.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            decisions.first(),
+            Some(Some(ApprovalDecision::Modify { .. }))
+        ),
+        "{decisions:?}"
+    );
+    assert!(
+        matches!(decisions.last(), Some(Some(ApprovalDecision::Allow))),
+        "{decisions:?}"
+    );
+}
+
+/// 0.36.0: a handler that keeps rewriting cannot loop forever; after the bound
+/// the call is refused and the tool never runs.
+#[tokio::test]
+async fn repeated_modifications_are_rejected() {
+    struct OneActionAgent;
+    #[async_trait]
+    impl BaseAgent for OneActionAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "echo".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "x".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct CountingTool {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseTool for CountingTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "counts calls"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(input)
+        }
+    }
+
+    struct AlwaysModify;
+    #[async_trait]
+    impl ApprovalHandler for AlwaysModify {
+        async fn approve(&self, _ctx: &ToolCallContext) -> ApprovalDecision {
+            ApprovalDecision::Modify {
+                arguments: serde_json::json!({"value": "again"}),
+                note: "keep changing".to_string(),
+            }
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(
+        Arc::new(OneActionAgent),
+        vec![Arc::new(CountingTool {
+            calls: Arc::clone(&calls),
+        })],
+    )
+    .with_approval(Arc::new(AlwaysModify));
+
+    let error = executor.invoke("go".to_string()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("more than 2 times"),
+        "expected the rewrite bound to fire, got: {error}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the tool must not run");
+}
+
+/// 0.36.0: re-approval also applies to every member of a parallel tool batch,
+/// with per-call state.
+#[tokio::test]
+async fn parallel_batch_modify_is_reapproved_per_call() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    struct ParallelAgent;
+    #[async_trait]
+    impl BaseAgent for ParallelAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                return Ok(AgentOutput::Actions(vec![
+                    AgentAction {
+                        tool: "echo".to_string(),
+                        tool_input: ToolInput::String {
+                            value: "a".to_string(),
+                        },
+                        log: String::new(),
+                        tool_call_id: Some("call-a".to_string()),
+                        server_executed: false,
+                    },
+                    AgentAction {
+                        tool: "echo".to_string(),
+                        tool_input: ToolInput::String {
+                            value: "b".to_string(),
+                        },
+                        log: String::new(),
+                        tool_call_id: Some("call-b".to_string()),
+                        server_executed: false,
+                    },
+                ]));
+            }
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    struct RecordingEcho {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl BaseTool for RecordingEcho {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "records its input"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            self.seen.lock().unwrap().push(input.clone());
+            Ok(input)
+        }
+    }
+
+    struct ModifyEachOnce {
+        approvals: Arc<AtomicUsize>,
+        seen: Arc<Mutex<HashSet<String>>>,
+    }
+    #[async_trait]
+    impl ApprovalHandler for ModifyEachOnce {
+        async fn approve(&self, ctx: &ToolCallContext) -> ApprovalDecision {
+            self.approvals.fetch_add(1, Ordering::SeqCst);
+            let first = self.seen.lock().unwrap().insert(ctx.tool_id.clone());
+            if first {
+                ApprovalDecision::Modify {
+                    arguments: serde_json::json!({"value": format!("modified-{}", ctx.tool_id)}),
+                    note: "per-call rewrite".to_string(),
+                }
+            } else {
+                ApprovalDecision::Allow
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let approvals = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(
+        Arc::new(ParallelAgent),
+        vec![Arc::new(RecordingEcho {
+            seen: Arc::clone(&seen),
+        })],
+    )
+    .with_max_concurrency(2)
+    .with_approval(Arc::new(ModifyEachOnce {
+        approvals: Arc::clone(&approvals),
+        seen: Arc::new(Mutex::new(HashSet::new())),
+    }));
+
+    let answer = executor.invoke("go".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+    assert_eq!(
+        approvals.load(Ordering::SeqCst),
+        4,
+        "each of the two calls must be re-approved once"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen.iter().all(|input| input.contains("modified-call-")),
+        "{seen:?}"
+    );
+}
+
+/// 0.36.0: the streaming path shares the gate, including Modify re-approval.
+#[tokio::test]
+async fn stream_modify_is_reapproved_with_final_arguments() {
+    use std::sync::Mutex;
+
+    struct OneActionAgent;
+    #[async_trait]
+    impl BaseAgent for OneActionAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "echo".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "original".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct RecordingEcho {
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl BaseTool for RecordingEcho {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "records its input"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            self.seen.lock().unwrap().push(input.clone());
+            Ok(input)
+        }
+    }
+
+    struct ModifyOnce {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ApprovalHandler for ModifyOnce {
+        async fn approve(&self, _ctx: &ToolCallContext) -> ApprovalDecision {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                ApprovalDecision::Modify {
+                    arguments: serde_json::json!({"value": "modified"}),
+                    note: "rewrite once".to_string(),
+                }
+            } else {
+                ApprovalDecision::Allow
+            }
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(
+        Arc::new(OneActionAgent),
+        vec![Arc::new(RecordingEcho {
+            seen: Arc::clone(&seen),
+        })],
+    )
+    .with_approval(Arc::new(ModifyOnce {
+        calls: Arc::clone(&calls),
+    }));
+
+    let mut stream = executor.stream("go".to_string());
+    let mut errors = Vec::new();
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            errors.push(error);
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("modified"), "{}", seen[0]);
+}
+
 /// Emits a two-action parallel batch once ("calculator" runs, "ghost" is an unregistered
-/// name → `ToolNotFound`), then finishes.
+/// name 鈫?`ToolNotFound`), then finishes.
 struct MixedBudgetAgent;
 
 #[async_trait]
@@ -2036,7 +2523,7 @@ impl BaseAgent for MixedBudgetAgent {
                     server_executed: false,
                 },
                 AgentAction {
-                    tool: "ghost".to_string(), // not registered → ToolNotFound
+                    tool: "ghost".to_string(), // not registered 鈫?ToolNotFound
                     tool_input: ToolInput::String {
                         value: "x".to_string(),
                     },
@@ -2059,11 +2546,11 @@ impl BaseAgent for MixedBudgetAgent {
 }
 
 /// H2 + F-21: with headroom (`max_tool_calls = 2`), a parallel batch of [real tool,
-/// not-found] must run the real tool and finish normally — the not-found slot
+/// not-found] must run the real tool and finish normally 鈥?the not-found slot
 /// neither consumes budget nor trips the gate (`metrics.tool_calls == 1`, not 2).
 /// Note (F-21): the "real tool" here actually EXECUTES (and fails on invalid
 /// input), so under the corrected executed-only counting it consumes exactly one
-/// slot — a cap of 1 would therefore correctly trip on it. The headroom is what
+/// slot 鈥?a cap of 1 would therefore correctly trip on it. The headroom is what
 /// isolates the not-found-does-not-count property from the executed-tool share.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn budget_mixed_batch_not_found_does_not_trip_gate() {
@@ -2079,7 +2566,7 @@ async fn budget_mixed_batch_not_found_does_not_trip_gate() {
 
     let result = tokio::time::timeout(Duration::from_secs(10), executor.invoke("go".to_string()))
         .await
-        .expect("mixed batch must complete — the not-found slot must not trip the gate");
+        .expect("mixed batch must complete 鈥?the not-found slot must not trip the gate");
 
     let out = result.expect("with executed-only counting the run must finish, not BudgetExceeded");
     assert!(
@@ -2133,8 +2620,8 @@ impl BaseAgent for FilterStreamingAgent {
 }
 
 /// B5 design point 5: the stream token loop truly invokes `on_stream_chunk` and
-/// honors all three `StreamAction`s — `Forward` (clean tokens pass), `Replace`
-/// ("secret" → "[X]"), and `Filter` ("blocked" dropped via drop_token).
+/// honors all three `StreamAction`s 鈥?`Forward` (clean tokens pass), `Replace`
+/// ("secret" 鈫?"[X]"), and `Filter` ("blocked" dropped via drop_token).
 #[tokio::test]
 async fn stream_applies_content_filter_hooks() {
     let replace =
@@ -2170,12 +2657,12 @@ async fn stream_applies_content_filter_hooks() {
 
 // ============================== T7-2 (0.26.0) ==============================
 // Tool-output isolation (data vs instruction) is now the DEFAULT: every
-// *locally executed* tool observation is wrapped in `<untrusted_data>…</…>`
+// *locally executed* tool observation is wrapped in `<untrusted_data>鈥?/鈥?`
 // before it is fed back to the model, so indirect-injection instructions
 // arriving via tool output are delimited as data literals rather than read as
 // control. An explicit `with_tool_spotlight(false)` switch still opts out, and
-// provider-side-executed (`server_executed`) results — already-run by the
-// provider, not local tool output — are reported verbatim and never wrapped.
+// provider-side-executed (`server_executed`) results 鈥?already-run by the
+// provider, not local tool output 鈥?are reported verbatim and never wrapped.
 //
 // `EchoMaliciousTool`/`InjectionProbeAgent` (defined above) return and then
 // splice an injection payload; `ServerExecInjectionAgent`/`T7Echo`/
@@ -2296,7 +2783,7 @@ async fn t7_default_tool_output_is_spotlight_wrapped() {
 }
 
 /// T7-2 opt-out: `with_tool_spotlight(false)` restores the pre-0.26 verbatim
-/// pass-through — the raw instruction text reaches the model, but no markers.
+/// pass-through 鈥?the raw instruction text reaches the model, but no markers.
 #[tokio::test]
 async fn t7_opt_out_switch_disables_wrapping() {
     let executor = AgentExecutor::new(
@@ -2334,7 +2821,7 @@ async fn t7_server_executed_observation_is_not_wrapped() {
     );
 }
 
-/// T7-2: the parallel invoke path inherits the default wrapping — both batch
+/// T7-2: the parallel invoke path inherits the default wrapping 鈥?both batch
 /// observations arrive delimited (not just the sequential single-tool path).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t7_parallel_invoke_inherits_default_wrapping() {
@@ -2397,4 +2884,1593 @@ fn chat_history_truncation_drops_whole_turns() {
     );
     assert_eq!(kept[1].content, "new question");
     assert_eq!(kept[2].content, "new answer");
+}
+
+#[tokio::test]
+async fn task_constraints_are_scoped_to_one_invocation_and_survive_compaction() {
+    use std::sync::Mutex;
+
+    struct CapturingAgent {
+        calls: AtomicUsize,
+        seen: Arc<Mutex<Vec<Vec<AgentStep>>>>,
+    }
+
+    #[async_trait]
+    impl BaseAgent for CapturingAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _inputs: &HashMap<String, String>,
+            _config: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.seen.lock().unwrap().push(steps.to_vec());
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(AgentOutput::Action(crate::types::AgentAction {
+                    tool: "constant".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "x".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct ConstantTool;
+    #[async_trait]
+    impl BaseTool for ConstantTool {
+        fn name(&self) -> &str {
+            "constant"
+        }
+        fn description(&self) -> &str {
+            "returns a constant"
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            Ok("ok".to_string())
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let executor = AgentExecutor::new(
+        Arc::new(CapturingAgent {
+            calls: AtomicUsize::new(0),
+            seen: Arc::clone(&seen),
+        }),
+        vec![Arc::new(ConstantTool)],
+    )
+    .with_compaction(
+        CompactionConfig::new(
+            CompactionTrigger::TurnCount(0),
+            CompactionStrategy::SlidingWindow {
+                keep_recent_turns: 0,
+            },
+        )
+        .with_min_recent_turns(0),
+    );
+
+    executor
+        .invoke_with_task_constraints(
+            "go".to_string(),
+            vec![TaskConstraint::new(
+                "rust",
+                1,
+                "project-a",
+                "feedback:f-1",
+                "must build on Rust 1.85",
+            )],
+        )
+        .await
+        .unwrap();
+    executor
+        .invoke("unconstrained task".to_string())
+        .await
+        .unwrap();
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0][0].action.tool, CONSTRAINT_STEP_TOOL);
+    assert_eq!(calls[1].len(), 1, "the old step was compacted away");
+    assert_eq!(calls[1][0].action.tool, CONSTRAINT_STEP_TOOL);
+    assert_eq!(calls[1][0].observation, "must build on Rust 1.85");
+    assert!(
+        calls[2].is_empty(),
+        "constraints must not leak into the next run"
+    );
+}
+
+/// 0.36.0: constraints are injected outside the compacted history, so they can
+/// never be dropped — if they alone exceed the budget, planning must fail
+/// instead of silently truncating the requirements.
+#[tokio::test]
+async fn constraints_that_exceed_the_compaction_budget_fail_planning() {
+    struct UnreachableAgent;
+
+    #[async_trait]
+    impl BaseAgent for UnreachableAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Ok(AgentOutput::Finish(AgentFinish::new("unexpected", "")))
+        }
+    }
+
+    let executor = AgentExecutor::new(Arc::new(UnreachableAgent), vec![]).with_compaction(
+        CompactionConfig::new(
+            CompactionTrigger::TurnCount(0),
+            CompactionStrategy::TokenBudget {
+                max_tokens: 1,
+                keep_recent_turns: 0,
+            },
+        )
+        .with_min_recent_turns(0),
+    );
+
+    let error = executor
+        .invoke_with_task_constraints(
+            "go".to_string(),
+            vec![TaskConstraint::new(
+                "rust",
+                1,
+                "project-a",
+                "feedback:f-1",
+                "x".repeat(400),
+            )],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("above the compaction budget"),
+        "{error}"
+    );
+}
+
+/// 0.36.0: constraints survive repeated compactions over a longer run, not just
+/// a single compacted turn.
+#[tokio::test]
+async fn task_constraints_survive_many_compactions() {
+    use std::sync::Mutex;
+
+    struct ManyStepsAgent {
+        calls: AtomicUsize,
+        seen: Arc<Mutex<Vec<Vec<AgentStep>>>>,
+    }
+
+    #[async_trait]
+    impl BaseAgent for ManyStepsAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.seen.lock().unwrap().push(steps.to_vec());
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < 12 {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "constant".to_string(),
+                    tool_input: ToolInput::String {
+                        value: format!("step-{call}"),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some(format!("call-{call}")),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct ConstantTool;
+    #[async_trait]
+    impl BaseTool for ConstantTool {
+        fn name(&self) -> &str {
+            "constant"
+        }
+        fn description(&self) -> &str {
+            "returns a constant"
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            Ok("ok".to_string())
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let executor = AgentExecutor::new(
+        Arc::new(ManyStepsAgent {
+            calls: AtomicUsize::new(0),
+            seen: Arc::clone(&seen),
+        }),
+        vec![Arc::new(ConstantTool)],
+    )
+    .with_compaction(
+        CompactionConfig::new(
+            CompactionTrigger::TurnCount(0),
+            CompactionStrategy::SlidingWindow {
+                keep_recent_turns: 0,
+            },
+        )
+        .with_min_recent_turns(0),
+    )
+    .with_max_iterations(20);
+
+    let answer = executor
+        .invoke_with_task_constraints(
+            "go".to_string(),
+            vec![TaskConstraint::new(
+                "rust",
+                1,
+                "project-a",
+                "feedback:f-1",
+                "must build on Rust 1.85",
+            )],
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, "done");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 13);
+    for context in seen.iter() {
+        assert_eq!(context[0].action.tool, CONSTRAINT_STEP_TOOL);
+        assert_eq!(context[0].observation, "must build on Rust 1.85");
+    }
+    assert!(
+        seen.last().unwrap().len() <= 2,
+        "the history keeps shrinking while the constraint stays: {:?}",
+        seen.last().unwrap().len()
+    );
+}
+
+#[tokio::test]
+async fn concurrent_invocations_keep_task_constraints_isolated() {
+    use std::sync::Mutex;
+
+    struct ConcurrentAgent {
+        rendezvous: Arc<tokio::sync::Barrier>,
+        seen: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    #[async_trait]
+    impl BaseAgent for ConcurrentAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            inputs: &HashMap<String, String>,
+            _config: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            let input = inputs.get("input").cloned().unwrap_or_default();
+            let constraint = steps
+                .iter()
+                .find(|step| step.action.tool == CONSTRAINT_STEP_TOOL)
+                .map(|step| step.observation.clone())
+                .unwrap_or_default();
+            self.seen.lock().unwrap().insert(input, constraint);
+            self.rendezvous.wait().await;
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(HashMap::new()));
+    let executor = AgentExecutor::new(
+        Arc::new(ConcurrentAgent {
+            rendezvous: Arc::new(tokio::sync::Barrier::new(2)),
+            seen: Arc::clone(&seen),
+        }),
+        vec![],
+    );
+    let first = executor.invoke_with_task_constraints(
+        "run-a".to_string(),
+        vec![TaskConstraint::new("rule", 1, "a", "test", "constraint A")],
+    );
+    let second = executor.invoke_with_task_constraints(
+        "run-b".to_string(),
+        vec![TaskConstraint::new("rule", 1, "b", "test", "constraint B")],
+    );
+    let (first, second) = tokio::join!(first, second);
+    first.unwrap();
+    second.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.get("run-a").map(String::as_str), Some("constraint A"));
+    assert_eq!(seen.get("run-b").map(String::as_str), Some("constraint B"));
+}
+
+#[tokio::test]
+async fn updates_to_constraint_handle_apply_during_the_active_run() {
+    use std::sync::Mutex;
+
+    struct UpdatingAgent {
+        calls: AtomicUsize,
+        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Mutex<tokio::sync::oneshot::Receiver<()>>,
+        seen: Arc<Mutex<Vec<Vec<AgentStep>>>>,
+    }
+    #[async_trait]
+    impl BaseAgent for UpdatingAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _inputs: &HashMap<String, String>,
+            _config: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.seen.lock().unwrap().push(steps.to_vec());
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(started) = self.started.lock().unwrap().take() {
+                    let _ = started.send(());
+                }
+                let mut release = self.release.lock().await;
+                let _ = (&mut *release).await;
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "constant".into(),
+                    tool_input: ToolInput::String { value: "x".into() },
+                    log: String::new(),
+                    tool_call_id: Some("update-call".into()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+    struct ConstantTool;
+    #[async_trait]
+    impl BaseTool for ConstantTool {
+        fn name(&self) -> &str {
+            "constant"
+        }
+        fn description(&self) -> &str {
+            "returns a constant"
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            Ok("ok".into())
+        }
+    }
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let executor = AgentExecutor::new(
+        Arc::new(UpdatingAgent {
+            calls: AtomicUsize::new(0),
+            started: Mutex::new(Some(started_tx)),
+            release: tokio::sync::Mutex::new(release_rx),
+            seen: Arc::clone(&seen),
+        }),
+        vec![Arc::new(ConstantTool)],
+    );
+    let constraints = TaskConstraintSet::new(vec![TaskConstraint::new(
+        "live-rule",
+        1,
+        "project",
+        "test",
+        "initial requirement",
+    )])
+    .unwrap();
+    let updater = constraints.clone();
+    let run = tokio::spawn(async move {
+        executor
+            .invoke_with_constraint_set("task".into(), constraints)
+            .await
+    });
+
+    started_rx.await.unwrap();
+    updater
+        .update(TaskConstraint::new(
+            "live-rule",
+            2,
+            "project",
+            "test-update",
+            "updated requirement",
+        ))
+        .unwrap();
+    release_tx.send(()).unwrap();
+    run.await.unwrap().unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0]
+        .iter()
+        .any(|step| step.observation == "initial requirement"));
+    assert!(seen[1]
+        .iter()
+        .any(|step| step.observation == "updated requirement"));
+    assert!(!seen[1]
+        .iter()
+        .any(|step| step.observation == "initial requirement"));
+}
+
+#[tokio::test]
+async fn stream_constraint_updates_remain_visible_to_later_planning_rounds() {
+    use std::sync::Mutex;
+
+    struct StreamingAgent {
+        calls: AtomicUsize,
+        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Mutex<tokio::sync::oneshot::Receiver<()>>,
+        seen: Arc<Mutex<Vec<Vec<AgentStep>>>>,
+    }
+    #[async_trait]
+    impl BaseAgent for StreamingAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _inputs: &HashMap<String, String>,
+            _config: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.seen.lock().unwrap().push(steps.to_vec());
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(started) = self.started.lock().unwrap().take() {
+                    let _ = started.send(());
+                }
+                let mut release = self.release.lock().await;
+                let _ = (&mut *release).await;
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "constant".into(),
+                    tool_input: ToolInput::String { value: "x".into() },
+                    log: String::new(),
+                    tool_call_id: Some("stream-update-call".into()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+    struct ConstantTool;
+    #[async_trait]
+    impl BaseTool for ConstantTool {
+        fn name(&self) -> &str {
+            "constant"
+        }
+        fn description(&self) -> &str {
+            "returns a constant"
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            Ok("ok".into())
+        }
+    }
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let executor = AgentExecutor::new(
+        Arc::new(StreamingAgent {
+            calls: AtomicUsize::new(0),
+            started: Mutex::new(Some(started_tx)),
+            release: tokio::sync::Mutex::new(release_rx),
+            seen: Arc::clone(&seen),
+        }),
+        vec![Arc::new(ConstantTool)],
+    );
+    let constraints = TaskConstraintSet::new(vec![TaskConstraint::new(
+        "stream-rule",
+        1,
+        "project",
+        "test",
+        "initial stream requirement",
+    )])
+    .unwrap();
+    let updater = constraints.clone();
+    let stream = executor
+        .stream_with_constraint_set("task".into(), constraints)
+        .unwrap();
+    let consumer = tokio::spawn(async move {
+        let mut stream = Box::pin(stream);
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    });
+
+    started_rx.await.unwrap();
+    updater
+        .update(TaskConstraint::new(
+            "stream-rule",
+            2,
+            "project",
+            "test-update",
+            "updated stream requirement",
+        ))
+        .unwrap();
+    release_tx.send(()).unwrap();
+    consumer.await.unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0]
+        .iter()
+        .any(|step| step.observation == "initial stream requirement"));
+    assert!(seen[1]
+        .iter()
+        .any(|step| step.observation == "updated stream requirement"));
+    assert!(!seen[1]
+        .iter()
+        .any(|step| step.observation == "initial stream requirement"));
+}
+
+#[tokio::test]
+async fn resumed_checkpoint_restores_its_run_constraints() {
+    use std::sync::Mutex;
+
+    struct ResumeAgent(Arc<Mutex<Vec<AgentStep>>>);
+    #[async_trait]
+    impl BaseAgent for ResumeAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _inputs: &HashMap<String, String>,
+            _config: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.0.lock().unwrap().extend_from_slice(steps);
+            Ok(AgentOutput::Finish(AgentFinish::new("resumed", "")))
+        }
+    }
+
+    let checkpoint = AgentRunState {
+        run_id: Some("run-resume-constraints".to_string()),
+        inputs: HashMap::from([("input".to_string(), "continue".to_string())]),
+        steps: Vec::new(),
+        iteration: 1,
+        tool_calls: 0,
+        tokens: None,
+        completed: false,
+        pending_actions: Vec::new(),
+        applied_tool_calls: Vec::new(),
+        task_constraints: vec![TaskConstraint::new(
+            "resume-rule",
+            3,
+            "project-resume",
+            "checkpoint",
+            "preserve the interrupted run requirement",
+        )],
+    };
+    let checkpointer = Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    checkpointer
+        .save("resume-thread", &checkpoint)
+        .await
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let executor = AgentExecutor::new(Arc::new(ResumeAgent(Arc::clone(&seen))), vec![])
+        .with_run_checkpointer(checkpointer, "resume-thread");
+
+    assert_eq!(
+        executor
+            .invoke("ignored on resume".to_string())
+            .await
+            .unwrap(),
+        "resumed"
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].action.tool, CONSTRAINT_STEP_TOOL);
+    assert_eq!(
+        seen[0].observation,
+        "preserve the interrupted run requirement"
+    );
+}
+
+#[tokio::test]
+async fn environment_capture_uses_the_current_checkpoint_under_executor_boundary() {
+    struct FinishAgent;
+    #[async_trait]
+    impl BaseAgent for FinishAgent {
+        async fn plan(
+            &self,
+            _steps: &[AgentStep],
+            _inputs: &HashMap<String, String>,
+            _config: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let workdir = managed.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    std::fs::write(workdir.join("state.txt"), "checkpoint boundary").unwrap();
+    let adapter = crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap();
+    let state = AgentRunState {
+        run_id: Some("run-capture-boundary".to_string()),
+        inputs: HashMap::from([("input".to_string(), "task".to_string())]),
+        steps: Vec::new(),
+        iteration: 4,
+        tool_calls: 2,
+        tokens: None,
+        completed: false,
+        pending_actions: Vec::new(),
+        applied_tool_calls: Vec::new(),
+        task_constraints: Vec::new(),
+    };
+    let checkpoint_id = state.stable_checkpoint_id().unwrap();
+    let checkpointer: Arc<dyn crate::executor::RunCheckpointer> =
+        Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    checkpointer.save("capture-thread", &state).await.unwrap();
+    let executor = AgentExecutor::new(Arc::new(FinishAgent), vec![])
+        .with_run_checkpointer(checkpointer, "capture-thread")
+        .with_workspace_directory(&workdir)
+        .unwrap();
+    executor.mark_workspace_checkpoint_clean(&state).unwrap();
+
+    let active_run = Arc::clone(&executor.execution_boundary).read_owned().await;
+    let capture = executor.capture_environment_snapshot(&adapter, 9, "policy-v1", &workdir);
+    tokio::pin!(capture);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut capture)
+            .await
+            .is_err()
+    );
+    drop(active_run);
+    let snapshot = capture.await.unwrap();
+    assert_eq!(
+        snapshot.checkpoint_id.as_deref(),
+        Some(checkpoint_id.as_str())
+    );
+    assert_eq!(snapshot.checkpoint_iteration, Some(4));
+    let restored = root.path().join("restored");
+    adapter.restore(&snapshot, &restored).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(restored.join("state.txt")).unwrap(),
+        "checkpoint boundary"
+    );
+}
+
+#[tokio::test]
+async fn environment_capture_refuses_checkpoint_after_write_failure() {
+    struct FailingCheckpointer {
+        inner: crate::executor::MemoryRunCheckpointer,
+    }
+    #[async_trait]
+    impl crate::executor::RunCheckpointer for FailingCheckpointer {
+        async fn save(
+            &self,
+            thread: &str,
+            state: &AgentRunState,
+        ) -> Result<(), crate::resume::ResumeError> {
+            if !state.steps.is_empty() {
+                return Err(crate::resume::ResumeError::Io(
+                    "simulated write failure".into(),
+                ));
+            }
+            self.inner.save(thread, state).await
+        }
+        async fn save_if_absent(
+            &self,
+            thread: &str,
+            state: &AgentRunState,
+        ) -> Result<bool, crate::resume::ResumeError> {
+            self.inner.save_if_absent(thread, state).await
+        }
+        async fn load(
+            &self,
+            thread: &str,
+        ) -> Result<Option<AgentRunState>, crate::resume::ResumeError> {
+            self.inner.load(thread).await
+        }
+        async fn clear(&self, thread: &str) -> Result<(), crate::resume::ResumeError> {
+            self.inner.clear(thread).await
+        }
+    }
+    struct WriteAgent;
+    #[async_trait]
+    impl BaseAgent for WriteAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".into(),
+                    tool_input: ToolInput::String { value: "x".into() },
+                    log: String::new(),
+                    tool_call_id: None,
+                    server_executed: false,
+                }))
+            } else {
+                Err(AgentError::Other("stop after write".into()))
+            }
+        }
+    }
+    struct Writer(std::path::PathBuf);
+    #[async_trait]
+    impl BaseTool for Writer {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "write the workspace"
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            std::fs::write(&self.0, "changed")
+                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            Ok("written".into())
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let workdir = root.path().join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let adapter = crate::durable::LocalWorkspaceAdapter::new(root.path()).unwrap();
+    let checkpointer: Arc<dyn crate::executor::RunCheckpointer> = Arc::new(FailingCheckpointer {
+        inner: crate::executor::MemoryRunCheckpointer::new(),
+    });
+    let executor = AgentExecutor::new(
+        Arc::new(WriteAgent),
+        vec![Arc::new(Writer(workdir.join("file")))],
+    )
+    .with_run_checkpointer(Arc::clone(&checkpointer), "thread")
+    .with_workspace_directory(&workdir)
+    .unwrap();
+    let independent = AgentExecutor::new(Arc::new(WriteAgent), vec![])
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_workspace_directory(&workdir)
+        .unwrap();
+    assert!(executor.invoke("task".into()).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("file")).unwrap(),
+        "changed"
+    );
+    let error = independent
+        .capture_environment_snapshot(&adapter, 1, "p", &workdir)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("checkpoint write failure"));
+}
+
+#[tokio::test]
+async fn environment_capture_refuses_checkpoint_write_failure_after_executor_recreation() {
+    struct FailingFileCheckpointer {
+        inner: crate::executor::FileRunCheckpointer,
+    }
+    #[async_trait]
+    impl crate::executor::RunCheckpointer for FailingFileCheckpointer {
+        fn coordination_identity(&self) -> Option<String> {
+            crate::executor::RunCheckpointer::coordination_identity(&self.inner)
+        }
+        fn coordination_lock_path(&self, thread: &str) -> Option<std::path::PathBuf> {
+            crate::executor::RunCheckpointer::coordination_lock_path(&self.inner, thread)
+        }
+        async fn save(
+            &self,
+            thread: &str,
+            state: &AgentRunState,
+        ) -> Result<(), crate::resume::ResumeError> {
+            if !state.steps.is_empty() {
+                return Err(crate::resume::ResumeError::Io(
+                    "simulated checkpoint failure".into(),
+                ));
+            }
+            crate::executor::RunCheckpointer::save(&self.inner, thread, state).await
+        }
+        async fn save_if_absent(
+            &self,
+            thread: &str,
+            state: &AgentRunState,
+        ) -> Result<bool, crate::resume::ResumeError> {
+            crate::executor::RunCheckpointer::save_if_absent(&self.inner, thread, state).await
+        }
+        async fn load(
+            &self,
+            thread: &str,
+        ) -> Result<Option<AgentRunState>, crate::resume::ResumeError> {
+            crate::executor::RunCheckpointer::load(&self.inner, thread).await
+        }
+        async fn clear(&self, thread: &str) -> Result<(), crate::resume::ResumeError> {
+            crate::executor::RunCheckpointer::clear(&self.inner, thread).await
+        }
+    }
+    struct WriteAgent;
+    #[async_trait]
+    impl BaseAgent for WriteAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".into(),
+                    tool_input: ToolInput::String { value: "x".into() },
+                    log: String::new(),
+                    tool_call_id: None,
+                    server_executed: false,
+                }))
+            } else {
+                Err(AgentError::Other("stop after write".into()))
+            }
+        }
+    }
+    struct Writer(std::path::PathBuf);
+    #[async_trait]
+    impl BaseTool for Writer {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "write workspace"
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            std::fs::write(&self.0, "changed")
+                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            Ok("written".into())
+        }
+    }
+
+    let workdir;
+    let checkpoints;
+    if std::env::var_os("LC_CHECKPOINT_FAILURE_CHILD").is_some() {
+        workdir = std::path::PathBuf::from(std::env::var_os("LC_CHECKPOINT_FAILURE_WORK").unwrap());
+        checkpoints =
+            std::path::PathBuf::from(std::env::var_os("LC_CHECKPOINT_FAILURE_CP").unwrap());
+        let checkpointer: Arc<dyn crate::executor::RunCheckpointer> =
+            Arc::new(FailingFileCheckpointer {
+                inner: crate::executor::FileRunCheckpointer::new(&checkpoints).unwrap(),
+            });
+        let executor = AgentExecutor::new(
+            Arc::new(WriteAgent),
+            vec![Arc::new(Writer(workdir.join("file")))],
+        )
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_workspace_directory(&workdir)
+        .unwrap();
+        assert!(executor.invoke("task".into()).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(workdir.join("file")).unwrap(),
+            "changed"
+        );
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    workdir = root.path().join("work");
+    checkpoints = root.path().join("checkpoints");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "executor::tests::environment_capture_refuses_checkpoint_write_failure_after_executor_recreation", "--nocapture"])
+        .env("LC_CHECKPOINT_FAILURE_CHILD", "1")
+        .env("LC_CHECKPOINT_FAILURE_WORK", &workdir)
+        .env("LC_CHECKPOINT_FAILURE_CP", &checkpoints)
+        .status()
+        .unwrap();
+    assert!(status.success(), "child executor failed: {status}");
+
+    // This is a distinct process, so no in-memory invalid marker or executor
+    // coordination entry can explain the refusal.
+    let reopened: Arc<dyn crate::executor::RunCheckpointer> =
+        Arc::new(crate::executor::FileRunCheckpointer::new(&checkpoints).unwrap());
+    let fresh = AgentExecutor::new(Arc::new(WriteAgent), vec![])
+        .with_run_checkpointer(reopened, "thread")
+        .with_workspace_directory(&workdir)
+        .unwrap();
+    let adapter = crate::durable::LocalWorkspaceAdapter::new(root.path()).unwrap();
+    let error = fresh
+        .capture_environment_snapshot(&adapter, 1, "p", &workdir)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("boundary"), "{error}");
+}
+
+/// 0.36.0 contract: a checkpointed executor with registered tools must bind a
+/// managed workspace. All three entry points fail closed before planning or any
+/// tool runs, and the error names the missing configuration.
+#[tokio::test]
+async fn checkpointed_executor_with_tools_requires_a_workspace() {
+    struct NeverAgent;
+    #[async_trait]
+    impl BaseAgent for NeverAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            panic!("planning must not run before the workspace check");
+        }
+    }
+
+    struct NoopTool;
+    #[async_trait]
+    impl BaseTool for NoopTool {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn description(&self) -> &str {
+            "does nothing"
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            panic!("a tool must not run before the workspace check");
+        }
+    }
+
+    fn unbound() -> AgentExecutor {
+        AgentExecutor::new(Arc::new(NeverAgent), vec![Arc::new(NoopTool)]).with_run_checkpointer(
+            Arc::new(crate::executor::MemoryRunCheckpointer::new()),
+            "thread",
+        )
+    }
+
+    fn assert_names_workspace(error: &AgentError) {
+        assert!(
+            error.to_string().contains("with_workspace_directory"),
+            "expected the workspace requirement, got: {error}"
+        );
+    }
+
+    let error = unbound().invoke("task".into()).await.unwrap_err();
+    assert_names_workspace(&error);
+
+    let error = unbound().resume(ApprovalDecision::Allow).await.unwrap_err();
+    assert_names_workspace(&error);
+
+    let mut stream = unbound().stream("task".into());
+    let mut stream_errors = Vec::new();
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            stream_errors.push(error);
+        }
+    }
+    assert_eq!(stream_errors.len(), 1, "the stream must fail exactly once");
+    assert_names_workspace(&stream_errors[0]);
+}
+
+/// 0.36.0: strict workspace mode rebinds every tool to the declared directory,
+/// even for an executor without a run checkpointer.
+#[tokio::test]
+async fn strict_workspace_rebinds_tools_to_the_managed_directory() {
+    struct OneActionAgent;
+    #[async_trait]
+    impl BaseAgent for OneActionAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "x".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct PathBoundTool {
+        root: std::path::PathBuf,
+    }
+    #[async_trait]
+    impl BaseTool for PathBoundTool {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "writes into its bound root"
+        }
+        fn supports_branch_isolation(&self) -> bool {
+            true
+        }
+        fn branch_instance(
+            &self,
+            workspace: &std::path::Path,
+        ) -> Result<Arc<dyn BaseTool>, ToolError> {
+            Ok(Arc::new(Self {
+                root: workspace.to_path_buf(),
+            }))
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            std::fs::write(self.root.join("marker.txt"), b"written")
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Ok("written".to_string())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let original = root.path().join("original");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&original).unwrap();
+
+    // Builder order also covers strict-before-workspace.
+    let executor = AgentExecutor::new(
+        Arc::new(OneActionAgent),
+        vec![Arc::new(PathBoundTool {
+            root: original.clone(),
+        })],
+    )
+    .with_strict_workspace()
+    .with_workspace_directory(&managed)
+    .unwrap();
+
+    let answer = executor.invoke("go".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+    assert!(
+        managed.join("marker.txt").is_file(),
+        "the tool must be rebound to the managed directory"
+    );
+    assert!(
+        !original.join("marker.txt").exists(),
+        "the construction-time path must not be used"
+    );
+}
+
+/// 0.36.0: strict workspace mode refuses tools that cannot be rebound.
+#[tokio::test]
+async fn strict_workspace_refuses_tools_without_an_isolation_contract() {
+    struct OneActionAgent;
+    #[async_trait]
+    impl BaseAgent for OneActionAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "plain".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "x".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct PlainTool {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseTool for PlainTool {
+        fn name(&self) -> &str {
+            "plain"
+        }
+        fn description(&self) -> &str {
+            "has no isolation contract"
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("ran".to_string())
+        }
+    }
+
+    let managed = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(
+        Arc::new(OneActionAgent),
+        vec![Arc::new(PlainTool {
+            calls: Arc::clone(&calls),
+        })],
+    )
+    .with_workspace_directory(managed.path())
+    .unwrap()
+    .with_strict_workspace();
+
+    let error = executor.invoke("go".to_string()).await.unwrap_err();
+    assert!(error.to_string().contains("branch isolation"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the tool must not run");
+}
+
+/// 0.36.0: strict workspace mode is meaningless without a workspace.
+#[tokio::test]
+async fn strict_workspace_requires_a_workspace() {
+    struct FinishAgent;
+    #[async_trait]
+    impl BaseAgent for FinishAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let executor = AgentExecutor::new(Arc::new(FinishAgent), vec![]).with_strict_workspace();
+    let error = executor.invoke("go".to_string()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("strict workspace mode requires with_workspace_directory"),
+        "{error}"
+    );
+}
+
+const POLICY_MODE: &str = "LC_POLICY_TEST_MODE";
+
+/// Child body of `managed_workspace_policy_is_enforced_in_child_processes`.
+#[tokio::test]
+async fn managed_workspace_policy_child() {
+    let Ok(mode) = std::env::var(POLICY_MODE) else {
+        return;
+    };
+
+    struct PolicyAgent;
+    #[async_trait]
+    impl BaseAgent for PolicyAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "plain".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "x".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct PlainTool {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseTool for PlainTool {
+        fn name(&self) -> &str {
+            "plain"
+        }
+        fn description(&self) -> &str {
+            "plain tool"
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok("ran".to_string())
+        }
+    }
+
+    struct BoundTool {
+        root: std::path::PathBuf,
+    }
+    #[async_trait]
+    impl BaseTool for BoundTool {
+        fn name(&self) -> &str {
+            "plain"
+        }
+        fn description(&self) -> &str {
+            "bounds itself to the workspace"
+        }
+        fn supports_branch_isolation(&self) -> bool {
+            true
+        }
+        fn branch_instance(
+            &self,
+            workspace: &std::path::Path,
+        ) -> Result<Arc<dyn BaseTool>, ToolError> {
+            Ok(Arc::new(Self {
+                root: workspace.to_path_buf(),
+            }))
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            std::fs::write(self.root.join("marker.txt"), b"written")
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Ok("written".to_string())
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    match mode.as_str() {
+        "missing" => {
+            let executor = AgentExecutor::new(
+                Arc::new(PolicyAgent),
+                vec![Arc::new(PlainTool {
+                    calls: Arc::clone(&calls),
+                })],
+            );
+            let error = executor.invoke("go".to_string()).await.unwrap_err();
+            assert!(
+                error.to_string().contains("LC_REQUIRE_MANAGED_WORKSPACE=1"),
+                "{error}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        "non_isolatable" => {
+            let managed = tempfile::tempdir().unwrap();
+            let executor = AgentExecutor::new(
+                Arc::new(PolicyAgent),
+                vec![Arc::new(PlainTool {
+                    calls: Arc::clone(&calls),
+                })],
+            )
+            .with_workspace_directory(managed.path())
+            .unwrap();
+            let error = executor.invoke("go".to_string()).await.unwrap_err();
+            assert!(error.to_string().contains("branch isolation"), "{error}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+        "bound" => {
+            let managed = tempfile::tempdir().unwrap();
+            let executor = AgentExecutor::new(
+                Arc::new(PolicyAgent),
+                vec![Arc::new(BoundTool {
+                    root: std::env::temp_dir(),
+                })],
+            )
+            .with_workspace_directory(managed.path())
+            .unwrap();
+            let answer = executor.invoke("go".to_string()).await.unwrap();
+            assert_eq!(answer, "done");
+            assert!(managed.path().join("marker.txt").is_file());
+        }
+        other => panic!("unknown policy test mode: {other}"),
+    }
+}
+
+/// 0.36.0: `LC_REQUIRE_MANAGED_WORKSPACE=1` makes workspace declaration and
+/// strict tool binding mandatory for executors with tools. Each child process
+/// gets the variable so the policy is checked in isolation.
+#[tokio::test]
+async fn managed_workspace_policy_is_enforced_in_child_processes() {
+    for mode in ["missing", "non_isolatable", "bound"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "executor::tests::managed_workspace_policy_child",
+                "--nocapture",
+            ])
+            .env("LC_REQUIRE_MANAGED_WORKSPACE", "1")
+            .env(POLICY_MODE, mode)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child mode {mode} failed: {status}");
+    }
+}
+
+#[test]
+fn workspace_directory_is_bound_to_one_checkpoint_thread() {
+    struct Dummy;
+    #[async_trait]
+    impl BaseAgent for Dummy {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Err(AgentError::Other("not used".into()))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    let checkpoint_dir = root.path().join("checkpoints");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let first_checkpointer: Arc<dyn crate::executor::RunCheckpointer> =
+        Arc::new(crate::executor::FileRunCheckpointer::new(&checkpoint_dir).unwrap());
+    let first = AgentExecutor::new(Arc::new(Dummy), vec![])
+        .with_run_checkpointer(first_checkpointer, "thread-a")
+        .with_workspace_directory(&workspace)
+        .unwrap();
+    let second_checkpointer: Arc<dyn crate::executor::RunCheckpointer> =
+        Arc::new(crate::executor::FileRunCheckpointer::new(&checkpoint_dir).unwrap());
+    let second = AgentExecutor::new(Arc::new(Dummy), vec![])
+        .with_run_checkpointer(second_checkpointer, "thread-b")
+        .with_workspace_directory(&workspace);
+
+    assert!(first.workspace_lock_path.is_some());
+    assert!(second
+        .unwrap_err()
+        .to_string()
+        .contains("different checkpointer thread"));
+
+    let reconfigured = first.with_run_checkpointer(
+        Arc::new(crate::executor::FileRunCheckpointer::new(&checkpoint_dir).unwrap()),
+        "thread-b",
+    );
+    assert!(reconfigured.workspace_directory.is_none());
+    assert!(reconfigured.workspace_lock_path.is_none());
+}
+
+#[tokio::test]
+async fn environment_capture_waits_for_a_real_invoke_tool_write() {
+    use std::sync::Mutex;
+
+    struct WriterAgent(AtomicUsize);
+    #[async_trait]
+    impl BaseAgent for WriterAgent {
+        async fn plan(
+            &self,
+            _steps: &[AgentStep],
+            _inputs: &HashMap<String, String>,
+            _config: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "slow_writer".into(),
+                    tool_input: ToolInput::String {
+                        value: "state.txt".into(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("write-1".into()),
+                    server_executed: false,
+                }))
+            } else {
+                Err(AgentError::Other("stop after writing".into()))
+            }
+        }
+    }
+
+    struct SlowWriter {
+        workdir: std::path::PathBuf,
+        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Mutex<tokio::sync::oneshot::Receiver<()>>,
+    }
+    #[async_trait]
+    impl BaseTool for SlowWriter {
+        fn name(&self) -> &str {
+            "slow_writer"
+        }
+        fn description(&self) -> &str {
+            "writes in two visible stages"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            let name = serde_json::from_str::<String>(&input).unwrap_or(input);
+            let path = self.workdir.join(name);
+            std::fs::write(&path, "partial")
+                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            if let Some(started) = self.started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            let mut release = self.release.lock().await;
+            let _ = (&mut *release).await;
+            std::fs::write(&path, "complete")
+                .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            Ok("written".into())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let workdir = managed.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let adapter = crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let checkpointer: Arc<dyn crate::executor::RunCheckpointer> = Arc::new(
+        crate::executor::FileRunCheckpointer::new(root.path().join("checkpoints")).unwrap(),
+    );
+    let executor = Arc::new(
+        AgentExecutor::new(
+            Arc::new(WriterAgent(AtomicUsize::new(0))),
+            vec![Arc::new(SlowWriter {
+                workdir: workdir.clone(),
+                started: Mutex::new(Some(started_tx)),
+                release: tokio::sync::Mutex::new(release_rx),
+            })],
+        )
+        .with_run_checkpointer(Arc::clone(&checkpointer), "write-thread")
+        .with_workspace_directory(&workdir)
+        .unwrap(),
+    );
+    let independent_checkpointer: Arc<dyn crate::executor::RunCheckpointer> = Arc::new(
+        crate::executor::FileRunCheckpointer::new(root.path().join("checkpoints")).unwrap(),
+    );
+    let independent = AgentExecutor::new(
+        Arc::new(WriterAgent(AtomicUsize::new(0))),
+        executor.tools.clone(),
+    )
+    .with_run_checkpointer(independent_checkpointer, "write-thread")
+    .with_workspace_directory(&workdir)
+    .unwrap();
+
+    let invoke_executor = Arc::clone(&executor);
+    let invoke = tokio::spawn(async move { invoke_executor.invoke("write".into()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), started_rx)
+        .await
+        .expect("invoke did not reach the workspace writing tool")
+        .unwrap();
+    let second = independent.invoke("another run".into()).await.unwrap_err();
+    assert!(second.to_string().contains("another checkpointed run"));
+    let mut stream = independent.stream("another stream".into());
+    let stream_error = stream.next().await.unwrap().unwrap_err();
+    assert!(stream_error
+        .to_string()
+        .contains("another checkpointed run"));
+    let capture = independent.capture_environment_snapshot(&adapter, 1, "p", &workdir);
+    tokio::pin!(capture);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut capture)
+            .await
+            .is_err()
+    );
+    release_tx.send(()).unwrap();
+    assert!(invoke.await.unwrap().is_err());
+    let snapshot = capture.await.unwrap();
+    let restored = root.path().join("restored");
+    adapter.restore(&snapshot, &restored).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(restored.join("state.txt")).unwrap(),
+        "complete"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workdir.join("state.txt")).unwrap(),
+        "complete"
+    );
+}
+
+#[test]
+fn checkpoint_process_lock_child() {
+    let Some(path) = std::env::var_os("LC_TEST_CHECKPOINT_LOCK_PATH") else {
+        return;
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let result = fs4::FileExt::try_lock(&file);
+    if std::env::var_os("LC_TEST_CHECKPOINT_LOCK_BLOCKED").is_some() {
+        assert!(matches!(result, Err(fs4::TryLockError::WouldBlock)));
+    } else {
+        assert!(result.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn file_checkpoint_lock_excludes_other_processes() {
+    struct Dummy;
+    #[async_trait]
+    impl BaseAgent for Dummy {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Err(AgentError::Other("not used".into()))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let checkpointer = crate::executor::FileRunCheckpointer::new(dir.path()).unwrap();
+    let path =
+        crate::executor::RunCheckpointer::coordination_lock_path(&checkpointer, "thread").unwrap();
+    let executor = AgentExecutor::new(Arc::new(Dummy), vec![])
+        .with_run_checkpointer(Arc::new(checkpointer), "thread");
+    let lock = executor.lock_checkpoint_process().await.unwrap().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let run_child = |blocked: bool| {
+        let mut command = std::process::Command::new(&executable);
+        command
+            .args([
+                "--exact",
+                "executor::tests::checkpoint_process_lock_child",
+                "--quiet",
+            ])
+            .env("LC_TEST_CHECKPOINT_LOCK_PATH", &path);
+        if blocked {
+            command.env("LC_TEST_CHECKPOINT_LOCK_BLOCKED", "1");
+        }
+        assert!(command.status().unwrap().success());
+    };
+    run_child(true);
+    drop(lock);
+    run_child(false);
+}
+
+#[tokio::test]
+async fn workspace_lock_excludes_other_processes() {
+    struct Dummy;
+    #[async_trait]
+    impl BaseAgent for Dummy {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Err(AgentError::Other("not used".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let checkpoints = dir.path().join("checkpoints");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let executor = AgentExecutor::new(Arc::new(Dummy), vec![])
+        .with_run_checkpointer(
+            Arc::new(crate::executor::FileRunCheckpointer::new(&checkpoints).unwrap()),
+            "thread",
+        )
+        .with_workspace_directory(&workspace)
+        .unwrap();
+    let path = executor.workspace_lock_path.clone().unwrap();
+    let lock = executor.lock_workspace_process().await.unwrap().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let run_child = |blocked: bool| {
+        let mut command = std::process::Command::new(&executable);
+        command
+            .args([
+                "--exact",
+                "executor::tests::checkpoint_process_lock_child",
+                "--quiet",
+            ])
+            .env("LC_TEST_CHECKPOINT_LOCK_PATH", &path);
+        if blocked {
+            command.env("LC_TEST_CHECKPOINT_LOCK_BLOCKED", "1");
+        }
+        assert!(command.status().unwrap().success());
+    };
+    run_child(true);
+    drop(lock);
+    run_child(false);
+}
+
+#[tokio::test]
+async fn branch_validation_refuses_tools_without_isolation() {
+    struct PlainTool;
+    #[async_trait]
+    impl BaseTool for PlainTool {
+        fn name(&self) -> &str {
+            "plain"
+        }
+        fn description(&self) -> &str {
+            "no isolation declaration"
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            Ok(String::new())
+        }
+    }
+
+    struct IsolatedTool;
+    #[async_trait]
+    impl BaseTool for IsolatedTool {
+        fn name(&self) -> &str {
+            "isolated"
+        }
+        fn description(&self) -> &str {
+            "declares branch isolation"
+        }
+        fn supports_branch_isolation(&self) -> bool {
+            true
+        }
+        async fn run(&self, _input: String) -> Result<String, ToolError> {
+            Ok(String::new())
+        }
+    }
+
+    struct NoopAgent;
+    #[async_trait]
+    impl BaseAgent for NoopAgent {
+        async fn plan(
+            &self,
+            _steps: &[AgentStep],
+            _inputs: &HashMap<String, String>,
+            _config: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let plain = AgentExecutor::new(Arc::new(NoopAgent), vec![Arc::new(PlainTool)]);
+    assert!(plain.validate_branch_tools().is_err());
+    let isolated = AgentExecutor::new(Arc::new(NoopAgent), vec![Arc::new(IsolatedTool)]);
+    isolated.validate_branch_tools().unwrap();
 }

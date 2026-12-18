@@ -769,6 +769,46 @@ async fn streaming_run_resumes_from_the_journal() {
 }
 
 #[tokio::test]
+async fn streaming_checkpoint_resume_accepts_runtime_style_run_id() {
+    use crate::executor::RunCheckpointer;
+    use futures_util::StreamExt;
+
+    let checkpointer = Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    let state = crate::executor::AgentRunState {
+        run_id: Some("order-42".to_string()),
+        inputs: std::collections::HashMap::from([("input".to_string(), "hi".to_string())]),
+        steps: vec![crate::types::AgentStep::new(
+            action("echo", "hi"),
+            "hi".to_string(),
+        )],
+        iteration: 1,
+        tool_calls: 1,
+        tokens: None,
+        completed: false,
+        pending_actions: Vec::new(),
+        applied_tool_calls: Vec::new(),
+        task_constraints: Vec::new(),
+    };
+    checkpointer.save("thread-1", &state).await.unwrap();
+    let executor = crate::executor::AgentExecutor::new(Arc::new(ScriptedAgent), vec![])
+        .with_run_checkpointer(checkpointer.clone(), "thread-1");
+
+    let mut stream = executor.stream("hi".to_string());
+    let mut saw_error = false;
+    while let Some(event) = stream.next().await {
+        if event.is_err() {
+            saw_error = true;
+        }
+    }
+
+    assert!(
+        !saw_error,
+        "a runtime-style run id must resume in stream mode"
+    );
+    assert!(checkpointer.load("thread-1").await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn subagent_reuses_the_child_for_the_same_call_id() {
     struct CountingAgent {
         runs: Arc<std::sync::atomic::AtomicUsize>,
@@ -1917,6 +1957,128 @@ async fn a_stale_fenced_redacted_event_leaves_no_marker() {
         .any(|event| matches!(event.event, RunEventKind::RunStarted { .. })));
 }
 
+#[tokio::test]
+async fn approval_decisions_are_recorded_with_their_full_shape() {
+    struct DenyHandler;
+    #[async_trait::async_trait]
+    impl crate::approval::ApprovalHandler for DenyHandler {
+        async fn approve(
+            &self,
+            _ctx: &crate::hooks::ToolCallContext,
+        ) -> crate::approval::ApprovalDecision {
+            crate::approval::ApprovalDecision::Deny {
+                reason: "not allowed".to_string(),
+            }
+        }
+    }
+
+    let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+    let executor = crate::executor::AgentExecutor::new(
+        Arc::new(ScriptedAgent),
+        vec![Arc::new(EchoTool {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })],
+    )
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("approval-run")
+    .with_approval(Arc::new(DenyHandler));
+
+    executor.invoke("hi".to_string()).await.unwrap();
+    let events = journal.events("approval-run").await.unwrap();
+    let decision = events
+        .iter()
+        .find_map(|event| match &event.event {
+            RunEventKind::ApprovalDecided {
+                tool_call_id,
+                approved,
+                decision,
+            } => Some((tool_call_id.clone(), *approved, decision.clone())),
+            _ => None,
+        })
+        .expect("approval decision event");
+    assert_eq!(decision.0.as_deref(), Some("call-1"));
+    assert!(!decision.1);
+    assert!(matches!(
+        decision.2,
+        Some(crate::approval::ApprovalDecision::Deny { .. })
+    ));
+}
+
+/// 0.36.0: recording the approval decision is part of the action-safety
+/// contract. A journal write failure must stop the tool, never let it run
+/// unrecorded.
+#[tokio::test]
+async fn approval_journal_write_failure_blocks_the_tool() {
+    struct AllowHandler;
+
+    #[async_trait::async_trait]
+    impl crate::approval::ApprovalHandler for AllowHandler {
+        async fn approve(
+            &self,
+            _ctx: &crate::hooks::ToolCallContext,
+        ) -> crate::approval::ApprovalDecision {
+            crate::approval::ApprovalDecision::Allow
+        }
+    }
+
+    struct ApprovalFailingJournal {
+        inner: MemoryRunJournal,
+    }
+
+    #[async_trait::async_trait]
+    impl RunJournal for ApprovalFailingJournal {
+        async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, JournalError> {
+            if matches!(draft.event, RunEventKind::ApprovalDecided { .. }) {
+                return Err(JournalError::Backend(
+                    "deliberate approval write failure".to_string(),
+                ));
+            }
+            self.inner.append(draft).await
+        }
+
+        async fn append_if_no_terminal(
+            &self,
+            draft: RunEventDraft,
+        ) -> Result<Option<RunEvent>, JournalError> {
+            self.inner.append_if_no_terminal(draft).await
+        }
+
+        async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, JournalError> {
+            self.inner.events(run_id).await
+        }
+
+        fn store_id(&self) -> String {
+            self.inner.store_id()
+        }
+
+        async fn list_runs(&self) -> Result<Vec<RunSummary>, JournalError> {
+            self.inner.list_runs().await
+        }
+    }
+
+    let journal: Arc<dyn RunJournal> = Arc::new(ApprovalFailingJournal {
+        inner: MemoryRunJournal::new(),
+    });
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executor = crate::executor::AgentExecutor::new(
+        Arc::new(ScriptedAgent),
+        vec![Arc::new(EchoTool {
+            calls: Arc::clone(&calls),
+        })],
+    )
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("approval-write-failure")
+    .with_approval(Arc::new(AllowHandler));
+
+    let error = executor.invoke("hi".to_string()).await.unwrap_err();
+    assert!(error.to_string().contains("approval decision"), "{error}");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the tool must not run without a recorded approval"
+    );
+}
+
 struct FailHandler;
 
 #[async_trait::async_trait]
@@ -2066,6 +2228,7 @@ async fn run_with_unknown_policy(
 ) {
     let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
     let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let workspace = tempfile::tempdir().unwrap();
     let executor = crate::executor::AgentExecutor::new(
         Arc::new(FlakyAgent),
         vec![Arc::new(AmbiguousTool {
@@ -2076,6 +2239,8 @@ async fn run_with_unknown_policy(
         Arc::new(crate::executor::MemoryRunCheckpointer::new()),
         "thread",
     )
+    .with_workspace_directory(workspace.path())
+    .unwrap()
     .with_operation_store(Arc::new(crate::reliable::MemoryToolOperationStore::new()))
     .with_durable_journal(Arc::clone(&journal))
     .with_durable_run_id(run_id)

@@ -222,7 +222,31 @@ impl AgentExecutor {
         &self,
         input: String,
     ) -> Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>> {
-        self.stream_inner(input, None)
+        let scoped = self.clone_for_task();
+        scoped.stream_inner(input, None)
+    }
+
+    /// Streams one invocation with constraints scoped to that run. Checkpoints
+    /// persist the active versions and restore them when this list is omitted.
+    pub fn stream_with_task_constraints(
+        &self,
+        input: String,
+        constraints: Vec<crate::executor::TaskConstraint>,
+    ) -> Result<AgentEventResultStream, AgentError> {
+        let set =
+            crate::executor::TaskConstraintSet::new(constraints).map_err(AgentError::Other)?;
+        self.stream_with_constraint_set(input, set)
+    }
+
+    /// Streams with a run-scoped versioned constraint registry.
+    pub fn stream_with_constraint_set(
+        &self,
+        input: String,
+        constraints: crate::executor::TaskConstraintSet,
+    ) -> Result<AgentEventResultStream, AgentError> {
+        let mut scoped = self.clone_for_task();
+        scoped.task_constraints = constraints;
+        Ok(scoped.stream_inner(input, None))
     }
 
     /// Stream an isolated, structured request history through the same agent loop.
@@ -250,6 +274,17 @@ impl AgentExecutor {
         input: String,
         chat_messages: Option<String>,
     ) -> Pin<Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>> {
+        if self.requires_workspace_binding() && !self.workspace_bound {
+            return match self.for_strict_workspace() {
+                Ok(scoped) => scoped.stream_inner(input, chat_messages),
+                Err(error) => {
+                    let stream: Pin<
+                        Box<dyn Stream<Item = Result<AgentStreamEvent, AgentError>> + Send>,
+                    > = Box::pin(futures_util::stream::once(async move { Err(error) }));
+                    stream
+                }
+            };
+        }
         // 0.20.0 A-H2: dropping the returned stream must stop the background agent
         // loop. Without this, a consumer that stops reading (a client disconnect, an
         // early UI cancel) left the loop running — consuming tool calls and LLM tokens
@@ -351,11 +386,20 @@ impl AgentExecutor {
             operation_store,
             durable_run_identity,
             self.durable_policy.unknown.clone(),
+        )
+        .with_durable(
+            self.durable_journal.clone(),
+            self.durable_run_id.clone(),
+            self.durable_policy.clone(),
+            self.durable_fence,
         );
 
         // 0.34.0: the detached task owns a lightweight clone so it can reuse the
         // invoke loop's checkpoint/recovery methods without borrowing `self`.
-        let task_executor = self.clone_for_task();
+        let mut task_executor = self.clone_for_task();
+        // This clone belongs to the active stream run. Keep the caller's update
+        // handle attached to the same run-scoped registry.
+        task_executor.task_constraints = self.task_constraints.clone();
 
         // The receiver shares the stall latch with the producer: when a send
         // times out, the stream ends with a terminal error, not clean EOF.
@@ -367,10 +411,42 @@ impl AgentExecutor {
             stream: stream_id,
         };
         tokio::spawn(async move {
+            let _boundary = Arc::clone(&task_executor.execution_boundary)
+                .read_owned()
+                .await;
             // Normal end, error, cancellation and consumer drop all reach this
             // guard. `on_stream_end_scoped` already removes the slot on the
             // normal path; release is idempotent.
             let _hook_guard = hook_guard;
+            let _checkpoint_run = match task_executor.try_checkpoint_run() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+            };
+            let _file_lock = match task_executor.lock_checkpoint_process().await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+            };
+            let _workspace_lock = match task_executor.lock_workspace_process().await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+            };
+            if let Err(error) = task_executor.ensure_workspace_for_checkpointed_execution() {
+                let _ = tx.send(Err(error)).await;
+                return;
+            }
+            if let Err(error) = task_executor.mark_workspace_dirty() {
+                let _ = tx.send(Err(error)).await;
+                return;
+            }
             let mut intermediate_steps: Vec<AgentStep> = Vec::new();
             let mut inputs = HashMap::new();
             inputs.insert("input".to_string(), input.clone());
@@ -490,6 +566,22 @@ impl AgentExecutor {
                             }
                         }
                         Ok(Some(state)) => {
+                            if let Err(error) = task_executor
+                                .task_constraints
+                                .restore_or_validate(&state.task_constraints)
+                            {
+                                emit_stream_resume_error(
+                                    &tx,
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &hooks,
+                                    AgentError::Resume(error),
+                                )
+                                .await;
+                                return;
+                            }
                             if state.run_id.is_none() && task_executor.operation_store.is_some() {
                                 emit_stream_resume_error(
                                     &tx,
@@ -507,7 +599,7 @@ impl AgentExecutor {
                                 return;
                             }
                             if let Some(run_id) = &state.run_id {
-                                if uuid::Uuid::parse_str(run_id).is_err() {
+                                if !crate::durable::is_valid_run_id(run_id) {
                                     emit_stream_resume_error(
                                         &tx,
                                         &callbacks,
@@ -852,6 +944,7 @@ impl AgentExecutor {
                         completed: false,
                         pending_actions: Vec::new(),
                         applied_tool_calls: applied_tool_calls.clone(),
+                        task_constraints: task_executor.task_constraints.snapshot(),
                     };
                     if let Err(error) = task_executor.persist_run_state(&state).await {
                         record_stream_paused(&task_executor, &root_run, &error.to_string()).await;
@@ -920,37 +1013,44 @@ impl AgentExecutor {
                         metrics.compactions += 1;
                     }
                 }
-                let (plan_result, usage) = {
-                    // Must not shadow the outer tx: the closure's `move` would carry it
-                    // away, and the ToolStart/FinalAnswer below would no longer be able
-                    // to use the outer tx.
-                    let send_tx = tx.clone();
-                    // B5: stream hooks inspect every token via `on_stream_chunk` and
-                    // can Forward / Filter / Replace it (the token loop previously
-                    // skipped these hooks entirely). The closure captures the hooks by
-                    // Arc clone so it stays 'static.
-                    let stream_hooks = hooks.clone();
-                    // The callback receives its own String (F3): the async block owns
-                    // the token directly instead of borrowing the argument, so the future
-                    // is 'static and can be cast to a trait object with `as`.
-                    let mut on_token = move |token: String| {
-                        let tx = send_tx.clone();
-                        let hooks = stream_hooks.clone();
-                        Box::pin(async move {
-                            // Filtered tokens are dropped; Forward / Replace are emitted.
-                            if let Some(content) = apply_stream_hooks(&hooks, stream_id, &token) {
-                                let _ = tx.send(Ok(AgentStreamEvent::Text { content })).await;
-                            }
-                        }) as Pin<Box<dyn Future<Output = ()> + Send>>
-                    };
-                    agent
-                        .plan_stream_measured(
-                            &intermediate_steps,
-                            &inputs,
-                            &mut on_token,
-                            plan_config.as_ref(),
-                        )
-                        .await
+                let (plan_result, usage) = match task_executor
+                    .steps_with_constraints(&intermediate_steps)
+                {
+                    Ok(plan_steps) => {
+                        // Must not shadow the outer tx: the closure's `move` would carry it
+                        // away, and the ToolStart/FinalAnswer below would no longer be able
+                        // to use the outer tx.
+                        let send_tx = tx.clone();
+                        // B5: stream hooks inspect every token via `on_stream_chunk` and
+                        // can Forward / Filter / Replace it (the token loop previously
+                        // skipped these hooks entirely). The closure captures the hooks by
+                        // Arc clone so it stays 'static.
+                        let stream_hooks = hooks.clone();
+                        // The callback receives its own String (F3): the async block owns
+                        // the token directly instead of borrowing the argument, so the future
+                        // is 'static and can be cast to a trait object with `as`.
+                        let mut on_token = move |token: String| {
+                            let tx = send_tx.clone();
+                            let hooks = stream_hooks.clone();
+                            Box::pin(async move {
+                                // Filtered tokens are dropped; Forward / Replace are emitted.
+                                if let Some(content) = apply_stream_hooks(&hooks, stream_id, &token)
+                                {
+                                    let _ = tx.send(Ok(AgentStreamEvent::Text { content })).await;
+                                }
+                            })
+                                as Pin<Box<dyn Future<Output = ()> + Send>>
+                        };
+                        agent
+                            .plan_stream_measured(
+                                &plan_steps,
+                                &inputs,
+                                &mut on_token,
+                                plan_config.as_ref(),
+                            )
+                            .await
+                    }
+                    Err(error) => (Err(error), None),
                 };
                 // P2-9: accumulate the real token usage after the LLM call (same semantics
                 // as plan_cached on the invoke path), including a failed planning round.
@@ -1212,6 +1312,7 @@ impl AgentExecutor {
                                 completed: false,
                                 pending_actions: vec![action.clone()],
                                 applied_tool_calls: applied_tool_calls.clone(),
+                                task_constraints: task_executor.task_constraints.snapshot(),
                             };
                             if let Err(error) = task_executor.persist_run_state(&state).await {
                                 record_stream_paused(&task_executor, &root_run, &error.to_string())
@@ -1457,6 +1558,7 @@ impl AgentExecutor {
                                 completed: false,
                                 pending_actions: actions.clone(),
                                 applied_tool_calls: applied_tool_calls.clone(),
+                                task_constraints: task_executor.task_constraints.snapshot(),
                             };
                             if let Err(error) = task_executor.persist_run_state(&state).await {
                                 record_stream_paused(&task_executor, &root_run, &error.to_string())
@@ -1900,6 +2002,7 @@ async fn save_errored_round_to_memory(
 /// write a persisted `completed` marker, then clear. A crash between these
 /// steps can therefore never make the next run replay a finished conversation.
 async fn complete_stream_run_checkpoint(executor: &AgentExecutor, metrics: &AgentMetrics) {
+    let _ = executor.mark_workspace_dirty();
     let (Some(checkpointer), Some(thread)) = (&executor.run_checkpointer, &executor.thread_id)
     else {
         return;
@@ -1917,6 +2020,7 @@ async fn complete_stream_run_checkpoint(executor: &AgentExecutor, metrics: &Agen
         completed: true,
         pending_actions: Vec::new(),
         applied_tool_calls: Vec::new(),
+        task_constraints: Vec::new(),
     };
     if let Err(error) = checkpointer.save(thread, &finished).await {
         log::warn!(

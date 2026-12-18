@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
+use std::path::Path;
 use std::sync::Arc;
 
 use super::operation::{RecoveryResult, ToolOperationContext, ToolReliability};
@@ -53,6 +54,28 @@ pub trait BaseTool: Send + Sync {
     /// closed instead of running unprotected.
     fn reliability(&self) -> ToolReliability {
         ToolReliability::Ordinary
+    }
+
+    /// Declares whether a checkpoint branch can run this tool in isolation
+    /// (0.36.0).
+    ///
+    /// Defaults to `false`: a tool with external side effects must opt in after
+    /// the application has verified that its state can be captured/restored.
+    /// Branch validation refuses undeclared tools before execution.
+    fn supports_branch_isolation(&self) -> bool {
+        false
+    }
+
+    /// Creates a tool instance bound to an isolated branch workspace.
+    ///
+    /// Returning `Ok` is the actual isolation contract: implementations must
+    /// ensure file and local state access uses `workspace`, not the source
+    /// tool's configured paths. The default refuses branch execution.
+    fn branch_instance(&self, _workspace: &Path) -> Result<Arc<dyn BaseTool>, ToolError> {
+        Err(ToolError::ExecutionFailed(format!(
+            "tool '{}' does not provide a branch-bound instance",
+            self.name()
+        )))
     }
 
     /// Executes the tool with its stable operation context.

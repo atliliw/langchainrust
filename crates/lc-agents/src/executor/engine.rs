@@ -33,6 +33,114 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+// Executors using the same checkpointer object or stable storage identity and
+// thread share in-process coordination. Other processes require coordination.
+struct CheckpointCoordination {
+    boundary: Arc<tokio::sync::RwLock<()>>,
+    run_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    invalid: Arc<std::sync::atomic::AtomicBool>,
+    completed: Arc<Mutex<HashSet<String>>>,
+}
+static CHECKPOINT_COORDINATION: std::sync::OnceLock<
+    Mutex<HashMap<(String, String), CheckpointCoordination>>,
+> = std::sync::OnceLock::new();
+
+/// Application-level workspace policy. When `LC_REQUIRE_MANAGED_WORKSPACE=1`,
+/// every executor with registered tools must declare a managed workspace and
+/// strict tool binding is implied. The variable must be set in every process
+/// that participates in the guarantee.
+fn managed_workspace_required() -> bool {
+    static REQUIRED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUIRED.get_or_init(|| {
+        matches!(
+            std::env::var("LC_REQUIRE_MANAGED_WORKSPACE").as_deref(),
+            Ok("1")
+        )
+    })
+}
+
+fn workspace_lock_path(workspace: &std::path::Path) -> Result<PathBuf, AgentError> {
+    let parent = workspace.parent().ok_or_else(|| {
+        AgentError::Other(format!("workspace has no parent: {}", workspace.display()))
+    })?;
+    let digest = lc_shared::decision::content_hash(workspace.to_string_lossy().as_ref());
+    let safe_digest: String = digest.chars().filter(char::is_ascii_hexdigit).collect();
+    Ok(parent.join(format!(".lc-workspace-{safe_digest}.lock")))
+}
+
+fn bind_workspace_owner(
+    lock_path: &std::path::Path,
+    checkpointer_identity: &str,
+    thread_id: &str,
+) -> Result<(), AgentError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|error| AgentError::Resume(format!("open workspace lock: {error}")))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => break,
+            Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(fs4::TryLockError::WouldBlock) => {
+                return Err(AgentError::Resume(
+                    "timed out binding workspace to checkpoint thread".into(),
+                ));
+            }
+            Err(fs4::TryLockError::Error(error)) => {
+                return Err(AgentError::Resume(format!(
+                    "lock workspace while binding owner: {error}"
+                )));
+            }
+        }
+    }
+    let owner_path = lock_path.with_extension("owner");
+    let owner = format!("{checkpointer_identity}\n{thread_id}");
+    match std::fs::read_to_string(&owner_path) {
+        Ok(existing) if existing == owner => return Ok(()),
+        Ok(_) => {
+            return Err(AgentError::Resume(
+                "workspace is already bound to a different checkpointer thread".to_string(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(AgentError::Resume(format!("read workspace owner: {error}")));
+        }
+    }
+    let mut owner_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&owner_path)
+        .map_err(|error| AgentError::Resume(format!("create workspace owner: {error}")))?;
+    std::io::Write::write_all(&mut owner_file, owner.as_bytes())
+        .map_err(|error| AgentError::Resume(format!("write workspace owner: {error}")))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkspaceBoundaryRecord {
+    checkpointer_identity: String,
+    thread_id: String,
+    clean: bool,
+    checkpoint_id: Option<String>,
+    workspace_hash: Option<String>,
+}
+
+fn workspace_boundary_path(lock_path: &std::path::Path) -> PathBuf {
+    lock_path.with_extension("boundary.json")
+}
+
+fn checkpointer_identity(checkpointer: &Arc<dyn super::run_checkpoint::RunCheckpointer>) -> String {
+    checkpointer
+        .coordination_identity()
+        .unwrap_or_else(|| format!("object:{:p}", Arc::as_ptr(checkpointer) as *const ()))
+}
+
 /// Metadata key carrying the root run id of a durable run tree.
 pub(crate) const DURABLE_ROOT_RUN_METADATA_KEY: &str = "lc_root_run_id";
 /// Metadata key carrying the direct parent run id of a nested run.
@@ -193,6 +301,9 @@ pub struct AgentExecutor {
     /// whole-step boundaries when the trigger fires. `None` = off (default).
     pub(crate) compaction: Option<CompactionConfig>,
 
+    /// 0.36.0: in-run task constraints, injected outside the compacted history.
+    pub(crate) task_constraints: crate::executor::TaskConstraintSet,
+
     /// AGENT-02: per-step run checkpoint. When `Some` together with
     /// [`thread_id`](Self::thread_id), the loop saves `{inputs, steps,
     /// iteration, budget}` after every planning round and a re-invocation with
@@ -204,6 +315,27 @@ pub struct AgentExecutor {
     /// both the persisted completion marker and the checkpoint clear fail, a
     /// later invocation on the same executor must not resume the stale run.
     pub(crate) completed_threads: Arc<Mutex<HashSet<String>>>,
+
+    /// Coordinates invocations with managed workspace capture. Runs hold a
+    /// shared guard; checkpoint snapshots take the exclusive guard.
+    pub(crate) execution_boundary: Arc<tokio::sync::RwLock<()>>,
+
+    /// A failed checkpoint write makes subsequent workspace captures unsafe.
+    pub(crate) checkpoint_capture_invalid: Arc<std::sync::atomic::AtomicBool>,
+
+    /// Per-thread guards shared by this executor and its clones.
+    pub(crate) checkpoint_run_lock: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+
+    /// Workspace protected by the cross-process run/capture lock.
+    pub(crate) workspace_directory: Option<PathBuf>,
+    pub(crate) workspace_lock_path: Option<PathBuf>,
+    /// 0.36.0: every tool must be rebound to the workspace before execution.
+    pub(crate) strict_workspace: bool,
+    /// Set on the scoped clone created by strict rebinding (prevents recursion).
+    pub(crate) workspace_bound: bool,
+    /// Deferred owner-binding failure when the workspace was declared before the
+    /// checkpointer. Reported at the next execution entry.
+    pub(crate) workspace_bind_error: Option<String>,
 
     /// Maximum messages accepted by `invoke_messages` / `stream_messages`.
     pub(crate) max_chat_messages: usize,
@@ -379,9 +511,18 @@ impl AgentExecutor {
             cancellation_token: None,
             budget: None,
             compaction: None,
+            task_constraints: crate::executor::TaskConstraintSet::default(),
             run_checkpointer: None,
             thread_id: None,
             completed_threads: Arc::new(Mutex::new(HashSet::new())),
+            execution_boundary: Arc::new(tokio::sync::RwLock::new(())),
+            checkpoint_capture_invalid: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            checkpoint_run_lock: Arc::new(Mutex::new(HashMap::new())),
+            workspace_directory: None,
+            workspace_lock_path: None,
+            strict_workspace: false,
+            workspace_bound: false,
+            workspace_bind_error: None,
             resume_store: None,
             operation_store: None,
             durable_journal: None,
@@ -431,9 +572,21 @@ impl AgentExecutor {
             cancellation_token: self.cancellation_token.clone(),
             budget: self.budget.clone(),
             compaction: self.compaction.clone(),
+            task_constraints: crate::executor::TaskConstraintSet::new(
+                self.task_constraints.snapshot(),
+            )
+            .unwrap_or_default(),
             run_checkpointer: self.run_checkpointer.clone(),
             thread_id: self.thread_id.clone(),
             completed_threads: Arc::clone(&self.completed_threads),
+            execution_boundary: Arc::clone(&self.execution_boundary),
+            checkpoint_capture_invalid: Arc::clone(&self.checkpoint_capture_invalid),
+            checkpoint_run_lock: Arc::clone(&self.checkpoint_run_lock),
+            workspace_directory: self.workspace_directory.clone(),
+            workspace_lock_path: self.workspace_lock_path.clone(),
+            strict_workspace: self.strict_workspace,
+            workspace_bound: self.workspace_bound,
+            workspace_bind_error: self.workspace_bind_error.clone(),
             max_chat_messages: self.max_chat_messages,
             last_cost_usd: Arc::clone(&self.last_cost_usd),
             resume_store: self.resume_store.clone(),
@@ -612,8 +765,9 @@ impl AgentExecutor {
     /// - [`ApprovalDecision::Allow`](crate::approval::ApprovalDecision::Allow): run as-is;
     /// - [`ApprovalDecision::Deny`](crate::approval::ApprovalDecision::Deny): skip the tool,
     ///   feed the reason back as an observation, and re-plan next round;
-    /// - [`ApprovalDecision::Modify`](crate::approval::ApprovalDecision::Modify): run with the
-    ///   new arguments substituted.
+    /// - [`ApprovalDecision::Modify`](crate::approval::ApprovalDecision::Modify): substitute the
+    ///   new arguments and call the handler again for the rewritten call (at most two
+    ///   consecutive rewrites) before executing.
     ///
     /// # Example
     ///
@@ -649,13 +803,125 @@ impl AgentExecutor {
     /// The loop saves the completed steps, iteration and budget counters before
     /// each planning round; invoking an executor with the same `thread_id`
     /// resumes from the saved state. A successful run clears the checkpoint.
+    /// Executors in this process coordinate when they share the same
+    /// checkpointer `Arc` or stable storage identity and thread. File-backed
+    /// executors also coordinate that thread across processes. Writers that
+    /// bypass this executor require a configured shared workspace directory
+    /// (see `with_workspace_directory`) or external coordination. When this
+    /// executor has registered tools, configure `with_workspace_directory`
+    /// before `invoke`, `resume`, or `stream`; otherwise those execution paths
+    /// fail closed so tool writes cannot bypass workspace coordination.
     pub fn with_run_checkpointer(
         mut self,
         checkpointer: Arc<dyn super::run_checkpoint::RunCheckpointer>,
         thread_id: impl Into<String>,
     ) -> Self {
+        let thread_id = thread_id.into();
+        let identity = checkpointer_identity(&checkpointer);
+        let previous_identity = self.run_checkpointer.as_ref().map(checkpointer_identity);
+        // A workspace declared before the checkpointer is still unbound; only a
+        // reconfiguration to a different store/thread drops the declaration.
+        if self.run_checkpointer.is_some()
+            && self.workspace_directory.is_some()
+            && (self.thread_id.as_deref() != Some(thread_id.as_str())
+                || previous_identity.as_deref() != Some(identity.as_str()))
+        {
+            self.workspace_directory = None;
+            self.workspace_lock_path = None;
+            self.workspace_bind_error = None;
+        }
+        let key = (identity.clone(), thread_id.clone());
+        let registry = CHECKPOINT_COORDINATION.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut registry = registry.lock().unwrap_or_else(|error| error.into_inner());
+        registry.retain(|_, entry| Arc::strong_count(&entry.boundary) > 1);
+        let entry = registry
+            .entry(key)
+            .or_insert_with(|| CheckpointCoordination {
+                boundary: Arc::new(tokio::sync::RwLock::new(())),
+                run_locks: Arc::new(Mutex::new(HashMap::new())),
+                invalid: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                completed: Arc::new(Mutex::new(HashSet::new())),
+            });
+        self.execution_boundary = Arc::clone(&entry.boundary);
+        self.checkpoint_run_lock = Arc::clone(&entry.run_locks);
+        self.checkpoint_capture_invalid = Arc::clone(&entry.invalid);
+        self.completed_threads = Arc::clone(&entry.completed);
         self.run_checkpointer = Some(checkpointer);
-        self.thread_id = Some(thread_id.into());
+        self.thread_id = Some(thread_id.clone());
+        // A workspace declared before the checkpointer still needs its owner
+        // binding; a binding failure is reported at the next execution entry.
+        if let Some(lock_path) = self.workspace_lock_path.as_deref() {
+            match bind_workspace_owner(lock_path, &identity, &thread_id) {
+                Ok(()) => self.workspace_bind_error = None,
+                Err(error) => self.workspace_bind_error = Some(error.to_string()),
+            }
+        }
+        self
+    }
+
+    /// Declares the managed workspace that this executor's tools may modify.
+    ///
+    /// Required before `invoke`, `resume`, or `stream` when run checkpointing
+    /// is enabled and the executor has registered tools. Runs and snapshots
+    /// coordinate through an OS file lock shared by independent executors and
+    /// processes. When a run checkpointer is configured, the directory is bound
+    /// to one checkpoint store identity and thread; a different thread must use
+    /// a separate workspace. Without a checkpointer the directory may still be
+    /// declared so a non-checkpointed executor can participate in the same
+    /// cross-process write lock (there is no checkpoint thread to bind).
+    ///
+    /// Tools must keep their writes within this directory. Ordinary execution
+    /// does not rebind tools; enable [`Self::with_strict_workspace`] to require
+    /// every tool to be rebound to this directory before execution.
+    pub fn with_workspace_directory(
+        mut self,
+        workspace: impl AsRef<std::path::Path>,
+    ) -> Result<Self, AgentError> {
+        let canonical = workspace
+            .as_ref()
+            .canonicalize()
+            .map_err(|error| AgentError::Other(format!("workspace path: {error}")))?;
+        if !canonical.is_dir() {
+            return Err(AgentError::Other(format!(
+                "workspace is not a directory: {}",
+                canonical.display()
+            )));
+        }
+        let lock_path = workspace_lock_path(&canonical)?;
+        match (self.run_checkpointer.as_ref(), self.thread_id.as_deref()) {
+            (Some(checkpointer), Some(thread)) => {
+                let identity = checkpointer_identity(checkpointer);
+                bind_workspace_owner(&lock_path, &identity, thread)?;
+            }
+            (Some(_), None) => {
+                return Err(AgentError::Resume(
+                    "configure with_run_checkpointer with a thread id before with_workspace_directory"
+                        .to_string(),
+                ));
+            }
+            // Coordination-only: no checkpoint thread exists to bind. The fs4
+            // lock below still coordinates this executor's writes with captures.
+            (None, _) => {}
+        }
+        self.workspace_lock_path = Some(lock_path);
+        self.workspace_directory = Some(canonical);
+        self.workspace_bind_error = None;
+        Ok(self)
+    }
+
+    /// Requires every tool to be rebound to the configured workspace.
+    ///
+    /// With strict workspace mode each `invoke` / `resume` / `stream` entry
+    /// creates a private executor whose tools are produced by
+    /// [`BaseTool::branch_instance`](lc_core::tools::BaseTool::branch_instance).
+    /// Tools that do not declare `supports_branch_isolation()` are refused
+    /// before anything executes. This turns "tools write only inside the managed
+    /// workspace" from a caller convention into an enforced contract for this
+    /// executor. Requires `with_workspace_directory`; enable it after, or before,
+    /// declaring the workspace. Setting `LC_REQUIRE_MANAGED_WORKSPACE=1` in the
+    /// process implies this mode for every executor with registered tools.
+    pub fn with_strict_workspace(mut self) -> Self {
+        self.strict_workspace = true;
         self
     }
 
@@ -770,6 +1036,442 @@ impl AgentExecutor {
     pub fn with_compaction(mut self, compaction: CompactionConfig) -> Self {
         self.compaction = Some(compaction);
         self
+    }
+
+    /// Executes one invocation with constraints scoped to this run only.
+    ///
+    /// The list is copied into a private executor clone, so concurrent calls
+    /// cannot observe each other's constraints. Supply the same constraints
+    /// again when resuming a checkpoint after restart.
+    pub async fn invoke_with_task_constraints(
+        &self,
+        input: String,
+        constraints: Vec<crate::executor::TaskConstraint>,
+    ) -> Result<String, AgentError> {
+        let set =
+            crate::executor::TaskConstraintSet::new(constraints).map_err(AgentError::Other)?;
+        self.invoke_with_constraint_set(input, set).await
+    }
+
+    /// Invokes with a run-scoped, versioned constraint registry. Keep a clone
+    /// and call `update` to apply requirements before the next planning round.
+    pub async fn invoke_with_constraint_set(
+        &self,
+        input: String,
+        constraints: crate::executor::TaskConstraintSet,
+    ) -> Result<String, AgentError> {
+        let mut scoped = self.clone_for_task();
+        scoped.task_constraints = constraints;
+        scoped.invoke_inner(input, None, None).await?.output
+    }
+
+    /// Captures the latest persisted checkpoint and managed workspace at an
+    /// executor boundary. Active invokes and streams sharing this executor
+    /// finish before the directory is copied, and new runs wait until capture
+    /// completes. Requires `with_run_checkpointer` to be configured.
+    /// A failed checkpoint write invalidates capture for executors sharing the
+    /// same checkpoint coordination identity and thread. Configure
+    /// `with_workspace_directory` on every executor that can write this
+    /// directory; writers that bypass the executor still need external coordination.
+    pub async fn capture_environment_snapshot(
+        &self,
+        adapter: &crate::durable::LocalWorkspaceAdapter,
+        seq: u64,
+        policy_version: &str,
+        workdir: &std::path::Path,
+    ) -> Result<crate::durable::EnvironmentSnapshot, AgentError> {
+        let _boundary = Arc::clone(&self.execution_boundary).write_owned().await;
+        let _file_lock = self.lock_checkpoint_process().await?;
+        let canonical_workdir = workdir.canonicalize().map_err(|error| {
+            AgentError::Other(format!("workspace path {}: {error}", workdir.display()))
+        })?;
+        if self.workspace_directory.as_deref() != Some(canonical_workdir.as_path()) {
+            return Err(AgentError::Resume(
+                "snapshot workspace must match with_workspace_directory".to_string(),
+            ));
+        }
+        let _workspace_lock = self.lock_workspace_process().await?;
+        if self
+            .checkpoint_capture_invalid
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AgentError::Resume(
+                "environment capture refused after a checkpoint write failure".to_string(),
+            ));
+        }
+        let checkpointer = self.run_checkpointer.as_ref().ok_or_else(|| {
+            AgentError::Resume("environment capture requires a run checkpointer".to_string())
+        })?;
+        let thread = self.thread_id.as_deref().ok_or_else(|| {
+            AgentError::Resume("environment capture requires a checkpoint thread id".to_string())
+        })?;
+        if self
+            .completed_threads
+            .lock()
+            .map_err(|_| {
+                AgentError::Resume("cannot verify completed checkpoint state".to_string())
+            })?
+            .contains(thread)
+        {
+            return Err(AgentError::Resume(
+                "cannot capture a completed run checkpoint".to_string(),
+            ));
+        }
+        let checkpoint = checkpointer
+            .load(thread)
+            .await
+            .map_err(|error| AgentError::Resume(error.to_string()))?
+            .ok_or_else(|| AgentError::Resume("no run checkpoint to capture".to_string()))?;
+        let boundary: WorkspaceBoundaryRecord = serde_json::from_slice(
+            &std::fs::read(workspace_boundary_path(
+                self.workspace_lock_path
+                    .as_deref()
+                    .expect("workspace path validated above"),
+            ))
+            .map_err(|error| {
+                AgentError::Resume(format!("workspace boundary record unavailable: {error}"))
+            })?,
+        )
+        .map_err(|error| {
+            AgentError::Resume(format!("workspace boundary record is invalid: {error}"))
+        })?;
+        let expected_checkpoint_id = checkpoint
+            .stable_checkpoint_id()
+            .map_err(|error| AgentError::Resume(error.to_string()))?;
+        let expected_workspace_hash =
+            crate::durable::environment::workspace_content_hash(&canonical_workdir)
+                .map_err(|error| AgentError::Other(error.to_string()))?;
+        if !boundary.clean
+            || boundary.thread_id != thread
+            || boundary.checkpointer_identity != checkpointer_identity(checkpointer)
+            || boundary.checkpoint_id.as_deref() != Some(expected_checkpoint_id.as_str())
+            || boundary.workspace_hash.as_deref() != Some(expected_workspace_hash.as_str())
+        {
+            return Err(AgentError::Resume(
+                "workspace and checkpoint are not from the same committed boundary".to_string(),
+            ));
+        }
+        if checkpoint.completed {
+            return Err(AgentError::Resume(
+                "cannot capture a completed run checkpoint".to_string(),
+            ));
+        }
+        let snapshot = adapter
+            .capture_for_checkpoint(&checkpoint, seq, policy_version, workdir)
+            .map_err(|error| AgentError::Other(error.to_string()))?;
+        // Detect writers that do not participate in the workspace file lock
+        // but changed the tree while it was being copied. Such writers must
+        // still coordinate externally; this check prevents publishing a
+        // snapshot whose source tree changed during capture.
+        let final_workspace_hash =
+            crate::durable::environment::workspace_content_hash(&canonical_workdir)
+                .map_err(|error| AgentError::Other(error.to_string()))?;
+        if final_workspace_hash != expected_workspace_hash {
+            return Err(AgentError::Resume(
+                "workspace changed while the environment snapshot was being captured".to_string(),
+            ));
+        }
+        Ok(snapshot)
+    }
+
+    fn task_constraints(&self) -> Vec<crate::executor::TaskConstraint> {
+        self.task_constraints.snapshot()
+    }
+
+    /// Holds a cooperative file-store lock for the full run or capture.
+    pub(crate) async fn lock_checkpoint_process(
+        &self,
+    ) -> Result<Option<std::fs::File>, AgentError> {
+        let Some((checkpointer, thread)) = self
+            .run_checkpointer
+            .as_ref()
+            .zip(self.thread_id.as_deref())
+        else {
+            return Ok(None);
+        };
+        let Some(path) = checkpointer.coordination_lock_path(thread) else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| AgentError::Resume(format!("open checkpoint coordination lock: {e}")))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match fs4::FileExt::try_lock(&file) {
+                Ok(()) => return Ok(Some(file)),
+                Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(fs4::TryLockError::WouldBlock) => {
+                    return Err(AgentError::Resume(
+                        "timed out waiting for checkpoint coordination lock".into(),
+                    ))
+                }
+                Err(fs4::TryLockError::Error(e)) => {
+                    return Err(AgentError::Resume(format!(
+                        "checkpoint coordination lock: {e}"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Holds the workspace lock across all tool writes in one execution or
+    /// snapshot. The sidecar path is derived from the canonical workspace, so
+    /// independent executors and processes coordinate on the same directory.
+    pub(crate) async fn lock_workspace_process(&self) -> Result<Option<std::fs::File>, AgentError> {
+        let Some(path) = &self.workspace_lock_path else {
+            return Ok(None);
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| AgentError::Resume(format!("open workspace coordination lock: {e}")))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match fs4::FileExt::try_lock(&file) {
+                Ok(()) => return Ok(Some(file)),
+                Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(fs4::TryLockError::WouldBlock) => {
+                    return Err(AgentError::Resume(
+                        "timed out waiting for workspace coordination lock".into(),
+                    ))
+                }
+                Err(fs4::TryLockError::Error(e)) => {
+                    return Err(AgentError::Resume(format!(
+                        "workspace coordination lock: {e}"
+                    )))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn ensure_workspace_for_checkpointed_execution(&self) -> Result<(), AgentError> {
+        if let Some(error) = &self.workspace_bind_error {
+            return Err(AgentError::Resume(format!(
+                "workspace owner binding failed: {error}"
+            )));
+        }
+        if self.workspace_directory.is_none() {
+            if managed_workspace_required() && !self.tools.is_empty() {
+                return Err(AgentError::Other(
+                    "LC_REQUIRE_MANAGED_WORKSPACE=1 requires with_workspace_directory on every executor with tools"
+                        .to_string(),
+                ));
+            }
+            if self.strict_workspace {
+                return Err(AgentError::Other(
+                    "strict workspace mode requires with_workspace_directory".to_string(),
+                ));
+            }
+            if self.run_checkpointer.is_some() && !self.tools.is_empty() {
+                return Err(AgentError::Resume(
+                    "checkpointed tools require with_workspace_directory so workspace writes can be coordinated"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates the scoped executor used by strict workspace mode. Every tool is
+    /// rebound to the managed directory; tools without an isolation contract
+    /// are refused before anything executes.
+    pub(crate) fn requires_workspace_binding(&self) -> bool {
+        self.strict_workspace || (managed_workspace_required() && !self.tools.is_empty())
+    }
+
+    pub(crate) fn for_strict_workspace(&self) -> Result<Self, AgentError> {
+        let workspace = self.workspace_directory.as_deref().ok_or_else(|| {
+            AgentError::Other(if managed_workspace_required() {
+                "LC_REQUIRE_MANAGED_WORKSPACE=1 requires with_workspace_directory on every executor with tools".to_string()
+            } else {
+                "strict workspace mode requires with_workspace_directory".to_string()
+            })
+        })?;
+        let mut scoped = self.for_branch_workspace(workspace)?;
+        scoped.workspace_bound = true;
+        Ok(scoped)
+    }
+
+    pub(crate) fn mark_workspace_dirty(&self) -> Result<(), AgentError> {
+        self.write_workspace_boundary(false, None)
+    }
+
+    pub(crate) fn mark_workspace_checkpoint_clean(
+        &self,
+        state: &super::run_checkpoint::AgentRunState,
+    ) -> Result<(), AgentError> {
+        if !state.pending_actions.is_empty() {
+            return self.mark_workspace_dirty();
+        }
+        let checkpoint_id = state
+            .stable_checkpoint_id()
+            .map_err(|error| AgentError::Resume(error.to_string()))?;
+        self.write_workspace_boundary(true, Some(checkpoint_id))
+    }
+
+    fn write_workspace_boundary(
+        &self,
+        clean: bool,
+        checkpoint_id: Option<String>,
+    ) -> Result<(), AgentError> {
+        let (Some(lock_path), Some(thread), Some(checkpointer)) = (
+            self.workspace_lock_path.as_deref(),
+            self.thread_id.as_deref(),
+            self.run_checkpointer.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        let record = WorkspaceBoundaryRecord {
+            checkpointer_identity: checkpointer_identity(checkpointer),
+            thread_id: thread.to_string(),
+            clean,
+            checkpoint_id,
+            workspace_hash: if clean {
+                Some(
+                    crate::durable::environment::workspace_content_hash(
+                        self.workspace_directory
+                            .as_deref()
+                            .expect("workspace configured"),
+                    )
+                    .map_err(|error| AgentError::Resume(error.to_string()))?,
+                )
+            } else {
+                None
+            },
+        };
+        let bytes =
+            serde_json::to_vec(&record).map_err(|error| AgentError::Resume(error.to_string()))?;
+        let path = workspace_boundary_path(lock_path);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|error| {
+                AgentError::Resume(format!("open workspace boundary record: {error}"))
+            })?;
+        std::io::Write::write_all(&mut file, &bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| {
+                AgentError::Resume(format!("write workspace boundary record: {error}"))
+            })
+    }
+
+    pub(crate) fn try_checkpoint_run(
+        &self,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, AgentError> {
+        let Some(thread) = self
+            .thread_id
+            .as_ref()
+            .filter(|_| self.run_checkpointer.is_some())
+        else {
+            return Ok(None);
+        };
+        let lock = {
+            let mut locks = self
+                .checkpoint_run_lock
+                .lock()
+                .map_err(|_| AgentError::Resume("checkpoint run lock unavailable".to_string()))?;
+            Arc::clone(
+                locks
+                    .entry(thread.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        lock.try_lock_owned().map(Some).map_err(|_| {
+            AgentError::Resume(
+                "another checkpointed run is already active on this executor".to_string(),
+            )
+        })
+    }
+
+    /// Refuses tools that have not declared checkpoint-branch isolation.
+    pub fn validate_branch_tools(&self) -> Result<(), AgentError> {
+        let mut unsupported: Vec<&str> = self
+            .tools_by_name
+            .values()
+            .filter(|tool| !tool.supports_branch_isolation())
+            .map(|tool| tool.name())
+            .collect();
+        unsupported.sort_unstable();
+        if unsupported.is_empty() {
+            Ok(())
+        } else {
+            Err(AgentError::Other(format!(
+                "tools do not support branch isolation: {}",
+                unsupported.join(", ")
+            )))
+        }
+    }
+
+    /// Creates a private executor whose tools are bound to `workspace`.
+    /// Each tool must explicitly provide a branch instance; capability flags
+    /// alone do not qualify a tool for branch execution.
+    pub fn for_branch_workspace(&self, workspace: &std::path::Path) -> Result<Self, AgentError> {
+        self.validate_branch_tools()?;
+        let mut branch = self.clone_for_task();
+        let mut tools = Vec::with_capacity(self.tools.len());
+        for tool in &self.tools {
+            tools.push(tool.branch_instance(workspace).map_err(|error| {
+                AgentError::Other(format!(
+                    "tool '{}' failed to bind to branch workspace {}: {error}",
+                    tool.name(),
+                    workspace.display()
+                ))
+            })?);
+        }
+        let mut by_name = HashMap::with_capacity(tools.len());
+        for tool in &tools {
+            by_name.insert(tool.name().to_string(), Arc::clone(tool));
+        }
+        branch.tools = tools;
+        branch.tools_by_name = by_name;
+        Ok(branch)
+    }
+
+    /// Prepends constraint steps to the planning context. The returned history
+    /// is sent to the agent; it is not appended to the executed step list.
+    pub(crate) fn steps_with_constraints(
+        &self,
+        steps: &[AgentStep],
+    ) -> Result<Vec<AgentStep>, AgentError> {
+        let constraints = self.task_constraints();
+        if constraints.is_empty() {
+            return Ok(steps.to_vec());
+        }
+        let constraint_steps: Vec<AgentStep> = constraints
+            .iter()
+            .map(crate::executor::TaskConstraint::as_step)
+            .collect();
+        if let Some(CompactionConfig {
+            strategy: super::compaction::CompactionStrategy::TokenBudget { max_tokens, .. },
+            ..
+        }) = &self.compaction
+        {
+            let used: usize = constraint_steps
+                .iter()
+                .map(super::compaction::estimate_step_tokens)
+                .sum();
+            if used > *max_tokens {
+                return Err(AgentError::Other(format!(
+                    "task constraints need {used} tokens, above the compaction budget of {max_tokens}"
+                )));
+            }
+        }
+        let mut context = constraint_steps;
+        context.extend_from_slice(steps);
+        Ok(context)
     }
 
     /// Cross-process resume (§4.2): checkpoint store.
@@ -1510,6 +2212,9 @@ impl AgentExecutor {
     ///
     /// Returns `Ok(false)` when no checkpointer/thread is configured.
     pub async fn clear_run_checkpoint(&self) -> Result<bool, AgentError> {
+        let _boundary = Arc::clone(&self.execution_boundary).read_owned().await;
+        let _checkpoint_run = self.try_checkpoint_run()?;
+        let _file_lock = self.lock_checkpoint_process().await?;
         match (&self.run_checkpointer, &self.thread_id) {
             (Some(checkpointer), Some(thread)) => {
                 checkpointer.clear(thread).await.map_err(|error| {
@@ -1555,6 +2260,15 @@ impl AgentExecutor {
     /// (same agent / tools / store directory) to resume correctly; the approval decision
     /// is injected by the caller and [`ApprovalHandler`] is not re-run.
     pub async fn resume(&self, decision: ApprovalDecision) -> Result<Option<String>, AgentError> {
+        if self.requires_workspace_binding() && !self.workspace_bound {
+            let scoped = self.for_strict_workspace()?;
+            return Box::pin(scoped.resume(decision)).await;
+        }
+        let _boundary = Arc::clone(&self.execution_boundary).read_owned().await;
+        let _checkpoint_run = self.try_checkpoint_run()?;
+        let _file_lock = self.lock_checkpoint_process().await?;
+        let _workspace_lock = self.lock_workspace_process().await?;
+        self.ensure_workspace_for_checkpointed_execution()?;
         let Some(store) = &self.resume_store else {
             return Ok(None);
         };
@@ -1573,6 +2287,7 @@ impl AgentExecutor {
         else {
             return Ok(None);
         };
+        self.mark_workspace_dirty()?;
 
         // The claim's mtime is the cross-process lease. Without a heartbeat a
         // resumed run longer than `claim_ttl` looks abandoned and a second
@@ -1915,6 +2630,7 @@ impl AgentExecutor {
         }
         self.export_metrics(&metrics).await;
         if result.is_ok() && !lease.is_cancelled() {
+            let _ = self.mark_workspace_dirty();
             if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
                 // In-process completion record: valid even when the two disk
                 // operations below both fail.
@@ -1933,6 +2649,7 @@ impl AgentExecutor {
                     completed: true,
                     pending_actions: Vec::new(),
                     applied_tool_calls: Vec::new(),
+                    task_constraints: self.task_constraints.snapshot(),
                 };
                 if let Err(error) = checkpointer.save(thread, &finished).await {
                     log::warn!(
@@ -2047,7 +2764,8 @@ impl AgentExecutor {
 
     /// Executes the agent.
     pub async fn invoke(&self, input: String) -> Result<String, AgentError> {
-        self.invoke_inner(input, None, None).await?.output
+        let scoped = self.clone_for_task();
+        scoped.invoke_inner(input, None, None).await?.output
     }
 
     /// Executes a request with structured conversation history, without storing it across requests.
@@ -2065,7 +2783,11 @@ impl AgentExecutor {
             .unwrap_or_default();
         let history =
             serde_json::to_string(&messages).map_err(|e| AgentError::Other(e.to_string()))?;
-        self.invoke_inner(input, None, Some(history)).await?.output
+        let scoped = self.clone_for_task();
+        scoped
+            .invoke_inner(input, None, Some(history))
+            .await?
+            .output
     }
 
     /// Executes one request and returns the exact usage of **this** call.
@@ -2110,9 +2832,19 @@ impl AgentExecutor {
         trace_id: Option<String>,
         chat_messages: Option<String>,
     ) -> Result<MeasuredInvocation, AgentError> {
+        if self.requires_workspace_binding() && !self.workspace_bound {
+            let scoped = self.for_strict_workspace()?;
+            return Box::pin(scoped.invoke_inner(input, trace_id, chat_messages)).await;
+        }
+        let _boundary = Arc::clone(&self.execution_boundary).read_owned().await;
+        let _checkpoint_run = self.try_checkpoint_run()?;
+        let _file_lock = self.lock_checkpoint_process().await?;
+        let _workspace_lock = self.lock_workspace_process().await?;
+        self.ensure_workspace_for_checkpointed_execution()?;
         // P2-2: startup fail-fast — error out on unregistered tools before any LLM call.
         self.validate_tool_registration()?;
         self.validate_budget_pricing()?;
+        self.mark_workspace_dirty()?;
 
         let started = std::time::Instant::now();
 
@@ -2400,9 +3132,21 @@ impl AgentExecutor {
             cancellation_token: self.cancellation_token.clone(),
             budget: self.budget.clone(),
             compaction: self.compaction.clone(),
+            task_constraints: crate::executor::TaskConstraintSet::new(
+                self.task_constraints.snapshot(),
+            )
+            .unwrap_or_default(),
             run_checkpointer: self.run_checkpointer.clone(),
             thread_id: self.thread_id.clone(),
             completed_threads: self.completed_threads.clone(),
+            execution_boundary: Arc::clone(&self.execution_boundary),
+            checkpoint_capture_invalid: Arc::clone(&self.checkpoint_capture_invalid),
+            checkpoint_run_lock: Arc::clone(&self.checkpoint_run_lock),
+            workspace_directory: self.workspace_directory.clone(),
+            workspace_lock_path: self.workspace_lock_path.clone(),
+            strict_workspace: self.strict_workspace,
+            workspace_bound: self.workspace_bound,
+            workspace_bind_error: self.workspace_bind_error.clone(),
             resume_store: self.resume_store.clone(),
             operation_store: self.operation_store.clone(),
             durable_journal: self.durable_journal.clone(),

@@ -1024,7 +1024,9 @@ impl RunService {
                                 handle.run_id().to_string(),
                                 root,
                                 parent,
-                                RunEventKind::RunPaused { reason },
+                                RunEventKind::RunPaused {
+                                    reason: reason.clone(),
+                                },
                             ),
                             request.fence,
                         )
@@ -1036,7 +1038,7 @@ impl RunService {
                 };
                 if !paused_recorded {
                     return Err(RunError::Journal(format!(
-                        "run '{}' paused without a recorded RunPaused event",
+                        "run '{}' paused without a recorded RunPaused event: {reason}",
                         request.run_id
                     )));
                 }

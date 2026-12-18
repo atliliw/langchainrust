@@ -11,7 +11,7 @@ A LangChain-inspired Rust framework for production LLM applications: agents,
 RAG, memory, MCP, A2A, guardrails, evaluation, LangGraph workflows, and a
 deployable HTTP runtime — all in pure Rust.
 
-## Highlights (0.33)
+## Highlights (0.36)
 
 - **Capability negotiation** — declare what a model supports; the request path
   checks tools / structured output / streaming / vision / cache / logprobs before
@@ -70,7 +70,7 @@ undeclared, and never assumes an unknown model supports everything.
 
 ```toml
 [dependencies]
-langchainrust = "0.35"
+langchainrust = "0.36"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
@@ -100,7 +100,7 @@ paths (agents, RAG, sessions, evaluation, tools) are always available.
 
 ```toml
 # Example: a production server with guardrails and OTLP export
-langchainrust = { version = "0.35", features = ["openai-server", "guardrails", "otlp"] }
+langchainrust = { version = "0.36", features = ["openai-server", "guardrails", "otlp"] }
 ```
 
 ### MSRV

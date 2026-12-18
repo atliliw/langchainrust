@@ -869,6 +869,14 @@ impl RunCheckpointer for FailingRunCheckpointer {
         Ok(None)
     }
 
+    async fn save_if_absent(
+        &self,
+        _thread_id: &str,
+        _state: &AgentRunState,
+    ) -> Result<bool, ResumeError> {
+        Err(ResumeError::Io("deliberate save failure".to_string()))
+    }
+
     async fn clear(&self, _thread_id: &str) -> Result<(), ResumeError> {
         Ok(())
     }
@@ -948,6 +956,7 @@ async fn checkpoint_resume_accepts_a_runtime_style_run_id() {
                 completed: false,
                 pending_actions: Vec::new(),
                 applied_tool_calls: Vec::new(),
+                task_constraints: Vec::new(),
             },
         )
         .await
@@ -988,6 +997,7 @@ async fn run_checkpoint_reconciles_inflight_operation_before_replanning() {
         completed: false,
         pending_actions: Vec::new(),
         applied_tool_calls: Vec::new(),
+        task_constraints: Vec::new(),
     };
     checkpointer.save("thread", &state).await.unwrap();
 
@@ -996,8 +1006,13 @@ async fn run_checkpoint_reconciles_inflight_operation_before_replanning() {
         false,
         RecoveryResult::Succeeded("recovered".to_string()),
     ));
+    // 0.36.0: checkpointed executors with tools must declare a managed
+    // workspace so runs and workspace snapshots can coordinate their writes.
+    let workspace = tempfile::tempdir().unwrap();
     let executor = AgentExecutor::new(Arc::new(FinishIfStepAgent), vec![tool.clone()])
         .with_run_checkpointer(checkpointer, "thread")
+        .with_workspace_directory(workspace.path())
+        .unwrap()
         .with_operation_store(operation_store.clone());
 
     let answer = executor.invoke("goal".to_string()).await.unwrap();
@@ -1029,11 +1044,18 @@ async fn same_trace_two_runs_get_distinct_operation_ids() {
         false,
         RecoveryResult::Succeeded("ok".to_string()),
     ));
+    // Separate workspaces: a workspace is bound to one checkpointer thread.
+    let workspace_a = tempfile::tempdir().unwrap();
+    let workspace_b = tempfile::tempdir().unwrap();
     let executor_a = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool_a.clone()])
         .with_run_checkpointer(Arc::new(MemoryRunCheckpointer::new()), "thread-a")
+        .with_workspace_directory(workspace_a.path())
+        .unwrap()
         .with_operation_store(operation_store.clone());
     let executor_b = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool_b.clone()])
         .with_run_checkpointer(Arc::new(MemoryRunCheckpointer::new()), "thread-b")
+        .with_workspace_directory(workspace_b.path())
+        .unwrap()
         .with_operation_store(operation_store);
     let trace_id = "550e8400-e29b-41d4-a716-446655440000";
     let config = RunnableConfig::new().with_metadata("trace_id", serde_json::json!(trace_id));
@@ -1212,6 +1234,7 @@ async fn resume_replays_a_single_pending_action() {
                 completed: false,
                 pending_actions: vec![planned_action("call-1")],
                 applied_tool_calls: Vec::new(),
+                task_constraints: Vec::new(),
             },
         )
         .await
@@ -1222,8 +1245,11 @@ async fn resume_replays_a_single_pending_action() {
         false,
         RecoveryResult::Unknown,
     ));
+    let workspace = tempfile::tempdir().unwrap();
     let executor = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool.clone()])
-        .with_run_checkpointer(checkpointer, "thread");
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_workspace_directory(workspace.path())
+        .unwrap();
     let answer = executor.invoke("goal".to_string()).await.unwrap();
 
     assert_eq!(answer, "done");
@@ -1249,6 +1275,7 @@ async fn resume_replays_a_parallel_pending_batch() {
                 completed: false,
                 pending_actions: vec![planned_action("call-1"), planned_action("call-2")],
                 applied_tool_calls: Vec::new(),
+                task_constraints: Vec::new(),
             },
         )
         .await
@@ -1259,8 +1286,11 @@ async fn resume_replays_a_parallel_pending_batch() {
         false,
         RecoveryResult::Unknown,
     ));
+    let workspace = tempfile::tempdir().unwrap();
     let executor = AgentExecutor::new(Arc::new(CallPayAgent), vec![tool.clone()])
-        .with_run_checkpointer(checkpointer, "thread");
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_workspace_directory(workspace.path())
+        .unwrap();
     let answer = executor.invoke("goal".to_string()).await.unwrap();
 
     assert_eq!(answer, "done");
@@ -1290,6 +1320,7 @@ async fn old_checkpoint_without_run_id_fails_closed() {
                 completed: false,
                 pending_actions: Vec::new(),
                 applied_tool_calls: Vec::new(),
+                task_constraints: Vec::new(),
             },
         )
         .await
@@ -1365,6 +1396,7 @@ async fn recovery_uses_the_final_hook_modified_call() {
                 completed: false,
                 pending_actions: vec![original],
                 applied_tool_calls: Vec::new(),
+                task_constraints: Vec::new(),
             },
         )
         .await
@@ -1375,8 +1407,11 @@ async fn recovery_uses_the_final_hook_modified_call() {
         false,
         RecoveryResult::Succeeded("final-observation".to_string()),
     ));
+    let workspace = tempfile::tempdir().unwrap();
     let executor = AgentExecutor::new(Arc::new(FinalObservationAgent), vec![tool.clone()])
         .with_run_checkpointer(checkpointer, "thread")
+        .with_workspace_directory(workspace.path())
+        .unwrap()
         .with_operation_store(operation_store)
         .hook(PanicHook);
 
@@ -1461,6 +1496,7 @@ async fn compaction_does_not_reapply_old_operations_on_resume() {
                 completed: false,
                 pending_actions: Vec::new(),
                 applied_tool_calls: vec!["call-old".to_string()],
+                task_constraints: Vec::new(),
             },
         )
         .await
@@ -1564,6 +1600,15 @@ impl RunCheckpointer for RecordingCheckpointer {
         Ok(None)
     }
 
+    async fn save_if_absent(
+        &self,
+        thread_id: &str,
+        state: &AgentRunState,
+    ) -> Result<bool, ResumeError> {
+        self.save(thread_id, state).await?;
+        Ok(true)
+    }
+
     async fn clear(&self, _thread_id: &str) -> Result<(), ResumeError> {
         Ok(())
     }
@@ -1602,9 +1647,12 @@ async fn approval_recovery_preserves_compacted_applied_calls() {
         false,
         RecoveryResult::Unknown,
     ));
+    let workspace = tempfile::tempdir().unwrap();
     let executor = AgentExecutor::new(Arc::new(AlwaysFinishAgent), vec![tool.clone()])
         .with_resume_store(resume_store)
-        .with_run_checkpointer(checkpointer.clone(), "thread");
+        .with_run_checkpointer(checkpointer.clone(), "thread")
+        .with_workspace_directory(workspace.path())
+        .unwrap();
 
     let answer = executor
         .resume(ApprovalDecision::Allow)
@@ -1638,6 +1686,14 @@ impl RunCheckpointer for FixedCheckpointer {
 
     async fn load(&self, _thread_id: &str) -> Result<Option<AgentRunState>, ResumeError> {
         Ok(Some(self.state.clone()))
+    }
+
+    async fn save_if_absent(
+        &self,
+        _thread_id: &str,
+        _state: &AgentRunState,
+    ) -> Result<bool, ResumeError> {
+        Ok(false)
     }
 
     async fn clear(&self, _thread_id: &str) -> Result<(), ResumeError> {
@@ -1698,6 +1754,7 @@ async fn failed_resume_folds_latest_applied_calls_into_the_approval() {
             completed: false,
             pending_actions: Vec::new(),
             applied_tool_calls: vec!["call-old".to_string(), "call-new".to_string()],
+            task_constraints: Vec::new(),
         },
     });
     let tool = Arc::new(SimTool::new(
@@ -1705,9 +1762,12 @@ async fn failed_resume_folds_latest_applied_calls_into_the_approval() {
         false,
         RecoveryResult::Unknown,
     ));
+    let workspace = tempfile::tempdir().unwrap();
     let executor = AgentExecutor::new(Arc::new(FailingPlanAgent), vec![tool.clone()])
         .with_resume_store(resume_store.clone())
-        .with_run_checkpointer(checkpointer, "thread");
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_workspace_directory(workspace.path())
+        .unwrap();
 
     let result = executor.resume(ApprovalDecision::Allow).await;
     assert!(result.is_err(), "the resumed plan must fail");

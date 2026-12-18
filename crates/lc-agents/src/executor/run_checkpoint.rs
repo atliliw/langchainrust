@@ -68,13 +68,46 @@ pub struct AgentRunState {
     /// unapplied one.
     #[serde(default)]
     pub applied_tool_calls: Vec<String>,
+    /// Versioned task requirements active for this run. Older checkpoints
+    /// deserialize with an empty set.
+    #[serde(default)]
+    pub task_constraints: Vec<crate::executor::TaskConstraint>,
+}
+
+impl AgentRunState {
+    /// Stable identifier for this exact checkpoint payload. Object keys are
+    /// canonicalized before hashing so HashMap iteration order is irrelevant.
+    pub fn stable_checkpoint_id(&self) -> Result<String, ResumeError> {
+        let value = serde_json::to_value(self)
+            .map_err(|error| ResumeError::Serialize(error.to_string()))?;
+        let canonical = serde_json::to_string(&value)
+            .map_err(|error| ResumeError::Serialize(error.to_string()))?;
+        Ok(lc_shared::decision::content_hash(&canonical))
+    }
 }
 
 /// Persists [`AgentRunState`] for one logical conversation thread.
 #[async_trait]
 pub trait RunCheckpointer: Send + Sync {
+    /// Stable in-process coordination identity for independently opened stores.
+    /// Backends that cannot identify shared storage may leave this unset.
+    fn coordination_identity(&self) -> Option<String> {
+        None
+    }
+    /// Optional file used to coordinate this thread across processes.
+    fn coordination_lock_path(&self, _thread_id: &str) -> Option<PathBuf> {
+        None
+    }
     /// Saves the current run state (overwrites the previous one).
     async fn save(&self, thread_id: &str, state: &AgentRunState) -> Result<(), ResumeError>;
+    /// Saves a checkpoint only when `thread_id` has no checkpoint yet.
+    ///
+    /// Implementations must make this atomic with respect to other saves.
+    async fn save_if_absent(
+        &self,
+        thread_id: &str,
+        state: &AgentRunState,
+    ) -> Result<bool, ResumeError>;
     /// Loads a saved run state, if any.
     async fn load(&self, thread_id: &str) -> Result<Option<AgentRunState>, ResumeError>;
     /// Clears a run state (the run completed successfully).
@@ -103,6 +136,18 @@ impl FileRunCheckpointer {
 
 #[async_trait]
 impl RunCheckpointer for FileRunCheckpointer {
+    fn coordination_identity(&self) -> Option<String> {
+        self.dir
+            .canonicalize()
+            .ok()
+            .map(|path| format!("file:{}", path.display()))
+    }
+    fn coordination_lock_path(&self, thread_id: &str) -> Option<PathBuf> {
+        Some(
+            self.dir
+                .join(format!("{}.run.lock", hex_encode(thread_id.as_bytes()))),
+        )
+    }
     async fn save(&self, thread_id: &str, state: &AgentRunState) -> Result<(), ResumeError> {
         let path = self.path(thread_id);
         // Unique temp name: a fixed `*.json.tmp` let two concurrent saves for
@@ -116,6 +161,30 @@ impl RunCheckpointer for FileRunCheckpointer {
         tokio::fs::rename(&tmp, &path)
             .await
             .map_err(|e| ResumeError::Io(format!("rename {}: {}", path.display(), e)))
+    }
+
+    async fn save_if_absent(
+        &self,
+        thread_id: &str,
+        state: &AgentRunState,
+    ) -> Result<bool, ResumeError> {
+        let path = self.path(thread_id);
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+        let bytes = serde_json::to_vec(state)
+            .map_err(|e| ResumeError::Serialize(format!("serialize run state: {e}")))?;
+        tokio::fs::write(&tmp, bytes)
+            .await
+            .map_err(|e| ResumeError::Io(format!("write {}: {}", tmp.display(), e)))?;
+        let result = match tokio::fs::hard_link(&tmp, &path).await {
+            Ok(()) => Ok(true),
+            Err(_error) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Ok(false),
+            Err(error) => Err(ResumeError::Io(format!(
+                "publish checkpoint {}: {error}",
+                path.display()
+            ))),
+        };
+        let _ = tokio::fs::remove_file(&tmp).await;
+        result
     }
 
     async fn load(&self, thread_id: &str) -> Result<Option<AgentRunState>, ResumeError> {
@@ -163,6 +232,19 @@ impl RunCheckpointer for MemoryRunCheckpointer {
         Ok(())
     }
 
+    async fn save_if_absent(
+        &self,
+        thread_id: &str,
+        state: &AgentRunState,
+    ) -> Result<bool, ResumeError> {
+        let mut states = self.state.lock().await;
+        if states.contains_key(thread_id) {
+            return Ok(false);
+        }
+        states.insert(thread_id.to_string(), state.clone());
+        Ok(true)
+    }
+
     async fn load(&self, thread_id: &str) -> Result<Option<AgentRunState>, ResumeError> {
         Ok(self.state.lock().await.get(thread_id).cloned())
     }
@@ -202,6 +284,7 @@ mod tests {
             completed: false,
             pending_actions: Vec::new(),
             applied_tool_calls: Vec::new(),
+            task_constraints: Vec::new(),
         }
     }
 
@@ -229,5 +312,28 @@ mod tests {
         assert_eq!(store.load("t").await.unwrap().unwrap().tokens, Some(42));
         store.clear("t").await.unwrap();
         assert!(store.load("t").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn file_checkpointer_save_if_absent_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpointer = FileRunCheckpointer::new(dir.path()).unwrap();
+        let mut first = state(1);
+        first
+            .inputs
+            .insert("input".to_string(), "first".to_string());
+        let mut second = state(2);
+        second
+            .inputs
+            .insert("input".to_string(), "second".to_string());
+        assert!(checkpointer.save_if_absent("thread", &first).await.unwrap());
+        assert!(!checkpointer
+            .save_if_absent("thread", &second)
+            .await
+            .unwrap());
+        assert_eq!(
+            checkpointer.load("thread").await.unwrap().unwrap().inputs["input"],
+            "first"
+        );
     }
 }

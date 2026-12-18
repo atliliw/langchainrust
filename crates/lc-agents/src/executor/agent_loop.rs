@@ -176,6 +176,9 @@ impl AgentExecutor {
                             (inputs, intermediate_steps, 0, Vec::new(), Vec::new())
                         }
                         Ok(Some(state)) => {
+                            self.task_constraints
+                                .restore_or_validate(&state.task_constraints)
+                                .map_err(AgentError::Resume)?;
                             if state.run_id.is_none() && self.operation_store.is_some() {
                                 return Err(AgentError::Resume(format!(
                                     "run checkpoint for thread '{thread}' has no run_id; reliable \
@@ -387,6 +390,7 @@ impl AgentExecutor {
         };
 
         if result.is_ok() {
+            let _ = self.mark_workspace_dirty();
             if let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) {
                 // In-process completion record: valid even when the two disk
                 // operations below both fail.
@@ -407,6 +411,7 @@ impl AgentExecutor {
                     completed: true,
                     pending_actions: Vec::new(),
                     applied_tool_calls: Vec::new(),
+                    task_constraints: self.task_constraints.snapshot(),
                 };
                 if let Err(error) = checkpointer.save(thread, &finished).await {
                     log::warn!(
@@ -439,8 +444,14 @@ impl AgentExecutor {
         let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) else {
             return Ok(());
         };
+        if !state.pending_actions.is_empty() {
+            self.mark_workspace_dirty()?;
+        }
         if let Err(error) = checkpointer.save(thread, state).await {
-            if self.operation_store.is_some() {
+            self.checkpoint_capture_invalid
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.mark_workspace_dirty();
+            if self.operation_store.is_some() || self.workspace_directory.is_some() {
                 return Err(AgentError::Resume(format!(
                     "failed to save run checkpoint for thread '{thread}': {error}"
                 )));
@@ -449,6 +460,13 @@ impl AgentExecutor {
                 target: "lc_agents::run_checkpoint",
                 "failed to save run checkpoint for thread '{thread}': {error}"
             );
+        } else if state.pending_actions.is_empty() {
+            if let Err(error) = self.mark_workspace_checkpoint_clean(state) {
+                self.checkpoint_capture_invalid
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.mark_workspace_dirty();
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -807,6 +825,7 @@ impl AgentExecutor {
                     completed: false,
                     pending_actions: Vec::new(),
                     applied_tool_calls: applied_tool_calls.clone(),
+                    task_constraints: self.task_constraints.snapshot(),
                 };
                 self.persist_run_state(&state).await?;
             }
@@ -846,8 +865,9 @@ impl AgentExecutor {
                 }
             }
 
+            let plan_steps = self.steps_with_constraints(&intermediate_steps)?;
             let mut output = self
-                .plan_cached(&intermediate_steps, &inputs, metrics, config)
+                .plan_cached(&plan_steps, &inputs, metrics, config)
                 .await?;
             ensure_tool_call_ids(&mut output, &current_run_id(root_run), iteration);
 
@@ -968,6 +988,7 @@ impl AgentExecutor {
                             completed: false,
                             pending_actions: vec![action.clone()],
                             applied_tool_calls: applied_tool_calls.clone(),
+                            task_constraints: self.task_constraints.snapshot(),
                         };
                         self.persist_run_state(&state).await?;
                     }
@@ -1122,6 +1143,7 @@ impl AgentExecutor {
                             completed: false,
                             pending_actions: actions.clone(),
                             applied_tool_calls: applied_tool_calls.clone(),
+                            task_constraints: self.task_constraints.snapshot(),
                         };
                         self.persist_run_state(&state).await?;
                     }

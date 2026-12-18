@@ -22,7 +22,7 @@ call is interrupted.
 ```toml
 # Cargo.toml
 [dependencies]
-langchainrust = "0.35"
+langchainrust = "0.36"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -73,10 +73,17 @@ use langchainrust::{
 };
 
 let operations = FileToolOperationStore::new("./tool-operations")?;
+std::fs::create_dir_all("./workspace")?;
 let executor = AgentExecutor::new(agent, tools)
     .with_run_checkpointer(Arc::new(FileRunCheckpointer::new("./runs")?), "order-42")
+    .with_workspace_directory("./workspace")?
     .with_operation_store(Arc::new(operations));
 ```
+
+In 0.36, an executor with a run checkpointer and registered tools must bind an
+existing managed workspace before `invoke`, `resume`, or `stream`. This is a
+breaking runtime requirement even when checkpoint branching is not enabled;
+see the [0.35 → 0.36 migration guide](book/src/migration/v0.35-to-v0.36.md).
 
 For a single machine, `FileToolOperationStore` is enough. When several local
 processes share the same journal, enable `sqlite-operation-store` and use
@@ -222,6 +229,7 @@ Full feature map: [English](docs/features_en.html) · [中文](docs/features.htm
 | [Usage guide](docs/USAGE_EN.md) | Detailed English usage for every component |
 | [中文使用指南](docs/USAGE.md) | Detailed Chinese usage for every component |
 | [API reference](https://docs.rs/langchainrust) | Rust API documentation |
+| [0.36.0 upgrade guide](book/src/migration/v0.35-to-v0.36.md) | Evaluation/feedback/experience loop, checkpoint workspace requirement |
 | [0.35.0 upgrade guide](book/src/migration/v0.34-to-v0.35.md) | SQLite operation store, A2A v1 interop, recovery verification |
 | [Examples catalog](book/src/examples.md) | All 77 runnable examples by capability |
 
@@ -295,7 +303,7 @@ and chains are always available. Extended surfaces are opt-in:
 
 ```toml
 # Production server with guardrails and OTLP export
-langchainrust = { version = "0.35", features = ["openai-server", "guardrails", "otlp"] }
+langchainrust = { version = "0.36", features = ["openai-server", "guardrails", "otlp"] }
 ```
 
 Rust **1.85+** works for the default feature set. Features that pull `ort`,

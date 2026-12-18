@@ -283,9 +283,11 @@ impl DurablePolicy {
             RunEventKind::ApprovalDecided {
                 tool_call_id,
                 approved,
+                decision,
             } => RunEventKind::ApprovalDecided {
                 tool_call_id,
                 approved,
+                decision: decision.map(|decision| self.approval_decision(decision)),
             },
             RunEventKind::ChildSpawned {
                 child_run_id,
@@ -362,6 +364,23 @@ impl DurablePolicy {
             log: self.string(RedactionField::Output, action.log),
             tool_call_id: action.tool_call_id,
             server_executed: action.server_executed,
+        }
+    }
+
+    fn approval_decision(
+        &self,
+        decision: crate::approval::ApprovalDecision,
+    ) -> crate::approval::ApprovalDecision {
+        use crate::approval::ApprovalDecision;
+        match decision {
+            ApprovalDecision::Allow => ApprovalDecision::Allow,
+            ApprovalDecision::Deny { reason } => ApprovalDecision::Deny {
+                reason: self.string(RedactionField::Error, reason),
+            },
+            ApprovalDecision::Modify { arguments, note } => ApprovalDecision::Modify {
+                arguments: self.json(RedactionField::Input, arguments),
+                note: self.string(RedactionField::Error, note),
+            },
         }
     }
 

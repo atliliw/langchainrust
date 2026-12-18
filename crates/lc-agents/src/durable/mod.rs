@@ -20,6 +20,7 @@
 //! so a run can be audited, replayed and compared; it never overrides the
 //! operation store's decision.
 
+pub mod environment;
 pub mod failpoint;
 mod journal;
 #[cfg(feature = "graph")]
@@ -32,6 +33,7 @@ mod sqlite;
 #[cfg(test)]
 mod tests;
 
+pub use environment::{branch_state, EnvironmentError, EnvironmentSnapshot, LocalWorkspaceAdapter};
 pub use failpoint::{Failpoint, FailpointError, FailpointHook, NoFailpoints};
 pub use journal::{FileRunJournal, MemoryRunJournal};
 #[cfg(feature = "graph")]
@@ -185,6 +187,10 @@ pub enum RunEventKind {
         tool_call_id: Option<String>,
         /// Whether the call was approved.
         approved: bool,
+        /// Full decision, when recorded by 0.36.0 and later. Old journals have
+        /// only `approved`, so reason/argument changes remain unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<crate::approval::ApprovalDecision>,
     },
     /// A child run was spawned.
     ChildSpawned {

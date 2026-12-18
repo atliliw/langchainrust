@@ -34,6 +34,12 @@ pub enum ApprovalDecision {
         reason: String,
     },
     /// Modify arguments then execute: replaces the original arguments with `arguments`.
+    ///
+    /// The handler is called again with the rewritten arguments, so the final
+    /// call is always explicitly approved. More than two consecutive rewrites
+    /// are refused instead of looping forever. A decision replayed from a
+    /// checkpoint (`resume`) is not re-approved; the recorded decision is the
+    /// operator's final one.
     Modify {
         /// Replacement tool arguments.
         arguments: Value,
@@ -50,6 +56,9 @@ pub enum ApprovalDecision {
 /// naturally through async/await — the future suspends waiting for the signal
 /// and continues from the same line when it arrives, no serialization /
 /// Checkpointer needed.
+///
+/// When an implementation returns [`ApprovalDecision::Modify`], it is called
+/// again with the rewritten arguments before the tool executes.
 #[async_trait]
 pub trait ApprovalHandler: Send + Sync {
     /// Called before tool execution; returns the approval decision.

@@ -40,6 +40,7 @@ pub mod price;
 mod ragas;
 mod results;
 mod rules;
+mod run_annotations;
 mod runner;
 mod trajectory;
 pub mod verifier;
@@ -77,6 +78,10 @@ pub use pairwise::{PairwiseJudge, Verdict};
 pub use ragas::{AnswerRelevancy, ContextPrecision, ContextRecall};
 pub use results::{EmbeddingSimilarity, ExactMatch, LLMAsJudge, StringDistance};
 pub use rules::{ContainsKeyword, LengthCheck, RegexMatch};
+pub use run_annotations::{
+    AnnotatedInput, AnnotatedRun, AnnotatedRunStatus, AnnotatedToolCall, AnnotatedToolStatus,
+    Completeness, CompletenessIssue, EventRef, InputStatus, NotEvaluable,
+};
 pub use runner::{percentile, EvalRunner, ExampleReport, FailureRecord, Report, ScoreSummary};
 pub use trajectory::{
     ToolExpectation, Trajectory, TrajectoryEvaluator, TrajectoryScore, TrajectoryStep,

@@ -1,0 +1,290 @@
+# Feedback, Experience & Regression
+
+0.36.0 closes the loop between a durable run, human correction, validated
+experience, and a fresh evaluation. Every capability is **opt-in**; the 0.35
+execution path is unchanged when the features are off.
+
+| Feature | What it enables |
+|---|---|
+| `durable-eval` | Read a run journal as annotated evaluation input |
+| `feedback` | Persist human feedback and approval decisions |
+| `experience` | Candidate → Validated → Active experience memory |
+| `experiment` | Offline no/validated/incorrect-experience comparison |
+| `regression` | Save a case from a run and re-run it across processes |
+| `branch` | Restore a checkpoint into an isolated workspace branch |
+
+Enable only what an application uses. `full` includes all of them, but the
+default build keeps the previous behavior.
+
+## Run → evaluation
+
+```rust
+use std::sync::Arc;
+use langchainrust::{annotate_run, FileRunJournal};
+
+let journal = Arc::new(FileRunJournal::new("./runs")?);
+let run = annotate_run(journal, "order-42").await?;
+if run.completeness.complete {
+    let trajectory = run.project_strict(expected, reference_answer)?;
+}
+```
+
+The projection never calls a model or a tool. Missing call ids, duplicate ids,
+redaction markers, pruning, paused runs and unknown outcomes are reported in
+`completeness.issues`. Strict projection refuses to score an incomplete run
+instead of treating missing data as success. Expectations and reference answers
+come from the dataset, never from the recorded answer.
+
+## Human feedback
+
+```rust
+use std::sync::Arc;
+use langchainrust::{
+    FeedbackKind, FeedbackRecord, FeedbackService, FeedbackTarget,
+    FileFeedbackStore, MemoryFeedbackStore,
+};
+
+let service = FeedbackService::new(Arc::new(FileFeedbackStore::new("./feedback")?));
+service.record(FeedbackRecord::new(
+    "feedback-1",
+    FeedbackTarget::Run { run_id: "order-42".into() },
+    FeedbackKind::Comment,
+    serde_json::json!({"text": "must support Rust 1.85"}),
+    "user-1",
+)).await?;
+```
+
+`put_if_absent` is idempotent per feedback id: identical content returns the
+existing record, different content is a conflict. Feedback is stored separately
+from the journal, so it can be attached after the run finishes. It never
+automatically becomes a global rule or an active experience.
+
+Event-targeted feedback is validated before it is stored:
+
+```rust
+let service = FeedbackService::new(Arc::new(FileFeedbackStore::new("./feedback")?))
+    .with_journal(journal);
+// A seq that was never recorded (or was pruned) is rejected:
+let error = service.record(FeedbackRecord::new(
+    "feedback-2",
+    FeedbackTarget::Event { run_id: "order-42".into(), seq: 99 },
+    FeedbackKind::Comment,
+    serde_json::json!({"text": "this step was wrong"}),
+    "user-1",
+)).await;
+assert!(error.is_err());
+```
+
+Without a journal, `record` refuses event targets (`JournalRequired`) instead
+of guessing; run-level feedback still works. If retention prunes the referenced
+event later, the record is kept and `is_dangling(&record)` reports that the
+reference no longer resolves.
+
+Approval decisions are recorded in the journal as `ApprovalDecided` with the
+full `Allow` / `Deny { reason }` / `Modify { arguments, note }`. A live `Modify`
+is re-asked with the rewritten arguments, so the handler approves the final
+call; more than two consecutive rewrites are refused. A decision replayed from
+a checkpoint is applied as recorded without a second approval. Older
+`approved`-only events map to Accept/Reject with `legacy: true`; reasons and
+modified arguments remain unknown.
+
+## Controlled experience
+
+```rust
+use std::sync::Arc;
+use langchainrust::{
+    EvidenceRef, ExperienceDraft, ExperienceScope, ExperienceState,
+    MemoryExperienceStore, SourceRef,
+};
+
+let store = MemoryExperienceStore::new();
+let draft = ExperienceDraft {
+    content: "This project must build on Rust 1.85".into(),
+    scope: ExperienceScope { project: Some("checkout".into()), ..Default::default() },
+    sources: vec![SourceRef::Feedback { feedback_id: "feedback-1".into() }],
+};
+let mut record = store.create_candidate(draft).await?;
+store.attach_evidence(record.id.as_str(), record.version,
+    EvidenceRef { reference: "ci:msrv".into(), note: None },
+    record.revision).await?;
+record = store.validate(&record.id, record.version, record.revision).await?;
+record = store.activate(&record.id, record.version, record.revision).await?;
+```
+
+Rules:
+
+- only `Active` records are returned by `query_active`;
+- scope matching is exact (tenant/user/project/task); missing context never
+  widens it;
+- evidence is required before validation; one success does not automatically
+  validate;
+- content changes create a new version in `Candidate` state;
+- every transition uses CAS on `revision`;
+- invalidation/revocation is logical and persists across restart;
+- experience content is untrusted data, not a system instruction or permission
+  grant.
+
+The file backend is single-process and single-machine. Use a database backend
+for multi-process coordination.
+
+## Offline comparison
+
+```rust
+use langchainrust::{ExperimentCase, ExperimentRunner, ExperimentSplit, ExperimentPlan};
+```
+
+The runner executes only `Test` cases and creates a fresh agent for every
+`(case, group)`. It reports pass counts, per-case improvement/regression and
+negative transfer from the explicitly incorrect fixture. Unknown cost stays
+unknown. A small scripted run is a demonstration, not proof of real model gain.
+
+`compare_variants(cases, variants)` compares arbitrary named factories — for
+example one factory per checkpoint branch or compaction strategy — and reports
+per-case improved/regressed changes plus unknown-cost counts.
+
+## From-run regression cases
+
+```rust
+use std::sync::Arc;
+use langchainrust::{
+    EnvironmentSnapshotRef, RegressionAssertion, RegressionCase,
+    RegressionRunner, StandardRegressionVerifier,
+};
+
+let case = RegressionCase::from_run(
+    journal,
+    "order-42",
+    "msrv-case",
+    vec![RegressionAssertion::Contains { text: "1.85" }],
+    Some(EnvironmentSnapshotRef {
+        id: "snap-1".into(),
+        description: "Rust 1.85 workspace".into(),
+        artifacts: vec!["repo.tar".into()],
+    }),
+    vec!["feedback-1".into()],
+).await?;
+let outcome = RegressionRunner::run(
+    &case, &factory, &workspace_adapter, &ci_workspace_root,
+    &StandardRegressionVerifier,
+).await;
+```
+
+The recorded answer is diagnostic only. Missing input or an environment
+snapshot yields `NotExecutable` with the missing material. The runner loads and
+restores the snapshot into a fresh workspace, passes that workspace to the
+agent, evaluates text and file assertions, then removes the workspace. Add
+`Custom { key, config }` assertions and implement `RegressionVerifier` for
+business checks such as build/test exit status. File storage survives restart;
+the same case can be run by CI in a fresh process.
+
+## Checkpoint branches
+
+```rust
+use std::sync::Arc;
+use langchainrust::{execute_checkpoint_branch, LocalWorkspaceAdapter};
+
+let adapter = LocalWorkspaceAdapter::new("./managed")?;
+// The source executor must have its checkpointer and managed workspace set.
+let snapshot = source_executor.capture_environment_snapshot(
+    &adapter, 7, "policy-v1", &workdir,
+).await?;
+let answer = execute_checkpoint_branch(
+    branch_executor,
+    checkpointer,
+    "source-thread",
+    "branch-thread",
+    "order-42-branch-1",
+    &adapter,
+    &snapshot,
+    &branch_dir,
+).await?;
+```
+
+Configure `with_workspace_directory(...)` on every executor that combines a
+run checkpointer with registered tools, even if the `branch` feature is not
+enabled. Each checkpoint thread needs a separate existing workspace. Capture
+at a step boundary with no in-flight tool. Branch execution validates
+the supplied executor's tools, verifies that the snapshot run id and checkpoint
+iteration match the source checkpoint, refuses to overwrite an existing target
+checkpoint, restores to a new directory, and invokes using the target checkpoint
+thread. Tools must declare `supports_branch_isolation()`. The local adapter
+rejects paths outside its root and symbolic links, but it is **not** a process
+sandbox.
+
+For ordinary runs, `with_strict_workspace()` turns the same tool contract into
+an enforced one: every `invoke` / `resume` / `stream` entry rebinds the tools to
+the declared workspace through `branch_instance`, and tools that do not declare
+`supports_branch_isolation()` are refused before execution. It is opt-in
+because it requires every tool to provide a workspace-bound instance. A
+non-checkpointed executor may also declare a workspace (coordination only) so
+its writes join the same cross-process lock.
+
+Applications that need the policy for every executor can set
+`LC_REQUIRE_MANAGED_WORKSPACE=1` in **every process** that participates. With
+the variable set, any executor with registered tools must declare a workspace,
+and strict binding is implied; otherwise execution fails before the first tool
+call. Processes that do not set it remain cooperative and are outside the
+guarantee.
+
+## In-run task constraints
+
+```rust
+use langchainrust::TaskConstraint;
+
+let executor = AgentExecutor::new(agent, tools).with_compaction(compaction);
+let answer = executor.invoke_with_task_constraints(
+    task,
+    vec![TaskConstraint::new("rust", 2, "checkout", "feedback-2",
+        "must build and test on Rust 1.85")],
+).await?;
+```
+
+Constraints are passed per invocation and copied into a private executor, so
+reused or concurrent runs cannot see each other's constraints. Re-supply them
+when resuming after a process restart. They are prepended outside compacted
+history, so compaction never drops them. Duplicate keys or empty constraints
+are rejected. If constraints alone exceed a `TokenBudget` compaction budget,
+planning fails explicitly. Cross-run promotion goes through experience
+validation.
+
+## Runnable demo
+
+`crates/lc/examples/agent/experience_loop.rs` runs the whole loop offline and
+prints every stage:
+
+```bash
+cargo run -p langchainrust --example experience_loop \
+  --features "durable-eval,feedback,experience,experiment,regression,branch"
+```
+
+It scripts one durable run, projects it into evaluation input, imports an
+approval decision as feedback, rejects an event reference that does not exist,
+validates and activates an experience, compares no-experience / validated /
+incorrect experience (including negative transfer), saves and reopens a
+regression case, branches a checkpoint into an isolated workspace, and finally
+revokes the experience. No model, network, or real side effect is used.
+
+## Safety boundaries
+
+- Feedback and experience carry provenance, but never grant tool permission or
+  approval.
+- Tools still pass the existing policy, approval, reliable-operation and
+  unknown-outcome paths.
+- An `Unknown` side effect is never retried just because experience suggests it.
+- Experiments and regression examples should use simulated tools; the framework
+  does not execute real side effects on its own.
+- Redaction/retention applies to feedback and projections; the caller controls
+  access to the underlying stores.
+- Workspace coordination covers executors that declare the same workspace. A
+  non-checkpointed executor may declare it too (coordination only, no checkpoint
+  thread binding); an executor that never declares it still bypasses the lock
+  and is outside the snapshot guarantee. Capture verifies the workspace hash
+  before copying, but it cannot detect a writer that changes a file and restores
+  it during the copy.
+- Ordinary execution does not rebind tools by default. Enable
+  `with_strict_workspace()` to require every tool to be rebound via
+  `branch_instance`; tools without `supports_branch_isolation()` are refused
+  before anything executes. Without strict mode, tools must keep their writes
+  inside the declared directory — the framework does not verify it.
+- These modules do not provide authentication, multi-tenancy, distributed
+  storage, or exactly-once effects for external services.

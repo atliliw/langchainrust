@@ -17,6 +17,17 @@
 #[cfg(test)]
 extern crate tempfile;
 
+#[cfg(all(
+    test,
+    feature = "durable-eval",
+    feature = "feedback",
+    feature = "experience",
+    feature = "experiment",
+    feature = "regression",
+    feature = "branch"
+))]
+mod loop_e2e;
+
 // === Core Modules ===
 
 /// Core abstractions: Runnable, BaseTool, BaseLanguageModel, etc.
@@ -89,6 +100,62 @@ pub mod prelude;
 #[cfg(feature = "a2a")]
 pub mod a2a;
 
+/// 0.36.0: read-only durable-run projection for evaluation (opt-in).
+#[cfg(feature = "durable-eval")]
+pub mod durable_eval;
+#[cfg(feature = "durable-eval")]
+pub use durable_eval::{annotate_events, annotate_run, RunAnnotationError};
+
+/// 0.36.0: human feedback records for durable runs (opt-in).
+#[cfg(feature = "feedback")]
+pub mod feedback;
+#[cfg(feature = "feedback")]
+pub use feedback::{
+    FeedbackError, FeedbackKind, FeedbackRecord, FeedbackService, FeedbackStore, FeedbackTarget,
+    FeedbackWrite, FileFeedbackStore, MemoryFeedbackStore, FEEDBACK_SCHEMA_VERSION,
+};
+
+/// 0.36.0: controlled experience memory (opt-in).
+#[cfg(feature = "experience")]
+pub use lc_memory::experience::{
+    EvidenceRef, ExperienceDraft, ExperienceError, ExperienceRecord, ExperienceScope,
+    ExperienceState, ExperienceStore, FileExperienceStore, MemoryExperienceStore, SourceRef,
+};
+
+/// 0.36.0: offline controlled-experience experiments (opt-in).
+#[cfg(feature = "experiment")]
+pub mod experiment;
+#[cfg(feature = "experiment")]
+pub use experiment::{
+    compare_variants, CaseComparison, CaseResult, ExperimentAgent, ExperimentAgentFactory,
+    ExperimentCase, ExperimentGroup, ExperimentOutput, ExperimentPlan, ExperimentReport,
+    ExperimentRunner, ExperimentSplit, ExperimentVariant, VariantCaseChange, VariantCaseResult,
+    VariantReport,
+};
+
+/// 0.36.0: from-run regression cases (opt-in).
+#[cfg(feature = "regression")]
+pub mod regression;
+#[cfg(feature = "regression")]
+pub use regression::{
+    CaseReadiness, EnvironmentSnapshotRef, FileRegressionCaseStore, MemoryRegressionCaseStore,
+    RegressionAgent, RegressionAgentFactory, RegressionAssertion, RegressionCase,
+    RegressionCaseStore, RegressionError, RegressionOutcome, RegressionRunner, RegressionVerifier,
+    StandardRegressionVerifier, REGRESSION_SCHEMA_VERSION,
+};
+
+/// 0.36.0: checkpoint branches with managed workspace snapshots (opt-in).
+#[cfg(feature = "branch")]
+pub mod branch;
+#[cfg(feature = "branch")]
+pub use branch::{
+    branch_from_checkpoint, execute_checkpoint_branch, BranchError, PreparedCheckpointBranch,
+};
+#[cfg(feature = "branch")]
+pub use lc_agents::durable::{
+    branch_state, EnvironmentError, EnvironmentSnapshot, LocalWorkspaceAdapter,
+};
+
 // T2-3 (0.27.0): feature-matrix export inventory. The facade gates 18 root/module exports
 // behind the following features (each is a real re-export in `lib.rs` — dropping a gate or
 // renaming a feature without updating this map is a drift signal). Kept as documentation so
@@ -141,9 +208,9 @@ pub use agents::{
     ReviewOrchestrator, ReviewVerdict, RunContext, RunUsage, SelfDiscoverAgent, SelfDiscoverConfig,
     SelfDiscoverResult, SequentialPipeline, SpeakerSelector, StreamingFunctionCallingAgent,
     Supervisor, SupervisorNext, Swarm, SwarmAgent, SwarmConfig, SwarmDecision, SwarmError,
-    SwarmHandoff, SwarmResult, TaskAdapter, Termination, ThoughtState, TokenBudgetHook,
-    ToolCallingMode, ToolInput, ToolPolicy, ToolRisk, TotConfig, TotResult, TreeOfThoughts,
-    CONSENSUS_PASS_MARKER, GROUP_CHAT_FINISH, SUPERVISOR_FINISH, SWARM_HANDOFF,
+    SwarmHandoff, SwarmResult, TaskAdapter, TaskConstraint, Termination, ThoughtState,
+    TokenBudgetHook, ToolCallingMode, ToolInput, ToolPolicy, ToolRisk, TotConfig, TotResult,
+    TreeOfThoughts, CONSENSUS_PASS_MARKER, GROUP_CHAT_FINISH, SUPERVISOR_FINISH, SWARM_HANDOFF,
 };
 
 // 0.35.0: durable runs (framework-level run identity, journal, replay/fork/diff).

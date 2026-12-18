@@ -157,14 +157,17 @@ impl BaseTool for FakePayment {
 }
 
 fn service(dir: &Path, block_after_charge: bool) -> Result<RunService, Box<dyn Error>> {
+    let workspace_root = dir.join("workspace");
+    std::fs::create_dir_all(&workspace_root)?;
     let db = dir.join("durable.db");
     let journal: Arc<dyn RunJournal> = Arc::new(SqliteRunJournal::new(&db)?);
     let scheduler: Arc<dyn RunScheduler> = Arc::new(SqliteRunScheduler::new(&db)?);
     let checkpointer = Arc::new(FileRunCheckpointer::new(dir.join("checkpoints"))?);
     let operations = Arc::new(SqliteToolOperationStore::new(&db)?.with_claim_ttl(LEASE));
     let factory_journal = Arc::clone(&journal);
-    let tool_dir = dir.to_path_buf();
     let factory: AgentExecutorFactory = Arc::new(move |run_id| {
+        let tool_dir = workspace_root.join(run_id);
+        std::fs::create_dir_all(&tool_dir).map_err(|error| error.to_string())?;
         Ok(Arc::new(
             AgentExecutor::new(
                 Arc::new(OrderAgent),
@@ -175,6 +178,8 @@ fn service(dir: &Path, block_after_charge: bool) -> Result<RunService, Box<dyn E
             )
             // The checkpoint thread and journal must identify the same logical run.
             .with_run_checkpointer(checkpointer.clone(), run_id)
+            .with_workspace_directory(&tool_dir)
+            .map_err(|error| error.to_string())?
             .with_operation_store(operations.clone())
             .with_durable_journal(Arc::clone(&factory_journal))
             .with_durable_run_id(run_id),
@@ -185,10 +190,15 @@ fn service(dir: &Path, block_after_charge: bool) -> Result<RunService, Box<dyn E
 }
 
 fn charge_ids(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    Ok(std::fs::read_to_string(dir.join("provider-charges.log"))?
-        .lines()
-        .map(str::to_owned)
-        .collect())
+    let workspace_root = dir.join("workspace");
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(workspace_root)? {
+        let path = entry?.path().join("provider-charges.log");
+        if path.is_file() {
+            ids.extend(std::fs::read_to_string(path)?.lines().map(str::to_owned));
+        }
+    }
+    Ok(ids)
 }
 
 #[tokio::main]
@@ -238,7 +248,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .env(CHILD_DIR, dir.path())
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !dir.path().join("charge-recorded").exists() {
+    let interrupted_workspace = dir.path().join("workspace").join(CRASH_RUN);
+    while !interrupted_workspace.join("charge-recorded").exists() {
         if let Some(status) = child.try_wait()? {
             return Err(format!("child exited before the payment: {status}").into());
         }
@@ -271,7 +282,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(recovered.status().await?, RunStatus::Succeeded);
     let ids = charge_ids(dir.path())?;
-    let interrupted_id = std::fs::read_to_string(dir.path().join("charge-recorded"))?;
+    let interrupted_id = std::fs::read_to_string(interrupted_workspace.join("charge-recorded"))?;
     assert_eq!(ids.len(), 2, "each of the two orders must charge once");
     assert_eq!(ids.iter().filter(|id| *id == &interrupted_id).count(), 1);
     println!(
