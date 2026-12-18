@@ -44,6 +44,11 @@ pub struct EnvironmentSnapshot {
     pub policy_version: String,
     /// Relative workspace path inside the snapshot.
     pub workspace: String,
+    /// Content hash of the captured workspace, when recorded by 0.36.0+.
+    /// Restore recomputes it and refuses a snapshot whose files changed after
+    /// capture. Older manifests without this field are restored as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     /// Caller-declared tool-state artifact names.
     #[serde(default)]
     pub tool_state: Vec<String>,
@@ -214,6 +219,7 @@ impl LocalWorkspaceAdapter {
         std::fs::create_dir_all(&snapshot_dir)
             .map_err(|error| EnvironmentError::Io(error.to_string()))?;
         copy_tree(&workdir, &workspace)?;
+        let content_hash = Some(workspace_content_hash(&workspace)?);
         let snapshot = EnvironmentSnapshot {
             id,
             run_id: run_id.to_string(),
@@ -223,6 +229,7 @@ impl LocalWorkspaceAdapter {
             created_at_ms: now_ms(),
             policy_version: policy_version.to_string(),
             workspace: "workspace".to_string(),
+            content_hash,
             tool_state: Vec::new(),
         };
         let manifest = serde_json::to_vec_pretty(&snapshot)
@@ -278,6 +285,15 @@ impl LocalWorkspaceAdapter {
                 canonical_workspace.display(),
                 snapshot_dir.display()
             )));
+        }
+        if let Some(expected) = &stored.content_hash {
+            let actual = workspace_content_hash(&canonical_workspace)?;
+            if actual != *expected {
+                return Err(EnvironmentError::Path(format!(
+                    "snapshot {} workspace content does not match its manifest",
+                    snapshot.id
+                )));
+            }
         }
         if destination.exists() {
             return Err(EnvironmentError::Exists(destination.display().to_string()));
@@ -490,6 +506,35 @@ mod tests {
                 .unwrap()
                 .any(|entry| entry.is_ok()),
             "the rejected capture must not create a snapshot directory"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_a_tampered_snapshot_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = LocalWorkspaceAdapter::new(&managed).unwrap();
+        let source = workspace(managed.as_path(), "work");
+        let snapshot = adapter.capture("run-1", 1, "p", &source).unwrap();
+        assert!(snapshot.content_hash.is_some());
+
+        let snapshot_dir = std::fs::read_dir(managed.join("snapshots"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        std::fs::write(snapshot_dir.join("workspace/src/lib.rs"), "tampered").unwrap();
+
+        let destination = managed.join("branch");
+        let error = adapter.restore(&snapshot, &destination).unwrap_err();
+        assert!(
+            error.to_string().contains("does not match its manifest"),
+            "{error}"
+        );
+        assert!(
+            !destination.exists(),
+            "a rejected restore must not create the destination"
         );
     }
 

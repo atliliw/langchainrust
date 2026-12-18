@@ -138,9 +138,17 @@ The runner executes only `Test` cases and creates a fresh agent for every
 negative transfer from the explicitly incorrect fixture. Unknown cost stays
 unknown. A small scripted run is a demonstration, not proof of real model gain.
 
+A factory or agent **execution error** is not a policy outcome: it is counted
+per condition in `report.errors`, the case is marked `incomparable`, and it is
+excluded from improved/regressed/negative-transfer counts. A baseline that
+passes while the new condition times out is therefore not reported as a
+regression.
+
 `compare_variants(cases, variants)` compares arbitrary named factories — for
 example one factory per checkpoint branch or compaction strategy — and reports
-per-case improved/regressed changes plus unknown-cost counts.
+per-case improved/regressed changes plus unknown-cost counts. Cases with
+execution errors carry `incomparable = true` and are excluded from the change
+counts.
 
 ## From-run regression cases
 
@@ -209,7 +217,8 @@ iteration match the source checkpoint, refuses to overwrite an existing target
 checkpoint, restores to a new directory, and invokes using the target checkpoint
 thread. Tools must declare `supports_branch_isolation()`. The local adapter
 rejects paths outside its root and symbolic links, but it is **not** a process
-sandbox.
+sandbox. Each snapshot records a content hash of the captured workspace; restore
+recomputes it and refuses a snapshot whose files changed after capture.
 
 For ordinary runs, `with_strict_workspace()` turns the same tool contract into
 an enforced one: every `invoke` / `resume` / `stream` entry rebinds the tools to

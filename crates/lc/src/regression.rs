@@ -541,7 +541,40 @@ fn safe_workspace_file(workspace: &Path, relative: &str) -> Result<PathBuf, Stri
     {
         return Err("assertion path must be a non-empty workspace-relative path".to_string());
     }
-    Ok(workspace.join(relative))
+    let canonical_workspace = workspace
+        .canonicalize()
+        .map_err(|error| format!("workspace: {error}"))?;
+    let mut current = canonical_workspace.clone();
+    // Check every component: an intermediate directory symlink must not let an
+    // assertion read outside the restored workspace.
+    for component in relative.components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err("assertion path must be a non-empty workspace-relative path".to_string());
+        };
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err("workspace assertions do not follow symbolic links".to_string());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Let the caller distinguish "missing" (FileExists -> false)
+                // from an evaluation failure.
+                return Ok(current);
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    // Resolve the final path as well; this also catches Windows junctions /
+    // reparse points that `is_symlink` does not report.
+    let resolved = current.canonicalize().map_err(|error| error.to_string())?;
+    if !resolved.starts_with(&canonical_workspace) {
+        return Err(format!(
+            "assertion path escapes the workspace: {}",
+            current.display()
+        ));
+    }
+    Ok(resolved)
 }
 
 fn sort_cases(cases: &mut [RegressionCase]) {
@@ -859,6 +892,33 @@ mod tests {
         assert!(
             matches!(outcome, RegressionOutcome::Passed { .. }),
             "{outcome:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_assertions_do_not_follow_directory_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
+
+        let error = evaluate_assertion(
+            &RegressionAssertion::FileContains {
+                path: "link/secret.txt".to_string(),
+                text: "secret".to_string(),
+            },
+            "",
+            &workspace,
+            &StandardRegressionVerifier,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("symbolic") || error.contains("escapes"),
+            "{error}"
         );
     }
 

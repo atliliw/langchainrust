@@ -151,6 +151,10 @@ pub struct CaseComparison {
     /// `true` when the incorrect condition turned a passing case into a
     /// failure.
     pub negative_transfer: bool,
+    /// `true` when at least one condition failed to execute (factory or agent
+    /// error). Such a case is excluded from improved/regressed/negative-transfer
+    /// counts because execution failure is not a policy outcome.
+    pub incomparable: bool,
 }
 
 /// Aggregate report.
@@ -162,6 +166,11 @@ pub struct ExperimentReport {
     pub comparisons: Vec<CaseComparison>,
     /// Passed / total for each condition.
     pub passed: [usize; 3],
+    /// Execution errors per condition (factory or agent failures).
+    pub errors: [usize; 3],
+    /// Cases with at least one execution error; excluded from the comparison
+    /// counters below.
+    pub incomparable: usize,
     /// Total cases per condition (may differ only if a case errored).
     pub total: usize,
     /// Cases where validated experience helped.
@@ -190,6 +199,12 @@ impl ExperimentReport {
         if missing_cost > 0 {
             caveats.push(format!(
                 "{missing_cost} result(s) have unknown cost; unknown is not zero"
+            ));
+        }
+        if self.incomparable > 0 {
+            caveats.push(format!(
+                "{} case(s) had execution errors and were excluded from improved/regressed/negative-transfer counts",
+                self.incomparable
             ));
         }
         caveats
@@ -233,12 +248,15 @@ impl ExperimentRunner {
         let mut results = Vec::new();
         let mut comparisons = Vec::new();
         let mut passed = [0usize; 3];
+        let mut errors = [0usize; 3];
+        let mut incomparable = 0;
         let mut improved = 0;
         let mut regressed = 0;
         let mut negative_transfers = 0;
 
         for case in &test_cases {
             let mut group_passed = [false; 3];
+            let mut group_error = [false; 3];
             for (index, group) in [
                 ExperimentGroup::NoExperience,
                 ExperimentGroup::ValidatedExperience,
@@ -286,18 +304,28 @@ impl ExperimentRunner {
                 if result.passed {
                     passed[index] += 1;
                 }
+                if result.error.is_some() {
+                    group_error[index] = true;
+                    errors[index] += 1;
+                }
                 group_passed[index] = result.passed;
                 results.push(result);
             }
-            if group_passed[1] && !group_passed[0] {
-                improved += 1;
-            }
-            if !group_passed[1] && group_passed[0] {
-                regressed += 1;
-            }
-            let negative_transfer = group_passed[0] && !group_passed[2];
-            if negative_transfer {
-                negative_transfers += 1;
+            let case_incomparable = group_error.iter().any(|failed| *failed);
+            let mut negative_transfer = false;
+            if case_incomparable {
+                incomparable += 1;
+            } else {
+                if group_passed[1] && !group_passed[0] {
+                    improved += 1;
+                }
+                if !group_passed[1] && group_passed[0] {
+                    regressed += 1;
+                }
+                negative_transfer = group_passed[0] && !group_passed[2];
+                if negative_transfer {
+                    negative_transfers += 1;
+                }
             }
             comparisons.push(CaseComparison {
                 case_id: case.case_id.clone(),
@@ -305,6 +333,7 @@ impl ExperimentRunner {
                 validated: group_passed[1],
                 incorrect: group_passed[2],
                 negative_transfer,
+                incomparable: case_incomparable,
             });
         }
 
@@ -312,6 +341,8 @@ impl ExperimentRunner {
             results,
             comparisons,
             passed,
+            errors,
+            incomparable,
             total: test_cases.len(),
             improved,
             regressed,
@@ -368,6 +399,8 @@ pub struct VariantReport {
     pub passed: Vec<usize>,
     /// Number of test cases.
     pub total: usize,
+    /// Cases with at least one execution error; excluded from `changes`.
+    pub incomparable: usize,
     /// Per-case differences from the first variant.
     pub changes: Vec<VariantCaseChange>,
 }
@@ -383,6 +416,8 @@ pub struct VariantCaseChange {
     pub improved: bool,
     /// `true` when the first variant passed and this one failed.
     pub regressed: bool,
+    /// `true` when a variant failed to execute; the case is not comparable.
+    pub incomparable: bool,
 }
 
 impl VariantReport {
@@ -407,8 +442,10 @@ pub async fn compare_variants(
     let mut results = Vec::new();
     let mut passed = vec![0usize; variants.len()];
     let mut changes = Vec::new();
+    let mut incomparable = 0;
     for case in &test_cases {
         let mut case_passed = vec![false; variants.len()];
+        let mut case_error = vec![false; variants.len()];
         for (index, variant) in variants.iter().enumerate() {
             let result = match variant.factory.create(
                 // Variant factories are caller-defined; use the validated
@@ -449,16 +486,24 @@ pub async fn compare_variants(
             if result.passed {
                 passed[index] += 1;
             }
+            if result.error.is_some() {
+                case_error[index] = true;
+            }
             case_passed[index] = result.passed;
             results.push(result);
+        }
+        let case_incomparable = case_error.iter().any(|failed| *failed);
+        if case_incomparable {
+            incomparable += 1;
         }
         if let Some(first) = case_passed.first().copied() {
             for (index, variant) in variants.iter().enumerate().skip(1) {
                 changes.push(VariantCaseChange {
                     case_id: case.case_id.clone(),
                     label: variant.label.clone(),
-                    improved: !first && case_passed[index],
-                    regressed: first && !case_passed[index],
+                    improved: !case_incomparable && !first && case_passed[index],
+                    regressed: !case_incomparable && first && !case_passed[index],
+                    incomparable: case_incomparable,
                 });
             }
         }
@@ -471,6 +516,7 @@ pub async fn compare_variants(
         results,
         passed,
         total: test_cases.len(),
+        incomparable,
         changes,
     }
 }
@@ -632,6 +678,69 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.contains("not active"));
+    }
+
+    #[tokio::test]
+    async fn execution_errors_are_incomparable_not_regressions() {
+        struct FailingAgent;
+        #[async_trait]
+        impl ExperimentAgent for FailingAgent {
+            async fn run(
+                &self,
+                _input: &str,
+                _experiences: &[ExperienceRecord],
+            ) -> Result<ExperimentOutput, String> {
+                Err("backend timeout".to_string())
+            }
+        }
+
+        struct MixedFactory;
+        impl ExperimentAgentFactory for MixedFactory {
+            fn create(
+                &self,
+                group: ExperimentGroup,
+                _case_id: &str,
+            ) -> Result<Arc<dyn ExperimentAgent>, String> {
+                match group {
+                    ExperimentGroup::ValidatedExperience => Ok(Arc::new(FailingAgent)),
+                    ExperimentGroup::IncorrectExperience => Ok(Arc::new(ScriptedAgent {
+                        experience: false,
+                        incorrect: true,
+                        tool_calls: 0,
+                    })),
+                    ExperimentGroup::NoExperience => Ok(Arc::new(ScriptedAgent {
+                        experience: false,
+                        incorrect: false,
+                        tool_calls: 0,
+                    })),
+                }
+            }
+        }
+
+        let runner = ExperimentRunner::new(ExperimentPlan {
+            validated: vec![record(ExperienceState::Active)],
+            incorrect: vec![record(ExperienceState::Active)],
+        })
+        .unwrap();
+        // The baseline passes this case; the validated group errors instead of
+        // failing its assertion.
+        let cases = vec![case("harm", "harm", ExperimentSplit::Test)];
+        let report = runner.run(&cases, &MixedFactory).await;
+
+        assert_eq!(report.passed, [1, 0, 0]);
+        assert_eq!(report.errors, [0, 1, 0]);
+        assert_eq!(report.incomparable, 1);
+        assert_eq!(
+            report.regressed, 0,
+            "an execution error is not a regression"
+        );
+        assert_eq!(report.improved, 0);
+        assert_eq!(report.negative_transfers, 0);
+        assert!(report.comparisons[0].incomparable);
+        assert!(report
+            .caveats()
+            .iter()
+            .any(|caveat| caveat.contains("execution errors")));
     }
 
     #[tokio::test]
