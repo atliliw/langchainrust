@@ -46,7 +46,8 @@ pub struct EnvironmentSnapshot {
     pub workspace: String,
     /// Content hash of the captured workspace, when recorded by 0.36.0+.
     /// Restore recomputes it and refuses a snapshot whose files changed after
-    /// capture. Older manifests without this field are restored as before.
+    /// capture. Manifests without it are refused: snapshots are new in 0.36,
+    /// so there is no pre-hash format to stay compatible with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
     /// Caller-declared tool-state artifact names.
@@ -286,14 +287,18 @@ impl LocalWorkspaceAdapter {
                 snapshot_dir.display()
             )));
         }
-        if let Some(expected) = &stored.content_hash {
-            let actual = workspace_content_hash(&canonical_workspace)?;
-            if actual != *expected {
-                return Err(EnvironmentError::Path(format!(
-                    "snapshot {} workspace content does not match its manifest",
-                    snapshot.id
-                )));
-            }
+        let Some(expected) = &stored.content_hash else {
+            return Err(EnvironmentError::Path(format!(
+                "snapshot {} has no content hash; recapture it before restoring",
+                snapshot.id
+            )));
+        };
+        let actual = workspace_content_hash(&canonical_workspace)?;
+        if actual != *expected {
+            return Err(EnvironmentError::Path(format!(
+                "snapshot {} workspace content does not match its manifest",
+                snapshot.id
+            )));
         }
         if destination.exists() {
             return Err(EnvironmentError::Exists(destination.display().to_string()));
@@ -536,6 +541,34 @@ mod tests {
             !destination.exists(),
             "a rejected restore must not create the destination"
         );
+    }
+
+    #[test]
+    fn restore_rejects_a_manifest_without_a_content_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = LocalWorkspaceAdapter::new(&managed).unwrap();
+        let source = workspace(managed.as_path(), "work");
+        let snapshot = adapter.capture("run-1", 1, "p", &source).unwrap();
+
+        let snapshot_dir = std::fs::read_dir(managed.join("snapshots"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let manifest_path = snapshot_dir.join("snapshot.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("content_hash");
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        let mut legacy = snapshot;
+        legacy.content_hash = None;
+        let destination = managed.join("branch");
+        let error = adapter.restore(&legacy, &destination).unwrap_err();
+        assert!(error.to_string().contains("no content hash"), "{error}");
+        assert!(!destination.exists());
     }
 
     #[test]

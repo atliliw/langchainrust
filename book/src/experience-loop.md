@@ -218,7 +218,9 @@ checkpoint, restores to a new directory, and invokes using the target checkpoint
 thread. Tools must declare `supports_branch_isolation()`. The local adapter
 rejects paths outside its root and symbolic links, but it is **not** a process
 sandbox. Each snapshot records a content hash of the captured workspace; restore
-recomputes it and refuses a snapshot whose files changed after capture.
+recomputes it and refuses a snapshot whose files changed after capture. Manifests
+without a hash are refused as well (snapshots are new in 0.36, so there is no
+pre-hash format).
 
 For ordinary runs, `with_strict_workspace()` turns the same tool contract into
 an enforced one: every `invoke` / `resume` / `stream` entry rebinds the tools to
