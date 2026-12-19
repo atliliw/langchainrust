@@ -614,6 +614,12 @@
                 </div>
 
                 <div class="nav-section">
+                <div class="nav-section-title">Chapter 10 · Evaluation, Feedback &amp; Experience</div>
+                <a href="#experience-loop" class="nav-item new">🔁 Experience Loop v0.36.0</a>
+                <a href="#catalog-pricing" class="nav-item new">💲 Catalog Pricing v0.36.0</a>
+                </div>
+
+                <div class="nav-section">
                 <div class="nav-section-title">Appendix · Versions & Reference</div>
                 <a href="#whats-new-050" class="nav-item">✨ v0.5.0+ New Features</a>
                 <a href="#retrieval-agent" class="nav-item">🔄 RAG Agent</a>
@@ -3543,6 +3549,51 @@ store.add_documents(vec![
 
             <!-- Storage -->
 
+
+            <!-- 0.36 experience loop -->
+            <section class="module chapter" id="ch10"><div class="chapter-head"><h2>Chapter 10 · Evaluation, Feedback &amp; Experience Loop</h2></div><hr class="divider"></section>
+
+<section class="module" id="experience-loop" style="animation-delay: 0.9s;">
+<div class="module-header"><span class="module-icon">🔁</span><h2>10.1 Experience Loop <span class="badge new">v0.36.0</span></h2></div>
+<div class="card"><p><strong>Close the loop between a durable run and the next one.</strong>0.36 adds an opt-in path from a recorded run to evaluation input, human correction, validated experience, offline comparison, regression cases and checkpoint branches. Default execution keeps 0.35 behavior.</p></div>
+<div class="card-grid">
+<div class="feature-card"><h3>Run → evaluation</h3><p><code>durable-eval</code>: <code>annotate_run</code> projects journal events into <code>AnnotatedRun</code> with field-level completeness; strict projection returns <code>NotEvaluable</code> instead of scoring unknown data. No model or tool is called.</p></div>
+<div class="feature-card"><h3>Human feedback</h3><p><code>feedback</code>: idempotent records attached to a run or event; Allow/Deny/Modify decisions import as feedback; event targets are validated and fail closed without a journal.</p></div>
+<div class="feature-card"><h3>Controlled experience</h3><p><code>experience</code>: <code>Candidate → Validated → Active → Invalidated/Revoked</code>, evidence required before validation, CAS revisions, exact scope, revocation persists.</p></div>
+<div class="feature-card"><h3>Offline comparison</h3><p><code>experiment</code>: no / validated / incorrect groups over <code>Test</code> cases, per-case deltas and negative transfer. Factory or agent errors are <code>incomparable</code>, not regressions.</p></div>
+<div class="feature-card"><h3>Regression cases</h3><p><code>regression</code>: freeze a run with assertions and a snapshot, rerun across processes, report Passed / Failed / NotExecutable. File assertions reject symlinks; snapshots are hash-checked.</p></div>
+<div class="feature-card"><h3>Checkpoint branches</h3><p><code>branch</code>: restore a checkpoint plus a managed workspace into a new directory and run id. Source state and workspace stay unchanged.</p></div>
+</div>
+
+<h3>Quick start</h3>
+<div class="code-block">
+    <div class="code-header"><span class="code-lang">rust</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+<pre><code><span class="kw">use</span> std::sync::Arc;
+<span class="kw">use</span> langchainrust::{annotate_run, FileRunJournal};
+
+<span class="kw">let</span> journal = Arc::new(FileRunJournal::new(<span class="str">"./runs"</span>)?);
+<span class="kw">let</span> run = annotate_run(journal, <span class="str">"order-42"</span>).await?;
+<span class="kw">if</span> run.completeness.complete {
+    <span class="kw">let</span> trajectory = run.project_strict(Vec::new(), <span class="kw">None</span>)?;
+}</code></pre>
+</div>
+
+<div class="callout warning">
+    <div class="callout-title">Breaking: checkpointed tools need a managed workspace</div>
+    <p>An executor with <code>with_run_checkpointer(...)</code> and registered tools must call <code>with_workspace_directory(...)</code> before <code>invoke</code>, <code>resume</code> or <code>stream</code>. Enable <code>with_strict_workspace()</code> to require every tool to be rebound through <code>branch_instance</code>; set <code>LC_REQUIRE_MANAGED_WORKSPACE=1</code> in every process to make it mandatory.</p>
+</div>
+<hr class="divider">
+</section>
+
+<section class="module" id="catalog-pricing" style="animation-delay: 0.95s;">
+<div class="module-header"><span class="module-icon">💲</span><h2>10.2 Exact Price Catalog <span class="badge new">v0.36.0</span></h2></div>
+<div class="card"><p><strong>Stop charging mini models at family rates.</strong>The opt-in <code>catalog-pricing</code> feature checks exact OpenAI and Anthropic model ids and documented aliases in the offline <code>llm-prices</code> catalog before the substring table. This fixes collisions such as <code>gpt-4.1-mini</code> being estimated at <code>gpt-4.1</code> prices. Custom deployment names still use the ordered fallback table; without the feature, estimates are unchanged.</p></div>
+<div class="code-block">
+    <div class="code-header"><span class="code-lang">toml</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+<pre><code>langchainrust = { version = <span class="str">"0.36"</span>, features = [<span class="str">"catalog-pricing"</span>] }</code></pre>
+</div>
+<hr class="divider">
+</section>
 
             <!-- appx -->
             <section class="module chapter" id="appx"><div class="chapter-head"><h2>Appendix · Versions & Reference</h2></div><hr class="divider"></section>

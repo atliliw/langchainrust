@@ -2,8 +2,11 @@
 
 This document provides detailed usage instructions. For a quick overview, see [README.md](../README.md).
 
-For 0.35.0 SQLite operation storage, A2A v1 interop, and migration, see
-the [0.35.0 upgrade guide](../book/src/migration/v0.34-to-v0.35.md).
+For 0.36.0's evaluation / feedback / experience loop and the checkpoint
+workspace requirement, see the
+[0.36.0 upgrade guide](../book/src/migration/v0.35-to-v0.36.md).
+For 0.35.0 SQLite operation storage and A2A v1 interop, see the
+[0.35.0 upgrade guide](../book/src/migration/v0.34-to-v0.35.md).
 
 ---
 
@@ -219,6 +222,14 @@ the root `Cargo.toml` is the complete workspace membership list.
 - **Chapter 9 · Data Persistence**
   - [9.1 MongoDB Storage](#91-mongodb-storage)
   - [9.2 Redis / SQLite Storage](#92-redis--sqlite-storage)
+- **Chapter 10 · Evaluation, Feedback & Experience Loop** ✨ v0.36.0
+  - [10.1 Run → evaluation](#101-run--evaluation)
+  - [10.2 Human feedback](#102-human-feedback)
+  - [10.3 Controlled experience](#103-controlled-experience)
+  - [10.4 Offline comparison](#104-offline-comparison)
+  - [10.5 From-run regression cases](#105-from-run-regression-cases)
+  - [10.6 Checkpoint branches & workspace policy](#106-checkpoint-branches--workspace-policy)
+  - [10.7 Exact price catalog](#107-exact-price-catalog)
 - **Appendix**
   - [附录.1 v0.5.0 New Features](#附录1-v050-new-features--v050)
     - RouterLLM (Model Routing + Fallback)
@@ -250,7 +261,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-langchainrust = "0.35"
+langchainrust = "0.36"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -412,7 +423,7 @@ Key points:
 Enable `hallucination-spans` to have `RAGPipeline::query_with_confidence()` flag low-confidence spans from the token logprobs returned by the answer-generation call itself, with no separate scoring-model call:
 
 ```toml
-langchainrust = { version = "0.35", features = ["hallucination-spans"] }
+langchainrust = { version = "0.36", features = ["hallucination-spans"] }
 ```
 
 ```rust,ignore
@@ -3690,7 +3701,7 @@ let tool = std::sync::Arc::new(search) as std::sync::Arc<dyn langchainrust::Base
 It is an opt-in feature (pulls in tokio-tungstenite):
 
 ```toml
-langchainrust = { version = "0.35", features = ["browser-cdp"] }
+langchainrust = { version = "0.36", features = ["browser-cdp"] }
 ```
 
 ```rust
@@ -4228,7 +4239,7 @@ A CPU-only local embedding backend built on [Candle](https://github.com/huggingf
 
 ```toml
 # Cargo.toml
-langchainrust = { version = "0.35", features = ["local-candle"] }
+langchainrust = { version = "0.36", features = ["local-candle"] }
 ```
 
 ```rust
@@ -4456,7 +4467,7 @@ Persistent vector store using Chroma. Requires a running Chroma service (default
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["chromadb"] }
+langchainrust = { version = "0.36", features = ["chromadb"] }
 ```
 
 ```rust
@@ -4854,7 +4865,7 @@ If you only need the vector leg, the free function (available since v0.23.0) `la
 `UnifiedHybridIndex` fuses with RRF on the client, which requires pulling both candidate lists back into memory. `QdrantVectorStore` (≥ 1.10) can push **multi-branch recall + fusion** down to the server-side Query API — a single network round trip. The capability is detected via the `NativeHybridSearch` trait — stores without it fail explicitly and point you to client-side RRF, never silently degrade.
 
 ```toml
-langchainrust = { version = "0.35", features = ["qdrant-integration"] }
+langchainrust = { version = "0.36", features = ["qdrant-integration"] }
 ```
 
 ```rust
@@ -5716,8 +5727,8 @@ If you don't want to wire an HTTP framework yourself, enable the `axum` feature 
 
 ```toml
 [dependencies]
-langchainrust = "0.35"
-lc-a2a = { version = "0.35", features = ["axum"] }
+langchainrust = "0.36"
+lc-a2a = { version = "0.36", features = ["axum"] }
 ```
 
 ```rust
@@ -5782,7 +5793,7 @@ while let Some(event) = stream.next().await {
 **WebSocket transport (`ws` feature, 0.27.0 #186)**: a second transport alongside SSE. With the `ws` feature on, the server exposes `GET /ws`, sharing the **exact same auth and per-connection filtering** as `/events` — bearer auth, the B7 cross-tenant `notification_visible` guard, and the `?taskId=` restriction all apply identically, and each filtered `TaskPushNotification` is serialized into **one text frame** for that connection. On the client, `connect_ws` / `send_task_streaming_ws` mirror `connect_sse` / `send_task_streaming`, and `A2AWebSocketStream::next()` answers protocol pings to keep an idle subscription alive while skipping pongs and binary frames. The two transports carry identical semantics; pick per deployment (WS suits a long-lived connection that does not want HTTP/SSE buffering):
 
 ```toml
-lc-a2a = { version = "0.35", features = ["ws"] }   # the server also needs the axum feature to serve
+lc-a2a = { version = "0.36", features = ["ws"] }   # the server also needs the axum feature to serve
 ```
 
 ```rust
@@ -5957,7 +5968,7 @@ let task = resilient.send_task(A2AMessage::user("hello")).await?;
 MCP and A2A solve **agent ↔ agent / agent ↔ tool**; many existing applications only speak OpenAI's `/v1/chat/completions`. The `openai-server` feature fills that gap with an axum `Router` backed by any `ChatBackend` (an agent, a chain, or a bare chat model).
 
 ```toml
-langchainrust = { version = "0.35", features = ["openai-server"] }
+langchainrust = { version = "0.36", features = ["openai-server"] }
 ```
 
 ```rust
@@ -6425,7 +6436,7 @@ Converts LLM / Chain / Tool / Retriever start / end / error events into OpenTele
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["opentelemetry"] }
+langchainrust = { version = "0.36", features = ["opentelemetry"] }
 ```
 
 ```rust
@@ -6443,7 +6454,7 @@ Nested spans; export to Jaeger / Tempo / Grafana.
 **One-shot OTLP export pipeline ✨ v0.22.4**: the `opentelemetry` feature carries API-only dependencies (spans are recorded in-process but never actually exported). To ship spans to an OpenTelemetry Collector, enable the `otlp` feature and use the batteries-included pipeline — OTLP over **HTTP/JSON** (reqwest, no native-TLS toolchain needed), a batch processor on the Tokio runtime, globally installed W3C trace-context propagation, and a `service.name` resource:
 
 ```toml
-langchainrust = { version = "0.35", features = ["otlp"] }
+langchainrust = { version = "0.36", features = ["otlp"] }
 ```
 
 ```rust
@@ -6974,7 +6985,7 @@ Workflow (using the document store as an example): first `create_indexes()` buil
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["mongodb-persistence"] }
+langchainrust = { version = "0.36", features = ["mongodb-persistence"] }
 ```
 
 #### 9.1.3 Usage
@@ -7049,14 +7060,14 @@ A one-line memory aid: Redis is "a shared warehouse used by many people", SQLite
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["redis-storage"] }
+langchainrust = { version = "0.36", features = ["redis-storage"] }
 ```
 
 or
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["sqlite-storage"] }
+langchainrust = { version = "0.36", features = ["sqlite-storage"] }
 ```
 
 #### 9.2.3 RedisDocumentStore
@@ -7116,6 +7127,223 @@ Note the differing semantics of the two constructor arguments:
 ---
 
 
+
+## Chapter 10 · Evaluation, Feedback & Experience Loop ✨ v0.36.0
+
+0.36 closes the loop between a durable run and the next one. Every capability
+is opt-in:
+
+| Feature | What it enables |
+|---|---|
+| `durable-eval` | Read a run journal as annotated evaluation input |
+| `feedback` | Persist human feedback and approval decisions |
+| `experience` | `Candidate → Validated → Active` experience memory |
+| `experiment` | Offline no/validated/incorrect-experience comparison |
+| `regression` | Save a case from a run and re-run it across processes |
+| `branch` | Restore a checkpoint into an isolated workspace branch |
+| `catalog-pricing` | Exact OpenAI/Anthropic model rates before the substring table |
+
+Enable only what an application uses; `full` includes all of them.
+
+### 10.1 Run → evaluation
+
+```rust
+use std::sync::Arc;
+use langchainrust::{annotate_run, FileRunJournal};
+
+let journal = Arc::new(FileRunJournal::new("./runs")?);
+let run = annotate_run(journal, "order-42").await?;
+println!("status={:?} complete={}", run.status, run.completeness.complete);
+if run.completeness.complete {
+    let trajectory = run.project_strict(Vec::new(), None)?;
+}
+```
+
+`annotate_run` is a read-only projection: no model and no tool are called.
+Missing or duplicate call ids, pruning, redaction, paused runs and unknown
+outcomes are reported in `completeness.issues`; strict projection returns
+`NotEvaluable` instead of treating missing data as success.
+
+### 10.2 Human feedback
+
+```rust
+use std::sync::Arc;
+use langchainrust::{
+    FeedbackKind, FeedbackRecord, FeedbackService, FeedbackTarget, FileFeedbackStore,
+};
+
+let service = FeedbackService::new(Arc::new(FileFeedbackStore::new("./feedback")?))
+    .with_journal(journal.clone());
+service
+    .record(FeedbackRecord::new(
+        "feedback-1",
+        FeedbackTarget::Event { run_id: "order-42".into(), seq: 3 },
+        FeedbackKind::Comment,
+        serde_json::json!({"text": "must support Rust 1.85"}),
+        "user-1",
+    ))
+    .await?;
+```
+
+The feedback id is the idempotency key. Event targets are validated before the
+write: an event that was never recorded or was pruned returns `UnknownEvent`,
+and event targets fail closed without a journal (`JournalRequired`).
+`import_approvals` turns recorded Allow/Deny/Modify decisions into feedback;
+`is_dangling` reports records whose event was pruned later.
+
+### 10.3 Controlled experience
+
+```rust
+use langchainrust::{
+    EvidenceRef, ExperienceDraft, ExperienceScope, ExperienceStore, MemoryExperienceStore,
+    SourceRef,
+};
+
+let store = MemoryExperienceStore::new();
+let draft = ExperienceDraft {
+    content: "This project must build on Rust 1.85".into(),
+    scope: ExperienceScope {
+        project: Some("checkout".into()),
+        ..Default::default()
+    },
+    sources: vec![SourceRef::Feedback { feedback_id: "feedback-1".into() }],
+};
+let mut record = store.create_candidate(draft).await?;
+record = store
+    .attach_evidence(
+        &record.id,
+        record.version,
+        EvidenceRef {
+            reference: "ci:msrv".into(),
+            note: None,
+        },
+        record.revision,
+    )
+    .await?;
+record = store.validate(&record.id, record.version, record.revision).await?;
+record = store.activate(&record.id, record.version, record.revision).await?;
+```
+
+Only `Active` records are returned by `query_active`; scope matching is exact,
+content changes create a new version in `Candidate`, every transition uses CAS,
+and revocation persists across restart. `ExperienceStore` has memory and
+single-process file backends.
+
+### 10.4 Offline comparison
+
+```rust
+use std::sync::Arc;
+use langchainrust::{ExperimentCase, ExperimentPlan, ExperimentRunner, ExperimentSplit};
+
+let runner = ExperimentRunner::new(ExperimentPlan {
+    validated: vec![record.clone()],
+    incorrect: vec![wrong_record],
+})?;
+let cases = vec![ExperimentCase {
+    case_id: "msrv".into(),
+    family: "msrv".into(),
+    split: ExperimentSplit::Test,
+    input: "Which Rust toolchain does the checkout project use?".into(),
+    assertion: Arc::new(|answer: &str| answer.contains("1.85")),
+}];
+let report = runner.run(&cases, &factory).await;
+println!("passed={:?} errors={:?}", report.passed, report.errors);
+```
+
+Only `Test` cases execute, and each `(case, group)` gets a fresh agent. Factory
+or agent errors are counted in `report.errors`, marked `incomparable`, and
+excluded from improved/regressed/negative-transfer counts — an execution
+failure is not a policy regression. Unknown cost stays unknown.
+
+### 10.5 From-run regression cases
+
+```rust
+use std::sync::Arc;
+use langchainrust::{
+    EnvironmentSnapshotRef, RegressionAssertion, RegressionCase, RegressionRunner,
+    StandardRegressionVerifier,
+};
+
+let case = RegressionCase::from_run(
+    journal,
+    "order-42",
+    "msrv-case",
+    vec![RegressionAssertion::Contains {
+        text: "1.85".into(),
+    }],
+    Some(EnvironmentSnapshotRef {
+        id: snapshot.id,
+        description: "Rust 1.85 workspace".into(),
+        artifacts: Vec::new(),
+    }),
+    vec!["feedback-1".into()],
+)
+.await?;
+let outcome = RegressionRunner::run(
+    &case,
+    &factory,
+    &adapter,
+    &workspace_root,
+    &StandardRegressionVerifier,
+)
+.await;
+println!("{}", outcome.status());
+```
+
+The recorded answer is diagnostic only. Missing input or snapshot yields
+`NotExecutable`; the runner restores the snapshot into a fresh workspace, runs
+the agent, evaluates text/file/custom assertions, then removes the workspace.
+File assertions validate every path component and do not follow symlinks.
+Snapshots record a content hash and restore refuses a tampered snapshot.
+
+### 10.6 Checkpoint branches & workspace policy
+
+```rust
+use langchainrust::{execute_checkpoint_branch, LocalWorkspaceAdapter};
+
+let snapshot = source_executor
+    .capture_environment_snapshot(&adapter, 7, "policy-v1", &workdir)
+    .await?;
+let answer = execute_checkpoint_branch(
+    branch_executor,
+    checkpointer,
+    "source-thread",
+    "branch-thread",
+    "order-42-branch-1",
+    &adapter,
+    &snapshot,
+    &branch_dir,
+)
+.await?;
+```
+
+A checkpointed executor with registered tools must declare a managed workspace
+with `with_workspace_directory(...)`; this is a breaking runtime requirement
+even when the `branch` feature is not enabled. Capture happens at a
+caller-chosen step boundary with no in-flight tool. Enable
+`with_strict_workspace()` to require every tool to be rebound through
+`branch_instance`; tools without `supports_branch_isolation()` are refused. Set
+`LC_REQUIRE_MANAGED_WORKSPACE=1` in every process to make the declaration and
+strict binding mandatory for executors with tools.
+
+### 10.7 Exact price catalog
+
+Enable the opt-in `catalog-pricing` feature (also included in `full`) to look up
+exact OpenAI and Anthropic model ids and documented aliases from the offline
+`llm-prices` catalog before the substring table. This fixes family collisions
+such as `gpt-4.1-mini` being charged at `gpt-4.1` rates:
+
+```toml
+langchainrust = { version = "0.36", features = ["catalog-pricing"] }
+```
+
+Custom deployment names still use the ordered fallback table. Without the
+feature, the existing price table and estimates are unchanged.
+
+> Full walkthrough and limits: [book/src/experience-loop.md](../book/src/experience-loop.md).
+> Migration: [0.35 → 0.36](../book/src/migration/v0.35-to-v0.36.md).
+
+---
 
 ## Appendix
 
@@ -7389,7 +7617,7 @@ Backend capability boundaries (v0.22.4):
 The execution budget is enforced with **wasm fuel** (`timeout_ms × 1000` instructions, at least 1000) instead of a racy wall-clock thread, and exhaustion maps **deterministically** to `SandboxError::Timeout`. Any language other than `Language::Wasm` yields `SandboxError::UnsupportedLanguage`.
 
 ```toml
-lc-tools = { version = "0.35", features = ["sandbox-wasm"] }
+lc-tools = { version = "0.36", features = ["sandbox-wasm"] }
 # The `langchainrust` facade does not forward this feature yet, so enable it on lc-tools;
 # cargo feature unification still lets you import the type from the facade:
 # langchainrust::tools::sandbox::WasmSandbox

@@ -615,6 +615,12 @@
                 </div>
 
                 <div class="nav-section">
+                <div class="nav-section-title">第十章 · 评测、反馈与经验闭环</div>
+                <a href="#experience-loop" class="nav-item new">🔁 经验闭环 v0.36.0</a>
+                <a href="#catalog-pricing" class="nav-item new">💲 价格目录 v0.36.0</a>
+                </div>
+
+                <div class="nav-section">
                 <div class="nav-section-title">附录 · 版本与参考</div>
                 <a href="#whats-new-050" class="nav-item">✨ v0.5.0+ 新特性</a>
                 <a href="#retrieval-agent" class="nav-item">🔄 RAG Agent</a>
@@ -3603,6 +3609,51 @@ store.add_documents(vec![
 
             <!-- Storage -->
 
+
+            <!-- 0.36 经验闭环 -->
+            <section class="module chapter" id="ch10"><div class="chapter-head"><h2>第十章 · 评测、反馈与经验闭环</h2></div><hr class="divider"></section>
+
+<section class="module" id="experience-loop" style="animation-delay: 0.9s;">
+<div class="module-header"><span class="module-icon">🔁</span><h2>10.1 经验闭环 <span class="badge new">v0.36.0</span></h2></div>
+<div class="card"><p><strong>把一次 durable run 和下一条任务接成闭环。</strong>0.36 增加一条 opt-in 路径：运行记录 → 评测输入 → 人类纠正 → 已验证经验 → 离线对照 → 回归用例 → 检查点分支。未启用时保持 0.35 行为。</p></div>
+<div class="card-grid">
+<div class="feature-card"><h3>运行 → 评测</h3><p><code>durable-eval</code>：<code>annotate_run</code> 把 journal 投影成带字段级完整性的 <code>AnnotatedRun</code>；严格投影对未知数据返回 <code>NotEvaluable</code>，不调用模型或工具。</p></div>
+<div class="feature-card"><h3>人类反馈</h3><p><code>feedback</code>：可按运行或具体事件记录，幂等；Allow/Deny/Modify 审批可导入为反馈；事件引用先校验，未配置 journal 时 fail-closed。</p></div>
+<div class="feature-card"><h3>受控经验</h3><p><code>experience</code>：<code>Candidate → Validated → Active → Invalidated/Revoked</code>，验证必须有证据，CAS 版本控制，scope 精确匹配，撤销重启后仍生效。</p></div>
+<div class="feature-card"><h3>离线对照</h3><p><code>experiment</code>：无经验 / 已验证 / 错误经验三组跑 <code>Test</code> case，逐 case 报告改善、退化与负迁移；执行错误标记为 <code>incomparable</code>，不算策略退化。</p></div>
+<div class="feature-card"><h3>回归用例</h3><p><code>regression</code>：把运行固化成带断言和快照的用例，跨进程重跑，报告 Passed / Failed / NotExecutable；文件断言拒绝符号链接，快照做内容摘要校验。</p></div>
+<div class="feature-card"><h3>检查点分支</h3><p><code>branch</code>：把检查点和受管工作区恢复到新目录、新 run id，源状态和源目录不变。</p></div>
+</div>
+
+<h3>快速开始</h3>
+<div class="code-block">
+    <div class="code-header"><span class="code-lang">rust</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+<pre><code><span class="kw">use</span> std::sync::Arc;
+<span class="kw">use</span> langchainrust::{annotate_run, FileRunJournal};
+
+<span class="kw">let</span> journal = Arc::new(FileRunJournal::new(<span class="str">"./runs"</span>)?);
+<span class="kw">let</span> run = annotate_run(journal, <span class="str">"order-42"</span>).await?;
+<span class="kw">if</span> run.completeness.complete {
+    <span class="kw">let</span> trajectory = run.project_strict(Vec::new(), <span class="kw">None</span>)?;
+}</code></pre>
+</div>
+
+<div class="callout warning">
+    <div class="callout-title">Breaking：checkpoint + 工具必须声明工作目录</div>
+    <p>配置了 <code>with_run_checkpointer(...)</code> 且注册了工具的 executor，必须在 <code>invoke</code> / <code>resume</code> / <code>stream</code> 前调用 <code>with_workspace_directory(...)</code>。启用 <code>with_strict_workspace()</code> 会要求所有工具通过 <code>branch_instance</code> 重绑；在每个进程设置 <code>LC_REQUIRE_MANAGED_WORKSPACE=1</code> 可强制生效。</p>
+</div>
+<hr class="divider">
+</section>
+
+<section class="module" id="catalog-pricing" style="animation-delay: 0.95s;">
+<div class="module-header"><span class="module-icon">💲</span><h2>10.2 精确价格目录 <span class="badge new">v0.36.0</span></h2></div>
+<div class="card"><p><strong>避免 mini 模型按家族价格计费。</strong>opt-in 的 <code>catalog-pricing</code> 会在子串表之前，用离线的 <code>llm-prices</code> 目录匹配精确的 OpenAI/Anthropic 模型 id 和别名，修复 <code>gpt-4.1-mini</code> 被按 <code>gpt-4.1</code> 计价这类问题。自定义部署名仍走原来的有序回退表；不开启时估算行为不变。</p></div>
+<div class="code-block">
+    <div class="code-header"><span class="code-lang">toml</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
+<pre><code>langchainrust = { version = <span class="str">"0.36"</span>, features = [<span class="str">"catalog-pricing"</span>] }</code></pre>
+</div>
+<hr class="divider">
+</section>
 
             <!-- appx -->
             <section class="module chapter" id="appx"><div class="chapter-head"><h2>附录 · 版本与参考</h2></div><hr class="divider"></section>

@@ -2,7 +2,9 @@
 
 本文档提供详细的使用说明。如需快速概览，请参阅 [README.md](../README.md)。
 
-0.35.0 的 SQLite 操作存储、A2A v1 互操作和升级注意事项见
+0.36.0 的评测 / 反馈 / 经验闭环和检查点工作目录要求见
+[0.36.0 升级与运维说明](../book/src/migration/v0.35-to-v0.36.md)。
+0.35.0 的 SQLite 操作存储、A2A v1 互操作见
 [0.35.0 升级与运维说明](../book/src/migration/v0.34-to-v0.35.md)。
 
 ---
@@ -214,6 +216,14 @@
 - **第九章 · 数据持久化**
   - [9.1 MongoDB 存储](#91-mongodb-存储)
   - [9.2 Redis / SQLite 存储](#92-redis--sqlite-存储)
+- **第十章 · 评测、反馈与经验闭环** ✨ v0.36.0
+  - [10.1 运行轨迹评测](#101-运行轨迹评测)
+  - [10.2 人类反馈](#102-人类反馈)
+  - [10.3 受控经验](#103-受控经验)
+  - [10.4 离线对照](#104-离线对照)
+  - [10.5 回归用例](#105-回归用例)
+  - [10.6 检查点分支与工作目录](#106-检查点分支与工作目录)
+  - [10.7 精确价格目录](#107-精确价格目录)
 - **附录**
   - [附录.1 v0.5.0 新特性](#附录1-v050-新特性--v050)
     - RouterLLM（模型路由 + 回退）
@@ -245,7 +255,7 @@
 
 ```toml
 [dependencies]
-langchainrust = "0.35"
+langchainrust = "0.36"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -407,7 +417,7 @@ let answer: String = rag_chain.invoke("Rust 有哪些核心特性?".to_string(),
 启用 `hallucination-spans` 后，`RAGPipeline::query_with_confidence()` 用答案生成调用自身返回的 token logprobs 标出低置信片段，不再额外调用评分模型：
 
 ```toml
-langchainrust = { version = "0.35", features = ["hallucination-spans"] }
+langchainrust = { version = "0.36", features = ["hallucination-spans"] }
 ```
 
 ```rust,ignore
@@ -3722,7 +3732,7 @@ let tool = std::sync::Arc::new(search) as std::sync::Arc<dyn langchainrust::Base
 它是 opt-in feature（拉入 tokio-tungstenite）：
 
 ```toml
-langchainrust = { version = "0.35", features = ["browser-cdp"] }
+langchainrust = { version = "0.36", features = ["browser-cdp"] }
 ```
 
 ```rust
@@ -4178,7 +4188,7 @@ let top = matcher.query("memory safety in Rust", 2).await?; // 语义最相近�
 
 ```toml
 # Cargo.toml
-langchainrust = { version = "0.35", features = ["local-candle"] }
+langchainrust = { version = "0.36", features = ["local-candle"] }
 ```
 
 ```rust
@@ -4406,7 +4416,7 @@ let docs = retriever.retrieve("systems programming", 3).await?;
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["chromadb"] }
+langchainrust = { version = "0.36", features = ["chromadb"] }
 ```
 
 ```rust
@@ -4801,7 +4811,7 @@ let parent_id = index.add_late_chunked_document(document, &chunks).await?;
 `UnifiedHybridIndex` 的 RRF 融合发生在客户端,需要先把两路候选拉回内存。`QdrantVectorStore`(≥ 1.10)支持把**多路向量召回 + 融合**下推到服务端 Query API,一次网络往返完成。能力通过 `NativeHybridSearch` trait 探测——不支持的 store 显式报错并指向客户端 RRF,绝不静默降级。
 
 ```toml
-langchainrust = { version = "0.35", features = ["qdrant-integration"] }
+langchainrust = { version = "0.36", features = ["qdrant-integration"] }
 ```
 
 ```rust
@@ -5664,8 +5674,8 @@ let server = A2AServer::new(chain)
 
 ```toml
 [dependencies]
-langchainrust = "0.35"
-lc-a2a = { version = "0.35", features = ["axum"] }
+langchainrust = "0.36"
+lc-a2a = { version = "0.36", features = ["axum"] }
 ```
 
 ```rust
@@ -5729,7 +5739,7 @@ while let Some(event) = stream.next().await {
 **WebSocket 传输（`ws` feature，0.27.0 #186）**：SSE 之外新增一条等价传输。服务端开 `ws` feature 后暴露 `GET /ws`，与 `/events` **共用同一套鉴权与逐连接过滤**——bearer 认证、B7 跨租户 `notification_visible`、`?taskId=` 限定全部一致，每条过滤后的 `TaskPushNotification` 序列化成**一个文本帧**发给该连接。客户端 `connect_ws` / `send_task_streaming_ws` 与 `connect_sse` / `send_task_streaming` 一一对应，`A2AWebSocketStream::next()` 自动回协议 ping 保活、跳过 pong/二进制帧。两条传输语义相同，按部署挑（不想被 HTTP/SSE 缓冲的场景选 WS）：
 
 ```toml
-lc-a2a = { version = "0.35", features = ["ws"] }   # 服务端还需 axum feature 才能 serve
+lc-a2a = { version = "0.36", features = ["ws"] }   # 服务端还需 axum feature 才能 serve
 ```
 
 ```rust
@@ -5901,7 +5911,7 @@ let task = resilient.send_task(A2AMessage::user("hello")).await?;
 MCP 和 A2A 解决的是 **agent ↔ agent / agent ↔ tool**；但大量现有应用只会说 OpenAI 的 `/v1/chat/completions`。`openai-server` feature 把这层入口补上：一个 axum `Router`，后面可以挂任何 `ChatBackend`（agent、chain 或裸 chat model）。
 
 ```toml
-langchainrust = { version = "0.35", features = ["openai-server"] }
+langchainrust = { version = "0.36", features = ["openai-server"] }
 ```
 
 ```rust
@@ -6345,7 +6355,7 @@ let handler = LangSmithHandler::new(config);
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["opentelemetry"] }
+langchainrust = { version = "0.36", features = ["opentelemetry"] }
 ```
 
 ```rust
@@ -6363,7 +6373,7 @@ let manager = CallbackManager::new()
 **OTLP 一键导出管道 ✨ v0.22.4**：`opentelemetry` feature 只带 API 依赖（进程内记录，不实际导出）；要把 span 发到 OpenTelemetry Collector,开 `otlp` feature 用电池齐全的管道——OTLP over **HTTP/JSON**(reqwest,不需要原生 TLS 工具链)、Tokio 运行时上的批量处理器、全局安装 W3C trace context 传播、`service.name` 资源:
 
 ```toml
-langchainrust = { version = "0.35", features = ["otlp"] }
+langchainrust = { version = "0.36", features = ["otlp"] }
 ```
 
 ```rust
@@ -6894,7 +6904,7 @@ MongoDB 存储解决两类问题：一是把**文档库**落到 MongoDB，让长
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["mongodb-persistence"] }
+langchainrust = { version = "0.36", features = ["mongodb-persistence"] }
 ```
 
 #### 9.1.3 用法
@@ -6969,14 +6979,14 @@ let chunks = store.get_chunks_for_parent(&parent_id).await?;
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["redis-storage"] }
+langchainrust = { version = "0.36", features = ["redis-storage"] }
 ```
 
 或
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.35", features = ["sqlite-storage"] }
+langchainrust = { version = "0.36", features = ["sqlite-storage"] }
 ```
 
 #### 9.2.3 RedisDocumentStore
@@ -7037,6 +7047,215 @@ let chunks = store.get_chunks_for_parent(&parent_id).await?;
 
 <a id="testing"></a>
 
+
+## 第十章 · 评测、反馈与经验闭环 ✨ v0.36.0
+
+0.36 把一次 durable run 和下一条任务接成闭环。所有能力都是 opt-in：
+
+| Feature | 作用 |
+|---|---|
+| `durable-eval` | 把运行日志读成带完整性标注的评测输入 |
+| `feedback` | 持久化人类反馈和审批决策 |
+| `experience` | `Candidate → Validated → Active` 的受控经验 |
+| `experiment` | 无经验 / 已验证经验 / 错误经验的离线对照 |
+| `regression` | 把一次运行固化成用例并跨进程重跑 |
+| `branch` | 从检查点恢复出隔离的工作区分支 |
+| `catalog-pricing` | 子串表之前先查精确的 OpenAI/Anthropic 价格目录 |
+
+按需开启；`full` 会包含全部。
+
+### 10.1 运行轨迹评测
+
+```rust
+use std::sync::Arc;
+use langchainrust::{annotate_run, FileRunJournal};
+
+let journal = Arc::new(FileRunJournal::new("./runs")?);
+let run = annotate_run(journal, "order-42").await?;
+println!("status={:?} complete={}", run.status, run.completeness.complete);
+if run.completeness.complete {
+    let trajectory = run.project_strict(Vec::new(), None)?;
+}
+```
+
+`annotate_run` 是只读投影，不调用模型或工具。call id 缺失/重复、裁剪、脱敏、
+暂停和未知结果都会写进 `completeness.issues`；严格投影在这些情况下返回
+`NotEvaluable`，不会把缺失数据当成成功。
+
+### 10.2 人类反馈
+
+```rust
+use std::sync::Arc;
+use langchainrust::{
+    FeedbackKind, FeedbackRecord, FeedbackService, FeedbackTarget, FileFeedbackStore,
+};
+
+let service = FeedbackService::new(Arc::new(FileFeedbackStore::new("./feedback")?))
+    .with_journal(journal.clone());
+service
+    .record(FeedbackRecord::new(
+        "feedback-1",
+        FeedbackTarget::Event { run_id: "order-42".into(), seq: 3 },
+        FeedbackKind::Comment,
+        serde_json::json!({"text": "must support Rust 1.85"}),
+        "user-1",
+    ))
+    .await?;
+```
+
+feedback id 是幂等键。事件目标在写入前校验：从未记录或被裁剪的事件返回
+`UnknownEvent`；未配置 journal 时事件目标 fail-closed（`JournalRequired`）。
+`import_approvals` 把记录下来的 Allow/Deny/Modify 决策转成反馈；
+`is_dangling` 报告后来被裁剪的事件引用。
+
+### 10.3 受控经验
+
+```rust
+use langchainrust::{
+    EvidenceRef, ExperienceDraft, ExperienceScope, ExperienceStore, MemoryExperienceStore,
+    SourceRef,
+};
+
+let store = MemoryExperienceStore::new();
+let draft = ExperienceDraft {
+    content: "This project must build on Rust 1.85".into(),
+    scope: ExperienceScope {
+        project: Some("checkout".into()),
+        ..Default::default()
+    },
+    sources: vec![SourceRef::Feedback { feedback_id: "feedback-1".into() }],
+};
+let mut record = store.create_candidate(draft).await?;
+record = store
+    .attach_evidence(
+        &record.id,
+        record.version,
+        EvidenceRef {
+            reference: "ci:msrv".into(),
+            note: None,
+        },
+        record.revision,
+    )
+    .await?;
+record = store.validate(&record.id, record.version, record.revision).await?;
+record = store.activate(&record.id, record.version, record.revision).await?;
+```
+
+`query_active` 只返回 `Active`；scope 精确匹配；内容修改产生新的候选版本；
+每次状态迁移都走 CAS；撤销在重启后仍然有效。`ExperienceStore` 提供内存和
+单进程文件后端。
+
+### 10.4 离线对照
+
+```rust
+use std::sync::Arc;
+use langchainrust::{ExperimentCase, ExperimentPlan, ExperimentRunner, ExperimentSplit};
+
+let runner = ExperimentRunner::new(ExperimentPlan {
+    validated: vec![record.clone()],
+    incorrect: vec![wrong_record],
+})?;
+let cases = vec![ExperimentCase {
+    case_id: "msrv".into(),
+    family: "msrv".into(),
+    split: ExperimentSplit::Test,
+    input: "Which Rust toolchain does the checkout project use?".into(),
+    assertion: Arc::new(|answer: &str| answer.contains("1.85")),
+}];
+let report = runner.run(&cases, &factory).await;
+println!("passed={:?} errors={:?}", report.passed, report.errors);
+```
+
+只执行 `Test` case，每个 `(case, group)` 都新建 agent。工厂或 agent 的执行错误
+计入 `report.errors`，标记为 `incomparable`，并且**不会**进入
+improved/regressed/negative-transfer 统计——执行失败不是策略退化。未知成本
+保持未知。
+
+### 10.5 回归用例
+
+```rust
+use std::sync::Arc;
+use langchainrust::{
+    EnvironmentSnapshotRef, RegressionAssertion, RegressionCase, RegressionRunner,
+    StandardRegressionVerifier,
+};
+
+let case = RegressionCase::from_run(
+    journal,
+    "order-42",
+    "msrv-case",
+    vec![RegressionAssertion::Contains {
+        text: "1.85".into(),
+    }],
+    Some(EnvironmentSnapshotRef {
+        id: snapshot.id,
+        description: "Rust 1.85 workspace".into(),
+        artifacts: Vec::new(),
+    }),
+    vec!["feedback-1".into()],
+)
+.await?;
+let outcome = RegressionRunner::run(
+    &case,
+    &factory,
+    &adapter,
+    &workspace_root,
+    &StandardRegressionVerifier,
+)
+.await;
+println!("{}", outcome.status());
+```
+
+录制下来的答案只作诊断。缺输入或快照时返回 `NotExecutable`；runner 会把快照
+恢复到一个全新工作区，运行 agent，执行文本/文件/自定义断言，最后清理工作区。
+文件断言逐级校验路径且不跟随符号链接；快照带内容摘要，被篡改的快照拒绝恢复。
+
+### 10.6 检查点分支与工作目录
+
+```rust
+use langchainrust::{execute_checkpoint_branch, LocalWorkspaceAdapter};
+
+let snapshot = source_executor
+    .capture_environment_snapshot(&adapter, 7, "policy-v1", &workdir)
+    .await?;
+let answer = execute_checkpoint_branch(
+    branch_executor,
+    checkpointer,
+    "source-thread",
+    "branch-thread",
+    "order-42-branch-1",
+    &adapter,
+    &snapshot,
+    &branch_dir,
+)
+.await?;
+```
+
+配置了 run checkpointer 且注册了工具的 executor 必须通过
+`with_workspace_directory(...)` 声明受管工作目录；即使没有启用 `branch`
+feature，这也是运行时的 breaking 要求。捕获发生在调用方选择的无在途工具的
+步骤边界。启用 `with_strict_workspace()` 会要求所有工具通过
+`branch_instance` 重绑；不支持 `supports_branch_isolation()` 的工具会被拒绝。
+在**每个进程**设置 `LC_REQUIRE_MANAGED_WORKSPACE=1`，可强制所有带工具的
+executor 声明目录并启用严格绑定。
+
+### 10.7 精确价格目录
+
+开启 opt-in 的 `catalog-pricing`（`full` 也包含）后，会在子串表之前用离线的
+`llm-prices` 目录匹配精确的 OpenAI/Anthropic 模型 id 和别名，修复
+`gpt-4.1-mini` 被按 `gpt-4.1` 计价这类家族碰撞：
+
+```toml
+langchainrust = { version = "0.36", features = ["catalog-pricing"] }
+```
+
+自定义部署名仍然走原来的有序回退表；不开启该 feature 时，价格表和估算行为
+保持不变。
+
+> 完整说明与限制：[book/src/experience-loop.md](../book/src/experience-loop.md)。
+> 迁移说明：[0.35 → 0.36](../book/src/migration/v0.35-to-v0.36.md)。
+
+---
 
 ## 附录
 
@@ -7307,7 +7526,7 @@ let tool = SandboxTool::new(LocalSandbox::new(), Language::Python)
 执行预算用 **wasm fuel 计量**（`timeout_ms × 1000` 条指令，至少 1000）而不是墙上时钟线程，超限**确定性**地映射成 `SandboxError::Timeout`；`Language::Wasm` 之外的语言一律 `SandboxError::UnsupportedLanguage`。
 
 ```toml
-lc-tools = { version = "0.35", features = ["sandbox-wasm"] }
+lc-tools = { version = "0.36", features = ["sandbox-wasm"] }
 # 门面 langchainrust 目前未转发该 feature,所以要在 lc-tools 上开;
 # cargo 特性合并后,类型照旧从门面取:langchainrust::tools::sandbox::WasmSandbox
 ```
