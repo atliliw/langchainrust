@@ -97,7 +97,10 @@ a2a = ["dep:lc-a2a", "chains"]
 a2a-server = ["a2a", "lc-a2a/axum"]
 guardrails = ["dep:lc-guardrails"]
 chains = ["dep:lc-chains"]
-full = ["mcp", "a2a", "guardrails", "chains", "observability", "elasticsearch", "weaviate", "bedrock", "durable-eval", "feedback", "experience", "experiment", "regression", "branch"]
+full = ["mcp", "a2a", "guardrails", "chains", "observability", "elasticsearch", "weaviate", "bedrock", "durable-eval", "feedback", "experience", "experiment", "regression", "branch", "catalog-pricing"]
+# 0.36.0: exact OpenAI/Anthropic model rates from the offline price catalog
+# before the substring table (fixes e.g. gpt-4.1-mini matching gpt-4.1).
+catalog-pricing = ["lc-callbacks/catalog-pricing"]
 # 0.36.0: durable run -> evaluation projection (journal adapter, completeness).
 durable-eval = []
 # 0.36.0: human feedback records (memory + single-machine file store).
