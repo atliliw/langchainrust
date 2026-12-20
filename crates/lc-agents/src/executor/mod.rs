@@ -272,7 +272,7 @@ pub use compaction::{
     estimate_step_tokens, CompactionConfig, CompactionStrategy, CompactionTrigger,
 };
 pub use constraints::{TaskConstraint, TaskConstraintSet, CONSTRAINT_STEP_TOOL};
-pub use engine::AgentExecutor;
+pub use engine::{AgentExecutor, AutoCaptureConfig};
 pub use file_memory_tool::{mount, FileMemoryTool};
 pub use run_checkpoint::{
     AgentRunState, FileRunCheckpointer, MemoryRunCheckpointer, RunCheckpointer,

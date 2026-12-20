@@ -7079,8 +7079,9 @@ if run.completeness.complete {
 ```
 
 `annotate_run` 是只读投影，不调用模型或工具。call id 缺失/重复、裁剪、脱敏、
-暂停和未知结果都会写进 `completeness.issues`；严格投影在这些情况下返回
-`NotEvaluable`，不会把缺失数据当成成功。
+暂停和未知结果都会写进 `completeness.issues`；保留策略造成的截断是发生事件上的
+`TruncatedPayload { seq }`，与 `AmbiguousCorrelation` 分开。严格投影在这些情况下
+返回 `NotEvaluable`，不会把缺失数据当成成功。
 
 ### 10.2 人类反馈
 
@@ -7238,6 +7239,24 @@ feature，这也是运行时的 breaking 要求。捕获发生在调用方选择
 `branch_instance` 重绑；不支持 `supports_branch_isolation()` 的工具会被拒绝。
 在**每个进程**设置 `LC_REQUIRE_MANAGED_WORKSPACE=1`，可强制所有带工具的
 executor 声明目录并启用严格绑定。
+
+自动捕获只需给 executor 配一个 adapter 根目录：
+
+```rust
+use std::sync::Arc;
+use langchainrust::agents::AutoCaptureConfig;
+use langchainrust::LocalWorkspaceAdapter;
+
+let executor = executor.with_auto_environment_capture(AutoCaptureConfig::new(
+    Arc::new(LocalWorkspaceAdapter::new("./managed")?),
+    "policy-v1",
+));
+```
+
+在每次规划前，如果已完成的步骤数达到 N 的倍数（默认 1），且 checkpoint 已提交、
+本次运行持有工作目录锁，executor 会复制工作区，并追加一条
+`Custom("environment_snapshot")` 事件记录快照 id。自动捕获需要 durable journal、
+run checkpointer 和受管工作目录；增大间隔可以降低复制成本。
 
 ### 10.7 精确价格目录
 

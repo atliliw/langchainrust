@@ -31,9 +31,11 @@ if run.completeness.complete {
 
 The projection never calls a model or a tool. Missing call ids, duplicate ids,
 redaction markers, pruning, paused runs and unknown outcomes are reported in
-`completeness.issues`. Strict projection refuses to score an incomplete run
-instead of treating missing data as success. Expectations and reference answers
-come from the dataset, never from the recorded answer.
+`completeness.issues`. Retention truncation is a `TruncatedPayload { seq }`
+issue on the affected event, distinct from a correlation ambiguity. Strict
+projection refuses to score an incomplete run instead of treating missing data
+as success. Expectations and reference answers come from the dataset, never
+from the recorded answer.
 
 ## Human feedback
 
@@ -229,6 +231,15 @@ the declared workspace through `branch_instance`, and tools that do not declare
 because it requires every tool to provide a workspace-bound instance. A
 non-checkpointed executor may also declare a workspace (coordination only) so
 its writes join the same cross-process lock.
+
+To capture automatically, configure
+`with_auto_environment_capture(AutoCaptureConfig::new(adapter, "policy-v1"))`.
+Before planning every N completed steps (default 1) the executor captures after
+the checkpoint is committed and while it holds the workspace lock, so no tool is
+in flight, and appends a `Custom("environment_snapshot")` event with the
+snapshot id. It requires a durable journal, a run checkpointer and a managed
+workspace, and it copies the workspace each time, so large directories benefit
+from a larger interval.
 
 Applications that need the policy for every executor can set
 `LC_REQUIRE_MANAGED_WORKSPACE=1` in **every process** that participates. With

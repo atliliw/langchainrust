@@ -212,6 +212,9 @@ is opt-in:
   Passed / Failed / NotExecutable.
 - **Branches** (`branch`): capture checkpoint state plus a managed workspace and
   continue in an isolated directory with a new run id.
+- **Automatic snapshots**: `with_auto_environment_capture` captures the managed
+  workspace at committed, tool-idle step boundaries and records the snapshot id
+  in the journal (requires a journal, a checkpointer and a workspace).
 - **Price catalog** (`catalog-pricing`): exact OpenAI/Anthropic rates before
   the substring table, fixing family collisions such as `gpt-4.1-mini`.
 

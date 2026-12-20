@@ -7161,8 +7161,10 @@ if run.completeness.complete {
 
 `annotate_run` is a read-only projection: no model and no tool are called.
 Missing or duplicate call ids, pruning, redaction, paused runs and unknown
-outcomes are reported in `completeness.issues`; strict projection returns
-`NotEvaluable` instead of treating missing data as success.
+outcomes are reported in `completeness.issues`; retention truncation is a
+`TruncatedPayload { seq }` issue on the affected event, separate from
+`AmbiguousCorrelation`. Strict projection returns `NotEvaluable` instead of
+treating missing data as success.
 
 ### 10.2 Human feedback
 
@@ -7325,6 +7327,25 @@ caller-chosen step boundary with no in-flight tool. Enable
 `branch_instance`; tools without `supports_branch_isolation()` are refused. Set
 `LC_REQUIRE_MANAGED_WORKSPACE=1` in every process to make the declaration and
 strict binding mandatory for executors with tools.
+
+To capture automatically, configure an adapter root on the executor:
+
+```rust
+use std::sync::Arc;
+use langchainrust::agents::AutoCaptureConfig;
+use langchainrust::LocalWorkspaceAdapter;
+
+let executor = executor.with_auto_environment_capture(AutoCaptureConfig::new(
+    Arc::new(LocalWorkspaceAdapter::new("./managed")?),
+    "policy-v1",
+));
+```
+
+Before planning every N completed steps (default 1), after the checkpoint is
+committed and while the run holds the workspace lock, the executor copies the
+workspace and records a `Custom("environment_snapshot")` event with the snapshot
+id. Automatic capture requires a durable journal, a run checkpointer and a
+managed workspace; a larger interval reduces the copy cost.
 
 ### 10.7 Exact price catalog
 

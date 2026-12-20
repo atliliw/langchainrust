@@ -336,6 +336,8 @@ pub struct AgentExecutor {
     /// Deferred owner-binding failure when the workspace was declared before the
     /// checkpointer. Reported at the next execution entry.
     pub(crate) workspace_bind_error: Option<String>,
+    /// 0.36.0: automatic environment snapshots at safe step boundaries.
+    pub(crate) auto_capture: Option<AutoCaptureConfig>,
 
     /// Maximum messages accepted by `invoke_messages` / `stream_messages`.
     pub(crate) max_chat_messages: usize,
@@ -482,6 +484,47 @@ pub(crate) struct MeasuredInvocation {
     pub(crate) cost_usd: Option<f64>,
 }
 
+/// Automatic environment snapshots at safe step boundaries (0.36.0).
+///
+/// Configure with [`AgentExecutor::with_auto_environment_capture`]. A snapshot
+/// is taken before planning when the completed step count is a multiple of
+/// [`every_steps`](AutoCaptureConfig::every_steps), after the run checkpoint is
+/// committed and while the run holds the workspace lock. The adapter writes the
+/// manifest and the executor records a `Custom("environment_snapshot")` event.
+///
+/// Requires a durable journal, a run checkpointer and a managed workspace; the
+/// workspace must be inside the adapter root. Capturing copies the workspace,
+/// so large directories or `every_steps = 1` can be expensive.
+#[derive(Clone)]
+pub struct AutoCaptureConfig {
+    /// Adapter root that stores the snapshots.
+    pub adapter: Arc<crate::durable::LocalWorkspaceAdapter>,
+    /// Policy/version label recorded in the manifest.
+    pub policy_version: String,
+    /// Capture before planning every N completed steps (default 1).
+    pub every_steps: usize,
+}
+
+impl AutoCaptureConfig {
+    /// Creates a config that captures after every completed step.
+    pub fn new(
+        adapter: Arc<crate::durable::LocalWorkspaceAdapter>,
+        policy_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            adapter,
+            policy_version: policy_version.into(),
+            every_steps: 1,
+        }
+    }
+
+    /// Sets the step interval; values below 1 are clamped to 1.
+    pub fn every_steps(mut self, every_steps: usize) -> Self {
+        self.every_steps = every_steps.max(1);
+        self
+    }
+}
+
 impl AgentExecutor {
     /// Creates a new AgentExecutor.
     pub fn new(agent: Arc<dyn BaseAgent>, tools: Vec<Arc<dyn BaseTool>>) -> Self {
@@ -523,6 +566,7 @@ impl AgentExecutor {
             strict_workspace: false,
             workspace_bound: false,
             workspace_bind_error: None,
+            auto_capture: None,
             resume_store: None,
             operation_store: None,
             durable_journal: None,
@@ -587,6 +631,7 @@ impl AgentExecutor {
             strict_workspace: self.strict_workspace,
             workspace_bound: self.workspace_bound,
             workspace_bind_error: self.workspace_bind_error.clone(),
+            auto_capture: self.auto_capture.clone(),
             max_chat_messages: self.max_chat_messages,
             last_cost_usd: Arc::clone(&self.last_cost_usd),
             resume_store: self.resume_store.clone(),
@@ -925,6 +970,19 @@ impl AgentExecutor {
         self
     }
 
+    /// Captures a managed-workspace snapshot automatically at step boundaries.
+    ///
+    /// Requires `with_durable_journal`, `with_run_checkpointer` and
+    /// `with_workspace_directory`. The snapshot is taken before planning when
+    /// the completed step count matches [`AutoCaptureConfig::every_steps`],
+    /// after the checkpoint is committed and while the run holds the workspace
+    /// lock, so no tool is in flight. A `Custom("environment_snapshot")` event
+    /// records the snapshot id for later lookup.
+    pub fn with_auto_environment_capture(mut self, config: AutoCaptureConfig) -> Self {
+        self.auto_capture = Some(config);
+        self
+    }
+
     /// Budget gate (§4.2): hard limits, effective on both the `invoke` and `stream`
     /// paths.
     ///
@@ -1256,6 +1314,16 @@ impl AgentExecutor {
     }
 
     pub(crate) fn ensure_workspace_for_checkpointed_execution(&self) -> Result<(), AgentError> {
+        if self.auto_capture.is_some()
+            && (self.durable_journal.is_none()
+                || self.run_checkpointer.is_none()
+                || self.workspace_directory.is_none())
+        {
+            return Err(AgentError::Other(
+                "auto environment capture requires with_durable_journal, with_run_checkpointer and with_workspace_directory"
+                    .to_string(),
+            ));
+        }
         if let Some(error) = &self.workspace_bind_error {
             return Err(AgentError::Resume(format!(
                 "workspace owner binding failed: {error}"
@@ -3147,6 +3215,7 @@ impl AgentExecutor {
             strict_workspace: self.strict_workspace,
             workspace_bound: self.workspace_bound,
             workspace_bind_error: self.workspace_bind_error.clone(),
+            auto_capture: self.auto_capture.clone(),
             resume_store: self.resume_store.clone(),
             operation_store: self.operation_store.clone(),
             durable_journal: self.durable_journal.clone(),

@@ -164,6 +164,12 @@ pub enum CompletenessIssue {
         /// Sequence number of the marker.
         seq: u64,
     },
+    /// A recorded payload contains the retention `[truncated]` marker. The
+    /// event exists, but its content is not complete.
+    TruncatedPayload {
+        /// Sequence number of the event carrying the truncated payload.
+        seq: u64,
+    },
     /// A tool event could not be matched to exactly one call.
     AmbiguousCorrelation {
         /// Event that could not be matched.

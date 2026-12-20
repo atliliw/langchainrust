@@ -7,8 +7,7 @@
 use std::sync::Arc;
 
 use lc_agents::durable::{
-    readiness_from_events, status_from_events, RunEvent, RunEventKind, RunJournal, RunStatus,
-    ToolOutcome,
+    status_from_events, RunEvent, RunEventKind, RunJournal, RunStatus, ToolOutcome,
 };
 use lc_evaluation::{
     AnnotatedInput, AnnotatedRun, AnnotatedRunStatus, AnnotatedToolCall, AnnotatedToolStatus,
@@ -79,6 +78,14 @@ pub fn annotate_events(
             run_id: event.run_id.clone(),
             seq: event.seq,
         };
+        // Retention truncation is an event-level property; report it directly
+        // instead of folding it into an unrelated correlation issue.
+        if serde_json::to_string(&event.event)
+            .map(|text| text.contains("[truncated]"))
+            .unwrap_or(false)
+        {
+            issues.push(CompletenessIssue::TruncatedPayload { seq: event.seq });
+        }
         match &event.event {
             RunEventKind::RunStarted {
                 input: recorded, ..
@@ -252,19 +259,6 @@ pub fn annotate_events(
     };
     if !has_terminal && status != AnnotatedRunStatus::Paused {
         issues.push(CompletenessIssue::MissingTerminal);
-    }
-    if !readiness_from_events(events).complete && !redacted {
-        // Readiness catches pruned/truncated histories that the event walk may
-        // not make obvious on its own.
-        for warning in readiness_from_events(events).warnings {
-            issues.push(CompletenessIssue::AmbiguousCorrelation {
-                event: EventRef {
-                    run_id: run_id.to_string(),
-                    seq: 0,
-                },
-                reason: warning,
-            });
-        }
     }
     if redacted {
         for call in &mut calls {
@@ -543,6 +537,48 @@ mod tests {
         assert_eq!(run.tool_calls[0].input.status, InputStatus::PlainText);
         assert!(run.tool_calls[0].input.parsed.is_none());
         assert!(run.completeness.complete);
+    }
+
+    #[test]
+    fn truncated_payloads_get_their_own_issue() {
+        let events = vec![
+            event(0, started()),
+            event(
+                1,
+                RunEventKind::ToolStarted {
+                    tool_call_id: Some("call-1".to_string()),
+                    tool: "cargo".to_string(),
+                    input: "build [truncated]".to_string(),
+                },
+            ),
+            event(
+                2,
+                RunEventKind::ToolFinished {
+                    tool_call_id: Some("call-1".to_string()),
+                    tool: "cargo".to_string(),
+                    outcome: ToolOutcome::Ok,
+                    observation: Some("ok".to_string()),
+                    error: None,
+                },
+            ),
+            event(3, finished()),
+        ];
+        let run = annotate_events("run-1", &events).unwrap();
+        assert!(run
+            .completeness
+            .issues
+            .iter()
+            .any(|issue| matches!(issue, CompletenessIssue::TruncatedPayload { seq: 1 })));
+        assert!(
+            !run.completeness
+                .issues
+                .iter()
+                .any(|issue| matches!(issue, CompletenessIssue::AmbiguousCorrelation { .. })),
+            "truncation is not a correlation ambiguity: {:?}",
+            run.completeness.issues
+        );
+        assert!(!run.completeness.complete);
+        assert!(run.project_strict(Vec::new(), None).is_err());
     }
 
     #[test]

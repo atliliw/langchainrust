@@ -4144,6 +4144,149 @@ async fn managed_workspace_policy_is_enforced_in_child_processes() {
     }
 }
 
+/// 0.36.0: automatic capture snapshots the workspace at committed, tool-idle
+/// step boundaries and records the ids in the journal.
+#[tokio::test]
+async fn auto_environment_capture_records_snapshots_at_step_boundaries() {
+    struct TwoStepAgent {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl BaseAgent for TwoStepAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < 2 {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".to_string(),
+                    tool_input: ToolInput::String {
+                        value: format!("step-{call}"),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some(format!("call-{call}")),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct WritingTool {
+        root: std::path::PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseTool for WritingTool {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "writes a step marker into the workspace"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            let step = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            std::fs::write(self.root.join(format!("step-{step}.txt")), input)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Ok("written".to_string())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let adapter = Arc::new(crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap());
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let executor = AgentExecutor::new(
+        Arc::new(TwoStepAgent {
+            calls: AtomicUsize::new(0),
+        }),
+        vec![Arc::new(WritingTool {
+            root: work.clone(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::MemoryRunCheckpointer::new()),
+        "thread",
+    )
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("auto-capture")
+    .with_auto_environment_capture(AutoCaptureConfig::new(Arc::clone(&adapter), "policy-v1"));
+
+    let answer = executor.invoke("go".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+
+    let events = journal.events("auto-capture").await.unwrap();
+    let snapshot_ids: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            crate::durable::RunEventKind::Custom { name, payload }
+                if name == "environment_snapshot" =>
+            {
+                payload
+                    .get("snapshot_id")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snapshot_ids.len(), 2, "{events:?}");
+
+    for (index, id) in snapshot_ids.iter().enumerate() {
+        let snapshot = adapter.load(id).unwrap();
+        let destination = managed.join(format!("restored-{index}"));
+        adapter.restore(&snapshot, &destination).unwrap();
+        assert!(destination.join("step-1.txt").is_file());
+    }
+    let second = adapter.load(&snapshot_ids[1]).unwrap();
+    let destination = managed.join("restored-second");
+    adapter.restore(&second, &destination).unwrap();
+    assert!(
+        destination.join("step-2.txt").is_file(),
+        "the second snapshot must include both steps"
+    );
+}
+
+/// 0.36.0: automatic capture needs a journal, a checkpointer and a workspace.
+#[tokio::test]
+async fn auto_environment_capture_requires_its_configuration() {
+    struct FinishAgent;
+    #[async_trait]
+    impl BaseAgent for FinishAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let adapter =
+        Arc::new(crate::durable::LocalWorkspaceAdapter::new(root.path().join("managed")).unwrap());
+    let executor = AgentExecutor::new(Arc::new(FinishAgent), vec![])
+        .with_auto_environment_capture(AutoCaptureConfig::new(adapter, "policy-v1"));
+    let error = executor.invoke("go".to_string()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("auto environment capture requires"),
+        "{error}"
+    );
+}
+
 #[test]
 fn workspace_directory_is_bound_to_one_checkpoint_thread() {
     struct Dummy;

@@ -471,6 +471,49 @@ impl AgentExecutor {
         Ok(())
     }
 
+    /// Captures a snapshot at a committed, tool-idle step boundary and records
+    /// its id in the run journal. The caller holds the run's workspace lock, so
+    /// no other coordinated writer can change the directory during the copy.
+    async fn capture_auto_snapshot(
+        &self,
+        state: &super::run_checkpoint::AgentRunState,
+        config: &super::AutoCaptureConfig,
+        root_run: &RunTree,
+    ) -> Result<(), AgentError> {
+        let workdir = self.workspace_directory.as_deref().ok_or_else(|| {
+            AgentError::Other("auto environment capture requires a workspace".to_string())
+        })?;
+        let journal = self.durable_journal.as_ref().ok_or_else(|| {
+            AgentError::Other("auto environment capture requires a durable journal".to_string())
+        })?;
+        let (run_id, _, _) = self.durable_identity(root_run).ok_or_else(|| {
+            AgentError::Other("auto environment capture requires a run id".to_string())
+        })?;
+        let seq = journal
+            .events(&run_id)
+            .await
+            .map_err(|error| AgentError::Resume(format!("auto environment capture: {error}")))?
+            .last()
+            .map(|event| event.seq + 1)
+            .unwrap_or(0);
+        let snapshot = config
+            .adapter
+            .capture_for_checkpoint(state, seq, &config.policy_version, workdir)
+            .map_err(|error| AgentError::Resume(format!("auto environment capture: {error}")))?;
+        self.record_durable_event(
+            root_run,
+            crate::durable::RunEventKind::Custom {
+                name: "environment_snapshot".to_string(),
+                payload: serde_json::json!({
+                    "snapshot_id": snapshot.id,
+                    "policy_version": snapshot.policy_version,
+                    "iteration": state.iteration,
+                }),
+            },
+        )
+        .await
+    }
+
     /// Applies one persisted reliable operation, using the final tool name and
     /// arguments recorded after hooks/approval.
     async fn apply_operation_record(
@@ -828,6 +871,11 @@ impl AgentExecutor {
                     task_constraints: self.task_constraints.snapshot(),
                 };
                 self.persist_run_state(&state).await?;
+                if let Some(config) = &self.auto_capture {
+                    if iteration > 0 && iteration % config.every_steps.max(1) == 0 {
+                        self.capture_auto_snapshot(&state, config, root_run).await?;
+                    }
+                }
             }
 
             // Budget gate: iteration-level (iteration count + wall-clock). Off by default

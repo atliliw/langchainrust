@@ -88,9 +88,10 @@ pub use cache::{MemoryCache, ResponseCache};
 pub use crag::{CRAGError, CRAGResult, CorrectiveRAGAgent};
 pub use deep_research::{Citation, DeepResearchAgent, ResearchError, ResearchReport};
 pub use executor::{
-    estimate_step_tokens, AgentError, AgentExecutor, AgentRunState, BaseAgent, BudgetConfig,
-    BudgetExceeded, CompactionConfig, CompactionStrategy, CompactionTrigger, FileRunCheckpointer,
-    MemoryRunCheckpointer, RunCheckpointer, TaskConstraint, CONSTRAINT_STEP_TOOL,
+    estimate_step_tokens, AgentError, AgentExecutor, AgentRunState, AutoCaptureConfig, BaseAgent,
+    BudgetConfig, BudgetExceeded, CompactionConfig, CompactionStrategy, CompactionTrigger,
+    FileRunCheckpointer, MemoryRunCheckpointer, RunCheckpointer, TaskConstraint,
+    CONSTRAINT_STEP_TOOL,
 };
 pub use function_calling::{FunctionCallingAgent, ToolCallingMode};
 #[cfg(feature = "graph")]
