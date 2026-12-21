@@ -21,7 +21,7 @@ Thumbs.db
 # Build
 *.pdb
 
-# 本机构建配置(含同步目录外 target-dir 绝对路径),只对本机生效,不进 CI
+# Local build config (absolute target-dir outside the sync folder); this machine only, not for CI
 /.cargo/config.toml
 
 # Environment
@@ -32,7 +32,7 @@ Thumbs.db
 # Test
 /coverage/
 
-# v0.18:功能测试目录 crates/lc/tests 不纳入 git(用户拍板:仅在本地跑,失败用例已 #[ignore] 注明原因)
+# v0.18: crates/lc/tests is not tracked (local-only; failing cases are #[ignore]d with reasons)
 crates/lc/tests/
 
 # Documentation (internal only)
