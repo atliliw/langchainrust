@@ -441,7 +441,7 @@ impl LocalWorkspaceAdapter {
                 let metadata = entry.metadata().map_err(|error| {
                     EnvironmentError::Io(format!("{}: {error}", entry.path().display()))
                 })?;
-                if metadata.is_file() {
+                if metadata.is_file() && !entry.file_name().to_string_lossy().starts_with('.') {
                     usage.objects += 1;
                     usage.object_bytes = usage.object_bytes.saturating_add(metadata.len());
                 }
@@ -666,11 +666,18 @@ fn encode_id(id: &str) -> String {
 }
 
 fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    format!("{}-{nanos}", std::process::id())
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn now_ms() -> u64 {
