@@ -197,24 +197,46 @@ implementations, so the default build stays free of database dependencies.
 is opt-in:
 
 - **Run → evaluation** (`durable-eval`): `annotate_run` projects a journal into
-  evaluation input with field-level completeness. Strict projection returns
-  `NotEvaluable` for unknown data instead of scoring it.
+  evaluation input with field-level completeness. An applied step must match
+  exactly one recorded tool start, otherwise the run is incomplete. Strict
+  projection returns `NotEvaluable` for unknown data instead of scoring it.
 - **Feedback** (`feedback`): idempotent records attached to a run or a specific
   event. Allow/Deny/Modify approval decisions are recorded and can be imported
   as feedback; event references are validated against the journal.
 - **Experience** (`experience`): `Candidate → Validated → Active →
-  Invalidated/Revoked` with evidence, CAS revisions and exact scope.
+  Invalidated/Revoked` with evidence, CAS revisions, exact scope, usage
+  tracking per run/case, JSONL import/export and a schema version.
+  Host-authorized runtime injection (`ExperienceRuntime`), automatic feedback
+  candidate extraction, a pluggable retrieval index with a local lexical
+  implementation, and explicitly authorized cross-scope sharing are included.
 - **Experiment** (`experiment`): offline no/validated/incorrect comparison with
-  per-case deltas and negative-transfer reporting. Execution errors are
-  incomparable, not regressions.
+  per-case deltas, negative-transfer reporting and a markdown report. Execution
+  errors are incomparable, not regressions. A runner can re-read validated
+  records before running, so a revoked experience becomes an execution error
+  instead of a stale prompt injection. Business verifiers, repeated runs,
+  recorded configuration and elapsed time are supported.
 - **Regression** (`regression`): freeze a run into a saved case with assertions
   and a workspace snapshot; rerun across processes and report
-  Passed / Failed / NotExecutable.
+  Passed / Failed / NotExecutable, with a report of failed assertions or
+  missing material. Case ids are never overwritten, file-backed stores flush
+  records before acknowledging a write, and `run_report` adds timing/config.
+  `compare_failure_variants` compares baseline and variant policies from the
+  same case/snapshot.
 - **Branches** (`branch`): capture checkpoint state plus a managed workspace and
-  continue in an isolated directory with a new run id.
+  continue in an isolated directory with a new run id. Stateful tools can
+  capture/restore external state alongside the workspace; branch state records
+  its parent run and source checkpoint.
+- **Run control**: `RunControl` pauses at a planning boundary (checkpointed),
+  `continue_run()` resumes, and a shared constraint set accepts live updates.
+- **Roles & subagents**: `RoleConfig` selects provider/model/limits per role;
+  subagents support deadlines, cancellation boundaries and an isolated-workspace
+  requirement.
+- **CLI**: `lc experience list|show|activate|revoke` and `lc feedback list`.
 - **Automatic snapshots**: `with_auto_environment_capture` captures the managed
-  workspace at committed, tool-idle step boundaries and records the snapshot id
-  in the journal (requires a journal, a checkpointer and a workspace).
+  workspace at committed, tool-idle step boundaries on the invoke and stream
+  paths and records the snapshot id in the journal (requires a journal, a
+  checkpointer and a workspace). A failed copy is recorded as an
+  `environment_snapshot_failed` event and does not abort the committed run.
 - **Price catalog** (`catalog-pricing`): exact OpenAI/Anthropic rates before
   the substring table, fixing family collisions such as `gpt-4.1-mini`.
 

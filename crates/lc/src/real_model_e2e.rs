@@ -6,7 +6,7 @@
 //! LANGCHAINRUST_REAL_MODEL_API_KEY=... \
 //! LANGCHAINRUST_REAL_MODEL_BASE_URL=https://api.deepseek.com/v1 \
 //! LANGCHAINRUST_REAL_MODEL=deepseek-chat \
-//! cargo test -p langchainrust --features "experiment,experience,regression" \
+//! cargo test -p langchainrust --features "experiment,experience,regression,branch" \
 //!   --lib real_model -- --ignored --nocapture
 //! ```
 //!
@@ -30,12 +30,12 @@ use crate::agents::{
 use crate::core::runnables::RunnableConfig;
 use crate::schema::Message;
 use crate::{
-    BaseChatModel, EnvironmentSnapshotRef, ExperienceRecord, ExperienceScope, ExperienceState,
-    ExperimentAgent, ExperimentAgentFactory, ExperimentCase, ExperimentGroup, ExperimentOutput,
-    ExperimentPlan, ExperimentRunner, ExperimentSplit, LLMResult, LocalWorkspaceAdapter,
-    MemoryRunJournal, OpenAIChat, OpenAIConfig, RegressionAgent, RegressionAgentFactory,
-    RegressionAssertion, RegressionCase, RegressionOutcome, RegressionRunner, RunEventKind,
-    RunHandle, RunJournal, StandardRegressionVerifier, TokenUsage,
+    BaseChatModel, BaseLanguageModel, EnvironmentSnapshotRef, ExperienceRecord, ExperienceScope,
+    ExperienceState, ExperimentAgent, ExperimentAgentFactory, ExperimentCase, ExperimentGroup,
+    ExperimentOutput, ExperimentPlan, ExperimentRunner, ExperimentSplit, LLMResult,
+    LocalWorkspaceAdapter, MemoryRunJournal, OpenAIChat, OpenAIConfig, RegressionAgent,
+    RegressionAgentFactory, RegressionAssertion, RegressionCase, RegressionOutcome,
+    RegressionRunner, RunEventKind, RunHandle, RunJournal, StandardRegressionVerifier, TokenUsage,
 };
 
 fn real_model() -> Option<Arc<OpenAIChat>> {
@@ -71,6 +71,14 @@ fn model_or_skip() -> Option<Arc<OpenAIChat>> {
 }
 
 async fn chat(model: &OpenAIChat, system: &str, human: &str) -> Result<LLMResult, String> {
+    // Qwen3 emits reasoning before the answer, and this test fixes a small
+    // max_tokens budget. `/no_think` disables that mode so the assertions see
+    // the final answer instead of truncated reasoning.
+    let human = if model.model_name().to_ascii_lowercase().contains("qwen") {
+        format!("{human} /no_think")
+    } else {
+        human.to_string()
+    };
     model
         .chat(vec![Message::system(system), Message::human(human)], None)
         .await
@@ -94,6 +102,7 @@ fn cost_usd(usage: &TokenUsage) -> Option<f64> {
 
 fn active_experience(content: &str) -> ExperienceRecord {
     ExperienceRecord {
+        schema_version: crate::EXPERIENCE_SCHEMA_VERSION,
         id: "real-exp".to_string(),
         version: 1,
         revision: 0,
@@ -150,6 +159,7 @@ async fn real_model_experience_experiment() {
                 tool_calls: 0,
                 tokens: result.token_usage.as_ref().map(|u| u.total_tokens as u64),
                 cost_usd: result.token_usage.as_ref().and_then(cost_usd),
+                workspace: None,
             })
         }
     }

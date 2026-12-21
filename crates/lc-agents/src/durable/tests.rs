@@ -776,6 +776,8 @@ async fn streaming_checkpoint_resume_accepts_runtime_style_run_id() {
     let checkpointer = Arc::new(crate::executor::MemoryRunCheckpointer::new());
     let state = crate::executor::AgentRunState {
         run_id: Some("order-42".to_string()),
+        parent_run_id: None,
+        source_checkpoint_id: None,
         inputs: std::collections::HashMap::from([("input".to_string(), "hi".to_string())]),
         steps: vec![crate::types::AgentStep::new(
             action("echo", "hi"),

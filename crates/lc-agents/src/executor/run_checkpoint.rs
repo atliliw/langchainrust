@@ -40,6 +40,12 @@ pub struct AgentRunState {
     /// still resume, but reliable-operation recovery cannot match its records.
     #[serde(default)]
     pub run_id: Option<String>,
+    /// Parent run id when this state was created by a checkpoint branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    /// Source checkpoint id when this state was created by a checkpoint branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_checkpoint_id: Option<String>,
     /// Prompt variables (including `input`).
     pub inputs: HashMap<String, String>,
     /// Completed tool actions + observations.
@@ -265,6 +271,8 @@ mod tests {
         inputs.insert("input".to_string(), "goal".to_string());
         AgentRunState {
             run_id: Some("run-1".to_string()),
+            parent_run_id: None,
+            source_checkpoint_id: None,
             inputs,
             steps: vec![AgentStep::new(
                 AgentAction {

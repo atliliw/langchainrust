@@ -99,6 +99,7 @@ mod tests {
                 tool_calls: 0,
                 tokens: Some(1),
                 cost_usd: None,
+                workspace: None,
             })
         }
     }
@@ -290,6 +291,8 @@ mod tests {
         std::fs::write(work.join("Cargo.toml"), "rust-version = \"1.85\"").unwrap();
         let source_state = AgentRunState {
             run_id: Some("run-42".to_string()),
+            parent_run_id: None,
+            source_checkpoint_id: None,
             inputs: HashMap::from([("input".to_string(), "build".to_string())]),
             steps: Vec::new(),
             iteration: 1,

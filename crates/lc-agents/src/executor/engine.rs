@@ -231,6 +231,10 @@ pub(super) fn build_plan_config(
     Some(cfg)
 }
 
+/// Tool instances used by the most recent strict-mode rebinding.
+pub(crate) type ActiveToolInstances =
+    Arc<std::sync::Mutex<HashMap<String, Vec<Arc<dyn BaseTool>>>>>;
+
 /// Agent executor.
 ///
 /// Responsible for executing the agent's decision loop: Plan -> Act -> Observe.
@@ -245,6 +249,11 @@ pub struct AgentExecutor {
     /// (built in `new`, extended in `with_memory_tool`, cloned in the merged-executor
     /// copy); `index_tools` preserves first-match-wins on name collisions.
     pub(crate) tools_by_name: HashMap<String, Arc<dyn BaseTool>>,
+
+    /// Tool instances used by the most recent strict-mode rebinding. Capture
+    /// reads these instead of the original tools so external state modified by
+    /// the run is not lost.
+    pub(crate) active_tool_instances: ActiveToolInstances,
 
     /// Max iterations.
     pub(crate) max_iterations: usize,
@@ -303,6 +312,8 @@ pub struct AgentExecutor {
 
     /// 0.36.0: in-run task constraints, injected outside the compacted history.
     pub(crate) task_constraints: crate::executor::TaskConstraintSet,
+    /// Optional cooperative pause/continue control.
+    pub(crate) run_control: Option<crate::executor::RunControl>,
 
     /// AGENT-02: per-step run checkpoint. When `Some` together with
     /// [`thread_id`](Self::thread_id), the loop saves `{inputs, steps,
@@ -555,6 +566,7 @@ impl AgentExecutor {
             budget: None,
             compaction: None,
             task_constraints: crate::executor::TaskConstraintSet::default(),
+            run_control: None,
             run_checkpointer: None,
             thread_id: None,
             completed_threads: Arc::new(Mutex::new(HashSet::new())),
@@ -566,6 +578,7 @@ impl AgentExecutor {
             strict_workspace: false,
             workspace_bound: false,
             workspace_bind_error: None,
+            active_tool_instances: Arc::new(std::sync::Mutex::new(HashMap::new())),
             auto_capture: None,
             resume_store: None,
             operation_store: None,
@@ -620,6 +633,7 @@ impl AgentExecutor {
                 self.task_constraints.snapshot(),
             )
             .unwrap_or_default(),
+            run_control: self.run_control.clone(),
             run_checkpointer: self.run_checkpointer.clone(),
             thread_id: self.thread_id.clone(),
             completed_threads: Arc::clone(&self.completed_threads),
@@ -631,6 +645,7 @@ impl AgentExecutor {
             strict_workspace: self.strict_workspace,
             workspace_bound: self.workspace_bound,
             workspace_bind_error: self.workspace_bind_error.clone(),
+            active_tool_instances: Arc::clone(&self.active_tool_instances),
             auto_capture: self.auto_capture.clone(),
             max_chat_messages: self.max_chat_messages,
             last_cost_usd: Arc::clone(&self.last_cost_usd),
@@ -841,6 +856,48 @@ impl AgentExecutor {
     pub fn with_cancellation(mut self, token: lc_core::runnables::CancellationToken) -> Self {
         self.cancellation_token = Some(token);
         self
+    }
+
+    /// Attaches cooperative pause/continue and live constraint control.
+    pub fn with_run_control(mut self, control: crate::executor::RunControl) -> Self {
+        if let Some(constraints) = control.constraints.clone() {
+            self.task_constraints = constraints;
+        }
+        self.run_control = Some(control);
+        self
+    }
+
+    /// Returns the managed workspace declared on this executor, if any.
+    pub fn workspace_directory(&self) -> Option<&std::path::Path> {
+        self.workspace_directory.as_deref()
+    }
+
+    /// Requests a pause at the next planning boundary.
+    pub fn request_pause(&self) {
+        if let Some(control) = &self.run_control {
+            control.request_pause();
+        }
+    }
+
+    /// Clears a pause request and resumes from the persisted checkpoint.
+    ///
+    /// The checkpoint supplies the original inputs; a pause without a
+    /// checkpointer cannot be resumed and must be treated as a terminal error.
+    pub async fn continue_run(&self) -> Result<String, AgentError> {
+        if let Some(control) = &self.run_control {
+            control.clear_pause();
+        }
+        self.invoke(String::new()).await
+    }
+
+    /// Cancels the run's cancellation token, when one is configured.
+    pub fn cancel(&self) -> bool {
+        if let Some(token) = &self.cancellation_token {
+            token.cancel();
+            true
+        } else {
+            false
+        }
     }
 
     /// Enables per-step run checkpointing for `thread_id`.
@@ -1214,8 +1271,9 @@ impl AgentExecutor {
                 "cannot capture a completed run checkpoint".to_string(),
             ));
         }
+        let tool_states = self.capture_tool_states(&canonical_workdir)?;
         let snapshot = adapter
-            .capture_for_checkpoint(&checkpoint, seq, policy_version, workdir)
+            .capture_for_checkpoint(&checkpoint, seq, policy_version, workdir, tool_states)
             .map_err(|error| AgentError::Other(error.to_string()))?;
         // Detect writers that do not participate in the workspace file lock
         // but changed the tree while it was being copied. Such writers must
@@ -1230,6 +1288,166 @@ impl AgentExecutor {
             ));
         }
         Ok(snapshot)
+    }
+
+    pub(crate) fn capture_tool_states(
+        &self,
+        workspace: &std::path::Path,
+    ) -> Result<Vec<crate::durable::ToolStateEntry>, AgentError> {
+        let mut states = Vec::new();
+        let tools = if self.requires_workspace_binding() {
+            let key = self.thread_id.clone().unwrap_or_default();
+            let rebound = self
+                .active_tool_instances
+                .lock()
+                .ok()
+                .and_then(|slot| slot.get(&key).cloned());
+            rebound.ok_or_else(|| {
+                AgentError::Resume(format!(
+                    "no rebound tool instances recorded for checkpoint thread '{}'; refusing to capture after a restart",
+                    if key.is_empty() { "<default>" } else { &key }
+                ))
+            })?
+        } else {
+            self.tools.clone()
+        };
+        for tool in &tools {
+            if let Some(state) = tool.capture_state(workspace).map_err(|error| {
+                AgentError::Other(format!("tool '{}' state capture: {error}", tool.name()))
+            })? {
+                states.push(crate::durable::ToolStateEntry {
+                    tool: tool.name().to_string(),
+                    state,
+                });
+            }
+        }
+        Ok(states)
+    }
+
+    /// Restores external tool state captured in a branch snapshot. Every
+    /// recorded entry must have a matching bound tool; missing state is an
+    /// error rather than a silently non-reproducible branch.
+    pub fn restore_tool_states(
+        &self,
+        workspace: &std::path::Path,
+        states: &[crate::durable::ToolStateEntry],
+    ) -> Result<(), AgentError> {
+        for entry in states {
+            let tool = self.tools_by_name.get(&entry.tool).ok_or_else(|| {
+                AgentError::Other(format!(
+                    "snapshot has external state for unknown tool '{}'",
+                    entry.tool
+                ))
+            })?;
+            tool.restore_state(workspace, &entry.state)
+                .map_err(|error| {
+                    AgentError::Other(format!("tool '{}' state restore: {error}", entry.tool))
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Carries external tool state from the instances of an interrupted run into
+    /// the newly rebound instances before continuing from a checkpoint.
+    ///
+    /// Returns an error when the checkpoint shows prior work but the state
+    /// cannot be recovered (no previous instances, or a tool now reports
+    /// external state that has no source). Continuing with reset tools would
+    /// silently change the run's semantics.
+    pub(crate) async fn inherit_previous_tool_state_for_resume(&self) -> Result<(), AgentError> {
+        if !self.workspace_bound || !self.requires_workspace_binding() {
+            return Ok(());
+        }
+        let (Some(checkpointer), Some(thread)) = (&self.run_checkpointer, &self.thread_id) else {
+            return Ok(());
+        };
+        let Some(state) = checkpointer.load(thread).await.map_err(|error| {
+            AgentError::Resume(format!("load checkpoint for tool state: {error}"))
+        })?
+        else {
+            return Ok(());
+        };
+        // `iteration` alone is not evidence of prior tool work: a caller-supplied
+        // starting checkpoint may begin at a later iteration with no steps. Only
+        // applied steps or pending actions require carrying state forward.
+        if state.steps.is_empty() && state.pending_actions.is_empty() {
+            return Ok(());
+        }
+        let Some(workspace) = self.workspace_directory.as_deref() else {
+            return Ok(());
+        };
+        let previous = self
+            .active_tool_instances
+            .lock()
+            .ok()
+            .and_then(|slot| slot.get(thread).cloned());
+        for tool in &self.tools {
+            match &previous {
+                Some(previous_tools) => {
+                    if let Some(old) = previous_tools
+                        .iter()
+                        .find(|candidate| candidate.name() == tool.name())
+                    {
+                        if let Some(state) = old.capture_state(workspace).map_err(|error| {
+                            AgentError::Resume(format!(
+                                "capture previous state for tool '{}': {error}",
+                                tool.name()
+                            ))
+                        })? {
+                            tool.restore_state(workspace, &state).map_err(|error| {
+                                AgentError::Resume(format!(
+                                    "restore state for tool '{}': {error}",
+                                    tool.name()
+                                ))
+                            })?;
+                        }
+                    } else if tool
+                        .capture_state(workspace)
+                        .map_err(|error| {
+                            AgentError::Resume(format!(
+                                "inspect state for tool '{}': {error}",
+                                tool.name()
+                            ))
+                        })?
+                        .is_some()
+                    {
+                        return Err(AgentError::Resume(format!(
+                            "cannot resume: tool '{}' has external state but the interrupted run has no instance for it",
+                            tool.name()
+                        )));
+                    }
+                }
+                None => {
+                    if tool
+                        .capture_state(workspace)
+                        .map_err(|error| {
+                            AgentError::Resume(format!(
+                                "inspect state for tool '{}': {error}",
+                                tool.name()
+                            ))
+                        })?
+                        .is_some()
+                    {
+                        return Err(AgentError::Resume(format!(
+                            "cannot resume: external state for tool '{}' was only held in memory before the restart",
+                            tool.name()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Publishes the rebinding that is about to run, after the run coordination
+    /// locks have been acquired. A call rejected by those locks never publishes.
+    pub(crate) fn publish_active_tool_instances(&self) {
+        if self.workspace_bound {
+            let key = self.thread_id.clone().unwrap_or_default();
+            if let Ok(mut slot) = self.active_tool_instances.lock() {
+                slot.insert(key, self.tools.clone());
+            }
+        }
     }
 
     fn task_constraints(&self) -> Vec<crate::executor::TaskConstraint> {
@@ -1486,8 +1704,27 @@ impl AgentExecutor {
     /// Creates a private executor whose tools are bound to `workspace`.
     /// Each tool must explicitly provide a branch instance; capability flags
     /// alone do not qualify a tool for branch execution.
+    ///
+    /// The returned executor also treats `workspace` as its managed directory,
+    /// so checkpoint hashing, snapshot path checks and automatic capture target
+    /// the branch instead of the source workspace. Owner binding is deferred to
+    /// a later [`Self::with_run_checkpointer`] / [`Self::with_workspace_directory`]
+    /// call, because the branch thread is usually chosen after preparation.
     pub fn for_branch_workspace(&self, workspace: &std::path::Path) -> Result<Self, AgentError> {
         self.validate_branch_tools()?;
+        let canonical = workspace.canonicalize().map_err(|error| {
+            AgentError::Other(format!(
+                "branch workspace path {}: {error}",
+                workspace.display()
+            ))
+        })?;
+        if !canonical.is_dir() {
+            return Err(AgentError::Other(format!(
+                "branch workspace is not a directory: {}",
+                canonical.display()
+            )));
+        }
+        let lock_path = workspace_lock_path(&canonical)?;
         let mut branch = self.clone_for_task();
         let mut tools = Vec::with_capacity(self.tools.len());
         for tool in &self.tools {
@@ -1505,6 +1742,13 @@ impl AgentExecutor {
         }
         branch.tools = tools;
         branch.tools_by_name = by_name;
+        branch.workspace_directory = Some(canonical);
+        branch.workspace_lock_path = Some(lock_path);
+        branch.workspace_bind_error = None;
+        // Tools are already bound to this directory. Mark the clone as bound
+        // so strict-mode entries do not rebind them and discard restored
+        // external tool state.
+        branch.workspace_bound = true;
         Ok(branch)
     }
 
@@ -2355,7 +2599,25 @@ impl AgentExecutor {
         else {
             return Ok(None);
         };
-        self.mark_workspace_dirty()?;
+        // Carry external state into the rebound instances before executing the
+        // pending operation, then publish only when it will actually run. If
+        // preparation fails, release the claim so the same approval can be
+        // retried without waiting for the lease to expire.
+        let prepared = async {
+            self.inherit_previous_tool_state_for_resume().await?;
+            self.mark_workspace_dirty()?;
+            self.publish_active_tool_instances();
+            Ok::<(), AgentError>(())
+        }
+        .await;
+        if let Err(error) = prepared {
+            return match store.release_claim_owned(claim_token.as_deref()).await {
+                Ok(()) => Err(error),
+                Err(release_error) => Err(AgentError::Resume(format!(
+                    "{error}; failed to release claimed approval: {release_error}"
+                ))),
+            };
+        }
 
         // The claim's mtime is the cross-process lease. Without a heartbeat a
         // resumed run longer than `claim_ttl` looks abandoned and a second
@@ -2709,6 +2971,8 @@ impl AgentExecutor {
                 // the next run must not resume this finished run's state.
                 let finished = super::run_checkpoint::AgentRunState {
                     run_id: None,
+                    parent_run_id: None,
+                    source_checkpoint_id: None,
                     inputs: HashMap::new(),
                     steps: Vec::new(),
                     iteration: 0,
@@ -2909,10 +3173,13 @@ impl AgentExecutor {
         let _file_lock = self.lock_checkpoint_process().await?;
         let _workspace_lock = self.lock_workspace_process().await?;
         self.ensure_workspace_for_checkpointed_execution()?;
+        self.inherit_previous_tool_state_for_resume().await?;
         // P2-2: startup fail-fast — error out on unregistered tools before any LLM call.
         self.validate_tool_registration()?;
         self.validate_budget_pricing()?;
         self.mark_workspace_dirty()?;
+        // Publish only after every pre-execution check passed.
+        self.publish_active_tool_instances();
 
         let started = std::time::Instant::now();
 
@@ -3204,6 +3471,7 @@ impl AgentExecutor {
                 self.task_constraints.snapshot(),
             )
             .unwrap_or_default(),
+            run_control: self.run_control.clone(),
             run_checkpointer: self.run_checkpointer.clone(),
             thread_id: self.thread_id.clone(),
             completed_threads: self.completed_threads.clone(),
@@ -3215,6 +3483,7 @@ impl AgentExecutor {
             strict_workspace: self.strict_workspace,
             workspace_bound: self.workspace_bound,
             workspace_bind_error: self.workspace_bind_error.clone(),
+            active_tool_instances: Arc::clone(&self.active_tool_instances),
             auto_capture: self.auto_capture.clone(),
             resume_store: self.resume_store.clone(),
             operation_store: self.operation_store.clone(),

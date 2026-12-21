@@ -948,6 +948,8 @@ async fn checkpoint_resume_accepts_a_runtime_style_run_id() {
             "thread",
             &AgentRunState {
                 run_id: Some("order-42".to_string()),
+                parent_run_id: None,
+                source_checkpoint_id: None,
                 inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
                 steps: Vec::new(),
                 iteration: 0,
@@ -989,6 +991,8 @@ async fn run_checkpoint_reconciles_inflight_operation_before_replanning() {
     let checkpointer = Arc::new(MemoryRunCheckpointer::new());
     let state = AgentRunState {
         run_id: Some(run_id),
+        parent_run_id: None,
+        source_checkpoint_id: None,
         inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
         steps: Vec::new(),
         iteration: 0,
@@ -1226,6 +1230,8 @@ async fn resume_replays_a_single_pending_action() {
             "thread",
             &AgentRunState {
                 run_id: Some(run_id),
+                parent_run_id: None,
+                source_checkpoint_id: None,
                 inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
                 steps: Vec::new(),
                 iteration: 0,
@@ -1267,6 +1273,8 @@ async fn resume_replays_a_parallel_pending_batch() {
             "thread",
             &AgentRunState {
                 run_id: Some(run_id),
+                parent_run_id: None,
+                source_checkpoint_id: None,
                 inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
                 steps: Vec::new(),
                 iteration: 0,
@@ -1312,6 +1320,8 @@ async fn old_checkpoint_without_run_id_fails_closed() {
             "thread",
             &AgentRunState {
                 run_id: None,
+                parent_run_id: None,
+                source_checkpoint_id: None,
                 inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
                 steps: Vec::new(),
                 iteration: 0,
@@ -1388,6 +1398,8 @@ async fn recovery_uses_the_final_hook_modified_call() {
             "thread",
             &AgentRunState {
                 run_id: Some(run_id),
+                parent_run_id: None,
+                source_checkpoint_id: None,
                 inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
                 steps: Vec::new(),
                 iteration: 0,
@@ -1487,6 +1499,8 @@ async fn compaction_does_not_reapply_old_operations_on_resume() {
             "thread",
             &AgentRunState {
                 run_id: Some(run_id),
+                parent_run_id: None,
+                source_checkpoint_id: None,
                 inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
                 // Simulate compaction removing the old step.
                 steps: Vec::new(),
@@ -1746,6 +1760,8 @@ async fn failed_resume_folds_latest_applied_calls_into_the_approval() {
     let checkpointer = Arc::new(FixedCheckpointer {
         state: AgentRunState {
             run_id: Some(run_id),
+            parent_run_id: None,
+            source_checkpoint_id: None,
             inputs: HashMap::from([("input".to_string(), "goal".to_string())]),
             steps: Vec::new(),
             iteration: 1,

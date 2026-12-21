@@ -403,6 +403,8 @@ impl AgentExecutor {
                 // marker, `load` treats it as finished and starts fresh.
                 let finished = super::run_checkpoint::AgentRunState {
                     run_id: None,
+                    parent_run_id: None,
+                    source_checkpoint_id: None,
                     inputs: HashMap::new(),
                     steps: Vec::new(),
                     iteration: 0,
@@ -474,7 +476,13 @@ impl AgentExecutor {
     /// Captures a snapshot at a committed, tool-idle step boundary and records
     /// its id in the run journal. The caller holds the run's workspace lock, so
     /// no other coordinated writer can change the directory during the copy.
-    async fn capture_auto_snapshot(
+    ///
+    /// A capture failure after the checkpoint commit is recorded as an
+    /// `environment_snapshot_failed` event and does not abort the run: the
+    /// snapshot is evidence, not part of the checkpoint contract. Failure to
+    /// write either event is still reported because the journal itself is then
+    /// unreliable.
+    pub(crate) async fn capture_auto_snapshot(
         &self,
         state: &super::run_checkpoint::AgentRunState,
         config: &super::AutoCaptureConfig,
@@ -489,6 +497,33 @@ impl AgentExecutor {
         let (run_id, _, _) = self.durable_identity(root_run).ok_or_else(|| {
             AgentError::Other("auto environment capture requires a run id".to_string())
         })?;
+        // Source check: never attribute a snapshot to a run whose checkpoint
+        // state came from another run id.
+        if let Some(checkpoint_run) = state.run_id.as_deref() {
+            if checkpoint_run != run_id {
+                let message = format!(
+                    "checkpoint run id '{checkpoint_run}' does not match durable run '{run_id}'"
+                );
+                log::warn!(
+                    target: "lc_agents::environment",
+                    "automatic environment capture rejected at iteration {}: {message}",
+                    state.iteration
+                );
+                return self
+                    .record_durable_event(
+                        root_run,
+                        crate::durable::RunEventKind::Custom {
+                            name: "environment_snapshot_failed".to_string(),
+                            payload: serde_json::json!({
+                                "error": message,
+                                "policy_version": config.policy_version,
+                                "iteration": state.iteration,
+                            }),
+                        },
+                    )
+                    .await;
+            }
+        }
         let seq = journal
             .events(&run_id)
             .await
@@ -496,10 +531,36 @@ impl AgentExecutor {
             .last()
             .map(|event| event.seq + 1)
             .unwrap_or(0);
-        let snapshot = config
-            .adapter
-            .capture_for_checkpoint(state, seq, &config.policy_version, workdir)
-            .map_err(|error| AgentError::Resume(format!("auto environment capture: {error}")))?;
+        let captured = self.capture_tool_states(workdir).and_then(|tool_states| {
+            config
+                .adapter
+                .capture_for_checkpoint(state, seq, &config.policy_version, workdir, tool_states)
+                .map_err(|error| AgentError::Other(error.to_string()))
+        });
+        let snapshot = match captured {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let message = error.to_string();
+                log::warn!(
+                    target: "lc_agents::environment",
+                    "automatic environment capture failed at iteration {}: {message}",
+                    state.iteration
+                );
+                return self
+                    .record_durable_event(
+                        root_run,
+                        crate::durable::RunEventKind::Custom {
+                            name: "environment_snapshot_failed".to_string(),
+                            payload: serde_json::json!({
+                                "error": message,
+                                "policy_version": config.policy_version,
+                                "iteration": state.iteration,
+                            }),
+                        },
+                    )
+                    .await;
+            }
+        };
         self.record_durable_event(
             root_run,
             crate::durable::RunEventKind::Custom {
@@ -508,6 +569,10 @@ impl AgentExecutor {
                     "snapshot_id": snapshot.id,
                     "policy_version": snapshot.policy_version,
                     "iteration": state.iteration,
+                    "workspace": workdir
+                        .canonicalize()
+                        .unwrap_or_else(|_| workdir.to_path_buf())
+                        .to_string_lossy(),
                 }),
             },
         )
@@ -860,6 +925,8 @@ impl AgentExecutor {
             if self.run_checkpointer.is_some() && self.thread_id.is_some() {
                 let state = super::run_checkpoint::AgentRunState {
                     run_id: Some(stamp_run_id(root_run)),
+                    parent_run_id: None,
+                    source_checkpoint_id: None,
                     inputs: inputs.clone(),
                     steps: intermediate_steps.clone(),
                     iteration,
@@ -876,6 +943,24 @@ impl AgentExecutor {
                         self.capture_auto_snapshot(&state, config, root_run).await?;
                     }
                 }
+            }
+
+            if self
+                .run_control
+                .as_ref()
+                .is_some_and(|control| control.is_pause_requested())
+            {
+                if self.run_checkpointer.is_none() {
+                    return Err(AgentError::Other(
+                        "pause requires a run checkpointer so the run can continue".to_string(),
+                    ));
+                }
+                // The invoke/resume error handlers record the terminal
+                // `RunPaused` event from `AgentError::Paused`; recording it
+                // here would duplicate the journal entry.
+                return Err(AgentError::Paused(
+                    "run paused at a planning boundary; call continue_run".to_string(),
+                ));
             }
 
             // Budget gate: iteration-level (iteration count + wall-clock). Off by default
@@ -1028,6 +1113,8 @@ impl AgentExecutor {
                     if self.run_checkpointer.is_some() && self.thread_id.is_some() {
                         let state = super::run_checkpoint::AgentRunState {
                             run_id: Some(stamp_run_id(root_run)),
+                            parent_run_id: None,
+                            source_checkpoint_id: None,
                             inputs: inputs.clone(),
                             steps: intermediate_steps.clone(),
                             iteration,
@@ -1183,6 +1270,8 @@ impl AgentExecutor {
                     if self.run_checkpointer.is_some() && self.thread_id.is_some() {
                         let state = super::run_checkpoint::AgentRunState {
                             run_id: Some(stamp_run_id(root_run)),
+                            parent_run_id: None,
+                            source_checkpoint_id: None,
                             inputs: inputs.clone(),
                             steps: intermediate_steps.clone(),
                             iteration,

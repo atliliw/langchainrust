@@ -247,6 +247,11 @@ pub trait ResumeStore: Send + Sync {
     }
 
     /// Claims an approval and returns an opaque token identifying the claim.
+    ///
+    /// The default is load-then-clear. A custom store that overrides this
+    /// method must also override [`release_claim_owned`](Self::release_claim_owned):
+    /// the default release is a no-op, so a load-then-clear claim cannot be
+    /// restored after a pre-execution failure.
     async fn claim_pending_owned(
         &self,
     ) -> Result<Option<(PendingApproval, Option<String>)>, ResumeError> {
@@ -1756,5 +1761,29 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_claims_only_one_resumer_wins() {
+        use std::sync::Arc;
+
+        async fn assert_single_winner(store: Arc<dyn ResumeStore>) {
+            store.save_pending(&sample_pending()).await.unwrap();
+            let left = Arc::clone(&store);
+            let right = Arc::clone(&store);
+            let (left, right) =
+                tokio::join!(left.claim_pending_owned(), right.claim_pending_owned());
+            let winners = [left, right]
+                .iter()
+                .filter(|result| matches!(result, Ok(Some(_))))
+                .count();
+            assert_eq!(winners, 1, "exactly one claim must win");
+        }
+
+        assert_single_winner(Arc::new(MemoryResumeStore::new())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ResumeStore> =
+            Arc::new(FileResumeStore::new(dir.path().join("resume")).unwrap());
+        assert_single_winner(store).await;
     }
 }

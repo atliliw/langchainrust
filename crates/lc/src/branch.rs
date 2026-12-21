@@ -138,6 +138,10 @@ pub async fn branch_from_checkpoint(
             return Err(BranchError::ToolsNotIsolated(error.to_string()));
         }
     };
+    if let Err(error) = branch_executor.restore_tool_states(destination, &snapshot.tool_states) {
+        let _ = std::fs::remove_dir_all(destination);
+        return Err(BranchError::ToolsNotIsolated(error.to_string()));
+    }
     match checkpointer.save_if_absent(target_thread, &branch).await {
         Ok(true) => {}
         Ok(false) => {
@@ -351,6 +355,8 @@ mod tests {
     fn state(run_id: &str, completed: bool) -> AgentRunState {
         AgentRunState {
             run_id: Some(run_id.to_string()),
+            parent_run_id: None,
+            source_checkpoint_id: None,
             inputs: std::collections::HashMap::from([("input".to_string(), "task".to_string())]),
             steps: Vec::new(),
             iteration: 2,
@@ -368,6 +374,20 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/lib.rs"), "v1").unwrap();
         dir
+    }
+
+    #[test]
+    fn branch_state_records_its_source_run_and_checkpoint() {
+        let source = state("run-1", false);
+        let source_checkpoint = source.stable_checkpoint_id().unwrap();
+        let branch = branch_state(&source, "run-1-branch").unwrap();
+        assert_eq!(branch.run_id.as_deref(), Some("run-1-branch"));
+        assert_eq!(branch.parent_run_id.as_deref(), Some("run-1"));
+        assert_eq!(
+            branch.source_checkpoint_id.as_deref(),
+            Some(source_checkpoint.as_str())
+        );
+        assert_eq!(source.run_id.as_deref(), Some("run-1"));
     }
 
     #[tokio::test]
@@ -499,6 +519,247 @@ mod tests {
             std::fs::read_to_string(root.path().join("managed/branch/src/lib.rs")).unwrap(),
             "v1"
         );
+    }
+
+    struct StatefulTool {
+        state: Arc<std::sync::Mutex<i64>>,
+        branch_state: Arc<std::sync::Mutex<i64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl lc_core::tools::BaseTool for StatefulTool {
+        fn name(&self) -> &str {
+            "stateful"
+        }
+        fn description(&self) -> &str {
+            "external-state test tool"
+        }
+        async fn run(&self, _: String) -> Result<String, lc_core::tools::ToolError> {
+            Ok(self.state.lock().unwrap().to_string())
+        }
+        fn supports_branch_isolation(&self) -> bool {
+            true
+        }
+        fn branch_instance(
+            &self,
+            _workspace: &Path,
+        ) -> Result<Arc<dyn lc_core::tools::BaseTool>, lc_core::tools::ToolError> {
+            Ok(Arc::new(Self {
+                state: Arc::clone(&self.branch_state),
+                branch_state: Arc::clone(&self.branch_state),
+            }))
+        }
+        fn capture_state(
+            &self,
+            _: &Path,
+        ) -> Result<Option<serde_json::Value>, lc_core::tools::ToolError> {
+            Ok(Some(
+                serde_json::json!({"value": *self.state.lock().unwrap()}),
+            ))
+        }
+        fn restore_state(
+            &self,
+            _: &Path,
+            state: &serde_json::Value,
+        ) -> Result<(), lc_core::tools::ToolError> {
+            let value = state
+                .get("value")
+                .and_then(|value| value.as_i64())
+                .ok_or_else(|| {
+                    lc_core::tools::ToolError::ExecutionFailed("missing value".to_string())
+                })?;
+            *self.state.lock().unwrap() = value;
+            Ok(())
+        }
+    }
+
+    struct MutatingStatefulTool {
+        state: Arc<std::sync::Mutex<i64>>,
+        branch_state: Arc<std::sync::Mutex<i64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl lc_core::tools::BaseTool for MutatingStatefulTool {
+        fn name(&self) -> &str {
+            "mutate"
+        }
+        fn description(&self) -> &str {
+            "increments external state"
+        }
+        async fn run(&self, _: String) -> Result<String, lc_core::tools::ToolError> {
+            let mut state = self.state.lock().unwrap();
+            *state += 1;
+            Ok(state.to_string())
+        }
+        fn supports_branch_isolation(&self) -> bool {
+            true
+        }
+        fn branch_instance(
+            &self,
+            _workspace: &Path,
+        ) -> Result<Arc<dyn lc_core::tools::BaseTool>, lc_core::tools::ToolError> {
+            Ok(Arc::new(Self {
+                state: Arc::clone(&self.branch_state),
+                branch_state: Arc::clone(&self.branch_state),
+            }))
+        }
+        fn capture_state(
+            &self,
+            _: &Path,
+        ) -> Result<Option<serde_json::Value>, lc_core::tools::ToolError> {
+            Ok(Some(
+                serde_json::json!({"value": *self.state.lock().unwrap()}),
+            ))
+        }
+        fn restore_state(
+            &self,
+            _: &Path,
+            state: &serde_json::Value,
+        ) -> Result<(), lc_core::tools::ToolError> {
+            let value = state
+                .get("value")
+                .and_then(|value| value.as_i64())
+                .ok_or_else(|| {
+                    lc_core::tools::ToolError::ExecutionFailed("missing value".to_string())
+                })?;
+            *self.state.lock().unwrap() = value;
+            Ok(())
+        }
+    }
+
+    struct MutateThenFailAgent;
+
+    #[async_trait::async_trait]
+    impl lc_agents::BaseAgent for MutateThenFailAgent {
+        async fn plan(
+            &self,
+            steps: &[lc_agents::AgentStep],
+            _: &std::collections::HashMap<String, String>,
+            _: Option<&lc_core::runnables::RunnableConfig>,
+        ) -> Result<lc_agents::types::AgentOutput, lc_agents::AgentError> {
+            if steps.is_empty() {
+                Ok(lc_agents::types::AgentOutput::Action(
+                    lc_agents::types::AgentAction {
+                        tool: "mutate".to_string(),
+                        tool_input: lc_agents::types::ToolInput::String {
+                            value: String::new(),
+                        },
+                        log: String::new(),
+                        tool_call_id: Some("mutate-1".to_string()),
+                        server_executed: false,
+                    },
+                ))
+            } else {
+                Err(lc_agents::AgentError::Other(
+                    "stop after mutation".to_string(),
+                ))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_run_capture_uses_rebound_tool_state_and_branch_restores_it() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let source_dir = managed.join("source");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let adapter = LocalWorkspaceAdapter::new(&managed).unwrap();
+        let source_state = state("run-1", false);
+        let checkpointer: Arc<dyn RunCheckpointer> = Arc::new(MemoryRunCheckpointer::new());
+        checkpointer.save("source", &source_state).await.unwrap();
+        let original_state = Arc::new(std::sync::Mutex::new(0i64));
+        let branch_state = Arc::new(std::sync::Mutex::new(0i64));
+        let executor = AgentExecutor::new(
+            Arc::new(MutateThenFailAgent),
+            vec![Arc::new(MutatingStatefulTool {
+                state: Arc::clone(&original_state),
+                branch_state: Arc::clone(&branch_state),
+            })],
+        )
+        .with_run_checkpointer(Arc::clone(&checkpointer), "source")
+        .with_workspace_directory(&source_dir)
+        .unwrap()
+        .with_strict_workspace();
+        assert!(executor.invoke("mutate".into()).await.is_err());
+        assert_eq!(
+            *original_state.lock().unwrap(),
+            0,
+            "strict mode ran the rebound instance, not the original tool"
+        );
+        assert_eq!(*branch_state.lock().unwrap(), 1);
+
+        let snapshot = executor
+            .capture_environment_snapshot(&adapter, 0, "policy-v1", &source_dir)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.tool_states.len(), 1);
+        assert_eq!(
+            snapshot.tool_states[0].state["value"], 1,
+            "capture must read the rebound instance used by the run"
+        );
+
+        let destination = managed.join("branch");
+        let prepared = branch_from_checkpoint(
+            &executor,
+            checkpointer,
+            "source",
+            "target",
+            "branch-run",
+            &adapter,
+            &snapshot,
+            &destination,
+        )
+        .await
+        .unwrap();
+        drop(prepared);
+        assert_eq!(*branch_state.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn branch_restores_external_tool_state() {
+        let root = tempfile::tempdir().unwrap();
+        let adapter = LocalWorkspaceAdapter::new(root.path().join("managed")).unwrap();
+        let source_dir = root.path().join("managed/source");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source_state = state("run-1", false);
+        let checkpointer: Arc<dyn RunCheckpointer> = Arc::new(MemoryRunCheckpointer::new());
+        checkpointer.save("source", &source_state).await.unwrap();
+        let tool_state = Arc::new(std::sync::Mutex::new(5i64));
+        let branch_state = Arc::new(std::sync::Mutex::new(0i64));
+        let executor = AgentExecutor::new(
+            Arc::new(BranchAgent),
+            vec![Arc::new(StatefulTool {
+                state: Arc::clone(&tool_state),
+                branch_state: Arc::clone(&branch_state),
+            })],
+        )
+        .with_run_checkpointer(Arc::clone(&checkpointer), "source")
+        .with_workspace_directory(&source_dir)
+        .unwrap();
+        assert!(executor.invoke("capture boundary".into()).await.is_err());
+        let snapshot = executor
+            .capture_environment_snapshot(&adapter, 0, "policy-v1", &source_dir)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.tool_states.len(), 1);
+        assert_eq!(snapshot.tool_states[0].state["value"], 5);
+
+        let destination = root.path().join("managed/branch");
+        let prepared = branch_from_checkpoint(
+            &executor,
+            checkpointer,
+            "source",
+            "target",
+            "branch-run",
+            &adapter,
+            &snapshot,
+            &destination,
+        )
+        .await
+        .unwrap();
+        drop(prepared);
+        assert_eq!(*branch_state.lock().unwrap(), 5);
+        assert_eq!(*tool_state.lock().unwrap(), 5);
     }
 
     #[tokio::test]

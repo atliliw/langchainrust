@@ -3414,6 +3414,8 @@ async fn resumed_checkpoint_restores_its_run_constraints() {
 
     let checkpoint = AgentRunState {
         run_id: Some("run-resume-constraints".to_string()),
+        parent_run_id: None,
+        source_checkpoint_id: None,
         inputs: HashMap::from([("input".to_string(), "continue".to_string())]),
         steps: Vec::new(),
         iteration: 1,
@@ -3478,6 +3480,8 @@ async fn environment_capture_uses_the_current_checkpoint_under_executor_boundary
     let adapter = crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap();
     let state = AgentRunState {
         run_id: Some("run-capture-boundary".to_string()),
+        parent_run_id: None,
+        source_checkpoint_id: None,
         inputs: HashMap::from([("input".to_string(), "task".to_string())]),
         steps: Vec::new(),
         iteration: 4,
@@ -4241,6 +4245,18 @@ async fn auto_environment_capture_records_snapshots_at_step_boundaries() {
         })
         .collect();
     assert_eq!(snapshot_ids.len(), 2, "{events:?}");
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.event,
+            crate::durable::RunEventKind::Custom { name, payload }
+                if name == "environment_snapshot"
+                    && payload
+                        .get("workspace")
+                        .and_then(|value| value.as_str())
+                        .is_some_and(|path| path.ends_with("work"))
+        )),
+        "the success event must record the captured workspace: {events:?}"
+    );
 
     for (index, id) in snapshot_ids.iter().enumerate() {
         let snapshot = adapter.load(id).unwrap();
@@ -4284,6 +4300,1492 @@ async fn auto_environment_capture_requires_its_configuration() {
             .to_string()
             .contains("auto environment capture requires"),
         "{error}"
+    );
+}
+
+struct AutoCaptureFixture {
+    executor: AgentExecutor,
+    journal: Arc<dyn crate::durable::RunJournal>,
+    adapter: Arc<crate::durable::LocalWorkspaceAdapter>,
+    checkpointer: Arc<dyn crate::executor::RunCheckpointer>,
+    managed: std::path::PathBuf,
+    _root: tempfile::TempDir,
+}
+
+fn auto_capture_fixture(steps: usize, every_steps: usize, run_id: &str) -> AutoCaptureFixture {
+    struct Agent {
+        calls: AtomicUsize,
+        steps: usize,
+    }
+    #[async_trait]
+    impl BaseAgent for Agent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < self.steps {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".to_string(),
+                    tool_input: ToolInput::String {
+                        value: format!("step-{call}"),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some(format!("call-{call}")),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct Tool {
+        root: std::path::PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseTool for Tool {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "writes a step marker"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            let step = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            std::fs::write(self.root.join(format!("step-{step}.txt")), input)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Ok("written".to_string())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let adapter = Arc::new(crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap());
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let checkpointer: Arc<dyn crate::executor::RunCheckpointer> =
+        Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    let executor = AgentExecutor::new(
+        Arc::new(Agent {
+            calls: AtomicUsize::new(0),
+            steps,
+        }),
+        vec![Arc::new(Tool {
+            root: work.clone(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })],
+    )
+    .with_run_checkpointer(Arc::clone(&checkpointer), "thread")
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id(run_id)
+    .with_auto_environment_capture(
+        AutoCaptureConfig::new(Arc::clone(&adapter), "policy-v1").every_steps(every_steps),
+    );
+    AutoCaptureFixture {
+        executor,
+        journal,
+        adapter,
+        checkpointer,
+        managed,
+        _root: root,
+    }
+}
+
+fn auto_snapshot_events(events: &[crate::durable::RunEvent]) -> Vec<(String, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.event {
+            crate::durable::RunEventKind::Custom { name, payload }
+                if name == "environment_snapshot" =>
+            {
+                Some((
+                    payload.get("snapshot_id")?.as_str()?.to_string(),
+                    payload.get("iteration")?.as_u64()?,
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn auto_environment_capture_works_on_the_stream_path() {
+    let fixture = auto_capture_fixture(2, 1, "auto-stream");
+    let mut stream = fixture.executor.stream("go".to_string());
+    let mut errors = Vec::new();
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            errors.push(error);
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let events = fixture.journal.events("auto-stream").await.unwrap();
+    let snapshots = auto_snapshot_events(&events);
+    assert_eq!(snapshots.len(), 2, "{events:?}");
+    for (index, (id, _)) in snapshots.iter().enumerate() {
+        let snapshot = fixture.adapter.load(id).unwrap();
+        let destination = fixture.managed.join(format!("stream-restored-{index}"));
+        fixture.adapter.restore(&snapshot, &destination).unwrap();
+        assert!(destination.join("step-1.txt").is_file());
+    }
+}
+
+#[tokio::test]
+async fn auto_environment_capture_continues_after_checkpoint_resume() {
+    let fixture = auto_capture_fixture(1, 1, "auto-resume");
+    let pre_step = AgentStep::new(
+        AgentAction {
+            tool: "write".to_string(),
+            tool_input: ToolInput::String {
+                value: "pre".to_string(),
+            },
+            log: String::new(),
+            tool_call_id: Some("pre-call".to_string()),
+            server_executed: false,
+        },
+        "ok".to_string(),
+    );
+    let state = crate::executor::AgentRunState {
+        run_id: Some("auto-resume".to_string()),
+        parent_run_id: None,
+        source_checkpoint_id: None,
+        inputs: HashMap::from([("input".to_string(), "go".to_string())]),
+        steps: vec![pre_step],
+        iteration: 1,
+        tool_calls: 0,
+        tokens: None,
+        completed: false,
+        pending_actions: Vec::new(),
+        applied_tool_calls: Vec::new(),
+        task_constraints: Vec::new(),
+    };
+    fixture.checkpointer.save("thread", &state).await.unwrap();
+
+    let answer = fixture.executor.invoke("go".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+
+    let events = fixture.journal.events("auto-resume").await.unwrap();
+    let snapshots = auto_snapshot_events(&events);
+    let iterations: Vec<u64> = snapshots.iter().map(|(_, iteration)| *iteration).collect();
+    assert_eq!(iterations, vec![1, 2], "{events:?}");
+}
+
+#[tokio::test]
+async fn auto_environment_capture_honors_the_step_interval() {
+    let fixture = auto_capture_fixture(4, 2, "auto-interval");
+    let answer = fixture.executor.invoke("go".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+
+    let events = fixture.journal.events("auto-interval").await.unwrap();
+    let snapshots = auto_snapshot_events(&events);
+    let iterations: Vec<u64> = snapshots.iter().map(|(_, iteration)| *iteration).collect();
+    assert_eq!(iterations, vec![2, 4], "{events:?}");
+}
+
+#[tokio::test]
+async fn auto_environment_capture_records_a_failure_and_continues() {
+    struct Agent {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl BaseAgent for Agent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "x".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct Tool {
+        root: std::path::PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseTool for Tool {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "writes a marker"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(self.root.join("marker.txt"), input)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Ok("written".to_string())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let adapter = Arc::new(crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap());
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(
+        Arc::new(Agent {
+            calls: AtomicUsize::new(0),
+        }),
+        vec![Arc::new(Tool {
+            root: outside.clone(),
+            calls: Arc::clone(&calls),
+        })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::MemoryRunCheckpointer::new()),
+        "thread",
+    )
+    .with_workspace_directory(&outside)
+    .unwrap()
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("auto-fail")
+    .with_auto_environment_capture(AutoCaptureConfig::new(adapter, "policy-v1"));
+
+    let answer = executor.invoke("go".to_string()).await.unwrap();
+    assert_eq!(
+        answer, "done",
+        "a capture failure must not abort an already committed run"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the tool ran before the capture failure"
+    );
+
+    let events = journal.events("auto-fail").await.unwrap();
+    let failures: Vec<&serde_json::Value> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            crate::durable::RunEventKind::Custom { name, payload }
+                if name == "environment_snapshot_failed" =>
+            {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{events:?}");
+    let error = failures[0]
+        .get("error")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    assert!(error.contains("outside"), "{error}");
+    assert_eq!(
+        failures[0]
+            .get("iteration")
+            .and_then(|value| value.as_u64()),
+        Some(1)
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.event,
+            crate::durable::RunEventKind::Custom { name, .. } if name == "environment_snapshot"
+        )),
+        "the failed capture must not also record a successful snapshot"
+    );
+}
+
+struct StatefulTool {
+    state: Arc<std::sync::Mutex<i64>>,
+}
+
+#[async_trait]
+impl BaseTool for StatefulTool {
+    fn name(&self) -> &str {
+        "stateful"
+    }
+
+    fn description(&self) -> &str {
+        "test tool with external state"
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        Ok(self.state.lock().unwrap().to_string())
+    }
+
+    fn supports_branch_isolation(&self) -> bool {
+        true
+    }
+
+    fn branch_instance(&self, _: &std::path::Path) -> Result<Arc<dyn BaseTool>, ToolError> {
+        // A fresh instance with its own state: only restore_tool_states can
+        // put the captured value back.
+        Ok(Arc::new(Self {
+            state: Arc::new(std::sync::Mutex::new(0)),
+        }))
+    }
+
+    fn capture_state(&self, _: &std::path::Path) -> Result<Option<serde_json::Value>, ToolError> {
+        Ok(Some(
+            serde_json::json!({"value": *self.state.lock().unwrap()}),
+        ))
+    }
+
+    fn restore_state(
+        &self,
+        _: &std::path::Path,
+        state: &serde_json::Value,
+    ) -> Result<(), ToolError> {
+        let value = state
+            .get("value")
+            .and_then(|value| value.as_i64())
+            .ok_or_else(|| ToolError::ExecutionFailed("missing value".to_string()))?;
+        *self.state.lock().unwrap() = value;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn executor_captures_and_restores_external_tool_state() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let source_state = Arc::new(std::sync::Mutex::new(7i64));
+    let source = AgentExecutor::new(
+        Arc::new(FinishAgentForStateTests),
+        vec![Arc::new(StatefulTool {
+            state: Arc::clone(&source_state),
+        })],
+    );
+    let entries = source.capture_tool_states(&work).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].tool, "stateful");
+    assert_eq!(entries[0].state["value"], 7);
+
+    let destination_state = Arc::new(std::sync::Mutex::new(0i64));
+    let destination = AgentExecutor::new(
+        Arc::new(FinishAgentForStateTests),
+        vec![Arc::new(StatefulTool {
+            state: Arc::clone(&destination_state),
+        })],
+    );
+    destination.restore_tool_states(&work, &entries).unwrap();
+    assert_eq!(*destination_state.lock().unwrap(), 7);
+
+    let unknown = [crate::durable::ToolStateEntry {
+        tool: "missing".to_string(),
+        state: serde_json::json!({}),
+    }];
+    let error = destination
+        .restore_tool_states(&work, &unknown)
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown tool"), "{error}");
+}
+
+struct FinishAgentForStateTests;
+
+#[async_trait]
+impl BaseAgent for FinishAgentForStateTests {
+    async fn plan(
+        &self,
+        _: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+    }
+}
+
+struct StateReadingAgent;
+
+#[async_trait]
+impl BaseAgent for StateReadingAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            Ok(AgentOutput::Action(AgentAction {
+                tool: "stateful".to_string(),
+                tool_input: ToolInput::String {
+                    value: String::new(),
+                },
+                log: String::new(),
+                tool_call_id: Some("state-call".to_string()),
+                server_executed: false,
+            }))
+        } else {
+            Ok(AgentOutput::Finish(AgentFinish::new(
+                steps
+                    .last()
+                    .map(|step| step.observation.clone())
+                    .unwrap_or_default(),
+                "",
+            )))
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_workspace_entry_keeps_restored_tool_state() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("branch");
+    std::fs::create_dir_all(&destination).unwrap();
+    let tool_state = Arc::new(std::sync::Mutex::new(7i64));
+    let executor = AgentExecutor::new(
+        Arc::new(StateReadingAgent),
+        vec![Arc::new(StatefulTool {
+            state: Arc::clone(&tool_state),
+        })],
+    )
+    .with_strict_workspace();
+    let branch = executor.for_branch_workspace(&destination).unwrap();
+    branch
+        .restore_tool_states(
+            &destination,
+            &[crate::durable::ToolStateEntry {
+                tool: "stateful".to_string(),
+                state: serde_json::json!({"value": 42}),
+            }],
+        )
+        .unwrap();
+    let answer = branch.invoke("read".to_string()).await.unwrap();
+    assert!(
+        answer.contains("42"),
+        "strict-mode entry must not rebind tools after state restore: {answer}"
+    );
+}
+
+struct MutatingTool {
+    state: Arc<std::sync::Mutex<i64>>,
+}
+
+#[async_trait]
+impl BaseTool for MutatingTool {
+    fn name(&self) -> &str {
+        "mutate"
+    }
+
+    fn description(&self) -> &str {
+        "increments external state"
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        let mut state = self.state.lock().unwrap();
+        *state += 1;
+        Ok(state.to_string())
+    }
+
+    fn supports_branch_isolation(&self) -> bool {
+        true
+    }
+
+    fn branch_instance(&self, _: &std::path::Path) -> Result<Arc<dyn BaseTool>, ToolError> {
+        Ok(Arc::new(Self {
+            state: Arc::new(std::sync::Mutex::new(0)),
+        }))
+    }
+
+    fn capture_state(&self, _: &std::path::Path) -> Result<Option<serde_json::Value>, ToolError> {
+        Ok(Some(
+            serde_json::json!({"value": *self.state.lock().unwrap()}),
+        ))
+    }
+
+    fn restore_state(
+        &self,
+        _: &std::path::Path,
+        state: &serde_json::Value,
+    ) -> Result<(), ToolError> {
+        let value = state
+            .get("value")
+            .and_then(|value| value.as_i64())
+            .ok_or_else(|| ToolError::ExecutionFailed("missing value".to_string()))?;
+        *self.state.lock().unwrap() = value;
+        Ok(())
+    }
+}
+
+struct BlockingAgent {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl BaseAgent for BlockingAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            Ok(AgentOutput::Action(AgentAction {
+                tool: "mutate".to_string(),
+                tool_input: ToolInput::String {
+                    value: String::new(),
+                },
+                log: String::new(),
+                tool_call_id: Some("mutate-1".to_string()),
+                server_executed: false,
+            }))
+        } else {
+            self.started.notify_one();
+            self.release.notified().await;
+            Err(AgentError::Other("stop after mutation".to_string()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejected_second_call_does_not_replace_captured_tool_state() {
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let adapter = Arc::new(crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let executor = AgentExecutor::new(
+        Arc::new(BlockingAgent {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        }),
+        vec![Arc::new(MutatingTool {
+            state: Arc::new(std::sync::Mutex::new(0)),
+        })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::MemoryRunCheckpointer::new()) as Arc<dyn RunCheckpointer>,
+        "thread",
+    )
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_strict_workspace();
+
+    let first = tokio::spawn({
+        let executor = executor.clone_for_task();
+        async move { executor.invoke("first".to_string()).await }
+    });
+    started.notified().await;
+    let second = executor.invoke("second".to_string()).await;
+    assert!(second.is_err(), "the concurrent call must be rejected");
+    release.notify_one();
+    assert!(
+        first.await.unwrap().is_err(),
+        "the first run stops after one step"
+    );
+
+    let snapshot = executor
+        .capture_environment_snapshot(&adapter, 0, "policy-v1", &work)
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.tool_states[0].state["value"], 1,
+        "capture must see the first run's tool instance, not the rejected call's"
+    );
+}
+
+struct StateRecordingTool {
+    state: Arc<std::sync::Mutex<i64>>,
+    seen: Arc<std::sync::Mutex<Vec<i64>>>,
+}
+
+#[async_trait]
+impl BaseTool for StateRecordingTool {
+    fn name(&self) -> &str {
+        "record"
+    }
+
+    fn description(&self) -> &str {
+        "records external state then increments it"
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        let mut state = self.state.lock().unwrap();
+        self.seen.lock().unwrap().push(*state);
+        *state += 1;
+        Ok(state.to_string())
+    }
+
+    fn supports_branch_isolation(&self) -> bool {
+        true
+    }
+
+    fn branch_instance(&self, _: &std::path::Path) -> Result<Arc<dyn BaseTool>, ToolError> {
+        Ok(Arc::new(Self {
+            state: Arc::new(std::sync::Mutex::new(0)),
+            seen: Arc::clone(&self.seen),
+        }))
+    }
+
+    fn capture_state(&self, _: &std::path::Path) -> Result<Option<serde_json::Value>, ToolError> {
+        Ok(Some(
+            serde_json::json!({"value": *self.state.lock().unwrap()}),
+        ))
+    }
+
+    fn restore_state(
+        &self,
+        _: &std::path::Path,
+        state: &serde_json::Value,
+    ) -> Result<(), ToolError> {
+        let value = state
+            .get("value")
+            .and_then(|value| value.as_i64())
+            .ok_or_else(|| ToolError::ExecutionFailed("missing value".to_string()))?;
+        *self.state.lock().unwrap() = value;
+        Ok(())
+    }
+}
+
+struct ResumeStateAgent {
+    interrupted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl BaseAgent for ResumeStateAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() || self.interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+            if steps.len() >= 2 {
+                return Ok(AgentOutput::Finish(AgentFinish::new("done", "")));
+            }
+            Ok(AgentOutput::Action(AgentAction {
+                tool: "record".to_string(),
+                tool_input: ToolInput::String {
+                    value: String::new(),
+                },
+                log: String::new(),
+                tool_call_id: Some(format!("record-{}", steps.len())),
+                server_executed: false,
+            }))
+        } else {
+            self.interrupted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(AgentError::Other("interrupt after one step".to_string()))
+        }
+    }
+}
+
+struct PausingAgent {
+    control: crate::executor::RunControl,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl BaseAgent for PausingAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            self.control.request_pause();
+            Ok(AgentOutput::Action(AgentAction {
+                tool: "noop".to_string(),
+                tool_input: ToolInput::String {
+                    value: String::new(),
+                },
+                log: String::new(),
+                tool_call_id: Some("noop-1".to_string()),
+                server_executed: false,
+            }))
+        } else {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+}
+
+#[tokio::test]
+async fn pause_returns_at_a_boundary_and_continue_resumes() {
+    struct NoopTool;
+    #[async_trait]
+    impl BaseTool for NoopTool {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn description(&self) -> &str {
+            "does nothing"
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            Ok("ok".to_string())
+        }
+    }
+
+    let checkpointer: Arc<dyn RunCheckpointer> =
+        Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    let root = tempfile::tempdir().unwrap();
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let control = crate::executor::RunControl::new();
+    let executor = AgentExecutor::new(
+        Arc::new(PausingAgent {
+            control: control.clone(),
+            calls: AtomicUsize::new(0),
+        }),
+        vec![Arc::new(NoopTool)],
+    )
+    .with_run_checkpointer(Arc::clone(&checkpointer), "thread")
+    .with_workspace_directory(root.path())
+    .unwrap()
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("pause-run")
+    .with_run_control(control.clone());
+
+    let error = executor.invoke("go".to_string()).await.unwrap_err();
+    assert!(error.is_paused(), "{error}");
+    let events = journal.events("pause-run").await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.event, crate::durable::RunEventKind::RunPaused { .. }))
+            .count(),
+        1,
+        "the pause must be recorded exactly once: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.event, crate::durable::RunEventKind::RunFailed { .. })),
+        "{events:?}"
+    );
+    let saved = checkpointer.load("thread").await.unwrap();
+    assert!(saved.is_some(), "the checkpoint must be persisted");
+    assert!(!saved.unwrap().completed);
+
+    control.clear_pause();
+    let answer = executor.continue_run().await.unwrap();
+    assert_eq!(answer, "done");
+}
+
+struct BlockingTool {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    completed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl BaseTool for BlockingTool {
+    fn name(&self) -> &str {
+        "block"
+    }
+
+    fn description(&self) -> &str {
+        "blocks until released"
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        self.completed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok("done".to_string())
+    }
+}
+
+struct BlockingToolAgent;
+
+#[async_trait]
+impl BaseAgent for BlockingToolAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            Ok(AgentOutput::Action(AgentAction {
+                tool: "block".to_string(),
+                tool_input: ToolInput::String {
+                    value: String::new(),
+                },
+                log: String::new(),
+                tool_call_id: Some("block-1".to_string()),
+                server_executed: false,
+            }))
+        } else {
+            Ok(AgentOutput::Finish(AgentFinish::new("finished", "")))
+        }
+    }
+}
+
+#[tokio::test]
+async fn pause_waits_for_an_in_flight_tool_then_stops() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpointer: Arc<dyn RunCheckpointer> =
+        Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let control = crate::executor::RunControl::new();
+    let executor = AgentExecutor::new(
+        Arc::new(BlockingToolAgent),
+        vec![Arc::new(BlockingTool {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            completed: Arc::clone(&completed),
+        })],
+    )
+    .with_run_checkpointer(Arc::clone(&checkpointer), "thread")
+    .with_workspace_directory(root.path())
+    .unwrap()
+    .with_run_control(control.clone());
+
+    let run = tokio::spawn({
+        let executor = executor.clone_for_task();
+        async move { executor.invoke("go".to_string()).await }
+    });
+    started.notified().await;
+    control.request_pause();
+    assert!(
+        !completed.load(std::sync::atomic::Ordering::SeqCst),
+        "pause must not interrupt an in-flight tool"
+    );
+    release.notify_one();
+    let error = run.await.unwrap().unwrap_err();
+    assert!(error.is_paused(), "{error}");
+    assert!(
+        completed.load(std::sync::atomic::Ordering::SeqCst),
+        "the tool must finish before the run pauses"
+    );
+    assert!(checkpointer.load("thread").await.unwrap().is_some());
+
+    assert_eq!(executor.continue_run().await.unwrap(), "finished");
+}
+
+#[tokio::test]
+async fn strict_resume_restores_previous_tool_state() {
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let checkpointer: Arc<dyn RunCheckpointer> =
+        Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    let executor = AgentExecutor::new(
+        Arc::new(ResumeStateAgent {
+            interrupted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+        vec![Arc::new(StateRecordingTool {
+            state: Arc::new(std::sync::Mutex::new(0)),
+            seen: Arc::clone(&seen),
+        })],
+    )
+    .with_run_checkpointer(Arc::clone(&checkpointer), "thread")
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_strict_workspace();
+    assert!(executor.invoke("first".to_string()).await.is_err());
+    assert_eq!(*seen.lock().unwrap(), vec![0]);
+
+    // A fresh executor cannot recover in-memory state; resuming must fail
+    // instead of silently starting the tool at zero. The checkpoint is still
+    // at the interrupted step here.
+    let restarted = AgentExecutor::new(
+        Arc::new(ResumeStateAgent {
+            interrupted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }),
+        vec![Arc::new(StateRecordingTool {
+            state: Arc::new(std::sync::Mutex::new(0)),
+            seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })],
+    )
+    .with_run_checkpointer(checkpointer, "thread")
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_strict_workspace();
+    let error = restarted.invoke("resume".to_string()).await.unwrap_err();
+    assert!(error.to_string().contains("external state"), "{error}");
+
+    let answer = executor.invoke("resume".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![0, 1],
+        "the resumed run must see the tool state left by the interrupted run"
+    );
+}
+
+struct FailingRestoreTool {
+    state: Arc<std::sync::Mutex<i64>>,
+    seen: Arc<std::sync::Mutex<Vec<i64>>>,
+    fail_restore: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl BaseTool for FailingRestoreTool {
+    fn name(&self) -> &str {
+        "record"
+    }
+
+    fn description(&self) -> &str {
+        "records state; restore can fail on demand"
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        let mut state = self.state.lock().unwrap();
+        self.seen.lock().unwrap().push(*state);
+        *state += 1;
+        Ok(state.to_string())
+    }
+
+    fn supports_branch_isolation(&self) -> bool {
+        true
+    }
+
+    fn branch_instance(&self, _: &std::path::Path) -> Result<Arc<dyn BaseTool>, ToolError> {
+        Ok(Arc::new(Self {
+            state: Arc::new(std::sync::Mutex::new(0)),
+            seen: Arc::clone(&self.seen),
+            fail_restore: Arc::clone(&self.fail_restore),
+        }))
+    }
+
+    fn capture_state(&self, _: &std::path::Path) -> Result<Option<serde_json::Value>, ToolError> {
+        Ok(Some(
+            serde_json::json!({"value": *self.state.lock().unwrap()}),
+        ))
+    }
+
+    fn restore_state(
+        &self,
+        _: &std::path::Path,
+        state: &serde_json::Value,
+    ) -> Result<(), ToolError> {
+        if self.fail_restore.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ToolError::ExecutionFailed("restore failed".to_string()));
+        }
+        let value = state
+            .get("value")
+            .and_then(|value| value.as_i64())
+            .ok_or_else(|| ToolError::ExecutionFailed("missing value".to_string()))?;
+        *self.state.lock().unwrap() = value;
+        Ok(())
+    }
+}
+
+async fn assert_resume_releases_claim_on_state_failure(
+    store: Arc<dyn crate::resume::ResumeStore>,
+    root: &std::path::Path,
+) {
+    let managed = root.join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fail_restore = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let executor = AgentExecutor::new(
+        Arc::new(ResumeStateAgent {
+            interrupted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+        vec![Arc::new(FailingRestoreTool {
+            state: Arc::new(std::sync::Mutex::new(0)),
+            seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fail_restore: Arc::clone(&fail_restore),
+        })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::MemoryRunCheckpointer::new()) as Arc<dyn RunCheckpointer>,
+        "thread",
+    )
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_resume_store(Arc::clone(&store))
+    .with_strict_workspace();
+    assert!(executor.invoke("first".to_string()).await.is_err());
+
+    store
+        .save_pending(&crate::resume::PendingApproval {
+            tool_name: "record".to_string(),
+            arguments: serde_json::json!({}),
+            tool_id: "record-pending".to_string(),
+            inputs: HashMap::from([("input".to_string(), "resume".to_string())]),
+            steps: Vec::new(),
+            iteration: 1,
+            tool_calls_consumed: 1,
+            tokens_consumed: None,
+            run_id: None,
+            trace_id: None,
+            skip_tool: false,
+            applied_tool_calls: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    fail_restore.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = executor
+        .resume(crate::approval::ApprovalDecision::Allow)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("restore state"), "{error}");
+    assert!(
+        store.load_pending().await.unwrap().is_some(),
+        "a failed preparation must release the claimed approval"
+    );
+
+    fail_restore.store(false, std::sync::atomic::Ordering::SeqCst);
+    let retry = executor
+        .resume(crate::approval::ApprovalDecision::Allow)
+        .await;
+    assert!(
+        !matches!(retry, Ok(None)),
+        "the released approval must be retryable without waiting for the lease: {retry:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_releases_the_claim_when_tool_state_restore_fails() {
+    let memory: Arc<dyn crate::resume::ResumeStore> =
+        Arc::new(crate::resume::MemoryResumeStore::new());
+    let memory_root = tempfile::tempdir().unwrap();
+    assert_resume_releases_claim_on_state_failure(memory, memory_root.path()).await;
+
+    let file_root = tempfile::tempdir().unwrap();
+    let file: Arc<dyn crate::resume::ResumeStore> =
+        Arc::new(crate::resume::FileResumeStore::new(file_root.path().join("resume")).unwrap());
+    assert_resume_releases_claim_on_state_failure(file, file_root.path()).await;
+}
+
+#[tokio::test]
+async fn strict_stream_resume_restores_previous_tool_state() {
+    use futures_util::StreamExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let checkpointer: Arc<dyn RunCheckpointer> =
+        Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    let executor = AgentExecutor::new(
+        Arc::new(ResumeStateAgent {
+            interrupted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }),
+        vec![Arc::new(StateRecordingTool {
+            state: Arc::new(std::sync::Mutex::new(0)),
+            seen: Arc::clone(&seen),
+        })],
+    )
+    .with_run_checkpointer(Arc::clone(&checkpointer), "thread")
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_strict_workspace();
+    assert!(executor.invoke("first".to_string()).await.is_err());
+    assert_eq!(*seen.lock().unwrap(), vec![0]);
+
+    let mut stream = executor.stream("resume".to_string());
+    let mut errors = Vec::new();
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            errors.push(error.to_string());
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![0, 1],
+        "the streamed resume must see the interrupted tool state"
+    );
+}
+
+#[tokio::test]
+async fn noop_resume_keeps_previous_tool_state_and_restart_refuses_capture() {
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let adapter = Arc::new(crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap());
+    let checkpointer: Arc<dyn RunCheckpointer> =
+        Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    release.notify_one();
+    let executor = AgentExecutor::new(
+        Arc::new(BlockingAgent { started, release }),
+        vec![Arc::new(MutatingTool {
+            state: Arc::new(std::sync::Mutex::new(0)),
+        })],
+    )
+    .with_run_checkpointer(Arc::clone(&checkpointer), "thread")
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_strict_workspace();
+    assert!(executor.invoke("first".to_string()).await.is_err());
+
+    // No resume store and no pending operation: this must not replace the
+    // instances published by the completed step.
+    assert_eq!(
+        executor
+            .resume(crate::approval::ApprovalDecision::Allow)
+            .await
+            .unwrap(),
+        None
+    );
+    let snapshot = executor
+        .capture_environment_snapshot(&adapter, 0, "policy-v1", &work)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.tool_states[0].state["value"], 1);
+
+    // Simulate a process restart: same checkpoint/workspace, but a fresh
+    // executor has no in-memory instance association. Capture must refuse
+    // rather than silently report the new tool's initial state.
+    let restarted = AgentExecutor::new(
+        Arc::new(BlockingAgent {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }),
+        vec![Arc::new(MutatingTool {
+            state: Arc::new(std::sync::Mutex::new(0)),
+        })],
+    )
+    .with_run_checkpointer(checkpointer, "thread")
+    .with_workspace_directory(&work)
+    .unwrap()
+    .with_strict_workspace();
+    let error = restarted
+        .capture_environment_snapshot(&adapter, 0, "policy-v1", &work)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no rebound tool instances"),
+        "{error}"
+    );
+}
+
+#[test]
+fn adapter_snapshot_round_trips_tool_state() {
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("file.txt"), "v1").unwrap();
+    let adapter = crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap();
+    let entries = vec![crate::durable::ToolStateEntry {
+        tool: "stateful".to_string(),
+        state: serde_json::json!({"value": 7}),
+    }];
+    let snapshot = adapter
+        .capture_with_tool_state("run-1", 0, "policy", &work, entries.clone())
+        .unwrap();
+    assert_eq!(snapshot.tool_states, entries);
+    let loaded = adapter.load(&snapshot.id).unwrap();
+    assert_eq!(loaded, snapshot);
+    let destination = managed.join("restored");
+    adapter.restore(&snapshot, &destination).unwrap();
+    assert!(destination.join("file.txt").is_file());
+}
+
+#[tokio::test]
+async fn auto_capture_rejects_a_checkpoint_from_another_run() {
+    struct FinishAgent;
+    #[async_trait]
+    impl BaseAgent for FinishAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let work = managed.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let adapter = Arc::new(crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap());
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let executor = AgentExecutor::new(Arc::new(FinishAgent), vec![])
+        .with_workspace_directory(&work)
+        .unwrap()
+        .with_durable_journal(Arc::clone(&journal))
+        .with_durable_run_id("expected-run");
+    let config = AutoCaptureConfig::new(Arc::clone(&adapter), "policy-v1");
+    let state = AgentRunState {
+        run_id: Some("other-run".to_string()),
+        parent_run_id: None,
+        source_checkpoint_id: None,
+        inputs: HashMap::new(),
+        steps: Vec::new(),
+        iteration: 1,
+        tool_calls: 0,
+        tokens: None,
+        completed: false,
+        pending_actions: Vec::new(),
+        applied_tool_calls: Vec::new(),
+        task_constraints: Vec::new(),
+    };
+    let root_run = lc_callbacks::RunTree::new(
+        "auto-capture-source-check",
+        lc_callbacks::RunType::Chain,
+        serde_json::json!({}),
+    );
+    executor
+        .capture_auto_snapshot(&state, &config, &root_run)
+        .await
+        .unwrap();
+
+    let events = journal.events("expected-run").await.unwrap();
+    let failures: Vec<&serde_json::Value> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            crate::durable::RunEventKind::Custom { name, payload }
+                if name == "environment_snapshot_failed" =>
+            {
+                Some(payload)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{events:?}");
+    let error = failures[0]
+        .get("error")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    assert!(error.contains("does not match"), "{error}");
+    assert!(!events.iter().any(|event| matches!(
+        &event.event,
+        crate::durable::RunEventKind::Custom { name, .. } if name == "environment_snapshot"
+    )));
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn checkpointed_executor_with_a_symlinked_workspace_still_runs() {
+    struct OneActionAgent {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl BaseAgent for OneActionAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "x".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct Writer {
+        root: std::path::PathBuf,
+    }
+    #[async_trait]
+    impl BaseTool for Writer {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "writes into the workspace"
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            std::fs::write(self.root.join("written.txt"), input)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Ok("written".to_string())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(work.join("target_dir")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("target_dir", work.join("link")).unwrap();
+    #[cfg(windows)]
+    {
+        let link = work.join("link");
+        let target = work.join("target_dir");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ])
+            .status();
+        if !matches!(status, Ok(status) if status.success()) {
+            eprintln!("[skip] junction creation failed");
+            return;
+        }
+    }
+
+    let executor = AgentExecutor::new(
+        Arc::new(OneActionAgent {
+            calls: AtomicUsize::new(0),
+        }),
+        vec![Arc::new(Writer { root: work.clone() })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::MemoryRunCheckpointer::new()),
+        "thread",
+    )
+    .with_workspace_directory(&work)
+    .unwrap();
+
+    let answer = executor.invoke("go".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+}
+
+/// 0.36.0: a branch executor uses the restored branch workspace for
+/// checkpoint hashing and automatic capture, not the source workspace it was
+/// cloned from.
+#[tokio::test]
+async fn for_branch_workspace_rebinds_the_managed_directory() {
+    struct OneActionAgent;
+    #[async_trait]
+    impl BaseAgent for OneActionAgent {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".to_string(),
+                    tool_input: ToolInput::String {
+                        value: "x".to_string(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("call-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+    }
+
+    struct PathBoundTool {
+        root: std::path::PathBuf,
+    }
+    #[async_trait]
+    impl BaseTool for PathBoundTool {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "writes into its bound root"
+        }
+        fn supports_branch_isolation(&self) -> bool {
+            true
+        }
+        fn branch_instance(
+            &self,
+            workspace: &std::path::Path,
+        ) -> Result<Arc<dyn BaseTool>, ToolError> {
+            Ok(Arc::new(Self {
+                root: workspace.to_path_buf(),
+            }))
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            std::fs::write(self.root.join("marker.txt"), b"written")
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Ok("written".to_string())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let managed = root.path().join("managed");
+    let source = managed.join("source");
+    let branch_dir = managed.join("branch");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&branch_dir).unwrap();
+    let adapter = Arc::new(crate::durable::LocalWorkspaceAdapter::new(&managed).unwrap());
+    let journal: Arc<dyn crate::durable::RunJournal> =
+        Arc::new(crate::durable::MemoryRunJournal::new());
+    let executor = AgentExecutor::new(
+        Arc::new(OneActionAgent),
+        vec![Arc::new(PathBoundTool {
+            root: source.clone(),
+        })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::MemoryRunCheckpointer::new()),
+        "thread",
+    )
+    .with_workspace_directory(&source)
+    .unwrap()
+    .with_durable_journal(Arc::clone(&journal))
+    .with_durable_run_id("branch-run")
+    .with_auto_environment_capture(AutoCaptureConfig::new(Arc::clone(&adapter), "policy-v1"));
+
+    let branch = executor.for_branch_workspace(&branch_dir).unwrap();
+    assert_eq!(
+        branch.workspace_directory.as_deref(),
+        Some(branch_dir.canonicalize().unwrap().as_path()),
+        "the branch executor must adopt the restored workspace"
+    );
+
+    let answer = branch.invoke("go".to_string()).await.unwrap();
+    assert_eq!(answer, "done");
+    assert!(branch_dir.join("marker.txt").is_file());
+    assert!(
+        !source.join("marker.txt").exists(),
+        "the source workspace must stay untouched"
+    );
+
+    let events = journal.events("branch-run").await.unwrap();
+    let snapshot_ids: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.event {
+            crate::durable::RunEventKind::Custom { name, payload }
+                if name == "environment_snapshot" =>
+            {
+                payload
+                    .get("snapshot_id")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!snapshot_ids.is_empty(), "{events:?}");
+    let snapshot = adapter.load(&snapshot_ids[0]).unwrap();
+    let restored = managed.join("restored-branch");
+    adapter.restore(&snapshot, &restored).unwrap();
+    assert!(
+        restored.join("marker.txt").is_file(),
+        "the snapshot must be captured from the branch workspace"
     );
 }
 

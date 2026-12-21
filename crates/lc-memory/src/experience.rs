@@ -94,9 +94,73 @@ pub struct EvidenceRef {
     pub note: Option<String>,
 }
 
+/// Persisted experience schema version.
+pub const EXPERIENCE_SCHEMA_VERSION: u32 = 1;
+
+/// One recorded use of an experience version.
+///
+/// The framework does not infer usage: callers record it when they inject an
+/// experience into a run; the offline experiment runner records case-level
+/// uses of the validated group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperienceUsage {
+    /// Experience id.
+    pub experience_id: String,
+    /// Experience version.
+    pub version: u64,
+    /// Run that used it, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Experiment or regression case that used it, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    /// Record time (Unix ms).
+    pub used_at_ms: u64,
+}
+
+impl ExperienceUsage {
+    /// Records a run-level use.
+    pub fn for_run(
+        experience_id: impl Into<String>,
+        version: u64,
+        run_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            experience_id: experience_id.into(),
+            version,
+            run_id: Some(run_id.into()),
+            case_id: None,
+            used_at_ms: now_ms(),
+        }
+    }
+
+    /// Records a case-level use (experiment or regression).
+    pub fn for_case(
+        experience_id: impl Into<String>,
+        version: u64,
+        case_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            experience_id: experience_id.into(),
+            version,
+            run_id: None,
+            case_id: Some(case_id.into()),
+            used_at_ms: now_ms(),
+        }
+    }
+}
+
+fn default_experience_schema_version() -> u32 {
+    EXPERIENCE_SCHEMA_VERSION
+}
+
 /// One versioned experience record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExperienceRecord {
+    /// Schema version. Records written before 0.36.0 lack the field and load
+    /// as version 1.
+    #[serde(default = "default_experience_schema_version")]
+    pub schema_version: u32,
     /// Stable id shared by all versions.
     pub id: String,
     /// Version, starting at 1.
@@ -226,12 +290,29 @@ pub trait ExperienceStore: Send + Sync {
         scope: &ExperienceScope,
         limit: usize,
     ) -> Result<Vec<ExperienceRecord>, ExperienceError>;
+    /// Records that one version was used by a run or case.
+    ///
+    /// Repeated identical uses (same experience/version/run/case) are stored
+    /// once.
+    async fn record_usage(&self, usage: ExperienceUsage) -> Result<(), ExperienceError>;
+    /// Lists recorded uses for one version, oldest first.
+    async fn usages(&self, id: &str, version: u64)
+        -> Result<Vec<ExperienceUsage>, ExperienceError>;
+    /// Lists every stored version, sorted by id then version.
+    async fn list_all(&self) -> Result<Vec<ExperienceRecord>, ExperienceError>;
+    /// Inserts a record without overwriting an existing id/version.
+    ///
+    /// Returns `true` when inserted and `false` when that version already
+    /// exists. Used by import; normal lifecycle writes go through the
+    /// transition methods.
+    async fn import_record(&self, record: ExperienceRecord) -> Result<bool, ExperienceError>;
 }
 
 /// Process-local store for tests and single-process applications.
 #[derive(Default)]
 pub struct MemoryExperienceStore {
     records: Mutex<HashMap<String, Vec<ExperienceRecord>>>,
+    usages: Mutex<HashMap<(String, u64), Vec<ExperienceUsage>>>,
 }
 
 impl MemoryExperienceStore {
@@ -337,17 +418,40 @@ impl ExperienceStore for MemoryExperienceStore {
         version: u64,
         expected_revision: u64,
     ) -> Result<ExperienceRecord, ExperienceError> {
-        self.mutate(id, version, expected_revision, |record| {
-            if record.state != ExperienceState::Validated {
-                return Err(ExperienceError::InvalidTransition(format!(
-                    "cannot activate from {:?}",
-                    record.state
-                )));
+        let mut records = self.records.lock().await;
+        let versions = records
+            .get_mut(id)
+            .ok_or_else(|| ExperienceError::NotFound(id.to_string()))?;
+        let target = versions
+            .iter()
+            .position(|record| record.version == version)
+            .ok_or_else(|| ExperienceError::NotFound(format!("{id} v{version}")))?;
+        if versions[target].revision != expected_revision {
+            return Err(ExperienceError::Conflict {
+                expected: expected_revision,
+                found: versions[target].revision,
+            });
+        }
+        if versions[target].state != ExperienceState::Validated {
+            return Err(ExperienceError::InvalidTransition(format!(
+                "cannot activate from {:?}",
+                versions[target].state
+            )));
+        }
+        // One active version per experience: activating a revision retires the
+        // previous active version instead of returning both to callers.
+        for (index, record) in versions.iter_mut().enumerate() {
+            if index != target && record.state == ExperienceState::Active {
+                record.state = ExperienceState::Invalidated;
+                record.reason = Some(format!("superseded by version {version}"));
+                record.revision += 1;
             }
-            record.state = ExperienceState::Active;
-            Ok(())
-        })
-        .await
+        }
+        let record = &mut versions[target];
+        record.state = ExperienceState::Active;
+        record.reason = None;
+        record.revision += 1;
+        Ok(record.clone())
     }
 
     async fn invalidate(
@@ -411,12 +515,17 @@ impl ExperienceStore for MemoryExperienceStore {
                 "revoked experience cannot be revised".to_string(),
             ));
         }
-        let version = versions
+        let latest = versions
             .iter()
             .map(|record| record.version)
             .max()
-            .unwrap_or(0)
-            + 1;
+            .unwrap_or(0);
+        if from_version != latest {
+            return Err(ExperienceError::InvalidTransition(format!(
+                "revise must start from the latest version (v{latest})"
+            )));
+        }
+        let version = latest + 1;
         let record = new_record(
             id.to_string(),
             version,
@@ -463,20 +572,93 @@ impl ExperienceStore for MemoryExperienceStore {
         limit: usize,
     ) -> Result<Vec<ExperienceRecord>, ExperienceError> {
         let records = self.records.lock().await;
-        let mut matches: Vec<ExperienceRecord> = records
+        // Keep only the newest active version per experience id, even if old
+        // data still contains multiple active versions.
+        let mut latest: HashMap<String, ExperienceRecord> = HashMap::new();
+        for record in records
             .values()
             .flatten()
             .filter(|record| record.state == ExperienceState::Active)
             .filter(|record| record.scope.matches(scope))
-            .cloned()
-            .collect();
+        {
+            match latest.get(&record.id) {
+                Some(existing) if existing.version >= record.version => {}
+                _ => {
+                    latest.insert(record.id.clone(), record.clone());
+                }
+            }
+        }
+        let mut matches: Vec<ExperienceRecord> = latest.into_values().collect();
         sort_experience(&mut matches);
         matches.truncate(limit);
         Ok(matches)
     }
+
+    async fn record_usage(&self, usage: ExperienceUsage) -> Result<(), ExperienceError> {
+        let mut usages = self.usages.lock().await;
+        let entry = usages
+            .entry((usage.experience_id.clone(), usage.version))
+            .or_default();
+        if !entry
+            .iter()
+            .any(|existing| existing.run_id == usage.run_id && existing.case_id == usage.case_id)
+        {
+            entry.push(usage);
+        }
+        Ok(())
+    }
+
+    async fn usages(
+        &self,
+        id: &str,
+        version: u64,
+    ) -> Result<Vec<ExperienceUsage>, ExperienceError> {
+        let mut usages = self
+            .usages
+            .lock()
+            .await
+            .get(&(id.to_string(), version))
+            .cloned()
+            .unwrap_or_default();
+        usages.sort_by_key(|usage| usage.used_at_ms);
+        Ok(usages)
+    }
+
+    async fn list_all(&self) -> Result<Vec<ExperienceRecord>, ExperienceError> {
+        let mut records: Vec<ExperienceRecord> = self
+            .records
+            .lock()
+            .await
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        sort_experience(&mut records);
+        Ok(records)
+    }
+
+    async fn import_record(&self, record: ExperienceRecord) -> Result<bool, ExperienceError> {
+        let mut records = self.records.lock().await;
+        let versions = records.entry(record.id.clone()).or_default();
+        if versions
+            .iter()
+            .any(|existing| existing.version == record.version)
+        {
+            return Ok(false);
+        }
+        versions.push(record);
+        Ok(true)
+    }
 }
 
 /// Single-process, single-machine file store.
+///
+/// One record per version is written through a fsynced temp file and rename.
+/// Mutations are serialized by an in-process lock per directory; this is a
+/// **single-process CAS** guarantee. Across processes, creates and imports use
+/// hard-link publication and do not overwrite an existing version, but
+/// concurrent mutations of the same record are not coordinated. Run one writer
+/// process per directory when CAS semantics matter.
 ///
 /// One JSON file per `(id, version)`. Operations are serialized by an in-process
 /// mutex; this backend does not provide cross-process CAS.
@@ -510,6 +692,9 @@ impl FileExperienceStore {
         let dir = dir.canonicalize().map_err(|error| {
             ExperienceError::Backend(format!("canonicalize {}: {error}", dir.display()))
         })?;
+        std::fs::create_dir_all(dir.join("usages")).map_err(|error| {
+            ExperienceError::Backend(format!("create {}: {error}", dir.join("usages").display()))
+        })?;
         let lock = directory_lock(&dir);
         Ok(Self { dir, lock })
     }
@@ -518,12 +703,25 @@ impl FileExperienceStore {
         self.dir.join(format!("{}-v{version}.json", encode_id(id)))
     }
 
+    fn usage_path(&self, id: &str, version: u64) -> PathBuf {
+        self.dir
+            .join("usages")
+            .join(format!("{}-v{version}.jsonl", encode_id(id)))
+    }
+
     async fn read(
         &self,
         id: &str,
         version: u64,
     ) -> Result<Option<ExperienceRecord>, ExperienceError> {
-        read_record(&self.path(id, version)).await
+        read_record(&self.path(id, version))
+            .await
+            .map_err(|error| match error {
+                ExperienceError::Backend(message) => {
+                    ExperienceError::Backend(format!("read experience {id} v{version}: {message}"))
+                }
+                other => other,
+            })
     }
 
     async fn write(&self, record: &ExperienceRecord) -> Result<(), ExperienceError> {
@@ -536,12 +734,20 @@ impl FileExperienceStore {
         ));
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|error| ExperienceError::Backend(error.to_string()))?;
-        tokio::fs::write(&tmp, &bytes).await.map_err(|error| {
-            ExperienceError::Backend(format!("write {}: {error}", tmp.display()))
+        write_synced(&tmp, &bytes).await.map_err(|error| {
+            ExperienceError::Backend(format!(
+                "write experience {} v{} to {}: {error}",
+                record.id,
+                record.version,
+                tmp.display()
+            ))
         })?;
         tokio::fs::rename(&tmp, &path).await.map_err(|error| {
             ExperienceError::Backend(format!("publish {}: {error}", path.display()))
-        })
+        })?;
+        sync_parent_dir(&path)
+            .await
+            .map_err(|error| ExperienceError::Backend(format!("sync {}: {error}", path.display())))
     }
 
     async fn mutate<F>(
@@ -569,6 +775,31 @@ impl FileExperienceStore {
         record.revision += 1;
         self.write(&record).await?;
         Ok(record)
+    }
+
+    async fn scan_versions(&self, id: &str) -> Result<Vec<u64>, ExperienceError> {
+        let mut entries = tokio::fs::read_dir(&self.dir).await.map_err(|error| {
+            ExperienceError::Backend(format!("read {}: {error}", self.dir.display()))
+        })?;
+        let prefix = format!("{}-v", encode_id(id));
+        let mut versions = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| ExperienceError::Backend(error.to_string()))?
+        {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(rest) = name.strip_prefix(&prefix) {
+                if let Some(version) = rest.strip_suffix(".json") {
+                    if let Ok(version) = version.parse::<u64>() {
+                        versions.push(version);
+                    }
+                }
+            }
+        }
+        versions.sort_unstable();
+        Ok(versions)
     }
 }
 
@@ -635,17 +866,41 @@ impl ExperienceStore for FileExperienceStore {
         version: u64,
         expected_revision: u64,
     ) -> Result<ExperienceRecord, ExperienceError> {
-        self.mutate(id, version, expected_revision, |record| {
-            if record.state != ExperienceState::Validated {
-                return Err(ExperienceError::InvalidTransition(format!(
-                    "cannot activate from {:?}",
-                    record.state
-                )));
+        let _guard = self.lock.lock().await;
+        let mut record = self
+            .read(id, version)
+            .await?
+            .ok_or_else(|| ExperienceError::NotFound(format!("{id} v{version}")))?;
+        if record.revision != expected_revision {
+            return Err(ExperienceError::Conflict {
+                expected: expected_revision,
+                found: record.revision,
+            });
+        }
+        if record.state != ExperienceState::Validated {
+            return Err(ExperienceError::InvalidTransition(format!(
+                "cannot activate from {:?}",
+                record.state
+            )));
+        }
+        for other in self.scan_versions(id).await? {
+            if other == version {
+                continue;
             }
-            record.state = ExperienceState::Active;
-            Ok(())
-        })
-        .await
+            if let Some(mut previous) = self.read(id, other).await? {
+                if previous.state == ExperienceState::Active {
+                    previous.state = ExperienceState::Invalidated;
+                    previous.reason = Some(format!("superseded by version {version}"));
+                    previous.revision += 1;
+                    self.write(&previous).await?;
+                }
+            }
+        }
+        record.state = ExperienceState::Active;
+        record.reason = None;
+        record.revision += 1;
+        self.write(&record).await?;
+        Ok(record)
     }
 
     async fn invalidate(
@@ -706,8 +961,14 @@ impl ExperienceStore for FileExperienceStore {
                 "revoked experience cannot be revised".to_string(),
             ));
         }
-        let versions = self.versions(id).await?;
-        let version = versions.into_iter().max().unwrap_or(0) + 1;
+        let versions = self.scan_versions(id).await?;
+        let latest = versions.iter().copied().max().unwrap_or(0);
+        if from_version != latest {
+            return Err(ExperienceError::InvalidTransition(format!(
+                "revise must start from the latest version (v{latest})"
+            )));
+        }
+        let version = latest + 1;
         let record = new_record(
             id.to_string(),
             version,
@@ -730,28 +991,7 @@ impl ExperienceStore for FileExperienceStore {
     }
 
     async fn versions(&self, id: &str) -> Result<Vec<u64>, ExperienceError> {
-        let mut entries = tokio::fs::read_dir(&self.dir).await.map_err(|error| {
-            ExperienceError::Backend(format!("read {}: {error}", self.dir.display()))
-        })?;
-        let prefix = format!("{}-v", encode_id(id));
-        let mut versions = Vec::new();
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|error| ExperienceError::Backend(error.to_string()))?
-        {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if let Some(rest) = name.strip_prefix(&prefix) {
-                if let Some(version) = rest.strip_suffix(".json") {
-                    if let Ok(version) = version.parse::<u64>() {
-                        versions.push(version);
-                    }
-                }
-            }
-        }
-        versions.sort_unstable();
-        Ok(versions)
+        self.scan_versions(id).await
     }
 
     async fn query_active(
@@ -762,7 +1002,7 @@ impl ExperienceStore for FileExperienceStore {
         let mut entries = tokio::fs::read_dir(&self.dir).await.map_err(|error| {
             ExperienceError::Backend(format!("read {}: {error}", self.dir.display()))
         })?;
-        let mut matches = Vec::new();
+        let mut matches: HashMap<String, ExperienceRecord> = HashMap::new();
         while let Some(entry) = entries
             .next_entry()
             .await
@@ -774,18 +1014,252 @@ impl ExperienceStore for FileExperienceStore {
             }
             if let Some(record) = read_record(&path).await? {
                 if record.state == ExperienceState::Active && record.scope.matches(scope) {
-                    matches.push(record);
+                    match matches.get(&record.id) {
+                        Some(existing) if existing.version >= record.version => {}
+                        _ => {
+                            matches.insert(record.id.clone(), record);
+                        }
+                    }
                 }
             }
         }
+        let mut matches: Vec<ExperienceRecord> = matches.into_values().collect();
         sort_experience(&mut matches);
         matches.truncate(limit);
         Ok(matches)
     }
+
+    async fn record_usage(&self, usage: ExperienceUsage) -> Result<(), ExperienceError> {
+        use tokio::io::AsyncWriteExt;
+
+        let _guard = self.lock.lock().await;
+        let existing = self
+            .read_usages(&usage.experience_id, usage.version)
+            .await?;
+        if existing
+            .iter()
+            .any(|item| item.run_id == usage.run_id && item.case_id == usage.case_id)
+        {
+            return Ok(());
+        }
+        let path = self.usage_path(&usage.experience_id, usage.version);
+        let line = serde_json::to_string(&usage)
+            .map_err(|error| ExperienceError::Backend(error.to_string()))?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await
+            .map_err(|error| {
+                ExperienceError::Backend(format!(
+                    "open usage log {} for {} v{}: {error}",
+                    path.display(),
+                    usage.experience_id,
+                    usage.version
+                ))
+            })?;
+        file.write_all(line.as_bytes()).await.map_err(|error| {
+            ExperienceError::Backend(format!(
+                "append usage log {} for {} v{}: {error}",
+                path.display(),
+                usage.experience_id,
+                usage.version
+            ))
+        })?;
+        file.write_all(b"\n").await.map_err(|error| {
+            ExperienceError::Backend(format!(
+                "append usage log terminator {} for {} v{}: {error}",
+                path.display(),
+                usage.experience_id,
+                usage.version
+            ))
+        })?;
+        file.sync_all().await.map_err(|error| {
+            ExperienceError::Backend(format!(
+                "sync usage log {} for {} v{}: {error}",
+                path.display(),
+                usage.experience_id,
+                usage.version
+            ))
+        })?;
+        sync_parent_dir(&path).await.map_err(|error| {
+            ExperienceError::Backend(format!("sync usage directory {}: {error}", path.display()))
+        })
+    }
+
+    async fn usages(
+        &self,
+        id: &str,
+        version: u64,
+    ) -> Result<Vec<ExperienceUsage>, ExperienceError> {
+        self.read_usages(id, version).await
+    }
+
+    async fn list_all(&self) -> Result<Vec<ExperienceRecord>, ExperienceError> {
+        let mut entries = tokio::fs::read_dir(&self.dir).await.map_err(|error| {
+            ExperienceError::Backend(format!("read {}: {error}", self.dir.display()))
+        })?;
+        let mut records = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| ExperienceError::Backend(error.to_string()))?
+        {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(record) = read_record(&path).await? {
+                records.push(record);
+            }
+        }
+        sort_experience(&mut records);
+        Ok(records)
+    }
+
+    async fn import_record(&self, record: ExperienceRecord) -> Result<bool, ExperienceError> {
+        let _guard = self.lock.lock().await;
+        let path = self.path(&record.id, record.version);
+        if self.read(&record.id, record.version).await?.is_some() {
+            return Ok(false);
+        }
+        let tmp = self.dir.join(format!(
+            ".{}-v{}.{}.tmp",
+            encode_id(&record.id),
+            record.version,
+            unique_suffix()
+        ));
+        let bytes = serde_json::to_vec_pretty(&record)
+            .map_err(|error| ExperienceError::Backend(error.to_string()))?;
+        write_synced(&tmp, &bytes).await.map_err(|error| {
+            ExperienceError::Backend(format!(
+                "write import {} for {} v{}: {error}",
+                tmp.display(),
+                record.id,
+                record.version
+            ))
+        })?;
+        let published = tokio::fs::hard_link(&tmp, &path).await;
+        let _ = tokio::fs::remove_file(&tmp).await;
+        match published {
+            Ok(()) => {
+                sync_parent_dir(&path).await.map_err(|error| {
+                    ExperienceError::Backend(format!("sync imported {}: {error}", path.display()))
+                })?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(ExperienceError::Backend(format!(
+                "publish import {} for {} v{}: {error}",
+                path.display(),
+                record.id,
+                record.version
+            ))),
+        }
+    }
+}
+
+impl FileExperienceStore {
+    async fn read_usages(
+        &self,
+        id: &str,
+        version: u64,
+    ) -> Result<Vec<ExperienceUsage>, ExperienceError> {
+        let path = self.usage_path(id, version);
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(ExperienceError::Backend(format!(
+                    "read usage log {} for {id} v{version}: {error}",
+                    path.display()
+                )))
+            }
+        };
+        let mut usages = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let usage: ExperienceUsage = serde_json::from_str(line).map_err(|error| {
+                ExperienceError::Backend(format!(
+                    "parse usage log {} line {} for {id} v{version}: {error}",
+                    path.display(),
+                    index + 1
+                ))
+            })?;
+            usages.push(usage);
+        }
+        usages.sort_by_key(|usage| usage.used_at_ms);
+        Ok(usages)
+    }
+}
+
+/// Result of importing an experience JSONL file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExperienceImportSummary {
+    /// New versions.
+    pub inserted: usize,
+    /// Identical versions that already existed.
+    pub existing: usize,
+    /// Same id/version with different content; the stored record is unchanged.
+    pub conflicts: usize,
+}
+
+/// Serializes every stored version as one JSON object per line.
+pub async fn export_experience_jsonl(
+    store: &dyn ExperienceStore,
+) -> Result<String, ExperienceError> {
+    let mut output = String::new();
+    for record in store.list_all().await? {
+        let line = serde_json::to_string(&record)
+            .map_err(|error| ExperienceError::Backend(error.to_string()))?;
+        output.push_str(&line);
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+/// Imports versions from JSONL without overwriting existing id/versions.
+pub async fn import_experience_jsonl(
+    store: &dyn ExperienceStore,
+    jsonl: &str,
+) -> Result<ExperienceImportSummary, ExperienceError> {
+    let mut summary = ExperienceImportSummary::default();
+    for (index, line) in jsonl.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: ExperienceRecord = serde_json::from_str(line).map_err(|error| {
+            ExperienceError::Backend(format!("parse experience line {}: {error}", index + 1))
+        })?;
+        if record.schema_version > EXPERIENCE_SCHEMA_VERSION {
+            return Err(ExperienceError::Backend(format!(
+                "unsupported experience schema version {} on line {}",
+                record.schema_version,
+                index + 1
+            )));
+        }
+        if let Some(existing) = store.get(&record.id, record.version).await? {
+            if existing == record {
+                summary.existing += 1;
+            } else {
+                summary.conflicts += 1;
+            }
+            continue;
+        }
+        if store.import_record(record).await? {
+            summary.inserted += 1;
+        } else {
+            summary.existing += 1;
+        }
+    }
+    Ok(summary)
 }
 
 fn new_record(id: String, version: u64, draft: ExperienceDraft) -> ExperienceRecord {
     ExperienceRecord {
+        schema_version: EXPERIENCE_SCHEMA_VERSION,
         id,
         version,
         revision: 0,
@@ -810,9 +1284,20 @@ fn sort_experience(records: &mut [ExperienceRecord]) {
 
 async fn read_record(path: &Path) -> Result<Option<ExperienceRecord>, ExperienceError> {
     match tokio::fs::read(path).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
-            ExperienceError::Backend(format!("parse {}: {error}", path.display()))
-        }),
+        Ok(bytes) => {
+            let record: ExperienceRecord = serde_json::from_slice(&bytes).map_err(|error| {
+                ExperienceError::Backend(format!("parse {}: {error}", path.display()))
+            })?;
+            if record.schema_version > EXPERIENCE_SCHEMA_VERSION {
+                return Err(ExperienceError::Backend(format!(
+                    "unsupported experience schema version {} in {} (supported {})",
+                    record.schema_version,
+                    path.display(),
+                    EXPERIENCE_SCHEMA_VERSION
+                )));
+            }
+            Ok(Some(record))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(ExperienceError::Backend(format!(
             "read {}: {error}",
@@ -843,6 +1328,29 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+async fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut file = tokio::fs::File::create(path).await?;
+    file.write_all(bytes).await?;
+    file.sync_all().await
+}
+
+async fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let directory = tokio::fs::File::open(parent).await?;
+            directory.sync_all().await?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 // Keep the crate-level uuid dependency optional-free by using a tiny local
@@ -1006,6 +1514,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn activating_a_revision_retires_the_previous_active_version() {
+        let store = MemoryExperienceStore::new();
+        let v1 = active(&store, "project-a").await;
+        let v2 = store
+            .revise(
+                &v1.id,
+                v1.version,
+                "pin Rust 1.90",
+                scope("project-a"),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let evidence = EvidenceRef {
+            reference: "ci:msrv".to_string(),
+            note: None,
+        };
+        let v2 = store
+            .attach_evidence(&v2.id, v2.version, evidence, v2.revision)
+            .await
+            .unwrap();
+        let v2 = store
+            .validate(&v2.id, v2.version, v2.revision)
+            .await
+            .unwrap();
+        let v2 = store
+            .activate(&v2.id, v2.version, v2.revision)
+            .await
+            .unwrap();
+        assert_eq!(v2.version, 2);
+
+        let old = store.get(&v1.id, v1.version).await.unwrap().unwrap();
+        assert_eq!(old.state, ExperienceState::Invalidated);
+        assert!(old.reason.unwrap().contains("superseded"));
+
+        let active_records = store.query_active(&scope("project-a"), 10).await.unwrap();
+        assert_eq!(active_records.len(), 1);
+        assert_eq!(active_records[0].version, 2);
+    }
+
+    #[tokio::test]
+    async fn revise_requires_the_latest_version() {
+        let store = MemoryExperienceStore::new();
+        let v1 = active(&store, "project-a").await;
+        store
+            .revise(
+                &v1.id,
+                v1.version,
+                "pin Rust 1.90",
+                scope("project-a"),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let error = store
+            .revise(
+                &v1.id,
+                v1.version,
+                "stale revision",
+                scope("project-a"),
+                Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ExperienceError::InvalidTransition(_)),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn separate_store_instances_share_the_revision_cas_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("experience");
@@ -1034,5 +1613,187 @@ mod tests {
         let stored = first.get(&record.id, 1).await.unwrap().unwrap();
         assert_eq!(stored.revision, 1);
         assert_eq!(stored.evidence.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn records_carry_a_schema_version_and_old_records_default_to_one() {
+        let store = MemoryExperienceStore::new();
+        let record = store
+            .create_candidate(ExperienceDraft {
+                content: "pin 1.85".to_string(),
+                scope: scope("project-a"),
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(record.schema_version, EXPERIENCE_SCHEMA_VERSION);
+
+        let mut value = serde_json::to_value(&record).unwrap();
+        value.as_object_mut().unwrap().remove("schema_version");
+        let legacy: ExperienceRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.schema_version, 1);
+    }
+
+    #[tokio::test]
+    async fn usage_records_are_deduplicated_and_survive_reopen_and_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileExperienceStore::new(dir.path()).unwrap();
+        let record = store
+            .create_candidate(ExperienceDraft {
+                content: "pin 1.85".to_string(),
+                scope: scope("project-a"),
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let run_use = ExperienceUsage::for_run(record.id.clone(), 1, "run-1");
+        store.record_usage(run_use.clone()).await.unwrap();
+        store.record_usage(run_use).await.unwrap();
+        store
+            .record_usage(ExperienceUsage::for_case(record.id.clone(), 1, "case-1"))
+            .await
+            .unwrap();
+        let usages = store.usages(&record.id, 1).await.unwrap();
+        assert_eq!(usages.len(), 2, "{usages:?}");
+        assert!(usages
+            .iter()
+            .any(|usage| usage.run_id.as_deref() == Some("run-1")));
+        assert!(usages
+            .iter()
+            .any(|usage| usage.case_id.as_deref() == Some("case-1")));
+
+        let reopened = FileExperienceStore::new(dir.path()).unwrap();
+        assert_eq!(reopened.usages(&record.id, 1).await.unwrap().len(), 2);
+
+        let evidence = EvidenceRef {
+            reference: "ci:msrv".to_string(),
+            note: None,
+        };
+        let validated = reopened
+            .attach_evidence(&record.id, 1, evidence, 0)
+            .await
+            .unwrap();
+        let validated = reopened
+            .validate(&record.id, 1, validated.revision)
+            .await
+            .unwrap();
+        let active = reopened
+            .activate(&record.id, 1, validated.revision)
+            .await
+            .unwrap();
+        reopened
+            .revoke(&record.id, 1, "done", active.revision)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.usages(&record.id, 1).await.unwrap().len(),
+            2,
+            "usage history must survive revocation"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_import_round_trip_is_idempotent_and_reports_conflicts() {
+        let source = MemoryExperienceStore::new();
+        let mut created = Vec::new();
+        for suffix in ["a", "b"] {
+            created.push(
+                source
+                    .create_candidate(ExperienceDraft {
+                        content: format!("content for {suffix}"),
+                        scope: scope("project-a"),
+                        sources: Vec::new(),
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        let jsonl = export_experience_jsonl(&source).await.unwrap();
+        assert_eq!(jsonl.lines().count(), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = FileExperienceStore::new(dir.path()).unwrap();
+        let summary = import_experience_jsonl(&target, &jsonl).await.unwrap();
+        assert_eq!(summary.inserted, 2);
+        assert_eq!(summary.existing, 0);
+        assert_eq!(summary.conflicts, 0);
+        assert_eq!(target.list_all().await.unwrap().len(), 2);
+
+        let summary = import_experience_jsonl(&target, &jsonl).await.unwrap();
+        assert_eq!(summary.inserted, 0);
+        assert_eq!(summary.existing, 2);
+
+        let first = jsonl.lines().next().unwrap();
+        let original: ExperienceRecord = serde_json::from_str(first).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(first).unwrap();
+        value["content"] = serde_json::json!("changed content");
+        let changed = serde_json::to_string(&value).unwrap();
+        let summary = import_experience_jsonl(&target, &changed).await.unwrap();
+        assert_eq!(summary.conflicts, 1);
+        let stored = target
+            .get(&original.id, original.version)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.content, original.content);
+        assert_eq!(
+            created
+                .iter()
+                .filter(|record| record.content == stored.content)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_errors_include_the_record_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileExperienceStore::new(dir.path()).unwrap();
+        let record = store
+            .create_candidate(ExperienceDraft {
+                content: "pin 1.85".to_string(),
+                scope: scope("project-a"),
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let path = dir
+            .path()
+            .join(format!("{}-v1.json", encode_id(&record.id)));
+        std::fs::write(&path, b"not json").unwrap();
+        let error = store.get(&record.id, 1).await.unwrap_err().to_string();
+        assert!(error.contains(&record.id), "{error}");
+        assert!(error.contains("v1"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn file_store_rejects_future_schema_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileExperienceStore::new(dir.path()).unwrap();
+        let record = store
+            .create_candidate(ExperienceDraft {
+                content: "pin 1.85".to_string(),
+                scope: scope("project-a"),
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let path = dir
+            .path()
+            .join(format!("{}-v1.json", encode_id(&record.id)));
+        let mut value = serde_json::to_value(&record).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("schema_version".to_string(), serde_json::json!(999));
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let error = store.get(&record.id, 1).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported experience schema version"),
+            "{error}"
+        );
     }
 }

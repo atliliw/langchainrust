@@ -65,17 +65,30 @@ pub enum AgentError {
     #[error("Durable run already finished: {0}")]
     DurableRunFinished(String),
 
+    /// The run paused at a planning boundary and can be continued.
+    #[error("Run paused: {0}")]
+    Paused(String),
+
     /// Other error.
     #[error("Agent error: {0}")]
     Other(String),
 }
 
 impl AgentError {
+    /// Returns `true` when the run paused and can be continued.
+    pub fn is_paused(&self) -> bool {
+        match self {
+            Self::Paused(_) => true,
+            Self::BatchAborted { cause, .. } => cause.is_paused(),
+            _ => false,
+        }
+    }
+
     /// Returns `true` when a pause/resume condition is the root cause, including
     /// when a parallel batch wrapped it in [`AgentError::BatchAborted`].
     pub fn is_resume(&self) -> bool {
         match self {
-            Self::Resume(_) => true,
+            Self::Resume(_) | Self::Paused(_) => true,
             Self::BatchAborted { cause, .. } => cause.is_resume(),
             _ => false,
         }
@@ -272,6 +285,62 @@ pub use compaction::{
     estimate_step_tokens, CompactionConfig, CompactionStrategy, CompactionTrigger,
 };
 pub use constraints::{TaskConstraint, TaskConstraintSet, CONSTRAINT_STEP_TOOL};
+
+/// Cooperative pause/continue/constraint control for a running executor.
+///
+/// Pause is checked at planning boundaries; an in-flight tool batch finishes
+/// before the run pauses. The checkpoint is persisted before [`AgentError::Paused`]
+/// is returned, so [`AgentExecutor::continue_run`] can resume it.
+#[derive(Clone)]
+pub struct RunControl {
+    pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    constraints: Option<TaskConstraintSet>,
+}
+
+impl RunControl {
+    /// Creates a control with no shared constraint registry.
+    pub fn new() -> Self {
+        Self {
+            pause: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            constraints: None,
+        }
+    }
+
+    /// Shares `constraints` so updates become visible to the running executor.
+    pub fn with_task_constraints(mut self, constraints: TaskConstraintSet) -> Self {
+        self.constraints = Some(constraints);
+        self
+    }
+
+    /// Requests a pause at the next planning boundary.
+    pub fn request_pause(&self) {
+        self.pause.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Clears a pause request.
+    pub fn clear_pause(&self) {
+        self.pause.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a pause is requested.
+    pub fn is_pause_requested(&self) -> bool {
+        self.pause.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Adds or replaces a task constraint in the shared registry.
+    pub fn update_constraint(&self, constraint: TaskConstraint) -> Result<(), String> {
+        self.constraints
+            .as_ref()
+            .ok_or_else(|| "run control has no shared task constraints".to_string())?
+            .update(constraint)
+    }
+}
+
+impl Default for RunControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 pub use engine::{AgentExecutor, AutoCaptureConfig};
 pub use file_memory_tool::{mount, FileMemoryTool};
 pub use run_checkpoint::{

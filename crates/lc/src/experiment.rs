@@ -8,13 +8,16 @@
 //! The report is descriptive. A small offline run is not evidence that a real
 //! model gains the same benefit.
 
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use lc_memory::{ExperienceRecord, ExperienceState};
+use lc_memory::{ExperienceRecord, ExperienceState, ExperienceStore, ExperienceUsage};
+use serde::{Deserialize, Serialize};
 
 /// One comparison condition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExperimentGroup {
     /// No experience injected.
     NoExperience,
@@ -85,6 +88,16 @@ pub struct ExperimentOutput {
     pub tokens: Option<u64>,
     /// Cost in USD, when known.
     pub cost_usd: Option<f64>,
+    /// Isolated workspace the agent ran in, when it used one. A business
+    /// verifier can inspect files/artifacts here.
+    pub workspace: Option<PathBuf>,
+}
+
+/// Application-defined business verification over a run result.
+pub trait ExperimentVerifier: Send + Sync {
+    /// Returns whether the business result is acceptable, or an evaluation
+    /// error (for example a command that could not run).
+    fn verify(&self, output: &ExperimentOutput) -> Result<bool, String>;
 }
 
 /// Agent used by the experiment. The factory must return a fresh instance for
@@ -119,15 +132,15 @@ pub struct ExperimentPlan {
 }
 
 /// One case/condition result.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaseResult {
     /// Case id.
     pub case_id: String,
     /// Condition.
     pub group: ExperimentGroup,
-    /// Whether the assertion passed.
+    /// Whether the assertion and any configured business verifier passed.
     pub passed: bool,
-    /// Agent failure, when it returned an error.
+    /// Agent or verifier failure, when it returned an error.
     pub error: Option<String>,
     /// Tool calls reported by the agent.
     pub tool_calls: usize,
@@ -135,10 +148,12 @@ pub struct CaseResult {
     pub tokens: Option<u64>,
     /// Cost, when known.
     pub cost_usd: Option<f64>,
+    /// Wall-clock duration of the run(s), in milliseconds.
+    pub elapsed_ms: u64,
 }
 
 /// Per-case comparison across the three conditions.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaseComparison {
     /// Case id.
     pub case_id: String,
@@ -158,7 +173,7 @@ pub struct CaseComparison {
 }
 
 /// Aggregate report.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentReport {
     /// Results, in case/group order.
     pub results: Vec<CaseResult>,
@@ -179,9 +194,98 @@ pub struct ExperimentReport {
     pub regressed: usize,
     /// Cases where incorrect experience turned pass into failure.
     pub negative_transfers: usize,
+    /// Non-fatal issues (for example a failed usage-record write).
+    pub warnings: Vec<String>,
+    /// Caller-recorded configuration (model, policy, temperature, limits).
+    pub config: BTreeMap<String, String>,
+    /// Number of repetitions per (case, condition).
+    pub repeats: usize,
 }
 
 impl ExperimentReport {
+    /// Renders a markdown report with the per-case matrix, errors, token and
+    /// cost totals, and the caveats.
+    pub fn to_markdown(&self) -> String {
+        let mut output =
+            String::from("| case | no experience | validated | incorrect | negative transfer |\n");
+        output.push_str("|---|---|---|---|---|\n");
+        for comparison in &self.comparisons {
+            output.push_str(&format!(
+                "| {} | {} | {} | {} | {} |\n",
+                comparison.case_id,
+                yes_no(comparison.no_experience),
+                yes_no(comparison.validated),
+                yes_no(comparison.incorrect),
+                yes_no(comparison.negative_transfer),
+            ));
+        }
+        output.push_str(&format!(
+            "\nTotals: none {}/{} · validated {}/{} · incorrect {}/{}\n",
+            self.passed[0], self.total, self.passed[1], self.total, self.passed[2], self.total
+        ));
+        output.push_str(&format!(
+            "Improved {} · regressed {} · negative transfers {} · errors {} · incomparable {}\n",
+            self.improved,
+            self.regressed,
+            self.negative_transfers,
+            self.errors.iter().sum::<usize>(),
+            self.incomparable
+        ));
+        let tokens: usize = self
+            .results
+            .iter()
+            .filter_map(|result| result.tokens)
+            .sum::<u64>() as usize;
+        let known_tokens = self
+            .results
+            .iter()
+            .filter(|result| result.tokens.is_some())
+            .count();
+        let cost: f64 = self
+            .results
+            .iter()
+            .filter_map(|result| result.cost_usd)
+            .sum();
+        let known_cost = self
+            .results
+            .iter()
+            .filter(|result| result.cost_usd.is_some())
+            .count();
+        output.push_str(&format!(
+            "Tokens: {tokens} across {known_tokens}/{} results · cost: ${cost:.6} across {known_cost}/{} results\n",
+            self.results.len(),
+            self.results.len()
+        ));
+        let errors: Vec<String> = self
+            .results
+            .iter()
+            .filter_map(|result| {
+                result.error.as_ref().map(|error| {
+                    format!("- {} / {}: {error}", result.case_id, result.group.label())
+                })
+            })
+            .collect();
+        if !errors.is_empty() {
+            output.push_str("\nErrors:\n");
+            output.push_str(&errors.join("\n"));
+            output.push('\n');
+        }
+        if !self.warnings.is_empty() {
+            output.push_str("\nWarnings:\n");
+            for warning in &self.warnings {
+                output.push_str(&format!("- {warning}\n"));
+            }
+        }
+        let caveats = self.caveats();
+        if !caveats.is_empty() {
+            output.push_str("\nCaveats:\n");
+            for caveat in caveats {
+                output.push_str(&format!("- {caveat}\n"));
+            }
+        }
+        output
+    }
+
     /// Human-readable warnings about what the report does not prove.
     pub fn caveats(&self) -> Vec<String> {
         let mut caveats = Vec::new();
@@ -211,10 +315,59 @@ impl ExperimentReport {
     }
 }
 
+fn merge_repeat(aggregate: &mut Option<CaseResult>, next: CaseResult) {
+    match aggregate {
+        None => *aggregate = Some(next),
+        Some(current) => {
+            current.passed &= next.passed;
+            if current.error.is_none() {
+                current.error = next.error;
+            }
+            current.tool_calls += next.tool_calls;
+            current.tokens = match (current.tokens, next.tokens) {
+                (Some(left), Some(right)) => Some(left + right),
+                _ => None,
+            };
+            current.cost_usd = match (current.cost_usd, next.cost_usd) {
+                (Some(left), Some(right)) => Some(left + right),
+                _ => None,
+            };
+            current.elapsed_ms += next.elapsed_ms;
+        }
+    }
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
 /// Runs a plan over `cases` using `factory`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ExperimentRunner {
     plan: ExperimentPlan,
+    usage_store: Option<Arc<dyn ExperienceStore>>,
+    experience_store: Option<Arc<dyn ExperienceStore>>,
+    verifiers: HashMap<String, Arc<dyn ExperimentVerifier>>,
+    config: BTreeMap<String, String>,
+    repeats: usize,
+}
+
+impl std::fmt::Debug for ExperimentRunner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExperimentRunner")
+            .field("plan", &self.plan)
+            .field("usage_store", &self.usage_store.is_some())
+            .field("experience_store", &self.experience_store.is_some())
+            .field("verifiers", &self.verifiers.len())
+            .field("config", &self.config)
+            .field("repeats", &self.repeats)
+            .finish()
+    }
 }
 
 impl ExperimentRunner {
@@ -232,7 +385,60 @@ impl ExperimentRunner {
                 record.id, record.version, record.state
             ));
         }
-        Ok(Self { plan })
+        Ok(Self {
+            plan,
+            usage_store: None,
+            experience_store: None,
+            verifiers: HashMap::new(),
+            config: BTreeMap::new(),
+            repeats: 1,
+        })
+    }
+
+    /// Registers a business verifier for one case id.
+    ///
+    /// The verifier runs after the text assertion and can inspect the workspace
+    /// recorded in [`ExperimentOutput::workspace`].
+    pub fn with_verifier(
+        mut self,
+        case_id: impl Into<String>,
+        verifier: Arc<dyn ExperimentVerifier>,
+    ) -> Self {
+        self.verifiers.insert(case_id.into(), verifier);
+        self
+    }
+
+    /// Records the configuration used for the experiment (model, policy,
+    /// limits). It is reported verbatim and not interpreted by the runner.
+    pub fn with_config(mut self, config: BTreeMap<String, String>) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Runs each (case, condition) this many times. A result passes only when
+    /// every repetition passes; tokens, cost, tool calls and elapsed time are
+    /// summed. Default 1.
+    pub fn with_repeats(mut self, repeats: usize) -> Self {
+        self.repeats = repeats.max(1);
+        self
+    }
+
+    /// Records which cases used each validated experience, and re-reads the
+    /// validated records from this store before the run.
+    ///
+    /// If a record was revoked, invalidated or removed after the runner was
+    /// built, the validated group is reported as an execution error instead of
+    /// using the stale copy.
+    pub fn with_usage_store(mut self, store: Arc<dyn ExperienceStore>) -> Self {
+        self.usage_store = Some(Arc::clone(&store));
+        self.experience_store = Some(store);
+        self
+    }
+
+    /// Re-reads validated records from this store before the run.
+    pub fn with_experience_store(mut self, store: Arc<dyn ExperienceStore>) -> Self {
+        self.experience_store = Some(store);
+        self
     }
 
     /// Runs only `Split::Test` cases. `Train`/`Validation` cases are ignored.
@@ -253,6 +459,14 @@ impl ExperimentRunner {
         let mut improved = 0;
         let mut regressed = 0;
         let mut negative_transfers = 0;
+        let mut warnings = Vec::new();
+
+        if self.experience_store.is_none() && !self.plan.validated.is_empty() {
+            warnings.push(
+                "no experience store configured: validated records are treated as fixed offline fixtures and are not re-checked"
+                    .to_string(),
+            );
+        }
 
         for case in &test_cases {
             let mut group_passed = [false; 3];
@@ -265,22 +479,116 @@ impl ExperimentRunner {
             .into_iter()
             .enumerate()
             {
-                let experiences = match group {
-                    ExperimentGroup::NoExperience => &[][..],
-                    ExperimentGroup::ValidatedExperience => &self.plan.validated[..],
-                    ExperimentGroup::IncorrectExperience => &self.plan.incorrect[..],
-                };
-                let result = match factory.create(group, &case.case_id) {
-                    Ok(agent) => match agent.run(&case.input, experiences).await {
-                        Ok(output) => CaseResult {
+                let mut group_validated = self.plan.validated.clone();
+                let mut validated_error = None;
+                if group == ExperimentGroup::ValidatedExperience {
+                    // Re-read immediately before handing the records to the
+                    // agent: an earlier group (or an earlier case) may have
+                    // revoked them.
+                    if let Some(store) = &self.experience_store {
+                        let mut resolved = Vec::new();
+                        for record in &self.plan.validated {
+                            match store.get(&record.id, record.version).await {
+                                Ok(Some(current)) if current.state == ExperienceState::Active => {
+                                    resolved.push(current)
+                                }
+                                Ok(Some(current)) => {
+                                    validated_error = Some(format!(
+                                        "validated experience {} v{} is {:?}, not active",
+                                        record.id, record.version, current.state
+                                    ));
+                                    break;
+                                }
+                                Ok(None) => {
+                                    validated_error = Some(format!(
+                                        "validated experience {} v{} no longer exists",
+                                        record.id, record.version
+                                    ));
+                                    break;
+                                }
+                                Err(error) => {
+                                    validated_error = Some(format!(
+                                        "failed to reload validated experience {} v{}: {error}",
+                                        record.id, record.version
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(error) = &validated_error {
+                            warnings.push(format!("case {}: {error}", case.case_id));
+                        } else {
+                            group_validated = resolved;
+                        }
+                    }
+                    if let Some(error) = &validated_error {
+                        let result = CaseResult {
                             case_id: case.case_id.clone(),
                             group,
-                            passed: (case.assertion)(&output.answer),
-                            error: None,
-                            tool_calls: output.tool_calls,
-                            tokens: output.tokens,
-                            cost_usd: output.cost_usd,
-                        },
+                            passed: false,
+                            error: Some(error.clone()),
+                            tool_calls: 0,
+                            tokens: None,
+                            cost_usd: None,
+                            elapsed_ms: 0,
+                        };
+                        group_error[index] = true;
+                        errors[index] += 1;
+                        results.push(result);
+                        continue;
+                    }
+                }
+                let experiences = match group {
+                    ExperimentGroup::NoExperience => &[][..],
+                    ExperimentGroup::ValidatedExperience => &group_validated[..],
+                    ExperimentGroup::IncorrectExperience => &self.plan.incorrect[..],
+                };
+                let mut factory_succeeded = false;
+                let mut aggregate: Option<CaseResult> = None;
+                for _ in 0..self.repeats.max(1) {
+                    let started = std::time::Instant::now();
+                    let created = factory.create(group, &case.case_id);
+                    let result = match created {
+                        Ok(agent) => {
+                            factory_succeeded = true;
+                            match agent.run(&case.input, experiences).await {
+                                Ok(output) => {
+                                    let mut passed = (case.assertion)(&output.answer);
+                                    let mut error = None;
+                                    if let Some(verifier) = self.verifiers.get(&case.case_id) {
+                                        match verifier.verify(&output) {
+                                            Ok(verified) => passed &= verified,
+                                            Err(verifier_error) => {
+                                                passed = false;
+                                                error = Some(format!(
+                                                    "business verifier failed: {verifier_error}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    CaseResult {
+                                        case_id: case.case_id.clone(),
+                                        group,
+                                        passed,
+                                        error,
+                                        tool_calls: output.tool_calls,
+                                        tokens: output.tokens,
+                                        cost_usd: output.cost_usd,
+                                        elapsed_ms: 0,
+                                    }
+                                }
+                                Err(error) => CaseResult {
+                                    case_id: case.case_id.clone(),
+                                    group,
+                                    passed: false,
+                                    error: Some(error),
+                                    tool_calls: 0,
+                                    tokens: None,
+                                    cost_usd: None,
+                                    elapsed_ms: 0,
+                                },
+                            }
+                        }
                         Err(error) => CaseResult {
                             case_id: case.case_id.clone(),
                             group,
@@ -289,18 +597,40 @@ impl ExperimentRunner {
                             tool_calls: 0,
                             tokens: None,
                             cost_usd: None,
+                            elapsed_ms: 0,
                         },
-                    },
-                    Err(error) => CaseResult {
-                        case_id: case.case_id.clone(),
-                        group,
-                        passed: false,
-                        error: Some(error),
-                        tool_calls: 0,
-                        tokens: None,
-                        cost_usd: None,
-                    },
-                };
+                    };
+                    let mut result = result;
+                    result.elapsed_ms = started.elapsed().as_millis() as u64;
+                    merge_repeat(&mut aggregate, result);
+                }
+                if factory_succeeded && group == ExperimentGroup::ValidatedExperience {
+                    if let Some(store) = &self.usage_store {
+                        for record in &group_validated {
+                            if let Err(error) = store
+                                .record_usage(ExperienceUsage::for_case(
+                                    record.id.clone(),
+                                    record.version,
+                                    case.case_id.clone(),
+                                ))
+                                .await
+                            {
+                                log::warn!(
+                                    target: "lc::experiment",
+                                    "failed to record experience usage for {} v{} case {}: {error}",
+                                    record.id,
+                                    record.version,
+                                    case.case_id
+                                );
+                                warnings.push(format!(
+                                    "failed to record usage for {} v{} case {}: {error}",
+                                    record.id, record.version, case.case_id
+                                ));
+                            }
+                        }
+                    }
+                }
+                let result = aggregate.expect("at least one repetition");
                 if result.passed {
                     passed[index] += 1;
                 }
@@ -347,6 +677,9 @@ impl ExperimentRunner {
             improved,
             regressed,
             negative_transfers,
+            warnings,
+            config: self.config.clone(),
+            repeats: self.repeats,
         }
     }
 }
@@ -555,6 +888,7 @@ mod tests {
                 tool_calls: self.tool_calls,
                 tokens: Some(10),
                 cost_usd: None,
+                workspace: None,
             })
         }
     }
@@ -577,6 +911,7 @@ mod tests {
 
     fn record(state: ExperienceState) -> ExperienceRecord {
         ExperienceRecord {
+            schema_version: crate::EXPERIENCE_SCHEMA_VERSION,
             id: "exp-1".to_string(),
             version: 1,
             revision: 0,
@@ -618,6 +953,515 @@ mod tests {
         assert_eq!(report.improved, 1);
         assert_eq!(report.negative_transfers, 1);
         assert_eq!(report.caveats().len(), 2);
+        let markdown = report.to_markdown();
+        assert!(markdown.contains("| improve |"), "{markdown}");
+        assert!(markdown.contains("Totals: none 1/2"), "{markdown}");
+        assert!(markdown.contains("Caveats:"), "{markdown}");
+    }
+
+    #[tokio::test]
+    async fn runner_records_validated_experience_usages() {
+        let store = Arc::new(lc_memory::MemoryExperienceStore::new());
+        let active = stored_active(&store).await;
+        let runner = ExperimentRunner::new(ExperimentPlan {
+            validated: vec![active.clone()],
+            incorrect: vec![record(ExperienceState::Active)],
+        })
+        .unwrap()
+        .with_usage_store(Arc::clone(&store) as Arc<dyn ExperienceStore>);
+        let cases = vec![
+            case("c1", "task", ExperimentSplit::Test),
+            case("c2", "harm", ExperimentSplit::Test),
+        ];
+        let _ = runner.run(&cases, &Factory).await;
+        let usages = store.usages(&active.id, active.version).await.unwrap();
+        assert_eq!(usages.len(), 2, "{usages:?}");
+        assert!(usages.iter().all(|usage| usage.run_id.is_none()));
+        assert!(usages
+            .iter()
+            .any(|usage| usage.case_id.as_deref() == Some("c1")));
+        assert!(usages
+            .iter()
+            .any(|usage| usage.case_id.as_deref() == Some("c2")));
+    }
+
+    async fn stored_active(store: &lc_memory::MemoryExperienceStore) -> ExperienceRecord {
+        let candidate = store
+            .create_candidate(crate::ExperienceDraft {
+                content: "pin 1.85".to_string(),
+                scope: Default::default(),
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let with_evidence = store
+            .attach_evidence(
+                &candidate.id,
+                candidate.version,
+                crate::EvidenceRef {
+                    reference: "ci:msrv".to_string(),
+                    note: None,
+                },
+                candidate.revision,
+            )
+            .await
+            .unwrap();
+        let validated = store
+            .validate(&candidate.id, candidate.version, with_evidence.revision)
+            .await
+            .unwrap();
+        store
+            .activate(&candidate.id, candidate.version, validated.revision)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn revoked_experience_is_not_passed_to_agents() {
+        let store = Arc::new(lc_memory::MemoryExperienceStore::new());
+        let active = stored_active(&store).await;
+        let runner = ExperimentRunner::new(ExperimentPlan {
+            validated: vec![active.clone()],
+            incorrect: vec![record(ExperienceState::Active)],
+        })
+        .unwrap()
+        .with_usage_store(Arc::clone(&store) as Arc<dyn ExperienceStore>);
+        store
+            .revoke(&active.id, active.version, "revoked", active.revision)
+            .await
+            .unwrap();
+        let cases = vec![case("c1", "task", ExperimentSplit::Test)];
+        let report = runner.run(&cases, &Factory).await;
+        assert_eq!(report.errors[1], 1, "{report:?}");
+        assert_eq!(report.incomparable, 1);
+        assert!(
+            report.results.iter().any(|result| result.group
+                == ExperimentGroup::ValidatedExperience
+                && result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("not active"))),
+            "{:?}",
+            report.results
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("not active")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            store
+                .usages(&active.id, active.version)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a revoked experience must not be recorded as used"
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_during_one_case_stops_later_cases() {
+        struct RevokingAgent {
+            store: Arc<lc_memory::MemoryExperienceStore>,
+            id: String,
+            version: u64,
+            revision: u64,
+        }
+        #[async_trait]
+        impl ExperimentAgent for RevokingAgent {
+            async fn run(
+                &self,
+                input: &str,
+                _: &[ExperienceRecord],
+            ) -> Result<ExperimentOutput, String> {
+                self.store
+                    .revoke(&self.id, self.version, "revoked mid-run", self.revision)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(ExperimentOutput {
+                    answer: format!("{input}:fixed"),
+                    tool_calls: 0,
+                    tokens: Some(1),
+                    cost_usd: None,
+                    workspace: None,
+                })
+            }
+        }
+        struct Factory {
+            store: Arc<lc_memory::MemoryExperienceStore>,
+            id: String,
+            version: u64,
+            revision: u64,
+        }
+        impl ExperimentAgentFactory for Factory {
+            fn create(
+                &self,
+                group: ExperimentGroup,
+                _case_id: &str,
+            ) -> Result<Arc<dyn ExperimentAgent>, String> {
+                if group == ExperimentGroup::ValidatedExperience {
+                    Ok(Arc::new(RevokingAgent {
+                        store: Arc::clone(&self.store),
+                        id: self.id.clone(),
+                        version: self.version,
+                        revision: self.revision,
+                    }))
+                } else {
+                    Ok(Arc::new(ScriptedAgent {
+                        experience: false,
+                        incorrect: group == ExperimentGroup::IncorrectExperience,
+                        tool_calls: 0,
+                    }))
+                }
+            }
+        }
+
+        let store = Arc::new(lc_memory::MemoryExperienceStore::new());
+        let active = stored_active(&store).await;
+        let runner = ExperimentRunner::new(ExperimentPlan {
+            validated: vec![active.clone()],
+            incorrect: vec![record(ExperienceState::Active)],
+        })
+        .unwrap()
+        .with_usage_store(Arc::clone(&store) as Arc<dyn ExperienceStore>);
+        let factory = Factory {
+            store: Arc::clone(&store),
+            id: active.id.clone(),
+            version: active.version,
+            revision: active.revision,
+        };
+        let cases = vec![
+            case("c1", "task", ExperimentSplit::Test),
+            case("c2", "task", ExperimentSplit::Test),
+        ];
+        let report = runner.run(&cases, &factory).await;
+        let first = report
+            .results
+            .iter()
+            .find(|result| {
+                result.case_id == "c1" && result.group == ExperimentGroup::ValidatedExperience
+            })
+            .unwrap();
+        let second = report
+            .results
+            .iter()
+            .find(|result| {
+                result.case_id == "c2" && result.group == ExperimentGroup::ValidatedExperience
+            })
+            .unwrap();
+        assert!(first.error.is_none(), "{first:?}");
+        assert!(
+            second
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("not active")),
+            "{second:?}"
+        );
+        assert_eq!(report.errors[1], 1);
+        let usages = store.usages(&active.id, active.version).await.unwrap();
+        assert_eq!(usages.len(), 1, "only the first case used the record");
+    }
+
+    #[tokio::test]
+    async fn revocation_during_the_unexperienced_group_stops_the_validated_group() {
+        struct RevokingAgent {
+            store: Arc<lc_memory::MemoryExperienceStore>,
+            id: String,
+            version: u64,
+            revision: u64,
+        }
+        #[async_trait]
+        impl ExperimentAgent for RevokingAgent {
+            async fn run(
+                &self,
+                input: &str,
+                _: &[ExperienceRecord],
+            ) -> Result<ExperimentOutput, String> {
+                self.store
+                    .revoke(
+                        &self.id,
+                        self.version,
+                        "revoked before validated group",
+                        self.revision,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(ExperimentOutput {
+                    answer: format!("{input}:fixed"),
+                    tool_calls: 0,
+                    tokens: Some(1),
+                    cost_usd: None,
+                    workspace: None,
+                })
+            }
+        }
+        struct Factory {
+            store: Arc<lc_memory::MemoryExperienceStore>,
+            id: String,
+            version: u64,
+            revision: u64,
+        }
+        impl ExperimentAgentFactory for Factory {
+            fn create(
+                &self,
+                group: ExperimentGroup,
+                _case_id: &str,
+            ) -> Result<Arc<dyn ExperimentAgent>, String> {
+                match group {
+                    ExperimentGroup::NoExperience => Ok(Arc::new(RevokingAgent {
+                        store: Arc::clone(&self.store),
+                        id: self.id.clone(),
+                        version: self.version,
+                        revision: self.revision,
+                    })),
+                    _ => Ok(Arc::new(ScriptedAgent {
+                        experience: group == ExperimentGroup::ValidatedExperience,
+                        incorrect: group == ExperimentGroup::IncorrectExperience,
+                        tool_calls: 0,
+                    })),
+                }
+            }
+        }
+
+        let store = Arc::new(lc_memory::MemoryExperienceStore::new());
+        let active = stored_active(&store).await;
+        let runner = ExperimentRunner::new(ExperimentPlan {
+            validated: vec![active.clone()],
+            incorrect: vec![record(ExperienceState::Active)],
+        })
+        .unwrap()
+        .with_usage_store(Arc::clone(&store) as Arc<dyn ExperienceStore>);
+        let factory = Factory {
+            store: Arc::clone(&store),
+            id: active.id.clone(),
+            version: active.version,
+            revision: active.revision,
+        };
+        let cases = vec![case("c1", "task", ExperimentSplit::Test)];
+        let report = runner.run(&cases, &factory).await;
+        let validated = report
+            .results
+            .iter()
+            .find(|result| result.group == ExperimentGroup::ValidatedExperience)
+            .unwrap();
+        assert!(
+            validated
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("not active")),
+            "{validated:?}"
+        );
+        assert_eq!(report.errors[1], 1);
+        assert!(
+            store
+                .usages(&active.id, active.version)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the validated group never reached the agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_is_recorded_only_after_the_agent_is_created() {
+        struct FailingValidated;
+        impl ExperimentAgentFactory for FailingValidated {
+            fn create(
+                &self,
+                group: ExperimentGroup,
+                _case_id: &str,
+            ) -> Result<Arc<dyn ExperimentAgent>, String> {
+                if group == ExperimentGroup::ValidatedExperience {
+                    Err("factory down".to_string())
+                } else {
+                    Ok(Arc::new(ScriptedAgent {
+                        experience: false,
+                        incorrect: group == ExperimentGroup::IncorrectExperience,
+                        tool_calls: 0,
+                    }))
+                }
+            }
+        }
+
+        let store = Arc::new(lc_memory::MemoryExperienceStore::new());
+        let active = stored_active(&store).await;
+        let runner = ExperimentRunner::new(ExperimentPlan {
+            validated: vec![active.clone()],
+            incorrect: vec![record(ExperienceState::Active)],
+        })
+        .unwrap()
+        .with_usage_store(Arc::clone(&store) as Arc<dyn ExperienceStore>);
+        let cases = vec![case("c1", "task", ExperimentSplit::Test)];
+        let report = runner.run(&cases, &FailingValidated).await;
+        assert_eq!(report.errors[1], 1);
+        assert!(
+            store
+                .usages(&active.id, active.version)
+                .await
+                .unwrap()
+                .is_empty(),
+            "usage must not be recorded when the agent was never created"
+        );
+    }
+
+    #[tokio::test]
+    async fn business_verifier_and_text_assertion_both_gate_the_result() {
+        struct Agent {
+            workspace: std::path::PathBuf,
+        }
+        #[async_trait]
+        impl ExperimentAgent for Agent {
+            async fn run(
+                &self,
+                _: &str,
+                _: &[ExperienceRecord],
+            ) -> Result<ExperimentOutput, String> {
+                Ok(ExperimentOutput {
+                    answer: "ok".to_string(),
+                    tool_calls: 0,
+                    tokens: Some(1),
+                    cost_usd: None,
+                    workspace: Some(self.workspace.clone()),
+                })
+            }
+        }
+        struct Factory {
+            workspace: std::path::PathBuf,
+        }
+        impl ExperimentAgentFactory for Factory {
+            fn create(
+                &self,
+                _: ExperimentGroup,
+                _case_id: &str,
+            ) -> Result<Arc<dyn ExperimentAgent>, String> {
+                Ok(Arc::new(Agent {
+                    workspace: self.workspace.clone(),
+                }))
+            }
+        }
+        struct MarkerVerifier;
+        impl ExperimentVerifier for MarkerVerifier {
+            fn verify(&self, output: &ExperimentOutput) -> Result<bool, String> {
+                let workspace = output
+                    .workspace
+                    .as_deref()
+                    .ok_or_else(|| "agent did not report a workspace".to_string())?;
+                Ok(workspace.join("marker.txt").is_file())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ExperimentRunner::new(ExperimentPlan::default())
+            .unwrap()
+            .with_verifier("c1", Arc::new(MarkerVerifier))
+            .with_config(BTreeMap::from([(
+                "model".to_string(),
+                "scripted".to_string(),
+            )]))
+            .with_repeats(2);
+        let cases = vec![ExperimentCase {
+            case_id: "c1".to_string(),
+            family: "business".to_string(),
+            split: ExperimentSplit::Test,
+            input: "task".to_string(),
+            assertion: Arc::new(|answer: &str| answer == "ok"),
+        }];
+        let report = runner
+            .run(
+                &cases,
+                &Factory {
+                    workspace: dir.path().to_path_buf(),
+                },
+            )
+            .await;
+        assert_eq!(report.config["model"], "scripted");
+        assert_eq!(report.repeats, 2);
+        let validated = report
+            .results
+            .iter()
+            .find(|result| result.group == ExperimentGroup::ValidatedExperience)
+            .unwrap();
+        assert!(!validated.passed, "the workspace marker is absent");
+        assert_eq!(validated.tokens, Some(2), "repeats sum tokens");
+        assert_eq!(validated.tool_calls, 0);
+
+        std::fs::write(dir.path().join("marker.txt"), "ok").unwrap();
+        let report = runner
+            .run(
+                &cases,
+                &Factory {
+                    workspace: dir.path().to_path_buf(),
+                },
+            )
+            .await;
+        assert!(report
+            .results
+            .iter()
+            .all(|result| result.passed && result.error.is_none()));
+    }
+
+    #[tokio::test]
+    async fn repeats_require_every_run_to_pass() {
+        struct Alternating {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl ExperimentAgent for Alternating {
+            async fn run(
+                &self,
+                _: &str,
+                _: &[ExperienceRecord],
+            ) -> Result<ExperimentOutput, String> {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ExperimentOutput {
+                    answer: if call == 0 { "ok" } else { "no" }.to_string(),
+                    tool_calls: 1,
+                    tokens: Some(10),
+                    cost_usd: Some(0.001),
+                    workspace: None,
+                })
+            }
+        }
+        struct Factory {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ExperimentAgentFactory for Factory {
+            fn create(
+                &self,
+                _: ExperimentGroup,
+                _: &str,
+            ) -> Result<Arc<dyn ExperimentAgent>, String> {
+                Ok(Arc::new(Alternating {
+                    calls: Arc::clone(&self.calls),
+                }))
+            }
+        }
+        let runner = ExperimentRunner::new(ExperimentPlan::default())
+            .unwrap()
+            .with_repeats(2);
+        let cases = vec![ExperimentCase {
+            case_id: "c1".to_string(),
+            family: "repeat".to_string(),
+            split: ExperimentSplit::Test,
+            input: "task".to_string(),
+            assertion: Arc::new(|answer: &str| answer == "ok"),
+        }];
+        let report = runner
+            .run(
+                &cases,
+                &Factory {
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                },
+            )
+            .await;
+        let result = &report.results[0];
+        assert!(!result.passed);
+        assert_eq!(result.tool_calls, 2);
+        assert_eq!(result.tokens, Some(20));
+        assert_eq!(result.cost_usd, Some(0.002));
     }
 
     #[tokio::test]
@@ -635,6 +1479,7 @@ mod tests {
                     tool_calls: 0,
                     tokens: None,
                     cost_usd: None,
+                    workspace: None,
                 })
             }
         }

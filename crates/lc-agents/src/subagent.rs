@@ -59,6 +59,16 @@ pub struct SubagentConfig {
     /// Maximum nesting depth. Depth 0 is the first child; a subagent created
     /// with `depth >= max_depth` refuses to run.
     pub max_depth: usize,
+    /// Optional wall-clock deadline for the child call.
+    pub deadline: Option<std::time::Duration>,
+    /// Optional cancellation token checked before delegating and after return.
+    pub cancellation: Option<lc_core::runnables::CancellationToken>,
+    /// Require the child executor to declare an isolated managed workspace.
+    pub require_isolated_workspace: bool,
+    /// Reject the result when the child reports more tool calls than this.
+    pub max_tool_calls: Option<usize>,
+    /// Reject the result when the child reports more tokens than this.
+    pub max_tokens: Option<usize>,
 }
 
 impl SubagentConfig {
@@ -68,12 +78,47 @@ impl SubagentConfig {
             name: name.into(),
             description: description.into(),
             max_depth: 2,
+            deadline: None,
+            cancellation: None,
+            require_isolated_workspace: false,
+            max_tool_calls: None,
+            max_tokens: None,
         }
     }
 
     /// Sets the nesting depth cap.
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets a wall-clock deadline for the child call.
+    pub fn with_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Checks this token before delegating and after the child returns.
+    pub fn with_cancellation(mut self, token: lc_core::runnables::CancellationToken) -> Self {
+        self.cancellation = Some(token);
+        self
+    }
+
+    /// Requires the child executor to have a managed workspace.
+    pub fn require_isolated_workspace(mut self) -> Self {
+        self.require_isolated_workspace = true;
+        self
+    }
+
+    /// Rejects results above a tool-call budget (checked after the child run).
+    pub fn with_max_tool_calls(mut self, max_tool_calls: usize) -> Self {
+        self.max_tool_calls = Some(max_tool_calls);
+        self
+    }
+
+    /// Rejects results above a token budget (checked after the child run).
+    pub fn with_max_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_tokens = Some(max_tokens);
         self
     }
 }
@@ -317,6 +362,22 @@ impl SubagentTool {
                     _ => {}
                 }
             }
+            // A freshly spawned child has only `RunStarted`; only a child with
+            // real progress and no terminal event is an unknown-side-effect
+            // history that must not be replayed blindly.
+            if events.iter().any(|event| {
+                !matches!(event.event, crate::durable::RunEventKind::RunStarted { .. })
+            }) {
+                if let Some(parent) = &self.durable_parent {
+                    let _ = parent
+                        .finish_child(child, crate::durable::ChildStatus::Unknown, None)
+                        .await;
+                }
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subagent '{}' child run has no terminal state; refusing to replay an unknown side-effect history",
+                    self.config.name
+                )));
+            }
         }
 
         let spawn_step = if let Some(ctx) = &self.run_context {
@@ -373,6 +434,33 @@ impl SubagentTool {
             }
         };
 
+        if self
+            .config
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                let _ = parent
+                    .finish_child(child, crate::durable::ChildStatus::Unknown, None)
+                    .await;
+            }
+            return Err(ToolError::ExecutionFailed(format!(
+                "subagent '{}' was cancelled before delegation",
+                self.config.name
+            )));
+        }
+        if self.config.require_isolated_workspace && child.workspace_directory().is_none() {
+            if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                let _ = parent
+                    .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                    .await;
+            }
+            return Err(ToolError::ExecutionFailed(format!(
+                "subagent '{}' requires an isolated managed workspace",
+                self.config.name
+            )));
+        }
         if let Some(ctx) = &child_ctx {
             if let Err(error) = ctx.check_governor() {
                 if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
@@ -389,7 +477,40 @@ impl SubagentTool {
                 return Err(ToolError::ExecutionFailed(error.to_string()));
             }
         }
-        let output = match child.invoke(args.task).await {
+        let invoked = match self.config.deadline {
+            Some(deadline) => match tokio::time::timeout(deadline, child.invoke(args.task)).await {
+                Ok(result) => result,
+                Err(_) => {
+                    if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                        let _ = parent
+                            .finish_child(child, crate::durable::ChildStatus::Unknown, None)
+                            .await;
+                    }
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "subagent '{}' exceeded its deadline; side effects are unknown",
+                        self.config.name
+                    )));
+                }
+            },
+            None => child.invoke(args.task).await,
+        };
+        if self
+            .config
+            .cancellation
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                let _ = parent
+                    .finish_child(child, crate::durable::ChildStatus::Unknown, None)
+                    .await;
+            }
+            return Err(ToolError::ExecutionFailed(format!(
+                "subagent '{}' was cancelled during execution; side effects are unknown",
+                self.config.name
+            )));
+        }
+        let output = match invoked {
             Ok(output) => {
                 if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
                     if let Err(error) = parent
@@ -437,6 +558,27 @@ impl SubagentTool {
             }
         };
 
+        if let Some(metrics) = child.last_metrics() {
+            let tool_calls_exceeded = self
+                .config
+                .max_tool_calls
+                .is_some_and(|limit| metrics.tool_calls > limit);
+            let tokens_exceeded = self
+                .config
+                .max_tokens
+                .is_some_and(|limit| metrics.total_tokens.is_some_and(|tokens| tokens > limit));
+            if tool_calls_exceeded || tokens_exceeded {
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    let _ = parent
+                        .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                        .await;
+                }
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subagent '{}' exceeded its budget (tool_calls={}, tokens={:?})",
+                    self.config.name, metrics.tool_calls, metrics.total_tokens
+                )));
+            }
+        }
         if let Some(ctx) = &child_ctx {
             let name = self.config.name.clone();
             ctx.record_with(|| {
@@ -546,6 +688,112 @@ mod tests {
         let tool = SubagentTool::new(SubagentConfig::default(), echoing_factory());
         let err = tool.run("not json".to_string()).await.unwrap_err();
         assert!(matches!(err, ToolError::InvalidInput(_)));
+    }
+
+    #[tokio::test]
+    async fn rejects_a_child_without_an_isolated_workspace_when_required() {
+        let tool = SubagentTool::new(
+            SubagentConfig::default().require_isolated_workspace(),
+            echoing_factory(),
+        );
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("isolated managed workspace"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deadline_marks_side_effects_unknown() {
+        struct SlowAgent;
+        #[async_trait]
+        impl crate::BaseAgent for SlowAgent {
+            async fn plan(
+                &self,
+                _: &[AgentStep],
+                _: &HashMap<String, String>,
+                _: Option<&RunnableConfig>,
+            ) -> Result<AgentOutput, AgentError> {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(AgentOutput::Finish(AgentFinish::new("late", "")))
+            }
+        }
+        let factory: SubagentFactory =
+            Arc::new(|_| Ok(Arc::new(AgentExecutor::new(Arc::new(SlowAgent), vec![]))));
+        let tool = SubagentTool::new(
+            SubagentConfig::default().with_deadline(std::time::Duration::from_millis(10)),
+            factory,
+        );
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
+        assert!(error.to_string().contains("unknown"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn deadline_records_the_child_as_unknown_in_the_parent_journal() {
+        struct SlowAgent;
+        #[async_trait]
+        impl crate::BaseAgent for SlowAgent {
+            async fn plan(
+                &self,
+                _: &[AgentStep],
+                _: &HashMap<String, String>,
+                _: Option<&RunnableConfig>,
+            ) -> Result<AgentOutput, AgentError> {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(AgentOutput::Finish(AgentFinish::new("late", "")))
+            }
+        }
+        let factory: SubagentFactory =
+            Arc::new(|_| Ok(Arc::new(AgentExecutor::new(Arc::new(SlowAgent), vec![]))));
+        let journal: Arc<dyn crate::durable::RunJournal> =
+            Arc::new(crate::durable::MemoryRunJournal::new());
+        let parent = crate::durable::RunHandle::new(Arc::clone(&journal), "parent");
+        let tool = SubagentTool::new(
+            SubagentConfig::default().with_deadline(std::time::Duration::from_millis(10)),
+            factory,
+        )
+        .with_durable_parent(parent);
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
+        let events = journal.events("parent").await.unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event.event,
+                crate::durable::RunEventKind::ChildFinished {
+                    status: crate::durable::ChildStatus::Unknown,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_parent_prevents_delegation() {
+        let token = lc_core::runnables::CancellationToken::new();
+        token.cancel();
+        let tool = SubagentTool::new(
+            SubagentConfig::default().with_cancellation(token),
+            echoing_factory(),
+        );
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cancelled before delegation"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

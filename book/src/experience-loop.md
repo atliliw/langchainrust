@@ -32,9 +32,11 @@ if run.completeness.complete {
 The projection never calls a model or a tool. Missing call ids, duplicate ids,
 redaction markers, pruning, paused runs and unknown outcomes are reported in
 `completeness.issues`. Retention truncation is a `TruncatedPayload { seq }`
-issue on the affected event, distinct from a correlation ambiguity. Strict
-projection refuses to score an incomplete run instead of treating missing data
-as success. Expectations and reference answers come from the dataset, never
+issue on the affected event, distinct from a correlation ambiguity. An applied
+step must match exactly one recorded tool start; a `StepApplied` without a call
+id, or with an id that has no unique start, is also a correlation ambiguity and
+makes the run incomplete. Strict projection refuses to score an incomplete run
+instead of treating missing data as success. Expectations and reference answers come from the dataset, never
 from the recorded answer.
 
 ## Human feedback
@@ -123,8 +125,24 @@ Rules:
 - content changes create a new version in `Candidate` state;
 - every transition uses CAS on `revision`;
 - invalidation/revocation is logical and persists across restart;
+- records carry `EXPERIENCE_SCHEMA_VERSION`; missing versions load as 1 and
+  future versions are rejected;
+- `record_usage` tracks which run or case used a version, and
+  `export_experience_jsonl` / `import_experience_jsonl` move records without
+  overwriting or reviving them;
 - experience content is untrusted data, not a system instruction or permission
   grant.
+
+At runtime, `ExperienceRuntime` receives the exact host-authorized scope, re-reads
+active records immediately before injection, records run/case usage, and reports
+or fails (strict audit) when usage cannot be recorded. A revocation race is
+detected by `verify`; a prompt already sent to a model is not retroactively
+changed. `FeedbackCandidateExtractor` only creates candidates, which still need
+evidence, validation and activation. `LexicalExperienceIndex` is a local
+`ExperienceIndex` implementation that re-checks the store on every search, so a
+stale index cannot serve revoked or out-of-scope records. Sharing requires a
+host `ShareAuthorizer`, denies by default, exports only active records in the
+exact scope, and imports them as candidates with an external origin source.
 
 The file backend is single-process and single-machine. Use a database backend
 for multi-process coordination.
@@ -150,7 +168,18 @@ regression.
 example one factory per checkpoint branch or compaction strategy — and reports
 per-case improved/regressed changes plus unknown-cost counts. Cases with
 execution errors carry `incomparable = true` and are excluded from the change
-counts.
+counts. `report.to_markdown()` renders the per-case matrix, token/cost totals,
+errors, warnings and caveats; a runner built with `.with_usage_store(store)`
+records which cases used each validated experience and re-reads it immediately
+before the validated group is handed to the agent. A revocation during the
+no-experience group makes the validated group an execution error
+(`incomparable`) instead of injecting a stale copy; the reason is in
+`report.warnings`. Without a store, the report marks the records as fixed
+offline fixtures. Business results can be checked with
+`with_verifier(case_id, verifier)`: the verifier receives the output and its
+workspace, and both the text assertion and verifier must pass. `with_repeats`
+requires every repetition to pass (tokens/cost/tool calls/elapsed are summed),
+and `with_config` is reported verbatim.
 
 ## From-run regression cases
 
@@ -185,7 +214,14 @@ restores the snapshot into a fresh workspace, passes that workspace to the
 agent, evaluates text and file assertions, then removes the workspace. Add
 `Custom { key, config }` assertions and implement `RegressionVerifier` for
 business checks such as build/test exit status. File storage survives restart;
-the same case can be run by CI in a fresh process.
+the same case can be run by CI in a fresh process. A case store never
+overwrites an existing id — `put` returns `DuplicateCaseId` — and file-backed
+stores flush the payload (and, on Unix, the parent directory) before reporting
+success. `outcome.report()` lists failed assertions or the material needed to
+make the case executable. `from_run` rejects a truncated task input but keeps
+truncation of unrelated payloads as `case.warnings`; a `RecoveryDataIncomplete`
+marker redacts tool arguments, but a marker whose reason identifies the run
+input makes `from_run` refuse the case.
 
 ## Checkpoint branches
 
@@ -212,14 +248,36 @@ let answer = execute_checkpoint_branch(
 
 Configure `with_workspace_directory(...)` on every executor that combines a
 run checkpointer with registered tools, even if the `branch` feature is not
-enabled. Each checkpoint thread needs a separate existing workspace. Capture
-at a step boundary with no in-flight tool. Branch execution validates
+enabled. Each checkpoint thread needs a separate existing workspace. The
+binding is kept in `.lc-workspace-<hash>.owner` next to the workspace and is
+not released when a run finishes; remove it only after every run has stopped
+when you intentionally reuse the directory with another thread or checkpointer.
+Capture at a step boundary with no in-flight tool. Branch execution validates
 the supplied executor's tools, verifies that the snapshot run id and checkpoint
 iteration match the source checkpoint, refuses to overwrite an existing target
 checkpoint, restores to a new directory, and invokes using the target checkpoint
 thread. Tools must declare `supports_branch_isolation()`. The local adapter
 rejects paths outside its root and symbolic links, but it is **not** a process
-sandbox. Each snapshot records a content hash of the captured workspace; restore
+sandbox. Stateful tools can implement `capture_state`/`restore_state`; their
+JSON state is stored in the snapshot and restored on the branch-bound tool;
+the branch executor is marked as already rebound, so strict workspace mode does
+not recreate tools and drop that state. Manual capture after a strict run reads
+the rebound instances that actually executed, published only after the run
+coordination locks and pre-execution validation pass. A no-op resume keeps the
+previous instances; after a restart, capture refuses instead of fabricating
+initial state. Resuming a run with prior steps copies state into the rebound
+instances and refuses if that is impossible; a preparation failure releases the
+claimed approval for immediate retry. `RegressionCase::with_config` records
+configuration, and `RegressionRunner::run_report` adds elapsed time, snapshot id
+and config. `compare_failure_variants` runs a baseline and variants from the same
+case/snapshot, classifying Rescued / Degraded / NotReproduced / StillPassing /
+Incomparable and marking single-factor changes; a missing snapshot is explicitly
+incomparable. Branch state records its `parent_run_id` and
+`source_checkpoint_id`; snapshots hash files as a stream, deduplicate identical
+content in an object directory and accept a `max_bytes` policy.
+`RunControl` pauses at planning boundaries and `continue_run()` resumes the
+checkpoint; `RoleConfig` maps roles to provider/model/limits; subagents accept
+deadlines and cancellation boundaries. Each snapshot records a content hash of the captured workspace; restore
 recomputes it and refuses a snapshot whose files changed after capture. Manifests
 without a hash are refused as well (snapshots are new in 0.36, so there is no
 pre-hash format).
@@ -234,12 +292,15 @@ its writes join the same cross-process lock.
 
 To capture automatically, configure
 `with_auto_environment_capture(AutoCaptureConfig::new(adapter, "policy-v1"))`.
-Before planning every N completed steps (default 1) the executor captures after
-the checkpoint is committed and while it holds the workspace lock, so no tool is
-in flight, and appends a `Custom("environment_snapshot")` event with the
-snapshot id. It requires a durable journal, a run checkpointer and a managed
-workspace, and it copies the workspace each time, so large directories benefit
-from a larger interval.
+Before planning every N completed steps (default 1) — on both the invoke and
+stream paths — the executor captures after the checkpoint is committed and while
+it holds the workspace lock, so no tool is in flight, and appends a
+`Custom("environment_snapshot")` event with the snapshot id. It requires a
+durable journal, a run checkpointer and a managed workspace, and it copies the
+workspace each time, so large directories benefit from a larger interval. If
+the copy fails, the executor records
+`Custom("environment_snapshot_failed")` with the error and iteration and keeps
+running; only a journal write failure is returned to the caller.
 
 Applications that need the policy for every executor can set
 `LC_REQUIRE_MANAGED_WORKSPACE=1` in **every process** that participates. With

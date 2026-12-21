@@ -26,6 +26,7 @@ pub mod context_window;
 pub mod decay;
 /// 0.36.0: explicit, versioned experience records (separate from conversation memory).
 pub mod experience;
+pub mod experience_index;
 pub mod file_memory;
 pub mod persistent;
 pub mod semantic;
@@ -51,9 +52,12 @@ pub use context_manager::{ContextManager, ContextManagerBuilder, ReadStrategy, W
 pub use context_window::{ContextWindow, Strategy};
 pub use decay::{ForgetConfig, ForgettingCurve, ForgettingMemory};
 pub use experience::{
-    EvidenceRef, ExperienceDraft, ExperienceError, ExperienceRecord, ExperienceScope,
-    ExperienceState, ExperienceStore, FileExperienceStore, MemoryExperienceStore, SourceRef,
+    export_experience_jsonl, import_experience_jsonl, EvidenceRef, ExperienceDraft,
+    ExperienceError, ExperienceImportSummary, ExperienceRecord, ExperienceScope, ExperienceState,
+    ExperienceStore, ExperienceUsage, FileExperienceStore, MemoryExperienceStore, SourceRef,
+    EXPERIENCE_SCHEMA_VERSION,
 };
+pub use experience_index::{ExperienceIndex, LexicalExperienceIndex};
 pub use file_memory::{FileMemoryError, FileMemoryStore, MemoryEntry};
 pub use persistent::{MemoryData, PersistenceConfig, PersistentMemory};
 pub use semantic::{

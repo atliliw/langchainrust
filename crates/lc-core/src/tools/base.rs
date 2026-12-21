@@ -78,6 +78,32 @@ pub trait BaseTool: Send + Sync {
         )))
     }
 
+    /// Captures tool-owned state that is **not** stored in the workspace, so a
+    /// checkpoint branch can reproduce it (0.36.0).
+    ///
+    /// The default returns `None`: the tool has no external state. Stateful
+    /// test doubles (an in-memory database, a fake queue) can serialize their
+    /// state here; the snapshot stores it next to the workspace copy.
+    fn capture_state(&self, _workspace: &Path) -> Result<Option<serde_json::Value>, ToolError> {
+        Ok(None)
+    }
+
+    /// Restores state previously returned by [`capture_state`](Self::capture_state).
+    ///
+    /// Called on the branch-bound instance after the workspace has been
+    /// restored. The default refuses because silently ignoring external state
+    /// would make the branch look reproducible when it is not.
+    fn restore_state(
+        &self,
+        _workspace: &Path,
+        _state: &serde_json::Value,
+    ) -> Result<(), ToolError> {
+        Err(ToolError::ExecutionFailed(format!(
+            "tool '{}' does not restore external state",
+            self.name()
+        )))
+    }
+
     /// Executes the tool with its stable operation context.
     ///
     /// The default delegates to [`run`](Self::run), so an `Idempotent` tool that

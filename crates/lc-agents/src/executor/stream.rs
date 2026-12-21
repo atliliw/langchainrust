@@ -443,10 +443,15 @@ impl AgentExecutor {
                 let _ = tx.send(Err(error)).await;
                 return;
             }
+            if let Err(error) = task_executor.inherit_previous_tool_state_for_resume().await {
+                let _ = tx.send(Err(error)).await;
+                return;
+            }
             if let Err(error) = task_executor.mark_workspace_dirty() {
                 let _ = tx.send(Err(error)).await;
                 return;
             }
+            task_executor.publish_active_tool_instances();
             let mut intermediate_steps: Vec<AgentStep> = Vec::new();
             let mut inputs = HashMap::new();
             inputs.insert("input".to_string(), input.clone());
@@ -936,6 +941,8 @@ impl AgentExecutor {
                 if task_executor.run_checkpointer.is_some() && task_executor.thread_id.is_some() {
                     let state = AgentRunState {
                         run_id: Some(run_id.clone()),
+                        parent_run_id: None,
+                        source_checkpoint_id: None,
                         inputs: inputs.clone(),
                         steps: intermediate_steps.clone(),
                         iteration,
@@ -960,6 +967,56 @@ impl AgentExecutor {
                         .await;
                         return;
                     }
+                    if let Some(capture) = &task_executor.auto_capture {
+                        if iteration > 0 && iteration % capture.every_steps.max(1) == 0 {
+                            if let Err(error) = task_executor
+                                .capture_auto_snapshot(&state, capture, &root_run)
+                                .await
+                            {
+                                record_stream_paused(&task_executor, &root_run, &error.to_string())
+                                    .await;
+                                emit_stream_resume_error(
+                                    &tx,
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &hooks,
+                                    error,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                if task_executor
+                    .run_control
+                    .as_ref()
+                    .is_some_and(|control| control.is_pause_requested())
+                {
+                    if task_executor.run_checkpointer.is_none() {
+                        let _ = tx
+                            .send(Err(AgentError::Other(
+                                "pause requires a run checkpointer so the run can continue"
+                                    .to_string(),
+                            )))
+                            .await;
+                        return;
+                    }
+                    record_stream_paused(
+                        &task_executor,
+                        &root_run,
+                        "pause requested at planning boundary",
+                    )
+                    .await;
+                    let _ = tx
+                        .send(Err(AgentError::Paused(
+                            "run paused at a planning boundary; call continue_run".to_string(),
+                        )))
+                        .await;
+                    return;
                 }
 
                 // Budget gate: iteration-level (iteration count + wall-clock). Over the
@@ -1304,6 +1361,8 @@ impl AgentExecutor {
                         {
                             let state = AgentRunState {
                                 run_id: Some(run_id.clone()),
+                                parent_run_id: None,
+                                source_checkpoint_id: None,
                                 inputs: inputs.clone(),
                                 steps: intermediate_steps.clone(),
                                 iteration,
@@ -1550,6 +1609,8 @@ impl AgentExecutor {
                         {
                             let state = AgentRunState {
                                 run_id: Some(run_id.clone()),
+                                parent_run_id: None,
+                                source_checkpoint_id: None,
                                 inputs: inputs.clone(),
                                 steps: intermediate_steps.clone(),
                                 iteration,
@@ -2012,6 +2073,8 @@ async fn complete_stream_run_checkpoint(executor: &AgentExecutor, metrics: &Agen
     }
     let finished = AgentRunState {
         run_id: None,
+        parent_run_id: None,
+        source_checkpoint_id: None,
         inputs: HashMap::new(),
         steps: Vec::new(),
         iteration: 0,

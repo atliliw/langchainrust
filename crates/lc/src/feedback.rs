@@ -143,6 +143,8 @@ pub trait FeedbackStore: Send + Sync {
     async fn get(&self, feedback_id: &str) -> Result<Option<FeedbackRecord>, FeedbackError>;
     /// Lists records for a run, oldest first.
     async fn list_for_run(&self, run_id: &str) -> Result<Vec<FeedbackRecord>, FeedbackError>;
+    /// Lists every stored record, oldest first.
+    async fn list_all(&self) -> Result<Vec<FeedbackRecord>, FeedbackError>;
 }
 
 /// Process-local feedback store for tests.
@@ -187,6 +189,13 @@ impl FeedbackStore for MemoryFeedbackStore {
             .filter(|record| record.target.run_id() == run_id)
             .cloned()
             .collect();
+        sort_records(&mut records);
+        Ok(records)
+    }
+
+    async fn list_all(&self) -> Result<Vec<FeedbackRecord>, FeedbackError> {
+        let mut records: Vec<FeedbackRecord> =
+            self.records.lock().await.values().cloned().collect();
         sort_records(&mut records);
         Ok(records)
     }
@@ -235,33 +244,47 @@ impl FeedbackStore for FileFeedbackStore {
         ));
         let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|error| FeedbackError::Backend(error.to_string()))?;
-        tokio::fs::write(&tmp, &bytes)
+        crate::fs_atomic::write_synced(&tmp, &bytes)
             .await
             .map_err(|error| FeedbackError::Backend(format!("write {}: {error}", tmp.display())))?;
         // Hard-link is a no-replace publish: a concurrent writer that won the
         // race makes this fail, then we read and compare its record.
-        match tokio::fs::hard_link(&tmp, &path).await {
-            Ok(()) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
+        let published = crate::fs_atomic::publish_no_replace(&tmp, &path)
+            .await
+            .map_err(|error| {
+                FeedbackError::Backend(format!("publish {}: {error}", path.display()))
+            });
+        let _ = tokio::fs::remove_file(&tmp).await;
+        match published? {
+            true => {
+                crate::fs_atomic::sync_parent_dir(&path)
+                    .await
+                    .map_err(|error| {
+                        FeedbackError::Backend(format!("sync {}: {error}", path.display()))
+                    })?;
                 Ok(FeedbackWrite::Inserted(record))
             }
-            Err(_) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                match read_record(&path).await? {
-                    Some(existing) if same_content(&existing, &record) => {
-                        Ok(FeedbackWrite::Existing(existing))
-                    }
-                    Some(existing) => Ok(FeedbackWrite::Conflict(existing)),
-                    None => Err(FeedbackError::Backend(
-                        "feedback publish failed and no record exists".to_string(),
-                    )),
+            false => match read_record(&path).await? {
+                Some(existing) if same_content(&existing, &record) => {
+                    Ok(FeedbackWrite::Existing(existing))
                 }
-            }
+                Some(existing) => Ok(FeedbackWrite::Conflict(existing)),
+                None => Err(FeedbackError::Backend(
+                    "feedback publish failed and no record exists".to_string(),
+                )),
+            },
         }
     }
 
     async fn get(&self, feedback_id: &str) -> Result<Option<FeedbackRecord>, FeedbackError> {
-        read_record(&self.path(feedback_id)).await
+        read_record(&self.path(feedback_id))
+            .await
+            .map_err(|error| match error {
+                FeedbackError::Backend(message) => {
+                    FeedbackError::Backend(format!("read feedback {feedback_id}: {message}"))
+                }
+                other => other,
+            })
     }
 
     async fn list_for_run(&self, run_id: &str) -> Result<Vec<FeedbackRecord>, FeedbackError> {
@@ -287,6 +310,76 @@ impl FeedbackStore for FileFeedbackStore {
         sort_records(&mut records);
         Ok(records)
     }
+
+    async fn list_all(&self) -> Result<Vec<FeedbackRecord>, FeedbackError> {
+        let mut entries = tokio::fs::read_dir(&self.dir).await.map_err(|error| {
+            FeedbackError::Backend(format!("read {}: {error}", self.dir.display()))
+        })?;
+        let mut records = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| FeedbackError::Backend(error.to_string()))?
+        {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(record) = read_record(&path).await? {
+                records.push(record);
+            }
+        }
+        sort_records(&mut records);
+        Ok(records)
+    }
+}
+
+/// Result of importing a feedback JSONL file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FeedbackImportSummary {
+    /// New records.
+    pub inserted: usize,
+    /// Identical records that already existed.
+    pub existing: usize,
+    /// Same id with different content; the stored record is unchanged.
+    pub conflicts: usize,
+}
+
+/// Serializes every record as one JSON object per line.
+pub async fn export_feedback_jsonl(store: &dyn FeedbackStore) -> Result<String, FeedbackError> {
+    let mut output = String::new();
+    for record in store.list_all().await? {
+        let line = serde_json::to_string(&record)
+            .map_err(|error| FeedbackError::Backend(error.to_string()))?;
+        output.push_str(&line);
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+/// Imports records from JSONL without overwriting existing ids.
+///
+/// Target references are not re-validated against a journal: import the
+/// records into the same journal/retention context that produced them.
+pub async fn import_feedback_jsonl(
+    store: &dyn FeedbackStore,
+    jsonl: &str,
+) -> Result<FeedbackImportSummary, FeedbackError> {
+    let mut summary = FeedbackImportSummary::default();
+    for (index, line) in jsonl.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let record: FeedbackRecord = serde_json::from_str(line).map_err(|error| {
+            FeedbackError::Backend(format!("parse feedback line {}: {error}", index + 1))
+        })?;
+        match store.put_if_absent(record).await? {
+            FeedbackWrite::Inserted(_) => summary.inserted += 1,
+            FeedbackWrite::Existing(_) => summary.existing += 1,
+            FeedbackWrite::Conflict(_) => summary.conflicts += 1,
+        }
+    }
+    Ok(summary)
 }
 
 /// Feedback service with idempotent writes and approval-journal import.
@@ -852,5 +945,37 @@ mod tests {
         assert!(again
             .iter()
             .all(|write| matches!(write, FeedbackWrite::Existing(_))));
+    }
+
+    #[tokio::test]
+    async fn export_import_round_trip_is_idempotent_and_reports_conflicts() {
+        let source = MemoryFeedbackStore::new();
+        let record = FeedbackRecord::new(
+            "fb-1",
+            FeedbackTarget::Run {
+                run_id: "run-1".to_string(),
+            },
+            FeedbackKind::Comment,
+            serde_json::json!({"text": "pin 1.85"}),
+            "test",
+        );
+        source.put_if_absent(record).await.unwrap();
+        let jsonl = export_feedback_jsonl(&source).await.unwrap();
+        assert_eq!(jsonl.lines().count(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = FileFeedbackStore::new(dir.path()).unwrap();
+        let summary = import_feedback_jsonl(&target, &jsonl).await.unwrap();
+        assert_eq!(summary.inserted, 1);
+        let summary = import_feedback_jsonl(&target, &jsonl).await.unwrap();
+        assert_eq!(summary.existing, 1);
+
+        let mut value: serde_json::Value = serde_json::from_str(jsonl.trim()).unwrap();
+        value["raw_payload"]["text"] = serde_json::json!("different");
+        let changed = serde_json::to_string(&value).unwrap();
+        let summary = import_feedback_jsonl(&target, &changed).await.unwrap();
+        assert_eq!(summary.conflicts, 1);
+        let stored = target.get("fb-1").await.unwrap().unwrap();
+        assert_eq!(stored.raw_payload["text"], "pin 1.85");
     }
 }

@@ -71,11 +71,12 @@ pub mod react;
 pub mod reliable;
 pub mod resume;
 pub mod retry;
-pub mod streaming;
-mod structured;
 /// Subagent support: a child agent runs in a fresh context and returns only a
 /// structured summary (context isolation), unlike the shared-history
 /// orchestrators.
+pub mod roles;
+pub mod streaming;
+mod structured;
 pub mod subagent;
 pub mod task;
 pub mod types;
@@ -136,6 +137,7 @@ pub use resume::{FileResumeStore, MemoryResumeStore, PendingApproval, ResumeErro
 #[cfg(feature = "openai-server")]
 pub mod server;
 pub use retry::RetryConfig;
+pub use roles::{ModelLimits, RoleConfig, RoleConfigError, RoleModel};
 #[cfg(feature = "openai-server")]
 pub use server::{openai_compat_router, ChatBackend, ModelBackend};
 pub use subagent::{SubagentConfig, SubagentFactory, SubagentTool};

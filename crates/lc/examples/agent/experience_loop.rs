@@ -29,15 +29,15 @@ use langchainrust::agents::{
 };
 use langchainrust::core::runnables::RunnableConfig;
 use langchainrust::{
-    annotate_run, execute_checkpoint_branch, AgentExecutor, BaseTool, EnvironmentSnapshotRef,
-    EvidenceRef, ExperienceDraft, ExperienceScope, ExperienceStore, ExperimentAgent,
-    ExperimentAgentFactory, ExperimentCase, ExperimentGroup, ExperimentOutput, ExperimentPlan,
-    ExperimentRunner, ExperimentSplit, FeedbackError, FeedbackKind, FeedbackRecord,
-    FeedbackService, FeedbackTarget, FileRegressionCaseStore, LocalWorkspaceAdapter,
-    MemoryExperienceStore, MemoryFeedbackStore, MemoryRunJournal, RegressionAgent,
-    RegressionAgentFactory, RegressionAssertion, RegressionCase, RegressionCaseStore,
-    RegressionOutcome, RegressionRunner, RunEventKind, RunHandle, RunJournal, SourceRef,
-    StandardRegressionVerifier, ToolError, ToolExpectation,
+    annotate_run, execute_checkpoint_branch, export_experience_jsonl, import_experience_jsonl,
+    AgentExecutor, BaseTool, EnvironmentSnapshotRef, EvidenceRef, ExperienceDraft, ExperienceScope,
+    ExperienceStore, ExperienceUsage, ExperimentAgent, ExperimentAgentFactory, ExperimentCase,
+    ExperimentGroup, ExperimentOutput, ExperimentPlan, ExperimentRunner, ExperimentSplit,
+    FeedbackError, FeedbackKind, FeedbackRecord, FeedbackService, FeedbackTarget,
+    FileRegressionCaseStore, LocalWorkspaceAdapter, MemoryExperienceStore, MemoryFeedbackStore,
+    MemoryRunJournal, RegressionAgent, RegressionAgentFactory, RegressionAssertion, RegressionCase,
+    RegressionCaseStore, RegressionOutcome, RegressionRunner, RunEventKind, RunHandle, RunJournal,
+    SourceRef, StandardRegressionVerifier, ToolError, ToolExpectation,
 };
 
 const RUN_ID: &str = "run-42";
@@ -119,6 +119,7 @@ impl ExperimentAgent for ScriptedExperiment {
             tool_calls: 0,
             tokens: Some(3),
             cost_usd: None,
+            workspace: None,
         })
     }
 }
@@ -207,6 +208,8 @@ impl BaseTool for IsolatedTool {
 fn source_state() -> AgentRunState {
     AgentRunState {
         run_id: Some(RUN_ID.to_string()),
+        parent_run_id: None,
+        source_checkpoint_id: None,
         inputs: HashMap::from([(
             "input".to_string(),
             "build the checkout service".to_string(),
@@ -359,6 +362,24 @@ async fn run_demo() -> Result<(), Box<dyn Error>> {
         "  active for other   : {} (scope is exact)",
         experiences.query_active(&other_scope, 10).await?.len()
     );
+    experiences
+        .record_usage(ExperienceUsage::for_run(
+            active.id.clone(),
+            active.version,
+            RUN_ID,
+        ))
+        .await?;
+    println!(
+        "  usage for {:<6}: {} run(s)",
+        RUN_ID,
+        experiences.usages(&active.id, active.version).await?.len()
+    );
+    let jsonl = export_experience_jsonl(&experiences).await?;
+    let imported = import_experience_jsonl(&experiences, &jsonl).await?;
+    println!(
+        "  export/import      : inserted={} existing={} conflicts={}",
+        imported.inserted, imported.existing, imported.conflicts
+    );
 
     // 4. Three-group experiment --------------------------------------------
     section("[4]", "Offline experiment: none / validated / incorrect");
@@ -412,6 +433,7 @@ async fn run_demo() -> Result<(), Box<dyn Error>> {
     for caveat in report.caveats() {
         println!("  caveat             : {caveat}");
     }
+    println!("\n{}", report.to_markdown());
 
     // 5. Regression case ----------------------------------------------------
     section("[5]", "From-run regression case (file store, reopened)");
@@ -485,6 +507,7 @@ async fn run_demo() -> Result<(), Box<dyn Error>> {
     {
         RegressionOutcome::Passed { output } => {
             println!("  rerun              : passed, output={output:?}");
+            print!("{}", RegressionOutcome::Passed { output }.report());
         }
         other => return Err(format!("expected Passed, got {other:?}").into()),
     }

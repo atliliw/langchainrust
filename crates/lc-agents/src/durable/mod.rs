@@ -33,7 +33,10 @@ mod sqlite;
 #[cfg(test)]
 mod tests;
 
-pub use environment::{branch_state, EnvironmentError, EnvironmentSnapshot, LocalWorkspaceAdapter};
+pub use environment::{
+    branch_state, EnvironmentError, EnvironmentSnapshot, LocalWorkspaceAdapter, SnapshotPolicy,
+    SnapshotStorageUsage, ToolStateEntry,
+};
 pub use failpoint::{Failpoint, FailpointError, FailpointHook, NoFailpoints};
 pub use journal::{FileRunJournal, MemoryRunJournal};
 #[cfg(feature = "graph")]

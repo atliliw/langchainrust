@@ -12,11 +12,14 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 mod eval;
+mod experience;
 mod init;
 mod ledger;
+mod report;
 mod run;
 mod runs;
 mod serve;
+mod ui;
 
 #[derive(Parser)]
 #[command(
@@ -90,6 +93,115 @@ enum Command {
     Runs {
         #[command(subcommand)]
         command: RunsCommand,
+    },
+    /// Inspect, activate and revoke controlled experience (0.36.0).
+    Experience {
+        #[command(subcommand)]
+        command: ExperienceCommand,
+    },
+    /// Inspect feedback records (0.36.0).
+    Feedback {
+        #[command(subcommand)]
+        command: FeedbackCommand,
+    },
+    /// Render experiment/regression report JSON (0.36.0).
+    Report {
+        #[command(subcommand)]
+        command: ReportCommand,
+    },
+    /// Serve a minimal experience UI on 127.0.0.1 (0.36.0).
+    Ui {
+        /// Directory holding experience JSON files.
+        #[arg(long, default_value = "./experience")]
+        dir: PathBuf,
+        /// Port.
+        #[arg(long, default_value = "8090")]
+        port: u16,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReportCommand {
+    /// Render an ExperimentReport JSON as markdown.
+    Experiment {
+        /// JSON file produced from an ExperimentReport.
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Render a RegressionRunReport JSON.
+    Regression {
+        /// JSON file produced from a RegressionRunReport.
+        #[arg(long)]
+        input: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExperienceCommand {
+    /// Lists active experience, optionally filtered by project/user.
+    List {
+        /// Directory holding experience JSON files.
+        #[arg(long, default_value = "./experience")]
+        dir: PathBuf,
+        /// Exact project scope.
+        #[arg(long)]
+        project: Option<String>,
+        /// Exact user scope.
+        #[arg(long)]
+        user: Option<String>,
+        /// Include candidates/validated/revoked records.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Shows one version.
+    Show {
+        /// Experience id.
+        id: String,
+        /// Version.
+        version: u64,
+        /// Directory holding experience JSON files.
+        #[arg(long, default_value = "./experience")]
+        dir: PathBuf,
+    },
+    /// Activates a validated version.
+    Activate {
+        /// Experience id.
+        id: String,
+        /// Version.
+        version: u64,
+        /// Current CAS revision.
+        revision: u64,
+        /// Directory holding experience JSON files.
+        #[arg(long, default_value = "./experience")]
+        dir: PathBuf,
+    },
+    /// Revokes a version.
+    Revoke {
+        /// Experience id.
+        id: String,
+        /// Version.
+        version: u64,
+        /// Current CAS revision.
+        revision: u64,
+        /// Reason.
+        #[arg(long)]
+        reason: String,
+        /// Directory holding experience JSON files.
+        #[arg(long, default_value = "./experience")]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum FeedbackCommand {
+    /// Lists feedback for one run, or all feedback when --run is omitted.
+    List {
+        /// Directory holding feedback JSON files.
+        #[arg(long, default_value = "./feedback")]
+        dir: PathBuf,
+        /// Run id filter.
+        #[arg(long)]
+        run: Option<String>,
     },
 }
 
@@ -197,6 +309,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             LedgerCommand::Show { run_id, dir } => ledger::show(&dir, &run_id).await,
             LedgerCommand::Explain { run_id, dir } => ledger::explain(&dir, &run_id).await,
         },
+        Command::Experience { command } => match command {
+            ExperienceCommand::List {
+                dir,
+                project,
+                user,
+                all,
+            } => experience::list(&dir, project.as_deref(), user.as_deref(), all).await,
+            ExperienceCommand::Show { id, version, dir } => {
+                experience::show(&dir, &id, version).await
+            }
+            ExperienceCommand::Activate {
+                id,
+                version,
+                revision,
+                dir,
+            } => experience::activate(&dir, &id, version, revision).await,
+            ExperienceCommand::Revoke {
+                id,
+                version,
+                revision,
+                reason,
+                dir,
+            } => experience::revoke(&dir, &id, version, revision, &reason).await,
+        },
+        Command::Feedback { command } => match command {
+            FeedbackCommand::List { dir, run } => {
+                experience::feedback_list(&dir, run.as_deref()).await
+            }
+        },
+        Command::Report { command } => match command {
+            ReportCommand::Experiment { input } => report::experiment(&input),
+            ReportCommand::Regression { input } => report::regression(&input),
+        },
+        Command::Ui { dir, port } => ui::run(dir, port).await,
         Command::Runs { command } => match command {
             RunsCommand::List { dir } => runs::list(&dir).await,
             RunsCommand::Show { run_id, dir } => runs::show(&dir, &run_id).await,
@@ -245,6 +391,26 @@ mod tests {
         assert!(error.contains("model"));
         assert!(error.contains("agent"));
         assert!(error.contains("chain"));
+    }
+
+    #[test]
+    fn experience_and_report_commands_parse() {
+        assert!(Cli::try_parse_from(["lc", "experience", "list", "--project", "checkout"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "lc",
+            "experience",
+            "revoke",
+            "exp-1",
+            "1",
+            "2",
+            "--reason",
+            "wrong",
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["lc", "report", "experiment", "--input", "report.json",]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["lc", "ui", "--port", "8090"]).is_ok());
     }
 
     #[test]

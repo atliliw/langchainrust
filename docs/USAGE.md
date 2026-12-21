@@ -7080,8 +7080,10 @@ if run.completeness.complete {
 
 `annotate_run` 是只读投影，不调用模型或工具。call id 缺失/重复、裁剪、脱敏、
 暂停和未知结果都会写进 `completeness.issues`；保留策略造成的截断是发生事件上的
-`TruncatedPayload { seq }`，与 `AmbiguousCorrelation` 分开。严格投影在这些情况下
-返回 `NotEvaluable`，不会把缺失数据当成成功。
+`TruncatedPayload { seq }`，与 `AmbiguousCorrelation` 分开。已执行的
+`StepApplied` 还必须唯一匹配一条 `ToolStarted`：没有 call id，或 call id 找不到
+唯一开始事件时，记为 `AmbiguousCorrelation`，整个运行判为不完整。严格投影在这些
+情况下返回 `NotEvaluable`，不会把缺失数据当成成功。
 
 ### 10.2 人类反馈
 
@@ -7144,7 +7146,31 @@ record = store.activate(&record.id, record.version, record.revision).await?;
 
 `query_active` 只返回 `Active`；scope 精确匹配；内容修改产生新的候选版本；
 每次状态迁移都走 CAS；撤销在重启后仍然有效。`ExperienceStore` 提供内存和
-单进程文件后端。
+单进程文件后端。记录带有 `EXPERIENCE_SCHEMA_VERSION`；旧 JSON 缺少该字段时
+按版本 1 读取，高于当前版本的记录会被拒绝，不会被误解释。
+
+使用关系用于回答“哪些运行/用例用过这个版本”：把经验注入运行时调用
+`record_usage(ExperienceUsage::for_run(id, version, run_id))`，实验或回归 case
+用 `for_case(...)`，再用 `usages(id, version)` 查询。离线实验 runner 通过
+`.with_usage_store(store)` 自动记录已验证经验组。
+
+迁移/备份用 `export_experience_jsonl(&store)`（每行一条记录）和
+`import_experience_jsonl(&store, jsonl)`：只插入缺失版本，不覆盖已有记录，
+返回 inserted/existing/conflict 计数；已撤销记录保持撤销状态，导入不会复活。
+
+运行时用 `ExperienceRuntime::new(store, ExperienceAccess::new(scope, limit)?)`
+接收宿主授权的精确 scope。`inject(run_id, case_id)` 在返回低信任 prompt 之前
+重新读取每条 Active 记录，记录该 run/case 的使用关系，并检测撤销竞争。
+`UsageAuditMode::Strict` 下审计失败直接返回错误且不返回 prompt；`BestEffort`
+返回 prompt 和 warning。注入与外部模型调用不是原子的：之后的撤销不会改写已经
+发出的 prompt。
+
+`FeedbackCandidateExtractor` 把 Comment/Modify/Reject 文本转成候选，绑定 run 与
+feedback 来源，不自动验证或激活。`LexicalExperienceIndex` 是本地词频实现
+（支持中文）；每次搜索都回读 store，只返回精确 scope 内的 Active 记录，过期索引
+不能返回已撤销经验。`export_shared_jsonl` / `import_shared_jsonl` 需要宿主提供
+`ShareAuthorizer`（默认 `DenyAll`），只导出精确 scope 的 Active 记录，导入时在
+接收 scope 下生成带 External 来源的 Candidate。
 
 ### 10.4 离线对照
 
@@ -7170,7 +7196,18 @@ println!("passed={:?} errors={:?}", report.passed, report.errors);
 只执行 `Test` case，每个 `(case, group)` 都新建 agent。工厂或 agent 的执行错误
 计入 `report.errors`，标记为 `incomparable`，并且**不会**进入
 improved/regressed/negative-transfer 统计——执行失败不是策略退化。未知成本
-保持未知。
+保持未知。`report.to_markdown()` 输出逐 case × 分组矩阵、token/成本合计、错误、
+警告和 caveats，可直接放进 CI 日志；配置 `.with_usage_store(store)` 的 runner
+会记录每个已验证经验被哪些 case 使用，并在**已验证经验组交给 Agent 之前**按
+id+version 重新读取。若经验在无经验组或更早阶段被撤销、失效或删除，已验证组会
+变成执行错误（`incomparable`），不会把旧副本注入 Agent；原因写入
+`report.warnings`。
+`.with_experience_store(store)` 只做复验、不记录使用关系；未配置 store 时，报告
+会明确标注这些记录是固定离线夹具、不参与复验。业务结果用
+`with_verifier(case_id, verifier)` 检查：验证器接收含 `workspace` 的
+`ExperimentOutput`，文本断言与业务验证都通过才算 pass，验证器错误计执行错误。
+`with_repeats(n)` 要求每次重复都通过，tokens/cost/tool_calls/耗时求和；
+`with_config(map)` 原样记录到报告。
 
 ### 10.5 回归用例
 
@@ -7210,6 +7247,23 @@ println!("{}", outcome.status());
 录制下来的答案只作诊断。缺输入或快照时返回 `NotExecutable`；runner 会把快照
 恢复到一个全新工作区，运行 agent，执行文本/文件/自定义断言，最后清理工作区。
 文件断言逐级校验路径且不跟随符号链接；快照带内容摘要，被篡改的快照拒绝恢复。
+用例存储不会覆盖已有 id：`put` 遇到重复 `case_id` 会返回
+`RegressionError::DuplicateCaseId`。文件后端在发布前把临时文件刷到稳定存储，
+并在 Unix 上同步父目录；feedback 和 experience 的文件后端使用同一发布路径。
+`outcome.report()` 输出状态、失败断言或补齐材料；`export_feedback_jsonl` /
+`import_feedback_jsonl` 可在环境之间幂等迁移反馈。`from_run` 只拒绝任务输入被
+截断；其他事件（例如长工具输出）的截断保留为 `case.warnings`，
+`readiness().warnings` 会带出这些警告。运行时的 `RecoveryDataIncomplete`
+标记会把工具参数标为不可信；若 reason 指明是任务输入（`run input ...`），任务
+输入会被标为不可信，`from_run` 拒绝创建用例。`RegressionCase::with_config`
+记录调用方配置；`RegressionRunner::run_report` 返回结果、耗时、snapshot id 和
+配置。`compare_failure_variants` 从同一 case/snapshot 运行 baseline 与变体，报告
+Rescued / Degraded / NotReproduced / StillPassing / Incomparable、配置差异以及是否
+单因素；缺快照明确不可比较。
+
+存储边界：文件后端是单机后端。experience 的变更由每个目录一个进程内锁串行化
+（单进程 CAS）；创建和导入用不覆盖发布，跨进程是安全的，但不同进程并发修改
+同一条记录不受协调。需要 CAS 语义时，每个目录只运行一个写进程。
 
 ### 10.6 检查点分支与工作目录
 
@@ -7240,6 +7294,45 @@ feature，这也是运行时的 breaking 要求。捕获发生在调用方选择
 在**每个进程**设置 `LC_REQUIRE_MANAGED_WORKSPACE=1`，可强制所有带工具的
 executor 声明目录并启用严格绑定。
 
+`RunControl` 提供协作式 pause/continue：`with_run_control` 附加后调用
+`request_pause()`，运行会在下一个规划边界持久化 checkpoint、记录 `RunPaused`
+并返回 `AgentError::Paused`；`continue_run()` 清除暂停并从 checkpoint 继续。
+在途工具会先执行完。control 上的共享 `TaskConstraintSet` 支持运行中更新约束。
+
+快照现在流式计算文件哈希（不再整文件读入内存），并把文件内容存到 `objects/`
+内容寻址目录，相同文件跨快照用 hard-link 复用；`SnapshotPolicy::with_max_bytes`
+在复制前拒绝超限工作区。分支 state 记录 `parent_run_id` 与
+`source_checkpoint_id`。
+
+`RoleConfig` 按角色选择 provider/model 和限额（planner、executor 等），
+`config_map()` 生成扁平配置供实验/回归报告记录。Subagent 支持可选 deadline、
+在委派边界检查的取消 token，以及 `require_isolated_workspace()`。
+
+CLI：`lc experience list|show|activate|revoke`、`lc feedback list`，用 `--dir`
+指定文件后端目录；`lc report experiment|regression --input <json>` 渲染已保存的
+报告，`lc ui --dir ./experience --port 8090` 在 127.0.0.1 提供最小经验列表/撤销
+界面。快照占用可用 `LocalWorkspaceAdapter::storage_usage()` 查询，基准记录见
+`docs/internal/v0.36.0/SNAPSHOT_BENCHMARK.md`。
+
+状态不在工作目录里的工具（例如内存测试数据库）可以实现
+`BaseTool::capture_state` / `restore_state`；快照把工具状态存进 `tool_states`，
+分支创建后会在重绑定的工具实例上恢复，分支 executor 会被标记为已绑定，
+strict/`LC_REQUIRE_MANAGED_WORKSPACE=1` 入口不会再次重绑而丢掉状态。严格模式
+运行后手动捕获快照时，读取的是实际执行的重绑定实例，而不是原工具；该槽位在
+取得运行协调锁和预执行校验之后才按 checkpoint thread 发布，被拒绝的并发调用或
+no-op resume 不会覆盖它；进程重启后内存关联丢失，捕获会直接拒绝，而不是返回新
+工具的初始状态。恢复一个已有步骤/待执行动作的运行会把中断实例的外部状态复制到
+新实例；无法恢复时拒绝续跑。恢复准备失败会释放已领取的审批，可立即重试；
+自定义 resume store 若覆写 `claim_pending_owned`，也必须覆写
+`release_claim_owned`。默认实现表示“无外部
+状态”，不会影响普通工具。
+
+配置 checkpointer 后，一个工作区会绑定到一个 checkpointer 存储身份和线程。
+绑定文件位于工作区父目录的 `.lc-workspace-<hash>.owner`，运行结束后不会自动
+删除。只要还有运行可能处于活动状态，就不要删除该文件。所有运行都结束后，若
+要用不同的 checkpointer 或线程复用同一目录，需先删除该 owner 文件，并从可信的
+工作区状态开始；更稳妥的做法是每个线程使用独立目录。
+
 自动捕获只需给 executor 配一个 adapter 根目录：
 
 ```rust
@@ -7254,9 +7347,13 @@ let executor = executor.with_auto_environment_capture(AutoCaptureConfig::new(
 ```
 
 在每次规划前，如果已完成的步骤数达到 N 的倍数（默认 1），且 checkpoint 已提交、
-本次运行持有工作目录锁，executor 会复制工作区，并追加一条
-`Custom("environment_snapshot")` 事件记录快照 id。自动捕获需要 durable journal、
-run checkpointer 和受管工作目录；增大间隔可以降低复制成本。
+本次运行持有工作目录锁，executor 会在 invoke 和 stream 两条路径上复制工作区，
+并追加一条 `Custom("environment_snapshot")` 事件记录快照 id。自动捕获需要
+durable journal、run checkpointer 和受管工作目录；增大间隔可以降低复制成本。
+如果复制失败（例如工作区含有 adapter 无法表示的条目，或工作区不在 adapter
+根目录内），executor 会记录一条带错误和 iteration 的
+`Custom("environment_snapshot_failed")` 事件并继续运行：快照是证据，不属于
+checkpoint 契约。只有 journal 事件本身写入失败才会返回给调用方。
 
 ### 10.7 精确价格目录
 

@@ -17,11 +17,45 @@
 //! symbolic links, but it does not isolate processes or provide OS-level
 //! confinement.
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::executor::AgentRunState;
 use serde::{Deserialize, Serialize};
+
+/// Snapshot storage usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotStorageUsage {
+    /// Number of content-addressed objects.
+    pub objects: usize,
+    /// Total object bytes.
+    pub object_bytes: u64,
+    /// Number of snapshots.
+    pub snapshots: usize,
+}
+
+/// Snapshot capture policy.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SnapshotPolicy {
+    /// Reject capture when the workspace contains more bytes than this.
+    pub max_bytes: Option<u64>,
+}
+
+impl SnapshotPolicy {
+    /// Sets the workspace size limit.
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+}
+
+/// External state captured for one tool (for example an in-memory test database).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolStateEntry {
+    /// Tool name.
+    pub tool: String,
+    /// Tool-defined JSON state.
+    pub state: serde_json::Value,
+}
 
 /// One captured environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,9 +84,12 @@ pub struct EnvironmentSnapshot {
     /// so there is no pre-hash format to stay compatible with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
-    /// Caller-declared tool-state artifact names.
+    /// Caller-declared tool-state artifact names (legacy, informational).
     #[serde(default)]
     pub tool_state: Vec<String>,
+    /// External state captured from each stateful tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_states: Vec<ToolStateEntry>,
 }
 
 /// Snapshot failure.
@@ -87,33 +124,27 @@ pub(crate) fn workspace_content_hash(root: &Path) -> Result<String, EnvironmentE
             let path = entry.path();
             let metadata = std::fs::symlink_metadata(&path)
                 .map_err(|error| EnvironmentError::Io(error.to_string()))?;
-            if metadata.file_type().is_symlink() {
-                return Err(EnvironmentError::Path(format!(
-                    "symbolic link rejected: {}",
-                    path.display()
-                )));
-            }
             let relative = path
                 .strip_prefix(root)
                 .map_err(|error| EnvironmentError::Path(error.to_string()))?
                 .to_string_lossy()
                 .replace('\\', "/");
-            if metadata.is_dir() {
+            if metadata.file_type().is_symlink() {
+                // Hashing is used for the checkpoint boundary; a symlink in the
+                // workspace must not fail an ordinary run. Snapshots still reject
+                // symlinks when copying (they cannot be represented safely).
+                let target = std::fs::read_link(&path)
+                    .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+                entries.push((relative, format!("link:{}", target.to_string_lossy())));
+            } else if metadata.is_dir() {
                 entries.push((relative, "directory".to_string()));
                 walk(root, &path, entries)?;
             } else if metadata.is_file() {
-                let bytes = std::fs::read(&path)
-                    .map_err(|error| EnvironmentError::Io(error.to_string()))?;
-                let mut encoded = String::with_capacity(bytes.len() * 2);
-                for byte in &bytes {
-                    let _ = write!(encoded, "{byte:02x}");
-                }
-                entries.push((relative, lc_shared::decision::content_hash(&encoded)));
+                entries.push((relative, hash_file(&path)?));
             } else {
-                return Err(EnvironmentError::Path(format!(
-                    "unsupported workspace entry: {}",
-                    path.display()
-                )));
+                // Sockets, FIFOs and platform-specific entries are recorded as an
+                // opaque marker instead of failing the checkpoint boundary.
+                entries.push((relative, "special".to_string()));
             }
         }
         Ok(())
@@ -155,7 +186,58 @@ impl LocalWorkspaceAdapter {
         policy_version: &str,
         workdir: &Path,
     ) -> Result<EnvironmentSnapshot, EnvironmentError> {
-        self.capture_inner(run_id, seq, None, None, policy_version, workdir)
+        self.capture_inner(
+            run_id,
+            seq,
+            None,
+            None,
+            policy_version,
+            workdir,
+            Vec::new(),
+            SnapshotPolicy::default(),
+        )
+    }
+
+    /// Captures with an explicit size policy.
+    pub fn capture_with_policy(
+        &self,
+        run_id: &str,
+        seq: u64,
+        policy_version: &str,
+        workdir: &Path,
+        policy: SnapshotPolicy,
+    ) -> Result<EnvironmentSnapshot, EnvironmentError> {
+        self.capture_inner(
+            run_id,
+            seq,
+            None,
+            None,
+            policy_version,
+            workdir,
+            Vec::new(),
+            policy,
+        )
+    }
+
+    /// Captures a workspace together with external tool state.
+    pub fn capture_with_tool_state(
+        &self,
+        run_id: &str,
+        seq: u64,
+        policy_version: &str,
+        workdir: &Path,
+        tool_states: Vec<ToolStateEntry>,
+    ) -> Result<EnvironmentSnapshot, EnvironmentError> {
+        self.capture_inner(
+            run_id,
+            seq,
+            None,
+            None,
+            policy_version,
+            workdir,
+            tool_states,
+            SnapshotPolicy::default(),
+        )
     }
 
     /// Captures a workspace and records the current checkpoint identity.
@@ -167,6 +249,7 @@ impl LocalWorkspaceAdapter {
         seq: u64,
         policy_version: &str,
         workdir: &Path,
+        tool_states: Vec<ToolStateEntry>,
     ) -> Result<EnvironmentSnapshot, EnvironmentError> {
         let run_id = checkpoint
             .run_id
@@ -192,9 +275,12 @@ impl LocalWorkspaceAdapter {
             Some(checkpoint_id),
             policy_version,
             workdir,
+            tool_states,
+            SnapshotPolicy::default(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Each parameter is a distinct snapshot identity input.
     fn capture_inner(
         &self,
         run_id: &str,
@@ -203,8 +289,18 @@ impl LocalWorkspaceAdapter {
         checkpoint_id: Option<String>,
         policy_version: &str,
         workdir: &Path,
+        tool_states: Vec<ToolStateEntry>,
+        policy: SnapshotPolicy,
     ) -> Result<EnvironmentSnapshot, EnvironmentError> {
         let workdir = self.ensure_inside(workdir)?;
+        if let Some(max_bytes) = policy.max_bytes {
+            let bytes = tree_size(&workdir)?;
+            if bytes > max_bytes {
+                return Err(EnvironmentError::Path(format!(
+                    "workspace is {bytes} bytes, above the snapshot limit of {max_bytes}"
+                )));
+            }
+        }
         let id = format!("{}-{seq}-{}", encode_id(run_id), unique_suffix());
         let snapshot_dir = self.root.join("snapshots").join(encode_id(&id));
         let workspace = snapshot_dir.join("workspace");
@@ -219,7 +315,7 @@ impl LocalWorkspaceAdapter {
         }
         std::fs::create_dir_all(&snapshot_dir)
             .map_err(|error| EnvironmentError::Io(error.to_string()))?;
-        copy_tree(&workdir, &workspace)?;
+        copy_tree_dedup(&workdir, &workspace, &self.root.join("objects"))?;
         let content_hash = Some(workspace_content_hash(&workspace)?);
         let snapshot = EnvironmentSnapshot {
             id,
@@ -232,6 +328,7 @@ impl LocalWorkspaceAdapter {
             workspace: "workspace".to_string(),
             content_hash,
             tool_state: Vec::new(),
+            tool_states,
         };
         let manifest = serde_json::to_vec_pretty(&snapshot)
             .map_err(|error| EnvironmentError::Io(error.to_string()))?;
@@ -335,6 +432,31 @@ impl LocalWorkspaceAdapter {
         serde_json::from_slice(&bytes).map_err(|error| EnvironmentError::Io(error.to_string()))
     }
 
+    /// Reports object/snapshot counts and object bytes for capacity planning.
+    pub fn storage_usage(&self) -> Result<SnapshotStorageUsage, EnvironmentError> {
+        let mut usage = SnapshotStorageUsage::default();
+        let objects = self.root.join("objects");
+        if let Ok(entries) = std::fs::read_dir(&objects) {
+            for entry in entries.flatten() {
+                let metadata = entry.metadata().map_err(|error| {
+                    EnvironmentError::Io(format!("{}: {error}", entry.path().display()))
+                })?;
+                if metadata.is_file() {
+                    usage.objects += 1;
+                    usage.object_bytes = usage.object_bytes.saturating_add(metadata.len());
+                }
+            }
+        }
+        let snapshots = self.root.join("snapshots");
+        if let Ok(entries) = std::fs::read_dir(&snapshots) {
+            usage.snapshots = entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .count();
+        }
+        Ok(usage)
+    }
+
     fn ensure_inside(&self, path: &Path) -> Result<PathBuf, EnvironmentError> {
         let canonical = path
             .canonicalize()
@@ -348,6 +470,155 @@ impl LocalWorkspaceAdapter {
         }
         Ok(canonical)
     }
+}
+
+/// Streams a file into the same FNV-1a fingerprint used by `content_hash`
+/// without loading the whole file into memory.
+fn hash_file(path: &Path) -> Result<String, EnvironmentError> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| EnvironmentError::Io(format!("{}: {error}", path.display())))?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| EnvironmentError::Io(format!("{}: {error}", path.display())))?;
+        if read == 0 {
+            break;
+        }
+        for byte in &buffer[..read] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok(format!("fnv1a64:{hash:016x}"))
+}
+
+fn tree_size(root: &Path) -> Result<u64, EnvironmentError> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(root)
+        .map_err(|error| EnvironmentError::Io(format!("{}: {error}", root.display())))?
+    {
+        let entry = entry.map_err(|error| EnvironmentError::Io(error.to_string()))?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            total = total.saturating_add(tree_size(&path)?);
+        } else if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
+}
+
+/// Copies a tree while storing each file once in a content-addressed object
+/// directory. Identical files across snapshots share one object via hard links;
+/// if hard links are unavailable the snapshot still falls back to a copy.
+fn copy_tree_dedup(
+    source: &Path,
+    destination: &Path,
+    objects: &Path,
+) -> Result<(), EnvironmentError> {
+    if destination.starts_with(source) {
+        return Err(EnvironmentError::Path(format!(
+            "cannot copy {} into itself ({})",
+            source.display(),
+            destination.display()
+        )));
+    }
+    std::fs::create_dir_all(destination)
+        .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+    std::fs::create_dir_all(objects).map_err(|error| EnvironmentError::Io(error.to_string()))?;
+    for entry in
+        std::fs::read_dir(source).map_err(|error| EnvironmentError::Io(error.to_string()))?
+    {
+        let entry = entry.map_err(|error| EnvironmentError::Io(error.to_string()))?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+        if metadata.file_type().is_symlink() {
+            return Err(EnvironmentError::Path(format!(
+                "symbolic link rejected: {}",
+                path.display()
+            )));
+        }
+        let target = destination.join(entry.file_name());
+        if metadata.is_dir() {
+            copy_tree_dedup(&path, &target, objects)?;
+        } else if metadata.is_file() {
+            let hash = hash_file(&path)?;
+            // Include the size so two different byte streams that collide on
+            // the non-cryptographic FNV value cannot share an object.
+            let object = objects.join(format!("{}-{}", hash.replace(':', "-"), metadata.len()));
+            if !object.exists() {
+                let tmp = objects.join(format!(".{}.tmp", unique_suffix()));
+                std::fs::copy(&path, &tmp)
+                    .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+                let mut published = false;
+                for attempt in 0..100 {
+                    match std::fs::hard_link(&tmp, &object) {
+                        Ok(()) => {
+                            published = true;
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            // Another concurrent capture published the same object.
+                            published = true;
+                            break;
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::PermissionDenied
+                                || error.raw_os_error() == Some(32) =>
+                        {
+                            // Windows sharing violation while another capture is
+                            // publishing the same object; retry briefly.
+                            if object.exists() {
+                                published = true;
+                                break;
+                            }
+                            if attempt == 99 {
+                                let _ = std::fs::remove_file(&tmp);
+                                return Err(EnvironmentError::Io(format!(
+                                    "publish object {}: {error}",
+                                    object.display()
+                                )));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => {
+                            // Filesystems without hard links: publish with a rename.
+                            if object.exists() {
+                                published = true;
+                                break;
+                            }
+                            std::fs::rename(&tmp, &object)
+                                .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+                            published = true;
+                            break;
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&tmp);
+                if !published {
+                    return Err(EnvironmentError::Io(format!(
+                        "could not publish snapshot object {}",
+                        object.display()
+                    )));
+                }
+            }
+            if std::fs::hard_link(&object, &target).is_err() {
+                std::fs::copy(&path, &target)
+                    .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), EnvironmentError> {
@@ -432,6 +703,8 @@ pub fn branch_state(
         ));
     }
     let mut branch = source.clone();
+    branch.parent_run_id = source.run_id.clone();
+    branch.source_checkpoint_id = source.stable_checkpoint_id().ok();
     branch.run_id = Some(new_run_id.to_string());
     branch.completed = false;
     Ok(branch)
@@ -447,6 +720,28 @@ mod tests {
         std::fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
         std::fs::write(dir.join("src/lib.rs"), "pub fn x() {}").unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_hash_tolerates_symlinks_but_snapshots_reject_them() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = LocalWorkspaceAdapter::new(&managed).unwrap();
+        let source = workspace(managed.as_path(), "work");
+        std::os::unix::fs::symlink("src/lib.rs", source.join("link")).unwrap();
+
+        assert!(
+            workspace_content_hash(&source).is_ok(),
+            "the checkpoint boundary hash must tolerate symlinks"
+        );
+        assert!(
+            matches!(
+                adapter.capture("run-1", 0, "p", &source),
+                Err(EnvironmentError::Path(_))
+            ),
+            "a snapshot copy still cannot represent a symlink"
+        );
     }
 
     #[test]
@@ -569,6 +864,138 @@ mod tests {
         let error = adapter.restore(&legacy, &destination).unwrap_err();
         assert!(error.to_string().contains("no content hash"), "{error}");
         assert!(!destination.exists());
+    }
+
+    #[test]
+    fn capture_deduplicates_files_and_enforces_the_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = LocalWorkspaceAdapter::new(&managed).unwrap();
+        let source = workspace(&managed, "work");
+        std::fs::write(source.join("a.txt"), b"same content").unwrap();
+        std::fs::write(source.join("b.txt"), b"same content").unwrap();
+        let snapshot = adapter.capture("run-1", 1, "p", &source).unwrap();
+        let objects: Vec<_> = std::fs::read_dir(managed.join("objects"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .collect();
+        assert_eq!(
+            objects.len(),
+            3,
+            "two identical files share one object plus Cargo.toml and src/lib.rs"
+        );
+
+        let second = adapter.capture("run-1", 2, "p", &source).unwrap();
+        let objects: Vec<_> = std::fs::read_dir(managed.join("objects"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .collect();
+        assert_eq!(objects.len(), 3, "later captures reuse all objects");
+
+        let restored = managed.join("restored");
+        adapter.restore(&snapshot, &restored).unwrap();
+        assert_eq!(
+            std::fs::read(restored.join("a.txt")).unwrap(),
+            b"same content"
+        );
+        assert_eq!(
+            std::fs::read(restored.join("b.txt")).unwrap(),
+            b"same content"
+        );
+        assert!(adapter
+            .restore(&second, &managed.join("restored-2"))
+            .is_ok());
+
+        let error = adapter
+            .capture_with_policy(
+                "run-1",
+                3,
+                "p",
+                &source,
+                SnapshotPolicy::default().with_max_bytes(1),
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("above the snapshot limit"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn concurrent_captures_share_objects_without_corruption() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = std::sync::Arc::new(LocalWorkspaceAdapter::new(&managed).unwrap());
+        let source = managed.join("work");
+        std::fs::create_dir_all(&source).unwrap();
+        for index in 0..20 {
+            std::fs::write(
+                source.join(format!("file-{index}.txt")),
+                format!("content-{index}"),
+            )
+            .unwrap();
+        }
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let adapter = std::sync::Arc::clone(&adapter);
+                let source = source.clone();
+                std::thread::spawn(move || {
+                    adapter
+                        .capture(&format!("run-{index}"), 0, "p", &source)
+                        .unwrap()
+                })
+            })
+            .collect();
+        let snapshots: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let usage = adapter.storage_usage().unwrap();
+        assert_eq!(usage.snapshots, 8);
+        assert_eq!(usage.objects, 20, "no duplicate or partial objects");
+        for (index, snapshot) in snapshots.iter().enumerate() {
+            let destination = managed.join(format!("restored-{index}"));
+            adapter.restore(snapshot, &destination).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(destination.join("file-7.txt")).unwrap(),
+                "content-7"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_benchmark_reports_scale() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = LocalWorkspaceAdapter::new(&managed).unwrap();
+        let source = managed.join("work");
+        std::fs::create_dir_all(&source).unwrap();
+        let payload = vec![b'x'; 4096];
+        for index in 0..200 {
+            std::fs::write(source.join(format!("file-{index}.bin")), &payload).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let snapshot = adapter.capture("bench", 0, "bench", &source).unwrap();
+        let elapsed = started.elapsed();
+        let usage = adapter.storage_usage().unwrap();
+        eprintln!(
+            "[snapshot-benchmark] files=200 bytes=819200 elapsed_ms={} objects={} object_bytes={}",
+            elapsed.as_millis(),
+            usage.objects,
+            usage.object_bytes
+        );
+        assert_eq!(usage.objects, 1, "identical files share one object");
+        assert!(usage.object_bytes <= 819_200);
+        let destination = managed.join("restored");
+        adapter.restore(&snapshot, &destination).unwrap();
+        assert_eq!(
+            std::fs::read(destination.join("file-199.bin"))
+                .unwrap()
+                .len(),
+            4096
+        );
     }
 
     #[test]

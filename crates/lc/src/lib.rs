@@ -28,6 +28,16 @@ extern crate tempfile;
 ))]
 mod loop_e2e;
 
+#[cfg(all(
+    test,
+    feature = "feedback",
+    feature = "experience",
+    feature = "experiment",
+    feature = "regression",
+    feature = "branch"
+))]
+mod expansion_e2e;
+
 // Opt-in real-model acceptance tests (`#[ignore]`; need an API key).
 #[cfg(all(
     test,
@@ -37,6 +47,18 @@ mod loop_e2e;
     feature = "branch"
 ))]
 mod real_model_e2e;
+
+// Opt-in real-model end-to-end loop with real tools (`#[ignore]`; need a key).
+#[cfg(all(
+    test,
+    feature = "durable-eval",
+    feature = "feedback",
+    feature = "experience",
+    feature = "experiment",
+    feature = "regression",
+    feature = "branch"
+))]
+mod real_model_loop_e2e;
 
 // === Core Modules ===
 
@@ -116,21 +138,56 @@ pub mod durable_eval;
 #[cfg(feature = "durable-eval")]
 pub use durable_eval::{annotate_events, annotate_run, RunAnnotationError};
 
+#[cfg(any(feature = "feedback", feature = "regression"))]
+mod fs_atomic;
+
 /// 0.36.0: human feedback records for durable runs (opt-in).
 #[cfg(feature = "feedback")]
 pub mod feedback;
 #[cfg(feature = "feedback")]
 pub use feedback::{
-    FeedbackError, FeedbackKind, FeedbackRecord, FeedbackService, FeedbackStore, FeedbackTarget,
-    FeedbackWrite, FileFeedbackStore, MemoryFeedbackStore, FEEDBACK_SCHEMA_VERSION,
+    export_feedback_jsonl, import_feedback_jsonl, FeedbackError, FeedbackImportSummary,
+    FeedbackKind, FeedbackRecord, FeedbackService, FeedbackStore, FeedbackTarget, FeedbackWrite,
+    FileFeedbackStore, MemoryFeedbackStore, FEEDBACK_SCHEMA_VERSION,
+};
+
+/// 0.36.0: host-authorized runtime experience injection (opt-in).
+#[cfg(feature = "experience")]
+pub mod experience_runtime;
+#[cfg(feature = "experience")]
+pub use experience_runtime::{
+    render_experience_prompt, ExperienceAccess, ExperienceRuntime, ExperienceRuntimeError,
+    ExperienceUsageSink, InjectedExperience, UsageAuditMode,
+};
+
+/// 0.36.0: automatic candidate extraction from feedback (opt-in).
+#[cfg(all(feature = "experience", feature = "feedback"))]
+pub mod experience_candidates;
+#[cfg(all(feature = "experience", feature = "feedback"))]
+pub use experience_candidates::{
+    extract_and_propose, propose_candidates, CandidateExtractor, CandidateImportSummary,
+    CandidateProposal, CandidateSource, FeedbackCandidateExtractor,
+};
+
+/// 0.36.0: explicit host-authorized experience sharing (opt-in).
+#[cfg(feature = "experience")]
+pub mod experience_sharing;
+#[cfg(feature = "experience")]
+pub use experience_sharing::{
+    export_shared_jsonl, import_shared_jsonl, DenyAll, ShareAction, ShareAuthorizer, ShareError,
+    ShareImportSummary,
 };
 
 /// 0.36.0: controlled experience memory (opt-in).
 #[cfg(feature = "experience")]
 pub use lc_memory::experience::{
-    EvidenceRef, ExperienceDraft, ExperienceError, ExperienceRecord, ExperienceScope,
-    ExperienceState, ExperienceStore, FileExperienceStore, MemoryExperienceStore, SourceRef,
+    export_experience_jsonl, import_experience_jsonl, EvidenceRef, ExperienceDraft,
+    ExperienceError, ExperienceImportSummary, ExperienceRecord, ExperienceScope, ExperienceState,
+    ExperienceStore, ExperienceUsage, FileExperienceStore, MemoryExperienceStore, SourceRef,
+    EXPERIENCE_SCHEMA_VERSION,
 };
+#[cfg(feature = "experience")]
+pub use lc_memory::experience_index::{ExperienceIndex, LexicalExperienceIndex};
 
 /// 0.36.0: offline controlled-experience experiments (opt-in).
 #[cfg(feature = "experiment")]
@@ -150,8 +207,17 @@ pub mod regression;
 pub use regression::{
     CaseReadiness, EnvironmentSnapshotRef, FileRegressionCaseStore, MemoryRegressionCaseStore,
     RegressionAgent, RegressionAgentFactory, RegressionAssertion, RegressionCase,
-    RegressionCaseStore, RegressionError, RegressionOutcome, RegressionRunner, RegressionVerifier,
-    StandardRegressionVerifier, REGRESSION_SCHEMA_VERSION,
+    RegressionCaseStore, RegressionError, RegressionOutcome, RegressionRunReport, RegressionRunner,
+    RegressionVerifier, StandardRegressionVerifier, REGRESSION_SCHEMA_VERSION,
+};
+
+/// 0.36.0: failure-task comparison from one frozen case (opt-in).
+#[cfg(all(feature = "regression", feature = "branch"))]
+pub mod failure_compare;
+#[cfg(all(feature = "regression", feature = "branch"))]
+pub use failure_compare::{
+    compare_failure_variants, FailureComparisonError, FailureComparisonReport, FailureVariant,
+    FailureVariantReport, VariantRelation,
 };
 
 /// 0.36.0: checkpoint branches with managed workspace snapshots (opt-in).
@@ -163,8 +229,10 @@ pub use branch::{
 };
 #[cfg(feature = "branch")]
 pub use lc_agents::durable::{
-    branch_state, EnvironmentError, EnvironmentSnapshot, LocalWorkspaceAdapter,
+    branch_state, EnvironmentError, EnvironmentSnapshot, LocalWorkspaceAdapter, SnapshotPolicy,
+    SnapshotStorageUsage, ToolStateEntry,
 };
+pub use lc_agents::roles::{ModelLimits, RoleConfig, RoleConfigError, RoleModel};
 
 // T2-3 (0.27.0): feature-matrix export inventory. The facade gates 18 root/module exports
 // behind the following features (each is a real re-export in `lib.rs` — dropping a gate or

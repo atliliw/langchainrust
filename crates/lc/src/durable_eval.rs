@@ -57,7 +57,8 @@ pub fn annotate_events(
 
     let mut has_started = false;
     let mut has_terminal = false;
-    let mut redacted = false;
+    let mut tool_inputs_redacted = false;
+    let mut input_redacted = false;
 
     if events.first().map(|event| event.seq) != Some(0) {
         issues.push(CompletenessIssue::PrunedEvents {
@@ -91,7 +92,7 @@ pub fn annotate_events(
                 input: recorded, ..
             } => {
                 has_started = true;
-                input = Some(AnnotatedInput::new(recorded.clone()));
+                input = Some(annotated_input(recorded.clone()));
             }
             RunEventKind::Plan { .. } | RunEventKind::RunClaimed { .. } => {}
             RunEventKind::ToolStarted {
@@ -119,7 +120,7 @@ pub fn annotate_events(
                     synthetic_id: tool_call_id
                         .is_none()
                         .then(|| format!("synthetic-{}", event.seq)),
-                    input: AnnotatedInput::new(recorded.clone()),
+                    input: annotated_input(recorded.clone()),
                     status: AnnotatedToolStatus::Pending,
                     observation: None,
                     error: None,
@@ -145,10 +146,19 @@ pub fn annotate_events(
                         .collect();
                     if matches.len() == 1 {
                         let call = &mut calls[matches[0]];
-                        call.status = status;
-                        call.observation = observation.clone();
-                        call.error = call_error.clone();
-                        call.finished = Some(reference.clone());
+                        if call.finished.is_some() {
+                            issues.push(CompletenessIssue::AmbiguousCorrelation {
+                                event: reference.clone(),
+                                reason: format!(
+                                    "duplicate ToolFinished for id '{id}'; the first result is kept"
+                                ),
+                            });
+                        } else {
+                            call.status = status;
+                            call.observation = observation.clone();
+                            call.error = call_error.clone();
+                            call.finished = Some(reference.clone());
+                        }
                     } else {
                         issues.push(CompletenessIssue::AmbiguousCorrelation {
                             event: reference.clone(),
@@ -203,16 +213,31 @@ pub fn annotate_events(
                 if !*executed {
                     continue;
                 }
-                if let Some(id) = &action.tool_call_id {
-                    let matches: Vec<usize> = calls
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, call)| call.call_id.as_deref() == Some(id))
-                        .map(|(index, _)| index)
-                        .collect();
-                    if matches.len() == 1 {
-                        calls[matches[0]].applied = Some(reference);
+                match &action.tool_call_id {
+                    Some(id) => {
+                        let matches: Vec<usize> = calls
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, call)| call.call_id.as_deref() == Some(id))
+                            .map(|(index, _)| index)
+                            .collect();
+                        if matches.len() == 1 {
+                            calls[matches[0]].applied = Some(reference);
+                        } else {
+                            issues.push(CompletenessIssue::AmbiguousCorrelation {
+                                event: reference,
+                                reason: if matches.is_empty() {
+                                    format!("StepApplied has no matching ToolStarted for id '{id}'")
+                                } else {
+                                    format!("StepApplied id '{id}' matches multiple starts")
+                                },
+                            });
+                        }
                     }
+                    None => issues.push(CompletenessIssue::AmbiguousCorrelation {
+                        event: reference,
+                        reason: "StepApplied has no tool_call_id".to_string(),
+                    }),
                 }
                 let _ = observation;
             }
@@ -228,8 +253,15 @@ pub fn annotate_events(
             RunEventKind::RunCancelled { .. } => {
                 has_terminal = true;
             }
-            RunEventKind::RecoveryDataIncomplete { .. } => {
-                redacted = true;
+            RunEventKind::RecoveryDataIncomplete { reason } => {
+                // The runtime emits a distinct reason when it processed the
+                // task input itself. Only that marker makes the saved input
+                // untrustworthy; other reasons concern tool/recovery payloads.
+                if reason.to_ascii_lowercase().contains("run input") {
+                    input_redacted = true;
+                } else {
+                    tool_inputs_redacted = true;
+                }
                 issues.push(CompletenessIssue::RedactedOrTruncated { seq: event.seq });
             }
             RunEventKind::RunFinished {
@@ -260,15 +292,16 @@ pub fn annotate_events(
     if !has_terminal && status != AnnotatedRunStatus::Paused {
         issues.push(CompletenessIssue::MissingTerminal);
     }
-    if redacted {
+    if tool_inputs_redacted {
         for call in &mut calls {
             call.input.redacted = true;
         }
+    }
+    if input_redacted {
         if let Some(input) = &mut input {
             input.redacted = true;
         }
     }
-
     Ok(AnnotatedRun {
         run_id: run_id.to_string(),
         status,
@@ -278,6 +311,14 @@ pub fn annotate_events(
         tool_calls: calls,
         completeness: Completeness::from_issues(issues),
     })
+}
+
+fn annotated_input(raw: String) -> AnnotatedInput {
+    let mut input = AnnotatedInput::new(raw);
+    if input.raw.contains("[truncated]") {
+        input.redacted = true;
+    }
+    input
 }
 
 fn tool_status(outcome: ToolOutcome) -> AnnotatedToolStatus {
@@ -398,6 +439,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_tool_finished_is_ambiguous_and_keeps_the_first_result() {
+        let journal = journal_with(vec![
+            RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            },
+            RunEventKind::ToolStarted {
+                tool_call_id: Some("call-1".to_string()),
+                tool: "cargo".to_string(),
+                input: "{}".to_string(),
+            },
+            RunEventKind::ToolFinished {
+                tool_call_id: Some("call-1".to_string()),
+                tool: "cargo".to_string(),
+                outcome: ToolOutcome::Ok,
+                observation: Some("first".to_string()),
+                error: None,
+            },
+            RunEventKind::ToolFinished {
+                tool_call_id: Some("call-1".to_string()),
+                tool: "cargo".to_string(),
+                outcome: ToolOutcome::Error,
+                observation: Some("second".to_string()),
+                error: Some("boom".to_string()),
+            },
+            RunEventKind::RunFinished {
+                output: "done".to_string(),
+                tool_calls: 1,
+                tokens: None,
+            },
+        ])
+        .await;
+        let run = annotate_run(journal, "run-1").await.unwrap();
+        assert!(!run.completeness.complete);
+        assert!(
+            run.completeness.issues.iter().any(|issue| matches!(
+                issue,
+                CompletenessIssue::AmbiguousCorrelation { reason, .. }
+                    if reason.contains("duplicate ToolFinished")
+            )),
+            "{:?}",
+            run.completeness.issues
+        );
+        assert_eq!(run.tool_calls.len(), 1);
+        assert_eq!(run.tool_calls[0].status, AnnotatedToolStatus::Succeeded);
+        assert_eq!(run.tool_calls[0].observation.as_deref(), Some("first"));
+    }
+
+    #[tokio::test]
+    async fn step_applied_without_a_matching_start_is_ambiguous() {
+        let journal = journal_with(vec![
+            RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            },
+            RunEventKind::StepApplied {
+                action: action("cargo", "call-1", r#"{"args":["build"]}"#),
+                observation: "ok".to_string(),
+                executed: true,
+            },
+            RunEventKind::RunFinished {
+                output: "done".to_string(),
+                tool_calls: 1,
+                tokens: None,
+            },
+        ])
+        .await;
+        let run = annotate_run(journal, "run-1").await.unwrap();
+        assert!(!run.completeness.complete);
+        assert!(
+            run.completeness.issues.iter().any(|issue| matches!(
+                issue,
+                CompletenessIssue::AmbiguousCorrelation { reason, .. }
+                    if reason.contains("no matching ToolStarted")
+            )),
+            "{:?}",
+            run.completeness.issues
+        );
+    }
+
+    #[tokio::test]
+    async fn step_applied_without_a_call_id_is_ambiguous() {
+        let mut step = action("cargo", "unused", r#"{"args":["build"]}"#);
+        step.tool_call_id = None;
+        let journal = journal_with(vec![
+            RunEventKind::RunStarted {
+                input: "x".to_string(),
+                agent: None,
+                fork_of: None,
+            },
+            RunEventKind::StepApplied {
+                action: step,
+                observation: "ok".to_string(),
+                executed: true,
+            },
+            RunEventKind::RunFinished {
+                output: "done".to_string(),
+                tool_calls: 1,
+                tokens: None,
+            },
+        ])
+        .await;
+        let run = annotate_run(journal, "run-1").await.unwrap();
+        assert!(!run.completeness.complete);
+        assert!(
+            run.completeness.issues.iter().any(|issue| matches!(
+                issue,
+                CompletenessIssue::AmbiguousCorrelation { reason, .. }
+                    if reason.contains("no tool_call_id")
+            )),
+            "{:?}",
+            run.completeness.issues
+        );
+    }
+
+    #[tokio::test]
     async fn paused_and_incomplete_runs_are_not_evaluable() {
         let journal = journal_with(vec![
             RunEventKind::RunStarted {
@@ -412,6 +571,33 @@ mod tests {
         .await;
         let run = annotate_run(journal, "run-1").await.unwrap();
         assert_eq!(run.status, AnnotatedRunStatus::Paused);
+        assert!(run.project_strict(Vec::new(), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_input_redaction_reason_marks_the_input_untrustworthy() {
+        let journal = journal_with(vec![
+            RunEventKind::RecoveryDataIncomplete {
+                reason: "run input redacted or truncated".to_string(),
+            },
+            RunEventKind::RunStarted {
+                input: "secret task".to_string(),
+                agent: None,
+                fork_of: None,
+            },
+            RunEventKind::RunFinished {
+                output: "done".to_string(),
+                tool_calls: 0,
+                tokens: None,
+            },
+        ])
+        .await;
+        let run = annotate_run(journal, "run-1").await.unwrap();
+        assert!(
+            run.input.as_ref().unwrap().redacted,
+            "the run-input marker must mark the task input, even without a literal [truncated]"
+        );
+        assert!(!run.completeness.complete);
         assert!(run.project_strict(Vec::new(), None).is_err());
     }
 

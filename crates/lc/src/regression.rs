@@ -9,11 +9,14 @@
 //! Missing inputs or snapshots produce an explicit `NotExecutable` result with
 //! the material list the caller must supply.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
-use lc_agents::durable::{LocalWorkspaceAdapter, RunJournal};
+use lc_agents::durable::{LocalWorkspaceAdapter, RunEventKind, RunJournal};
+use lc_evaluation::{AnnotatedRunStatus, CompletenessIssue};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -125,6 +128,13 @@ pub struct RegressionCase {
     pub assertions: Vec<RegressionAssertion>,
     /// Creation time (Unix ms).
     pub created_at_ms: u64,
+    /// Caller-recorded configuration (model, policy, tools, limits).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config: BTreeMap<String, String>,
+    /// Non-fatal issues found while freezing the run (for example a truncated
+    /// tool output that does not affect the task input).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Failure to build or persist a case.
@@ -136,9 +146,15 @@ pub enum RegressionError {
     /// The required input was not recorded.
     #[error("source run has no usable task input")]
     MissingInput,
+    /// The source run's input or state cannot be frozen into a case.
+    #[error("source run is incomplete: {0}")]
+    IncompleteInput(String),
     /// No assertions were supplied.
     #[error("a regression case needs at least one assertion")]
     MissingAssertions,
+    /// A case with the same id already exists.
+    #[error("regression case '{0}' already exists")]
+    DuplicateCaseId(String),
     /// Storage failure.
     #[error("regression store: {0}")]
     Store(String),
@@ -151,10 +167,12 @@ pub struct CaseReadiness {
     pub ready: bool,
     /// Missing material when not ready.
     pub missing: Vec<String>,
+    /// Non-fatal warnings carried over from case creation.
+    pub warnings: Vec<String>,
 }
 
 /// Result of one regression run.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RegressionOutcome {
     /// Every assertion passed.
     Passed {
@@ -182,6 +200,27 @@ impl RegressionOutcome {
             Self::Passed { .. } => "passed",
             Self::Failed { .. } => "failed",
             Self::NotExecutable { .. } => "not_executable",
+        }
+    }
+
+    /// Human-readable report including failed assertions or missing material.
+    pub fn report(&self) -> String {
+        match self {
+            Self::Passed { output } => format!("passed\noutput:\n{output}\n"),
+            Self::Failed { output, failed } => {
+                let mut report = format!("failed\noutput:\n{output}\nfailed assertions:\n");
+                for assertion in failed {
+                    report.push_str(&format!("- {assertion}\n"));
+                }
+                report
+            }
+            Self::NotExecutable { reasons } => {
+                let mut report = String::from("not_executable\nmissing or failed material:\n");
+                for reason in reasons {
+                    report.push_str(&format!("- {reason}\n"));
+                }
+                report
+            }
         }
     }
 }
@@ -245,14 +284,57 @@ impl RegressionCase {
         if assertions.is_empty() {
             return Err(RegressionError::MissingAssertions);
         }
-        let run = annotate_run(journal, run_id)
+        let run = annotate_run(Arc::clone(&journal), run_id)
             .await
             .map_err(|error| RegressionError::Source(error.to_string()))?;
-        let input = run
-            .input
-            .map(|input| input.raw)
-            .filter(|input| !input.trim().is_empty())
-            .ok_or(RegressionError::MissingInput)?;
+        if matches!(
+            run.status,
+            AnnotatedRunStatus::Running | AnnotatedRunStatus::Paused | AnnotatedRunStatus::Unknown
+        ) {
+            return Err(RegressionError::IncompleteInput(
+                "source run has no completed terminal state".to_string(),
+            ));
+        }
+        let events = journal
+            .events(run_id)
+            .await
+            .map_err(|error| RegressionError::Source(error.to_string()))?;
+        let start_seq = events
+            .iter()
+            .find(|event| matches!(event.event, RunEventKind::RunStarted { .. }))
+            .map(|event| event.seq);
+        let truncated: Vec<u64> = run
+            .completeness
+            .issues
+            .iter()
+            .filter_map(|issue| match issue {
+                CompletenessIssue::TruncatedPayload { seq } => Some(*seq),
+                _ => None,
+            })
+            .collect();
+        if start_seq.is_some_and(|seq| truncated.contains(&seq)) {
+            return Err(RegressionError::IncompleteInput(
+                "the task input was truncated by retention".to_string(),
+            ));
+        }
+        let warnings: Vec<String> = truncated
+            .into_iter()
+            .map(|seq| {
+                format!(
+                    "event seq {seq} payload was truncated by retention; it is not part of the task input"
+                )
+            })
+            .collect();
+        let input = run.input.ok_or(RegressionError::MissingInput)?;
+        if input.redacted {
+            return Err(RegressionError::IncompleteInput(
+                "the task input was redacted or truncated".to_string(),
+            ));
+        }
+        let input = input.raw;
+        if input.trim().is_empty() {
+            return Err(RegressionError::MissingInput);
+        }
         Ok(Self {
             schema_version: REGRESSION_SCHEMA_VERSION,
             case_id: case_id.into(),
@@ -263,7 +345,15 @@ impl RegressionCase {
             snapshot,
             assertions,
             created_at_ms: now_ms(),
+            config: BTreeMap::new(),
+            warnings,
         })
+    }
+
+    /// Attaches caller-recorded configuration (model, policy, tools, limits).
+    pub fn with_config(mut self, config: BTreeMap<String, String>) -> Self {
+        self.config = config;
+        self
     }
 
     /// Reports what is missing before a run.
@@ -281,6 +371,7 @@ impl RegressionCase {
         CaseReadiness {
             ready: missing.is_empty(),
             missing,
+            warnings: self.warnings.clone(),
         }
     }
 }
@@ -288,7 +379,10 @@ impl RegressionCase {
 /// Case persistence contract.
 #[async_trait]
 pub trait RegressionCaseStore: Send + Sync {
-    /// Stores or replaces a case by id.
+    /// Stores a new case.
+    ///
+    /// An existing `case_id` is never overwritten:
+    /// [`RegressionError::DuplicateCaseId`] is returned instead.
     async fn put(&self, case: RegressionCase) -> Result<(), RegressionError>;
     /// Loads a case.
     async fn get(&self, case_id: &str) -> Result<Option<RegressionCase>, RegressionError>;
@@ -312,7 +406,11 @@ impl MemoryRegressionCaseStore {
 #[async_trait]
 impl RegressionCaseStore for MemoryRegressionCaseStore {
     async fn put(&self, case: RegressionCase) -> Result<(), RegressionError> {
-        self.cases.lock().await.insert(case.case_id.clone(), case);
+        let mut cases = self.cases.lock().await;
+        if cases.contains_key(&case.case_id) {
+            return Err(RegressionError::DuplicateCaseId(case.case_id));
+        }
+        cases.insert(case.case_id.clone(), case);
         Ok(())
     }
 
@@ -351,15 +449,30 @@ impl FileRegressionCaseStore {
 impl RegressionCaseStore for FileRegressionCaseStore {
     async fn put(&self, case: RegressionCase) -> Result<(), RegressionError> {
         let path = self.path(&case.case_id);
-        let tmp = self.dir.join(format!(".{}.tmp", encode_id(&case.case_id)));
+        let tmp = self.dir.join(format!(
+            ".{}.{}.tmp",
+            encode_id(&case.case_id),
+            unique_suffix()
+        ));
         let bytes = serde_json::to_vec_pretty(&case)
             .map_err(|error| RegressionError::Store(error.to_string()))?;
-        tokio::fs::write(&tmp, &bytes)
+        crate::fs_atomic::write_synced(&tmp, &bytes)
             .await
             .map_err(|error| RegressionError::Store(format!("write {}: {error}", tmp.display())))?;
-        tokio::fs::rename(&tmp, &path)
+        let published = crate::fs_atomic::publish_no_replace(&tmp, &path)
             .await
-            .map_err(|error| RegressionError::Store(format!("publish {}: {error}", path.display())))
+            .map_err(|error| {
+                RegressionError::Store(format!("publish {}: {error}", path.display()))
+            });
+        let _ = tokio::fs::remove_file(&tmp).await;
+        match published? {
+            true => crate::fs_atomic::sync_parent_dir(&path)
+                .await
+                .map_err(|error| {
+                    RegressionError::Store(format!("sync {}: {error}", path.display()))
+                }),
+            false => Err(RegressionError::DuplicateCaseId(case.case_id)),
+        }
     }
 
     async fn get(&self, case_id: &str) -> Result<Option<RegressionCase>, RegressionError> {
@@ -389,6 +502,19 @@ impl RegressionCaseStore for FileRegressionCaseStore {
     }
 }
 
+/// One regression run plus timing and configuration metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegressionRunReport {
+    /// Assertion result.
+    pub outcome: RegressionOutcome,
+    /// Wall-clock duration in milliseconds.
+    pub elapsed_ms: u64,
+    /// Snapshot id used for the run, when configured.
+    pub snapshot_id: Option<String>,
+    /// Configuration copied from the case.
+    pub config: BTreeMap<String, String>,
+}
+
 /// Runs a stored case against a fresh agent.
 pub struct RegressionRunner;
 
@@ -396,6 +522,36 @@ impl RegressionRunner {
     /// Restores the saved workspace to a fresh directory and executes `case`.
     /// The directory is removed after the agent and assertions finish.
     pub async fn run(
+        case: &RegressionCase,
+        factory: &dyn RegressionAgentFactory,
+        adapter: &LocalWorkspaceAdapter,
+        workspace_root: &Path,
+        custom_verifier: &dyn RegressionVerifier,
+    ) -> RegressionOutcome {
+        Self::run_outcome(case, factory, adapter, workspace_root, custom_verifier).await
+    }
+
+    /// Like [`run`](Self::run), but also reports elapsed time, snapshot id and
+    /// the case configuration.
+    pub async fn run_report(
+        case: &RegressionCase,
+        factory: &dyn RegressionAgentFactory,
+        adapter: &LocalWorkspaceAdapter,
+        workspace_root: &Path,
+        custom_verifier: &dyn RegressionVerifier,
+    ) -> RegressionRunReport {
+        let started = Instant::now();
+        let outcome =
+            Self::run_outcome(case, factory, adapter, workspace_root, custom_verifier).await;
+        RegressionRunReport {
+            outcome,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            snapshot_id: case.snapshot.as_ref().map(|snapshot| snapshot.id.clone()),
+            config: case.config.clone(),
+        }
+    }
+
+    async fn run_outcome(
         case: &RegressionCase,
         factory: &dyn RegressionAgentFactory,
         adapter: &LocalWorkspaceAdapter,
@@ -447,46 +603,45 @@ impl RegressionRunner {
             };
         }
         let output_result = agent.run(&case.input, &destination).await;
-        let verification = match &output_result {
-            Ok(output) => case
-                .assertions
-                .iter()
-                .map(|assertion| {
-                    evaluate_assertion(assertion, output, &destination, custom_verifier)
-                        .map(|passed| (assertion, passed))
-                })
-                .collect::<Result<Vec<_>, _>>(),
-            Err(_) => Ok(Vec::new()),
-        };
-        let cleanup = std::fs::remove_dir_all(&destination);
-        if let Err(error) = cleanup {
-            return RegressionOutcome::NotExecutable {
-                reasons: vec![format!("clean regression workspace: {error}")],
-            };
+        // Evaluate every assertion independently: one unevaluable assertion must
+        // not hide the others. A genuine evaluation fault is a failing result,
+        // not a "cannot run" skip, so CI stays red.
+        let mut assertion_results: Vec<(&RegressionAssertion, bool)> = Vec::new();
+        let mut evaluation_failures: Vec<String> = Vec::new();
+        if let Ok(output) = &output_result {
+            for assertion in &case.assertions {
+                match evaluate_assertion(assertion, output, &destination, custom_verifier) {
+                    Ok(passed) => assertion_results.push((assertion, passed)),
+                    Err(error) => {
+                        evaluation_failures.push(format!("{}: {error}", assertion.describe()));
+                    }
+                }
+            }
+        }
+        // Cleanup is best-effort: it must never turn a computed outcome into a
+        // "not executable" skip.
+        if let Err(error) = std::fs::remove_dir_all(&destination) {
+            log::warn!(
+                target: "lc::regression",
+                "failed to clean regression workspace {}: {error}",
+                destination.display()
+            );
         }
         let output = match output_result {
             Ok(output) => output,
             Err(error) => {
-                return RegressionOutcome::NotExecutable {
-                    reasons: vec![format!("agent failed: {error}")],
+                return RegressionOutcome::Failed {
+                    output: String::new(),
+                    failed: vec![format!("agent failed: {error}")],
                 };
             }
         };
-        let results = match verification {
-            Ok(results) => results,
-            Err(error) => {
-                return RegressionOutcome::NotExecutable {
-                    reasons: vec![format!(
-                        "regression assertion could not be evaluated: {error}"
-                    )],
-                }
-            }
-        };
-        let failed: Vec<String> = results
+        let mut failed: Vec<String> = assertion_results
             .into_iter()
             .filter(|(_, passed)| !passed)
             .map(|(assertion, _)| assertion.describe())
             .collect();
+        failed.extend(evaluation_failures);
         if failed.is_empty() {
             RegressionOutcome::Passed { output }
         } else {
@@ -511,19 +666,26 @@ fn evaluate_assertion(
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     Err("workspace assertions do not follow symbolic links".to_string())
                 }
-                Ok(metadata) => Ok(metadata.is_file() || metadata.is_dir()),
+                Ok(metadata) => Ok(metadata.is_file()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(error) => Err(error.to_string()),
             }
         }
         RegressionAssertion::FileContains { path, text } => {
             let path = safe_workspace_file(workspace, path)?;
-            let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err("file content assertion requires a regular, non-symlink file".into());
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    Err("workspace assertions do not follow symbolic links".to_string())
+                }
+                Ok(metadata) if !metadata.is_file() => Ok(false),
+                Ok(_) => match std::fs::read_to_string(&path) {
+                    Ok(content) => Ok(content.contains(text)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.to_string()),
             }
-            let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-            Ok(content.contains(text))
         }
         RegressionAssertion::Custom { key, config } => {
             custom_verifier.verify(key, config, output, workspace)
@@ -705,6 +867,263 @@ mod tests {
                 artifacts: vec!["Cargo.toml".to_string()],
             },
         )
+    }
+
+    fn minimal_case(case_id: &str) -> RegressionCase {
+        RegressionCase {
+            schema_version: REGRESSION_SCHEMA_VERSION,
+            case_id: case_id.to_string(),
+            source_run_id: "source-run".to_string(),
+            source_seq: None,
+            feedback_ids: Vec::new(),
+            input: "task".to_string(),
+            snapshot: None,
+            assertions: vec![RegressionAssertion::Contains {
+                text: ":ok".to_string(),
+            }],
+            created_at_ms: 0,
+            config: BTreeMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_case_ids_are_rejected_without_overwriting() {
+        let memory = MemoryRegressionCaseStore::new();
+        memory.put(minimal_case("case-1")).await.unwrap();
+        let error = memory
+            .put(minimal_case("case-1"))
+            .await
+            .expect_err("a duplicate id must be rejected");
+        assert!(
+            matches!(error, RegressionError::DuplicateCaseId(ref id) if id == "case-1"),
+            "{error}"
+        );
+        assert_eq!(memory.list().await.unwrap().len(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileRegressionCaseStore::new(dir.path()).unwrap();
+        file.put(minimal_case("case-1")).await.unwrap();
+        let mut changed = minimal_case("case-1");
+        changed.input = "changed".to_string();
+        let error = file
+            .put(changed)
+            .await
+            .expect_err("a duplicate id must be rejected");
+        assert!(
+            matches!(error, RegressionError::DuplicateCaseId(ref id) if id == "case-1"),
+            "{error}"
+        );
+        let stored = file.get("case-1").await.unwrap().unwrap();
+        assert_eq!(stored.input, "task", "the original case must be intact");
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_output_is_a_warning_not_a_rejection() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "source-run");
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "build the crate".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::ToolStarted {
+                tool_call_id: Some("call-1".to_string()),
+                tool: "build".to_string(),
+                input: "{}".to_string(),
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::ToolFinished {
+                tool_call_id: Some("call-1".to_string()),
+                tool: "build".to_string(),
+                outcome: lc_agents::durable::ToolOutcome::Ok,
+                observation: Some("very long output [truncated]".to_string()),
+                error: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunFinished {
+                output: "built".to_string(),
+                tool_calls: 1,
+                tokens: None,
+            })
+            .await
+            .unwrap();
+        let case = RegressionCase::from_run(
+            journal,
+            "source-run",
+            "truncated-output-case",
+            vec![RegressionAssertion::Contains {
+                text: "ok".to_string(),
+            }],
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(case.warnings.len(), 1, "{:?}", case.warnings);
+        assert!(case.warnings[0].contains("seq 2"), "{:?}", case.warnings);
+        assert_eq!(case.readiness().warnings, case.warnings);
+    }
+
+    #[tokio::test]
+    async fn recovery_marker_for_a_tool_output_does_not_redact_the_input() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "source-run");
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "build the crate".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::ToolStarted {
+                tool_call_id: Some("call-1".to_string()),
+                tool: "build".to_string(),
+                input: "{}".to_string(),
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::ToolFinished {
+                tool_call_id: Some("call-1".to_string()),
+                tool: "build".to_string(),
+                outcome: lc_agents::durable::ToolOutcome::Ok,
+                observation: Some("very long output [truncated]".to_string()),
+                error: None,
+            })
+            .await
+            .unwrap();
+        // The runtime records this when recovery data (operation/approval
+        // records) is incomplete, even when the task input is intact.
+        handle
+            .append(RunEventKind::RecoveryDataIncomplete {
+                reason: "operation record truncated".to_string(),
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunFinished {
+                output: "built".to_string(),
+                tool_calls: 1,
+                tokens: None,
+            })
+            .await
+            .unwrap();
+        let case = RegressionCase::from_run(
+            Arc::clone(&journal),
+            "source-run",
+            "recovery-marker-case",
+            vec![RegressionAssertion::Contains {
+                text: "ok".to_string(),
+            }],
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(case.input, "build the crate");
+        assert!(!case.warnings.is_empty());
+        let run = crate::durable_eval::annotate_run(journal, "source-run")
+            .await
+            .unwrap();
+        assert!(
+            !run.input.as_ref().unwrap().redacted,
+            "a tool-output recovery marker must not redact the task input"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_input_recovery_marker_rejects_the_case() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "source-run");
+        handle
+            .append(RunEventKind::RecoveryDataIncomplete {
+                reason: "run input redacted or truncated".to_string(),
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "secret task".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunFinished {
+                output: "done".to_string(),
+                tool_calls: 0,
+                tokens: None,
+            })
+            .await
+            .unwrap();
+        let error = RegressionCase::from_run(
+            journal,
+            "source-run",
+            "redacted-input-case",
+            vec![RegressionAssertion::Contains {
+                text: "ok".to_string(),
+            }],
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("task input was redacted or truncated"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_task_input_is_rejected() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "source-run");
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "build the crate [truncated]".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunFinished {
+                output: "built".to_string(),
+                tool_calls: 0,
+                tokens: None,
+            })
+            .await
+            .unwrap();
+        let error = RegressionCase::from_run(
+            journal,
+            "source-run",
+            "truncated-input-case",
+            vec![RegressionAssertion::Contains {
+                text: "ok".to_string(),
+            }],
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("task input was truncated"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -922,6 +1341,196 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn agent_errors_are_failed_not_not_executable() {
+        struct FailingAgent;
+        #[async_trait]
+        impl RegressionAgent for FailingAgent {
+            async fn run(&self, _: &str, _: &Path) -> Result<String, String> {
+                Err("backend down".to_string())
+            }
+        }
+        struct FailingFactory;
+        impl RegressionAgentFactory for FailingFactory {
+            fn create(&self, _: &RegressionCase) -> Result<Arc<dyn RegressionAgent>, String> {
+                Ok(Arc::new(FailingAgent))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (adapter, snapshot) = environment(dir.path());
+        let case = RegressionCase::from_run(
+            source_run().await,
+            "source-run",
+            "agent-error",
+            vec![RegressionAssertion::Contains {
+                text: ":ok".to_string(),
+            }],
+            Some(snapshot),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let outcome = RegressionRunner::run(
+            &case,
+            &FailingFactory,
+            &adapter,
+            dir.path(),
+            &StandardRegressionVerifier,
+        )
+        .await;
+        assert_eq!(outcome.status(), "failed");
+        match outcome {
+            RegressionOutcome::Failed { failed, .. } => assert!(
+                failed.iter().any(|reason| reason.contains("agent failed")),
+                "{failed:?}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_file_assertion_fails_without_hiding_other_assertions() {
+        struct Agent;
+        #[async_trait]
+        impl RegressionAgent for Agent {
+            async fn run(&self, input: &str, _: &Path) -> Result<String, String> {
+                Ok(format!("{input}:ok"))
+            }
+        }
+        struct Factory;
+        impl RegressionAgentFactory for Factory {
+            fn create(&self, _: &RegressionCase) -> Result<Arc<dyn RegressionAgent>, String> {
+                Ok(Arc::new(Agent))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (adapter, snapshot) = environment(dir.path());
+        let case = RegressionCase::from_run(
+            source_run().await,
+            "source-run",
+            "missing-file",
+            vec![
+                RegressionAssertion::FileContains {
+                    path: "missing.txt".to_string(),
+                    text: "anything".to_string(),
+                },
+                RegressionAssertion::Contains {
+                    text: ":never".to_string(),
+                },
+            ],
+            Some(snapshot),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let outcome = RegressionRunner::run(
+            &case,
+            &Factory,
+            &adapter,
+            dir.path(),
+            &StandardRegressionVerifier,
+        )
+        .await;
+        match outcome {
+            RegressionOutcome::Failed { failed, .. } => assert_eq!(
+                failed.len(),
+                2,
+                "both assertions must be evaluated: {failed:?}"
+            ),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_exists_rejects_a_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        std::fs::create_dir_all(workspace.join("subdir")).unwrap();
+        let passed = evaluate_assertion(
+            &RegressionAssertion::FileExists {
+                path: "subdir".to_string(),
+            },
+            "",
+            &workspace,
+            &StandardRegressionVerifier,
+        )
+        .unwrap();
+        assert!(!passed);
+    }
+
+    #[tokio::test]
+    async fn from_run_rejects_a_truncated_input() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "source-run");
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "build [truncated]".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::RunFinished {
+                output: "done".to_string(),
+                tool_calls: 0,
+                tokens: None,
+            })
+            .await
+            .unwrap();
+
+        let error = RegressionCase::from_run(
+            journal,
+            "source-run",
+            "truncated",
+            vec![RegressionAssertion::Contains {
+                text: "x".to_string(),
+            }],
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, RegressionError::IncompleteInput(_)),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn from_run_rejects_a_running_source() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        RunHandle::new(Arc::clone(&journal), "source-run")
+            .append(RunEventKind::RunStarted {
+                input: "build".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+
+        let error = RegressionCase::from_run(
+            journal,
+            "source-run",
+            "running",
+            vec![RegressionAssertion::Contains {
+                text: "x".to_string(),
+            }],
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, RegressionError::IncompleteInput(_)),
+            "{error}"
+        );
+    }
+
     const CHILD_DIR: &str = "LC_REGRESSION_CHILD_DIR";
 
     /// Runs inside the child process spawned by
@@ -984,5 +1593,27 @@ mod tests {
             status.success(),
             "the child process must rerun the stored case: {status}"
         );
+    }
+
+    #[test]
+    fn outcome_report_lists_failed_assertions_and_missing_material() {
+        let failed = RegressionOutcome::Failed {
+            output: "1.80".to_string(),
+            failed: vec!["contains `1.85`".to_string()],
+        };
+        assert!(failed.report().contains("failed assertions:"));
+        assert!(failed.report().contains("contains `1.85`"));
+
+        let missing = RegressionOutcome::NotExecutable {
+            reasons: vec!["missing snapshot".to_string()],
+        };
+        assert!(missing.report().contains("missing or failed material:"));
+        assert!(missing.report().contains("missing snapshot"));
+
+        let passed = RegressionOutcome::Passed {
+            output: "1.85".to_string(),
+        };
+        assert!(passed.report().starts_with("passed"));
+        assert_eq!(passed.status(), "passed");
     }
 }

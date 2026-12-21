@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Experience Control</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --text:#e8eaf0; --muted:#9aa3b2; --accent:#7cc4ff; --danger:#ff7a7a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.5 ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:28px 32px 12px; border-bottom:1px solid #262b36; }
+  h1 { margin:0; font-size:24px; letter-spacing:.2px; }
+  p.hint { color:var(--muted); margin:6px 0 0; }
+  main { padding:24px 32px 48px; }
+  .toolbar { display:flex; gap:10px; margin-bottom:18px; }
+  input { background:var(--panel); border:1px solid #2b3240; color:var(--text); padding:8px 10px; border-radius:8px; }
+  button { background:transparent; border:1px solid #334; color:var(--text); padding:6px 10px; border-radius:8px; cursor:pointer; }
+  button.primary { border-color:var(--accent); color:var(--accent); }
+  button.danger { border-color:var(--danger); color:var(--danger); }
+  table { width:100%; border-collapse:collapse; background:var(--panel); border-radius:12px; overflow:hidden; }
+  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid #242a35; vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; letter-spacing:.6px; }
+  tr:last-child td { border-bottom:0; }
+  code { color:#b9d6a8; }
+  .empty { color:var(--muted); padding:24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Experience Control</h1>
+  <p class="hint">Reads a file-backed experience store. Host authentication is required in production; this page binds to 127.0.0.1.</p>
+</header>
+<main>
+  <div class="toolbar">
+    <input id="project" placeholder="project scope" aria-label="project scope">
+    <input id="user" placeholder="user scope" aria-label="user scope">
+    <button class="primary" onclick="load()">Refresh</button>
+  </div>
+  <table>
+    <thead><tr><th>Id</th><th>Version</th><th>Revision</th><th>State</th><th>Content</th><th>Actions</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+  </table>
+</main>
+<script>
+async function load() {
+  const params = new URLSearchParams();
+  const project = document.getElementById('project').value.trim();
+  const user = document.getElementById('user').value.trim();
+  if (project) params.set('project', project);
+  if (user) params.set('user', user);
+  const response = await fetch('/api/experience?' + params);
+  const rows = document.getElementById('rows');
+  if (!response.ok) { rows.innerHTML = '<tr><td colspan="6" class="empty">' + escapeHtml(await response.text()) + '</td></tr>'; return; }
+  const records = await response.json();
+  if (!records.length) { rows.innerHTML = '<tr><td colspan="6" class="empty">No experience in this scope.</td></tr>'; return; }
+  rows.innerHTML = records.map(record => `
+    <tr>
+      <td><code>${escapeHtml(record.id)}</code></td>
+      <td>${record.version}</td>
+      <td>${record.revision}</td>
+      <td>${escapeHtml(record.state)}</td>
+      <td>${escapeHtml(record.content)}</td>
+      <td>
+        ${record.state === 'Active'
+          ? `<button class="danger" onclick="revoke('${attribute(record.id)}', ${record.version}, ${record.revision})">Revoke</button>`
+          : `<button class="primary" onclick="activate('${attribute(record.id)}', ${record.version}, ${record.revision})">Activate</button>`}
+      </td>
+    </tr>`).join('');
+}
+async function activate(encodedId, version, revision) {
+  const id = decodeURIComponent(encodedId);
+  const response = await fetch('/api/activate', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({id, version, revision})
+  });
+  if (!response.ok) alert(await response.text());
+  load();
+}
+async function revoke(encodedId, version, revision) {
+  const id = decodeURIComponent(encodedId);
+  const reason = prompt('Revocation reason', 'revoked from UI');
+  if (reason === null) return;
+  const response = await fetch('/api/revoke', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({id, version, revision, reason})
+  });
+  if (!response.ok) alert(await response.text());
+  load();
+}
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function attribute(value) { return encodeURIComponent(String(value)); }
+load();
+</script>
+</body>
+</html>
