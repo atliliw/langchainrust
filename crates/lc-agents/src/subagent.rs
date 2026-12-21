@@ -450,6 +450,34 @@ impl SubagentTool {
                 self.config.name
             )));
         }
+        if let Some(limit) = self.config.max_tool_calls {
+            let enforced = child.budget().and_then(|budget| budget.max_tool_calls);
+            if enforced.is_none_or(|enforced| enforced > limit) {
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    let _ = parent
+                        .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                        .await;
+                }
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subagent '{}' requires the child executor to enforce max_tool_calls <= {limit}",
+                    self.config.name
+                )));
+            }
+        }
+        if let Some(limit) = self.config.max_tokens {
+            let enforced = child.budget().and_then(|budget| budget.max_tokens);
+            if enforced.is_none_or(|enforced| enforced > limit) {
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    let _ = parent
+                        .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                        .await;
+                }
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subagent '{}' requires the child executor to enforce max_tokens <= {limit}",
+                    self.config.name
+                )));
+            }
+        }
         if self.config.require_isolated_workspace && child.workspace_directory().is_none() {
             if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
                 let _ = parent
@@ -481,6 +509,9 @@ impl SubagentTool {
             Some(deadline) => match tokio::time::timeout(deadline, child.invoke(args.task)).await {
                 Ok(result) => result,
                 Err(_) => {
+                    if let Some(token) = child.cancellation_token() {
+                        token.cancel();
+                    }
                     if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
                         let _ = parent
                             .finish_child(child, crate::durable::ChildStatus::Unknown, None)
@@ -606,6 +637,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    use crate::executor::BudgetConfig;
     use crate::types::{AgentFinish, AgentOutput};
     use crate::AgentStep;
     use lc_core::runnables::RunnableConfig;
@@ -707,6 +739,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_a_child_that_does_not_enforce_the_tool_call_budget() {
+        let tool = SubagentTool::new(
+            SubagentConfig::default().with_max_tool_calls(3),
+            echoing_factory(),
+        );
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("max_tool_calls"),
+            "a child without a budget would silently exceed it: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_child_budget_looser_than_the_subagent_limit() {
+        let factory: SubagentFactory = Arc::new(|_| {
+            Ok(Arc::new(
+                AgentExecutor::new(Arc::new(EchoAgent), vec![]).with_budget(BudgetConfig {
+                    max_tool_calls: Some(10),
+                    ..BudgetConfig::default()
+                }),
+            ))
+        });
+        let tool = SubagentTool::new(SubagentConfig::default().with_max_tool_calls(3), factory);
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("max_tool_calls <= 3"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn accepts_a_child_that_enforces_the_budget_before_any_work() {
+        let factory: SubagentFactory = Arc::new(|_| {
+            Ok(Arc::new(
+                AgentExecutor::new(Arc::new(EchoAgent), vec![]).with_budget(BudgetConfig {
+                    max_tool_calls: Some(3),
+                    max_tokens: Some(100),
+                    ..BudgetConfig::default()
+                }),
+            ))
+        });
+        let tool = SubagentTool::new(
+            SubagentConfig::default()
+                .with_max_tool_calls(3)
+                .with_max_tokens(100),
+            factory,
+        );
+        let out = tool
+            .run(json!({"task": "within budget"}).to_string())
+            .await
+            .expect("an equal child budget must be accepted");
+        assert!(out.contains("within budget"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_child_that_does_not_enforce_the_token_budget() {
+        let tool = SubagentTool::new(
+            SubagentConfig::default().with_max_tokens(100),
+            echoing_factory(),
+        );
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("max_tokens"), "{error}");
+    }
+
+    #[tokio::test]
     async fn deadline_marks_side_effects_unknown() {
         struct SlowAgent;
         #[async_trait]
@@ -721,8 +824,14 @@ mod tests {
                 Ok(AgentOutput::Finish(AgentFinish::new("late", "")))
             }
         }
-        let factory: SubagentFactory =
-            Arc::new(|_| Ok(Arc::new(AgentExecutor::new(Arc::new(SlowAgent), vec![]))));
+        let token = lc_core::runnables::CancellationToken::new();
+        let child_token = token.clone();
+        let factory: SubagentFactory = Arc::new(move |_| {
+            Ok(Arc::new(
+                AgentExecutor::new(Arc::new(SlowAgent), vec![])
+                    .with_cancellation(child_token.clone()),
+            ))
+        });
         let tool = SubagentTool::new(
             SubagentConfig::default().with_deadline(std::time::Duration::from_millis(10)),
             factory,
@@ -733,6 +842,7 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("deadline"), "{error}");
         assert!(error.to_string().contains("unknown"), "{error}");
+        assert!(token.is_cancelled(), "the child token must be cancelled");
     }
 
     #[tokio::test]

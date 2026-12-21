@@ -442,6 +442,12 @@ Invariants:
 The factory receives `depth + 1`, so a recursive subagent can wire
 `SubagentTool::with_depth(depth)` itself; without that wiring `max_depth` cannot fire.
 
+When `SubagentConfig::with_max_tool_calls` or `with_max_tokens` is set, the child
+executor must declare a `BudgetConfig` cap that is no looser than the subagent
+limit. The parent checks this before delegating and refuses a missing or looser
+budget, so the limit is enforced before the first tool starts rather than after
+the child has already spent past it.
+
 ## Parallel Tool Calls
 
 When a model emits several tool calls in one turn, the executor runs them **concurrently**

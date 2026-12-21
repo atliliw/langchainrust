@@ -1212,6 +1212,48 @@ async fn file_journal_recovers_from_a_torn_line_without_newline() {
     assert_eq!(handle.events().await.unwrap().len(), 6);
 }
 
+/// Exhaustive mid-write crash injection: truncate a complete journal at every
+/// byte offset, reopen it, and require both reads and appends to work. This
+/// covers torn writes at every position a crash could interrupt, not just one
+/// hand-picked fragment.
+#[tokio::test]
+async fn file_journal_survives_truncation_at_every_byte_offset() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let source: Arc<dyn RunJournal> = Arc::new(FileRunJournal::new(source_dir.path()).unwrap());
+    seeded(Arc::clone(&source)).await;
+    let bytes = std::fs::read(source_dir.path().join("run-1.jsonl")).unwrap();
+    assert!(!bytes.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    for cut in 0..=bytes.len() {
+        std::fs::write(dir.path().join("run-1.jsonl"), &bytes[..cut]).unwrap();
+        let journal: Arc<dyn RunJournal> = Arc::new(FileRunJournal::new(dir.path()).unwrap());
+        let handle = RunHandle::new(Arc::clone(&journal), "run-1");
+        let events = handle.events().await.unwrap_or_else(|error| {
+            panic!("cut {cut}/{cut_total}: {error}", cut_total = bytes.len())
+        });
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(
+                event.seq as usize, index,
+                "cut {cut}: sequence must stay contiguous after a torn tail"
+            );
+        }
+        handle
+            .append(RunEventKind::RunPaused {
+                reason: format!("append after cut {cut}"),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("cut {cut}: append after torn write failed: {error}"));
+        let after = handle.events().await.unwrap();
+        assert_eq!(after.len(), events.len() + 1, "cut {cut}");
+        assert_eq!(
+            after.last().unwrap().seq as usize,
+            events.len(),
+            "cut {cut}: the new event must follow the recovered tail"
+        );
+    }
+}
+
 #[tokio::test]
 async fn file_journal_rejects_a_corrupt_newline_terminated_line() {
     use std::io::Write;

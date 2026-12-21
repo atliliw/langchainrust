@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use lc_core::observability::{MetricsSink, ObsError, ObsEvent};
 use lc_core::runnables::RunnableConfig;
-use lc_core::tools::{BaseTool, ToolError};
+use lc_core::tools::{BaseTool, RecoveryResult, ToolError, ToolOperationContext, ToolReliability};
 use lc_embeddings::{EmbeddingError, Embeddings};
 use lc_memory::{
     BaseMemory, ConversationBufferMemory, ConversationSummaryBufferMemory, MemoryError,
@@ -5179,6 +5179,310 @@ async fn pause_waits_for_an_in_flight_tool_then_stops() {
     assert_eq!(executor.continue_run().await.unwrap(), "finished");
 }
 
+/// Reopens the same file checkpoint after a pause, like a restarted process:
+/// the paused checkpoint is the only state carried across.
+#[tokio::test]
+async fn a_paused_run_resumes_from_the_checkpoint_in_a_new_executor() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let checkpoint_dir = root.path().join("checkpoints");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let control = crate::executor::RunControl::new();
+    let first = AgentExecutor::new(
+        Arc::new(BlockingToolAgent),
+        vec![Arc::new(BlockingTool {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            completed: Arc::clone(&completed),
+        })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::FileRunCheckpointer::new(&checkpoint_dir).unwrap()),
+        "thread",
+    )
+    .with_workspace_directory(&workspace)
+    .unwrap()
+    .with_run_control(control.clone());
+
+    let run = tokio::spawn({
+        let executor = first.clone_for_task();
+        async move { executor.invoke("go".to_string()).await }
+    });
+    started.notified().await;
+    control.request_pause();
+    release.notify_one();
+    assert!(run.await.unwrap().unwrap_err().is_paused());
+
+    // Drop the paused executor before building the restarted one.
+    drop(first);
+    struct FastBlockTool;
+    #[async_trait]
+    impl BaseTool for FastBlockTool {
+        fn name(&self) -> &str {
+            "block"
+        }
+        fn description(&self) -> &str {
+            "returns immediately"
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            Ok("blocked".to_string())
+        }
+    }
+    let reopened = crate::executor::FileRunCheckpointer::new(&checkpoint_dir).unwrap();
+    let saved = reopened.load("thread").await.unwrap().unwrap();
+    assert_eq!(saved.steps.len(), 1);
+    assert!(!saved.completed);
+
+    let restarted = AgentExecutor::new(Arc::new(BlockingToolAgent), vec![Arc::new(FastBlockTool)])
+        .with_run_checkpointer(Arc::new(reopened), "thread")
+        .with_workspace_directory(&workspace)
+        .unwrap();
+    assert_eq!(
+        restarted.invoke("go".to_string()).await.unwrap(),
+        "finished",
+        "a pause must survive losing the original executor"
+    );
+}
+
+struct LoopingAgent;
+
+#[async_trait]
+impl BaseAgent for LoopingAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        Ok(AgentOutput::Action(AgentAction {
+            tool: "block".to_string(),
+            tool_input: ToolInput::String {
+                value: String::new(),
+            },
+            log: String::new(),
+            tool_call_id: Some(format!("loop-{}", steps.len())),
+            server_executed: false,
+        }))
+    }
+}
+
+struct CountingBlockTool {
+    runs: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl BaseTool for CountingBlockTool {
+    fn name(&self) -> &str {
+        "block"
+    }
+
+    fn description(&self) -> &str {
+        "counts runs"
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Ok("ok".to_string())
+    }
+}
+
+/// The checkpoint's accumulated tool-call count is the resume starting point;
+/// a tighter budget must stop before another tool runs.
+#[tokio::test]
+async fn resume_applies_the_persisted_tool_budget_before_another_side_effect() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let checkpoint_dir = root.path().join("checkpoints");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let control = crate::executor::RunControl::new();
+    let first = AgentExecutor::new(
+        Arc::new(BlockingToolAgent),
+        vec![Arc::new(BlockingTool {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            completed: Arc::clone(&completed),
+        })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::FileRunCheckpointer::new(&checkpoint_dir).unwrap()),
+        "thread",
+    )
+    .with_workspace_directory(&workspace)
+    .unwrap()
+    .with_run_control(control.clone());
+    let run = tokio::spawn({
+        let executor = first.clone_for_task();
+        async move { executor.invoke("go".to_string()).await }
+    });
+    started.notified().await;
+    control.request_pause();
+    release.notify_one();
+    assert!(run.await.unwrap().unwrap_err().is_paused());
+
+    let saved = first
+        .run_checkpointer
+        .as_ref()
+        .unwrap()
+        .load("thread")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.tool_calls, 1);
+    drop(first);
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let restarted = AgentExecutor::new(
+        Arc::new(LoopingAgent),
+        vec![Arc::new(CountingBlockTool {
+            runs: Arc::clone(&runs),
+        })],
+    )
+    .with_run_checkpointer(
+        Arc::new(crate::executor::FileRunCheckpointer::new(&checkpoint_dir).unwrap()),
+        "thread",
+    )
+    .with_workspace_directory(&workspace)
+    .unwrap()
+    .with_budget(crate::executor::BudgetConfig {
+        max_tool_calls: Some(1),
+        ..crate::executor::BudgetConfig::default()
+    });
+    let error = restarted.invoke("go".to_string()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AgentError::BudgetExceeded(crate::executor::BudgetExceeded::ToolCalls {
+                limit: 1,
+                actual: 1
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the resumed run must not execute another tool past the persisted budget"
+    );
+}
+
+struct NamedBlockingTool {
+    name: String,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    completed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl BaseTool for NamedBlockingTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "blocks until released"
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        self.completed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.name.clone())
+    }
+}
+
+struct ParallelBlockingAgent;
+
+#[async_trait]
+impl BaseAgent for ParallelBlockingAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            Ok(AgentOutput::Actions(vec![
+                AgentAction {
+                    tool: "block-a".to_string(),
+                    tool_input: ToolInput::String {
+                        value: String::new(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("a".to_string()),
+                    server_executed: false,
+                },
+                AgentAction {
+                    tool: "block-b".to_string(),
+                    tool_input: ToolInput::String {
+                        value: String::new(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("b".to_string()),
+                    server_executed: false,
+                },
+            ]))
+        } else {
+            Ok(AgentOutput::Finish(AgentFinish::new("finished", "")))
+        }
+    }
+}
+
+#[tokio::test]
+async fn pause_waits_for_a_parallel_tool_batch_then_stops() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpointer: Arc<dyn RunCheckpointer> =
+        Arc::new(crate::executor::MemoryRunCheckpointer::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let control = crate::executor::RunControl::new();
+    let tools: Vec<Arc<dyn BaseTool>> = ["block-a", "block-b"]
+        .into_iter()
+        .map(|name| {
+            Arc::new(NamedBlockingTool {
+                name: name.to_string(),
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                completed: Arc::clone(&completed),
+            }) as Arc<dyn BaseTool>
+        })
+        .collect();
+    let executor = AgentExecutor::new(Arc::new(ParallelBlockingAgent), tools)
+        .with_run_checkpointer(Arc::clone(&checkpointer), "thread")
+        .with_workspace_directory(root.path())
+        .unwrap()
+        .with_run_control(control.clone());
+
+    let run = tokio::spawn({
+        let executor = executor.clone_for_task();
+        async move { executor.invoke("go".to_string()).await }
+    });
+    started.notified().await;
+    started.notified().await;
+    control.request_pause();
+    assert_eq!(
+        completed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "pause must not interrupt the parallel batch"
+    );
+    release.notify_waiters();
+    let error = run.await.unwrap().unwrap_err();
+    assert!(error.is_paused(), "{error}");
+    assert_eq!(
+        completed.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "both tools must finish before the pause"
+    );
+    assert_eq!(executor.continue_run().await.unwrap(), "finished");
+}
+
 #[tokio::test]
 async fn strict_resume_restores_previous_tool_state() {
     let root = tempfile::tempdir().unwrap();
@@ -5409,6 +5713,297 @@ async fn strict_stream_resume_restores_previous_tool_state() {
         *seen.lock().unwrap(),
         vec![0, 1],
         "the streamed resume must see the interrupted tool state"
+    );
+}
+
+struct CrashMarkerTool;
+
+#[async_trait]
+impl BaseTool for CrashMarkerTool {
+    fn name(&self) -> &str {
+        "mark"
+    }
+
+    fn description(&self) -> &str {
+        "writes a marker"
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        Ok("marked".to_string())
+    }
+}
+
+struct CrashAgent;
+
+#[async_trait]
+impl BaseAgent for CrashAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            Ok(AgentOutput::Action(AgentAction {
+                tool: "mark".to_string(),
+                tool_input: ToolInput::String {
+                    value: String::new(),
+                },
+                log: String::new(),
+                tool_call_id: Some("mark-1".to_string()),
+                server_executed: false,
+            }))
+        } else {
+            // Simulate a hard process crash after the checkpoint was persisted.
+            std::process::exit(42);
+        }
+    }
+}
+
+struct RecoverAgent;
+
+#[async_trait]
+impl BaseAgent for RecoverAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            Ok(AgentOutput::Action(AgentAction {
+                tool: "mark".to_string(),
+                tool_input: ToolInput::String {
+                    value: String::new(),
+                },
+                log: String::new(),
+                tool_call_id: Some("mark-1".to_string()),
+                server_executed: false,
+            }))
+        } else {
+            Ok(AgentOutput::Finish(AgentFinish::new("recovered", "")))
+        }
+    }
+}
+
+#[tokio::test]
+async fn crash_child_writes_checkpoint_and_exits() {
+    let Ok(dir) = std::env::var("LC_CRASH_CHILD_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let workspace = dir.join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let checkpointer: Arc<dyn RunCheckpointer> =
+        Arc::new(crate::executor::FileRunCheckpointer::new(dir.join("checkpoints")).unwrap());
+    let executor = AgentExecutor::new(Arc::new(CrashAgent), vec![Arc::new(CrashMarkerTool)])
+        .with_run_checkpointer(checkpointer, "thread")
+        .with_workspace_directory(&workspace)
+        .unwrap();
+    let _ = executor.invoke("crash".to_string()).await;
+    panic!("the crash child must exit before returning");
+}
+
+#[tokio::test]
+async fn checkpoint_survives_a_process_crash_and_resumes() {
+    let root = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "executor::tests::crash_child_writes_checkpoint_and_exits",
+            "--nocapture",
+        ])
+        .env("LC_CRASH_CHILD_DIR", root.path())
+        .status()
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(42),
+        "the child must crash after one step"
+    );
+
+    let workspace = root.path().join("work");
+    let checkpointer =
+        crate::executor::FileRunCheckpointer::new(root.path().join("checkpoints")).unwrap();
+    let saved = checkpointer.load("thread").await.unwrap().unwrap();
+    assert_eq!(saved.steps.len(), 1);
+    assert!(!saved.completed);
+
+    let executor = AgentExecutor::new(Arc::new(RecoverAgent), vec![Arc::new(CrashMarkerTool)])
+        .with_run_checkpointer(Arc::new(checkpointer), "thread")
+        .with_workspace_directory(&workspace)
+        .unwrap();
+    assert_eq!(
+        executor.invoke("resume".to_string()).await.unwrap(),
+        "recovered"
+    );
+}
+
+struct MidToolCrashAgent;
+
+#[async_trait]
+impl BaseAgent for MidToolCrashAgent {
+    async fn plan(
+        &self,
+        steps: &[AgentStep],
+        _: &HashMap<String, String>,
+        _: Option<&RunnableConfig>,
+    ) -> Result<AgentOutput, AgentError> {
+        if steps.is_empty() {
+            Ok(AgentOutput::Action(AgentAction {
+                tool: "charge".to_string(),
+                tool_input: ToolInput::String {
+                    value: "42".to_string(),
+                },
+                log: String::new(),
+                tool_call_id: Some("charge-1".to_string()),
+                server_executed: false,
+            }))
+        } else {
+            Ok(AgentOutput::Finish(AgentFinish::new("charged", "")))
+        }
+    }
+}
+
+/// Crashes the process after the external side effect but before the operation
+/// store can record success.
+struct CrashingChargeTool {
+    marker: std::path::PathBuf,
+}
+
+#[async_trait]
+impl BaseTool for CrashingChargeTool {
+    fn name(&self) -> &str {
+        "charge"
+    }
+
+    fn description(&self) -> &str {
+        "simulated payment"
+    }
+
+    fn reliability(&self) -> ToolReliability {
+        ToolReliability::Recoverable
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        std::fs::write(&self.marker, b"charged")
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        std::process::exit(43);
+    }
+
+    async fn recover_operation(
+        &self,
+        _: &ToolOperationContext,
+        _: &str,
+    ) -> Result<RecoveryResult, ToolError> {
+        Ok(RecoveryResult::Succeeded("charged".to_string()))
+    }
+}
+
+/// The resumed process must recover the in-flight operation from the marker and
+/// never execute the charge again.
+struct RecoveringChargeTool {
+    marker: std::path::PathBuf,
+}
+
+#[async_trait]
+impl BaseTool for RecoveringChargeTool {
+    fn name(&self) -> &str {
+        "charge"
+    }
+
+    fn description(&self) -> &str {
+        "simulated payment"
+    }
+
+    fn reliability(&self) -> ToolReliability {
+        ToolReliability::Recoverable
+    }
+
+    async fn run(&self, _: String) -> Result<String, ToolError> {
+        panic!("a recovered charge must not execute again");
+    }
+
+    async fn recover_operation(
+        &self,
+        _: &ToolOperationContext,
+        _: &str,
+    ) -> Result<RecoveryResult, ToolError> {
+        if self.marker.exists() {
+            Ok(RecoveryResult::Succeeded("charged".to_string()))
+        } else {
+            Ok(RecoveryResult::ConfirmedNotExecuted)
+        }
+    }
+}
+
+#[tokio::test]
+async fn mid_tool_crash_child_executes_the_side_effect_then_exits() {
+    let Ok(dir) = std::env::var("LC_MID_TOOL_CRASH_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let workspace = dir.join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let operations: Arc<dyn crate::reliable::ToolOperationStore> = Arc::new(
+        crate::reliable::FileToolOperationStore::new(dir.join("operations"))
+            .unwrap()
+            .with_claim_ttl(std::time::Duration::from_millis(50)),
+    );
+    let checkpointer: Arc<dyn RunCheckpointer> =
+        Arc::new(crate::executor::FileRunCheckpointer::new(dir.join("checkpoints")).unwrap());
+    let executor = AgentExecutor::new(
+        Arc::new(MidToolCrashAgent),
+        vec![Arc::new(CrashingChargeTool {
+            marker: dir.join("marker"),
+        })],
+    )
+    .with_run_checkpointer(checkpointer, "thread")
+    .with_workspace_directory(&workspace)
+    .unwrap()
+    .with_operation_store(operations);
+    let _ = executor.invoke("crash".to_string()).await;
+    panic!("the mid-tool crash child must exit inside the tool");
+}
+
+#[tokio::test]
+async fn operation_recovery_handles_a_crash_inside_the_tool() {
+    let root = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "executor::tests::mid_tool_crash_child_executes_the_side_effect_then_exits",
+            "--nocapture",
+        ])
+        .env("LC_MID_TOOL_CRASH_DIR", root.path())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(43), "the child must crash inside run()");
+    let marker = root.path().join("marker");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "charged");
+
+    // Let the dead worker's claim lease expire; the resumed process may then
+    // reconcile instead of being blocked as "owned by another worker".
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let workspace = root.path().join("work");
+    let operations: Arc<dyn crate::reliable::ToolOperationStore> = Arc::new(
+        crate::reliable::FileToolOperationStore::new(root.path().join("operations"))
+            .unwrap()
+            .with_claim_ttl(std::time::Duration::from_millis(50)),
+    );
+    let checkpointer =
+        crate::executor::FileRunCheckpointer::new(root.path().join("checkpoints")).unwrap();
+    let executor = AgentExecutor::new(
+        Arc::new(MidToolCrashAgent),
+        vec![Arc::new(RecoveringChargeTool { marker })],
+    )
+    .with_run_checkpointer(Arc::new(checkpointer), "thread")
+    .with_workspace_directory(&workspace)
+    .unwrap()
+    .with_operation_store(operations);
+    assert_eq!(
+        executor.invoke("resume".to_string()).await.unwrap(),
+        "charged"
     );
 }
 

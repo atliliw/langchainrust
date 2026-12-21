@@ -872,6 +872,16 @@ impl AgentExecutor {
         self.workspace_directory.as_deref()
     }
 
+    /// Returns the configured cancellation token, if any.
+    pub fn cancellation_token(&self) -> Option<&lc_core::runnables::CancellationToken> {
+        self.cancellation_token.as_ref()
+    }
+
+    /// Returns the configured budget, if any.
+    pub fn budget(&self) -> Option<&super::budget::BudgetConfig> {
+        self.budget.as_ref()
+    }
+
     /// Requests a pause at the next planning boundary.
     pub fn request_pause(&self) {
         if let Some(control) = &self.run_control {

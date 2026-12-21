@@ -3748,6 +3748,7 @@ version = "0.36.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "fs4",
  "futures-util",
  "lc-core",
  "lc-embeddings",

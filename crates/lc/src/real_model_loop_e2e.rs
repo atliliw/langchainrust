@@ -845,8 +845,12 @@ async fn real_model_branch_continues_in_an_isolated_workspace() {
     let answer = prepared.invoke(branch_task).await.unwrap();
     println!("[real-model-loop] branch answer: {answer:?}");
     assert!(destination.join("branch.txt").is_file());
+    // The model may include a trailing newline in the file it writes; the
+    // assertion is that the marker reached the branch workspace.
     assert_eq!(
-        std::fs::read_to_string(destination.join("branch.txt")).unwrap(),
+        std::fs::read_to_string(destination.join("branch.txt"))
+            .unwrap()
+            .trim(),
         "BRANCH-OK"
     );
     assert_eq!(

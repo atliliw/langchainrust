@@ -3866,6 +3866,8 @@ The parent model sees an ordinary tool whose argument is `{"task": "..."}`.
 
 > Note: `SubagentFactory` is `Fn(depth) -> Result<Arc<AgentExecutor>, AgentError>`. A recursive subagent must wire `SubagentTool::with_depth(depth)` in its factory for `max_depth` to take effect.
 
+**Budget is checked before delegation (v0.36.0).** When `SubagentConfig::with_max_tool_calls` or `with_max_tokens` is set, the child executor built by the factory must declare a `BudgetConfig` cap that is no looser than the subagent limit. A missing or looser child budget is rejected before any tool runs, so a configuration mistake cannot spend past the parent's limit first and fail only afterwards.
+
 ### 5.9 GroupChat (Multi-Round Roundtable) ✨ v0.32.0
 
 #### 5.9.1 Concept: how it differs from Supervisor
@@ -7231,10 +7233,12 @@ record = store.activate(&record.id, record.version, record.revision).await?;
 
 Only `Active` records are returned by `query_active`; scope matching is exact,
 content changes create a new version in `Candidate`, every transition uses CAS,
-and revocation persists across restart. `ExperienceStore` has memory and
-single-process file backends. Records carry `EXPERIENCE_SCHEMA_VERSION`; JSON
-written before the field existed loads as version 1, and a future version is
-rejected instead of being misinterpreted.
+and revocation persists across restart. `ExperienceStore` has memory and file
+backends. The file backend takes an OS `.experience.lock`, so cooperating
+processes that share one directory on the same machine get revision CAS;
+non-cooperating writers are outside the guarantee. Records carry
+`EXPERIENCE_SCHEMA_VERSION`; JSON written before the field existed loads as
+version 1, and a future version is rejected instead of being misinterpreted.
 
 Usage tracking answers "which runs/cases used this version?": call
 `record_usage(ExperienceUsage::for_run(id, version, run_id))` when injecting an
@@ -7365,10 +7369,9 @@ NotReproduced / StillPassing / Incomparable, config differences and whether the
 change is single-factor; a missing snapshot is explicitly incomparable.
 
 Storage boundary: the file backends are single-machine. Experience mutations
-are serialized by an in-process lock per directory (single-process CAS);
-creates and imports use no-overwrite publication, so they are safe across
-processes, but concurrent mutation of the same record from different processes
-is not coordinated. Use one writer process per directory when CAS matters.
+are serialized by an in-process lock plus a `.experience.lock` OS file lock, so
+cooperating processes on the same machine get CAS; non-cooperating writers are
+outside the guarantee. Creates and imports use no-overwrite publication.
 
 ### 10.6 Checkpoint branches & workspace policy
 
@@ -7439,7 +7442,10 @@ the file-backed stores; `--dir` selects the store directory. `lc report
 experiment|regression --input <json>` renders a saved report, and `lc ui --dir
 ./experience --port 8090` serves a minimal 127.0.0.1 interface for listing and
 revoking experience. Snapshot storage can be inspected with
-`LocalWorkspaceAdapter::storage_usage()`; benchmark notes live in
+`LocalWorkspaceAdapter::storage_usage()`;
+`garbage_collect_objects()` removes objects that no snapshot workspace
+references, and capture and GC serialize through `.snapshot.lock` (also across
+cooperating processes). Benchmark notes live in
 `docs/internal/v0.36.0/SNAPSHOT_BENCHMARK.md`.
 
 A checkpointed workspace is bound to one checkpointer store identity and thread.

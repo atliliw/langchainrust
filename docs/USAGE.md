@@ -3898,6 +3898,8 @@ let parent = AgentBuilder::new()
 
 > 注意：`SubagentFactory` 的签名是 `Fn(depth) -> Result<Arc<AgentExecutor>, AgentError>`。递归子 agent 由 factory 用 `SubagentTool::with_depth(depth)` 自行接线，`max_depth` 才能真正生效。
 
+**预算在委派前校验（v0.36.0）。** 设置 `SubagentConfig::with_max_tool_calls` 或 `with_max_tokens` 后，factory 构造的子 executor 必须声明不高于该上限的 `BudgetConfig`。子预算缺失或更宽松时会在任何工具启动前拒绝，避免先超支、事后才报错。
+
 ## 第六章 · 检索与知识
 
 ### 6.1 文档加载器
@@ -7146,8 +7148,10 @@ record = store.activate(&record.id, record.version, record.revision).await?;
 
 `query_active` 只返回 `Active`；scope 精确匹配；内容修改产生新的候选版本；
 每次状态迁移都走 CAS；撤销在重启后仍然有效。`ExperienceStore` 提供内存和
-单进程文件后端。记录带有 `EXPERIENCE_SCHEMA_VERSION`；旧 JSON 缺少该字段时
-按版本 1 读取，高于当前版本的记录会被拒绝，不会被误解释。
+文件后端；文件后端使用 `.experience.lock` OS 文件锁，同一台机器上共享目录且
+遵守协议的多个进程之间 revision CAS 有效，不合作的写入者不在保证范围内。
+记录带有 `EXPERIENCE_SCHEMA_VERSION`；旧 JSON 缺少该字段时按版本 1 读取，
+高于当前版本的记录会被拒绝，不会被误解释。
 
 使用关系用于回答“哪些运行/用例用过这个版本”：把经验注入运行时调用
 `record_usage(ExperienceUsage::for_run(id, version, run_id))`，实验或回归 case
@@ -7261,9 +7265,9 @@ println!("{}", outcome.status());
 Rescued / Degraded / NotReproduced / StillPassing / Incomparable、配置差异以及是否
 单因素；缺快照明确不可比较。
 
-存储边界：文件后端是单机后端。experience 的变更由每个目录一个进程内锁串行化
-（单进程 CAS）；创建和导入用不覆盖发布，跨进程是安全的，但不同进程并发修改
-同一条记录不受协调。需要 CAS 语义时，每个目录只运行一个写进程。
+存储边界：文件后端是单机后端。experience 的变更由进程内锁加
+`.experience.lock` OS 文件锁串行化，同机协作进程之间具备 CAS；绕过该 API 的
+写入者不在保证范围内。创建和导入使用不覆盖发布。
 
 ### 10.6 检查点分支与工作目录
 
@@ -7311,7 +7315,9 @@ executor 声明目录并启用严格绑定。
 CLI：`lc experience list|show|activate|revoke`、`lc feedback list`，用 `--dir`
 指定文件后端目录；`lc report experiment|regression --input <json>` 渲染已保存的
 报告，`lc ui --dir ./experience --port 8090` 在 127.0.0.1 提供最小经验列表/撤销
-界面。快照占用可用 `LocalWorkspaceAdapter::storage_usage()` 查询，基准记录见
+界面。快照占用可用 `LocalWorkspaceAdapter::storage_usage()` 查询；
+`garbage_collect_objects()` 删除未被任何快照 workspace 引用的对象，capture 与
+GC 通过 `.snapshot.lock` 串行化（协作进程之间同样生效）。基准记录见
 `docs/internal/v0.36.0/SNAPSHOT_BENCHMARK.md`。
 
 状态不在工作目录里的工具（例如内存测试数据库）可以实现

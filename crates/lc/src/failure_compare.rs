@@ -129,12 +129,12 @@ pub async fn compare_failure_variants(
             baseline_outcome = Some(run.outcome.clone());
             VariantRelation::Baseline
         } else {
-            classify(
-                baseline_outcome
-                    .as_ref()
-                    .expect("baseline runs before other variants"),
-                &run.outcome,
-            )
+            match baseline_outcome.as_ref() {
+                Some(baseline) => classify(baseline, &run.outcome),
+                // Defensive: an empty baseline cannot happen with the loop
+                // ordering, but do not panic if the order is ever changed.
+                None => VariantRelation::Incomparable,
+            }
         };
         reports.push(FailureVariantReport {
             label: variant.label.clone(),

@@ -313,9 +313,22 @@ impl LocalWorkspaceAdapter {
                 workdir.display()
             )));
         }
+        // Serialize publication with garbage collection (in this process and
+        // across cooperating processes). Without this, GC can observe an object
+        // that is published but not yet linked into a snapshot workspace, and
+        // delete it between the two steps.
+        let _root_lock = self.lock_root()?;
+        let source_before = workspace_content_hash(&workdir)?;
         std::fs::create_dir_all(&snapshot_dir)
             .map_err(|error| EnvironmentError::Io(error.to_string()))?;
         copy_tree_dedup(&workdir, &workspace, &self.root.join("objects"))?;
+        let source_after = workspace_content_hash(&workdir)?;
+        if source_before != source_after {
+            let _ = std::fs::remove_dir_all(&snapshot_dir);
+            return Err(EnvironmentError::Path(
+                "workspace changed while the snapshot was being captured".to_string(),
+            ));
+        }
         let content_hash = Some(workspace_content_hash(&workspace)?);
         let snapshot = EnvironmentSnapshot {
             id,
@@ -433,6 +446,10 @@ impl LocalWorkspaceAdapter {
     }
 
     /// Reports object/snapshot counts and object bytes for capacity planning.
+    ///
+    /// Every directory under `snapshots/` counts, including an interrupted
+    /// capture that never wrote `snapshot.json`; such a directory has to be
+    /// removed by the operator before the count reflects published snapshots.
     pub fn storage_usage(&self) -> Result<SnapshotStorageUsage, EnvironmentError> {
         let mut usage = SnapshotStorageUsage::default();
         let objects = self.root.join("objects");
@@ -455,6 +472,79 @@ impl LocalWorkspaceAdapter {
                 .count();
         }
         Ok(usage)
+    }
+
+    /// Removes content-addressed objects that no snapshot workspace references.
+    ///
+    /// Snapshots are immutable; deleting a snapshot directory (outside this
+    /// adapter) makes its exclusive objects collectable. Returns the number of
+    /// removed objects.
+    pub fn garbage_collect_objects(&self) -> Result<usize, EnvironmentError> {
+        let _root_lock = self.lock_root()?;
+        let mut referenced = std::collections::HashSet::new();
+        let snapshots = self.root.join("snapshots");
+        if let Ok(entries) = std::fs::read_dir(&snapshots) {
+            for entry in entries.flatten() {
+                let workspace = entry.path().join("workspace");
+                if !workspace.is_dir() {
+                    continue;
+                }
+                collect_object_keys(&workspace, &mut referenced)?;
+            }
+        }
+        let objects = self.root.join("objects");
+        let mut removed = 0;
+        if let Ok(entries) = std::fs::read_dir(&objects) {
+            let entries: Vec<_> = entries.flatten().collect();
+            for entry in entries {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                if !referenced.contains(name.to_string_lossy().as_ref()) {
+                    std::fs::remove_file(entry.path())
+                        .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Takes the adapter-wide snapshot lock shared by capture and GC.
+    ///
+    /// The returned file releases the lock on drop. Waiting is bounded so a
+    /// crashed holder cannot stall the process forever; the OS releases the
+    /// lock when the holding process exits.
+    fn lock_root(&self) -> Result<std::fs::File, EnvironmentError> {
+        let path = self.root.join(".snapshot.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| EnvironmentError::Io(format!("open {}: {error}", path.display())))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match fs4::FileExt::try_lock(&file) {
+                Ok(()) => return Ok(file),
+                Err(fs4::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(EnvironmentError::Io(
+                            "timed out waiting for the snapshot directory lock".to_string(),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(fs4::TryLockError::Error(error)) => {
+                    return Err(EnvironmentError::Io(format!(
+                        "lock {}: {error}",
+                        path.display()
+                    )))
+                }
+            }
+        }
     }
 
     fn ensure_inside(&self, path: &Path) -> Result<PathBuf, EnvironmentError> {
@@ -494,6 +584,27 @@ fn hash_file(path: &Path) -> Result<String, EnvironmentError> {
         }
     }
     Ok(format!("fnv1a64:{hash:016x}"))
+}
+
+fn collect_object_keys(
+    root: &Path,
+    keys: &mut std::collections::HashSet<String>,
+) -> Result<(), EnvironmentError> {
+    for entry in std::fs::read_dir(root)
+        .map_err(|error| EnvironmentError::Io(format!("{}: {error}", root.display())))?
+    {
+        let entry = entry.map_err(|error| EnvironmentError::Io(error.to_string()))?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+        if metadata.is_dir() {
+            collect_object_keys(&path, keys)?;
+        } else if metadata.is_file() {
+            let hash = hash_file(&path)?;
+            keys.insert(format!("{}-{}", hash.replace(':', "-"), metadata.len()));
+        }
+    }
+    Ok(())
 }
 
 fn tree_size(root: &Path) -> Result<u64, EnvironmentError> {
@@ -969,6 +1080,131 @@ mod tests {
                 std::fs::read_to_string(destination.join("file-7.txt")).unwrap(),
                 "content-7"
             );
+        }
+    }
+
+    #[test]
+    fn garbage_collection_removes_only_unreferenced_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = LocalWorkspaceAdapter::new(&managed).unwrap();
+        let source = managed.join("work");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("only-a.txt"), "a").unwrap();
+        let first = adapter.capture("run-1", 0, "p", &source).unwrap();
+        std::fs::write(source.join("only-a.txt"), "b").unwrap();
+        let second = adapter.capture("run-1", 1, "p", &source).unwrap();
+
+        std::fs::remove_dir_all(managed.join("snapshots").join(encode_id(&first.id))).unwrap();
+        let removed = adapter.garbage_collect_objects().unwrap();
+        assert!(removed >= 1, "the exclusive first object should be removed");
+        let restored = managed.join("restored");
+        adapter.restore(&second, &restored).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(restored.join("only-a.txt")).unwrap(),
+            "b"
+        );
+    }
+
+    #[test]
+    fn garbage_collection_does_not_corrupt_concurrent_captures() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = std::sync::Arc::new(LocalWorkspaceAdapter::new(&managed).unwrap());
+        let source = managed.join("work");
+        std::fs::create_dir_all(&source).unwrap();
+        for index in 0..10 {
+            std::fs::write(
+                source.join(format!("file-{index}.txt")),
+                format!("content-{index}"),
+            )
+            .unwrap();
+        }
+
+        let mut writers = Vec::new();
+        for writer in 0..4 {
+            let adapter = std::sync::Arc::clone(&adapter);
+            let source = source.clone();
+            writers.push(std::thread::spawn(move || {
+                for seq in 0..5 {
+                    adapter
+                        .capture(&format!("run-{writer}"), seq, "p", &source)
+                        .unwrap();
+                }
+            }));
+        }
+        let collector = {
+            let adapter = std::sync::Arc::clone(&adapter);
+            std::thread::spawn(move || {
+                for _ in 0..10 {
+                    adapter.garbage_collect_objects().unwrap();
+                }
+            })
+        };
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        collector.join().unwrap();
+
+        let usage = adapter.storage_usage().unwrap();
+        assert_eq!(usage.snapshots, 20, "no capture may be lost to GC");
+        assert_eq!(usage.objects, 10, "every live object must survive");
+        let snapshots = managed.join("snapshots");
+        for entry in std::fs::read_dir(&snapshots).unwrap().flatten() {
+            // The directory name is the encoded snapshot id; decode by reading
+            // the manifest instead of re-encoding the directory name.
+            let manifest = std::fs::read(entry.path().join("snapshot.json")).unwrap();
+            let snapshot: EnvironmentSnapshot = serde_json::from_slice(&manifest).unwrap();
+            let destination = managed.join(format!("restored-{}", snapshot.id));
+            adapter.restore(&snapshot, &destination).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(destination.join("file-3.txt")).unwrap(),
+                "content-3"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_rejects_a_workspace_changed_by_an_external_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = root.path().join("managed");
+        let adapter = std::sync::Arc::new(LocalWorkspaceAdapter::new(&managed).unwrap());
+        let source = managed.join("work");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("file.txt"), "initial").unwrap();
+        let writer = {
+            let source = source.clone();
+            std::thread::spawn(move || {
+                for counter in 0..100u64 {
+                    // New files avoid Windows sharing violations with the
+                    // concurrent capture and still change the workspace hash.
+                    std::fs::write(
+                        source.join(format!("writer-{counter}.txt")),
+                        counter.to_string(),
+                    )
+                    .unwrap();
+                }
+            })
+        };
+        let mut outcomes = Vec::new();
+        for index in 0..20 {
+            outcomes.push(adapter.capture(&format!("run-{index}"), 0, "p", &source));
+        }
+        writer.join().unwrap();
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            match outcome {
+                Ok(snapshot) => {
+                    let destination = managed.join(format!("restored-{index}"));
+                    adapter.restore(&snapshot, &destination).unwrap();
+                }
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("changed while the snapshot")
+                            || error.to_string().contains("content does not match"),
+                        "{error}"
+                    );
+                }
+            }
         }
     }
 

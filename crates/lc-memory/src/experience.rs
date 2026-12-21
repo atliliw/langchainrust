@@ -654,14 +654,12 @@ impl ExperienceStore for MemoryExperienceStore {
 /// Single-process, single-machine file store.
 ///
 /// One record per version is written through a fsynced temp file and rename.
-/// Mutations are serialized by an in-process lock per directory; this is a
-/// **single-process CAS** guarantee. Across processes, creates and imports use
-/// hard-link publication and do not overwrite an existing version, but
-/// concurrent mutations of the same record are not coordinated. Run one writer
-/// process per directory when CAS semantics matter.
+/// Mutations are serialized by an in-process lock plus an OS file lock on
+/// `.experience.lock`, giving single-machine multi-process CAS for cooperating
+/// stores. Writers that bypass this API are not coordinated.
 ///
-/// One JSON file per `(id, version)`. Operations are serialized by an in-process
-/// mutex; this backend does not provide cross-process CAS.
+/// One JSON file per `(id, version)`. Cooperating processes share the directory
+/// lock; non-cooperating writers are outside the guarantee.
 pub struct FileExperienceStore {
     dir: PathBuf,
     lock: Arc<Mutex<()>>,
@@ -707,6 +705,40 @@ impl FileExperienceStore {
         self.dir
             .join("usages")
             .join(format!("{}-v{version}.jsonl", encode_id(id)))
+    }
+
+    /// Serializes a read-modify-write across processes sharing this directory.
+    async fn lock_file(&self) -> Result<std::fs::File, ExperienceError> {
+        let path = self.dir.join(".experience.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| {
+                ExperienceError::Backend(format!("open {}: {error}", path.display()))
+            })?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match fs4::FileExt::try_lock(&file) {
+                Ok(()) => return Ok(file),
+                Err(fs4::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ExperienceError::Backend(
+                            "timed out waiting for the experience directory lock".to_string(),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(fs4::TryLockError::Error(error)) => {
+                    return Err(ExperienceError::Backend(format!(
+                        "lock {}: {error}",
+                        path.display()
+                    )))
+                }
+            }
+        }
     }
 
     async fn read(
@@ -761,6 +793,7 @@ impl FileExperienceStore {
         F: FnOnce(&mut ExperienceRecord) -> Result<(), ExperienceError>,
     {
         let _guard = self.lock.lock().await;
+        let _file_lock = self.lock_file().await?;
         let mut record = self
             .read(id, version)
             .await?
@@ -810,6 +843,7 @@ impl ExperienceStore for FileExperienceStore {
         draft: ExperienceDraft,
     ) -> Result<ExperienceRecord, ExperienceError> {
         let _guard = self.lock.lock().await;
+        let _file_lock = self.lock_file().await?;
         let record = new_record(Uuid::now_v7().to_string(), 1, draft);
         self.write(&record).await?;
         Ok(record)
@@ -952,6 +986,7 @@ impl ExperienceStore for FileExperienceStore {
         sources: Vec<SourceRef>,
     ) -> Result<ExperienceRecord, ExperienceError> {
         let _guard = self.lock.lock().await;
+        let _file_lock = self.lock_file().await?;
         let previous = self
             .read(id, from_version)
             .await?
@@ -1033,6 +1068,7 @@ impl ExperienceStore for FileExperienceStore {
         use tokio::io::AsyncWriteExt;
 
         let _guard = self.lock.lock().await;
+        let _file_lock = self.lock_file().await?;
         let existing = self
             .read_usages(&usage.experience_id, usage.version)
             .await?;
@@ -1119,6 +1155,7 @@ impl ExperienceStore for FileExperienceStore {
 
     async fn import_record(&self, record: ExperienceRecord) -> Result<bool, ExperienceError> {
         let _guard = self.lock.lock().await;
+        let _file_lock = self.lock_file().await?;
         let path = self.path(&record.id, record.version);
         if self.read(&record.id, record.version).await?.is_some() {
             return Ok(false);
@@ -1620,6 +1657,212 @@ mod tests {
         let stored = first.get(&record.id, 1).await.unwrap().unwrap();
         assert_eq!(stored.revision, 1);
         assert_eq!(stored.evidence.len(), 1);
+    }
+
+    const CROSS_PROCESS_DIR: &str = "LC_EXPERIENCE_CAS_CHILD_DIR";
+    const CROSS_PROCESS_ID: &str = "LC_EXPERIENCE_CAS_CHILD_ID";
+    const CROSS_PROCESS_PREFIX: &str = "LC_EXPERIENCE_CAS_CHILD_PREFIX";
+    const CROSS_PROCESS_ACTION: &str = "LC_EXPERIENCE_CAS_CHILD_ACTION";
+
+    /// Child half of `cross_process_writers_serialize_through_the_directory_lock`.
+    /// The parent runs this test binary once per writer; a normal run without the
+    /// environment marker is a no-op.
+    #[test]
+    fn cross_process_experience_writer() {
+        let Some(dir) = std::env::var_os(CROSS_PROCESS_DIR) else {
+            return;
+        };
+        let id = std::env::var(CROSS_PROCESS_ID).unwrap();
+        let prefix = std::env::var(CROSS_PROCESS_PREFIX).unwrap();
+        let action = std::env::var(CROSS_PROCESS_ACTION).unwrap_or_default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let store = FileExperienceStore::new(dir).unwrap();
+            match action.as_str() {
+                "revoke" => loop {
+                    let record = store.get(&id, 1).await.unwrap().unwrap();
+                    match store
+                        .revoke(&id, 1, &format!("{prefix}-revoke"), record.revision)
+                        .await
+                    {
+                        Ok(_) => break,
+                        Err(ExperienceError::Conflict { .. }) => continue,
+                        Err(error) => panic!("cross-process revoke failed: {error}"),
+                    }
+                },
+                "revise" => match store
+                    .revise(
+                        &id,
+                        1,
+                        &format!("{prefix}-content"),
+                        scope("project-a"),
+                        Vec::new(),
+                    )
+                    .await
+                {
+                    // Exactly one process revises v1; later processes see v2 as
+                    // the latest version and must refuse to fork a stale copy.
+                    Ok(_) | Err(ExperienceError::InvalidTransition(_)) => {}
+                    Err(error) => panic!("cross-process revise failed: {error}"),
+                },
+                _ => {
+                    for index in 0..20 {
+                        let evidence = EvidenceRef {
+                            reference: format!("{prefix}-{index}"),
+                            note: None,
+                        };
+                        loop {
+                            let record = store.get(&id, 1).await.unwrap().unwrap();
+                            match store
+                                .attach_evidence(&id, 1, evidence.clone(), record.revision)
+                                .await
+                            {
+                                Ok(_) => break,
+                                // Another process won the revision: reread and retry.
+                                Err(ExperienceError::Conflict { .. }) => continue,
+                                Err(error) => panic!("cross-process writer failed: {error}"),
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn cross_process_writers_serialize_through_the_directory_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("experience");
+        let store = FileExperienceStore::new(&path).unwrap();
+        let record = store
+            .create_candidate(ExperienceDraft {
+                content: "cross-process CAS".to_string(),
+                scope: scope("project-a"),
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        for writer in 0..4 {
+            let child = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "experience::tests::cross_process_experience_writer",
+                    "--test-threads=1",
+                ])
+                .env(CROSS_PROCESS_DIR, &path)
+                .env(CROSS_PROCESS_ID, &record.id)
+                .env(CROSS_PROCESS_PREFIX, format!("writer-{writer}"))
+                .spawn()
+                .unwrap();
+            children.push(child);
+        }
+        for mut child in children {
+            let status = child.wait().unwrap();
+            assert!(status.success(), "a writer process failed: {status}");
+        }
+
+        let stored = store.get(&record.id, 1).await.unwrap().unwrap();
+        assert_eq!(
+            stored.evidence.len(),
+            80,
+            "every writer's evidence must land"
+        );
+        assert_eq!(
+            stored.revision, 80,
+            "revisions must advance exactly once per write"
+        );
+        let mut references: Vec<_> = stored
+            .evidence
+            .iter()
+            .map(|evidence| evidence.reference.as_str())
+            .collect();
+        references.sort_unstable();
+        references.dedup();
+        assert_eq!(
+            references.len(),
+            80,
+            "evidence must not be duplicated or lost"
+        );
+    }
+
+    fn spawn_action_writers(path: &Path, id: &str, action: &str) -> Vec<std::process::Child> {
+        let exe = std::env::current_exe().unwrap();
+        (0..4)
+            .map(|writer| {
+                std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "experience::tests::cross_process_experience_writer",
+                        "--test-threads=1",
+                    ])
+                    .env(CROSS_PROCESS_DIR, path)
+                    .env(CROSS_PROCESS_ID, id)
+                    .env(CROSS_PROCESS_PREFIX, format!("writer-{writer}"))
+                    .env(CROSS_PROCESS_ACTION, action)
+                    .spawn()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cross_process_revoke_is_serialized_by_the_directory_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("experience");
+        let store = FileExperienceStore::new(&path).unwrap();
+        let record = store
+            .create_candidate(ExperienceDraft {
+                content: "cross-process revoke".to_string(),
+                scope: scope("project-a"),
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        for mut child in spawn_action_writers(&path, &record.id, "revoke") {
+            assert!(child.wait().unwrap().success(), "a revoker failed");
+        }
+        let stored = store.get(&record.id, 1).await.unwrap().unwrap();
+        assert_eq!(stored.state, ExperienceState::Revoked);
+        assert_eq!(
+            stored.revision, 4,
+            "every revoke call must be serialized; none may overwrite another"
+        );
+        let reason = stored.reason.expect("revoke reason");
+        assert!(
+            reason.starts_with("writer-") && reason.ends_with("-revoke"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_process_revise_has_exactly_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("experience");
+        let store = FileExperienceStore::new(&path).unwrap();
+        let record = store
+            .create_candidate(ExperienceDraft {
+                content: "v1".to_string(),
+                scope: scope("project-a"),
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        for mut child in spawn_action_writers(&path, &record.id, "revise") {
+            assert!(child.wait().unwrap().success(), "a reviser failed");
+        }
+        assert_eq!(store.versions(&record.id).await.unwrap(), vec![1, 2]);
+        let second = store.get(&record.id, 2).await.unwrap().unwrap();
+        assert!(
+            second.content.starts_with("writer-") && second.content.ends_with("-content"),
+            "{}",
+            second.content
+        );
+        assert_eq!(second.state, ExperienceState::Candidate);
     }
 
     #[tokio::test]

@@ -1632,6 +1632,68 @@ mod tests {
         assert!(first.claim_pending().await.unwrap().is_none());
     }
 
+    /// Child half of `a_crashed_claim_holder_does_not_strand_the_approval`:
+    /// claims the approval and exits without finalizing it, like a process
+    /// killed after taking the lease.
+    #[tokio::test]
+    async fn claim_holder_child_claims_then_exits() {
+        let Ok(dir) = std::env::var("LC_CLAIM_HOLDER_CHILD_DIR") else {
+            return;
+        };
+        let store = FileResumeStore::new(dir).unwrap();
+        assert!(
+            store.claim_pending().await.unwrap().is_some(),
+            "the child must win the claim"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_crashed_claim_holder_does_not_strand_the_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = FileResumeStore::new(dir.path())
+            .unwrap()
+            .with_claim_ttl(Duration::from_secs(1));
+        owner.save_pending(&sample_pending()).await.unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "resume::tests::claim_holder_child_claims_then_exits",
+                "--nocapture",
+            ])
+            .env("LC_CLAIM_HOLDER_CHILD_DIR", dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "claim holder failed: {status}");
+
+        // The dead owner's claim is still fresh and must not be stolen yet.
+        assert!(owner.claim_pending().await.unwrap().is_none());
+        let claimed_path = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("claimed.") && name.ends_with(".json"))
+            })
+            .expect("the child's claim file");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&claimed_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+
+        // After the lease expires, a new process reclaims the same approval
+        // instead of it being stranded behind a dead owner.
+        let recovered = owner.claim_pending().await.unwrap();
+        assert!(
+            recovered.is_some(),
+            "a crashed claim holder must not strand the approval forever"
+        );
+        assert_eq!(recovered.unwrap().tool_id, "call_1");
+    }
+
     /// A fresh claim for one approval must not block reclaiming a DIFFERENT
     /// expired claim in the same shared directory.
     #[tokio::test]
