@@ -71,12 +71,12 @@ pub mod react;
 pub mod reliable;
 pub mod resume;
 pub mod retry;
-/// Subagent support: a child agent runs in a fresh context and returns only a
-/// structured summary (context isolation), unlike the shared-history
-/// orchestrators.
 pub mod roles;
 pub mod streaming;
 mod structured;
+/// Subagent support: a child agent runs in a fresh context and returns only a
+/// structured summary (context isolation), unlike the shared-history
+/// orchestrators.
 pub mod subagent;
 pub mod task;
 pub mod types;

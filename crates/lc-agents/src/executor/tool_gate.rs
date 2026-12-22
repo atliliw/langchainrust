@@ -417,6 +417,12 @@ impl ToolGate {
                         tool_ctx.name,
                         note
                     );
+                    // A handler that returns the same arguments again has
+                    // effectively approved the rewrite; re-asking would loop
+                    // until the cap without changing the call.
+                    if arguments == tool_ctx.arguments {
+                        return Ok(ApprovalDecision::Allow);
+                    }
                     tool_ctx.arguments = arguments;
                     modifications += 1;
                     if modifications > MAX_APPROVAL_MODIFICATIONS {

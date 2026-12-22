@@ -2273,12 +2273,19 @@ async fn repeated_modifications_are_rejected() {
         }
     }
 
+    /// Alternates between two argument sets: a genuine repeated rewrite, not
+    /// an idempotent re-application of the same rewrite (which is accepted).
     struct AlwaysModify;
     #[async_trait]
     impl ApprovalHandler for AlwaysModify {
-        async fn approve(&self, _ctx: &ToolCallContext) -> ApprovalDecision {
+        async fn approve(&self, ctx: &ToolCallContext) -> ApprovalDecision {
+            let next = if ctx.arguments.get("value").and_then(|value| value.as_str()) == Some("a") {
+                "b"
+            } else {
+                "a"
+            };
             ApprovalDecision::Modify {
-                arguments: serde_json::json!({"value": "again"}),
+                arguments: serde_json::json!({"value": next}),
                 note: "keep changing".to_string(),
             }
         }
