@@ -3900,6 +3900,12 @@ let parent = AgentBuilder::new()
 
 **预算在委派前校验（v0.36.0）。** 设置 `SubagentConfig::with_max_tool_calls` 或 `with_max_tokens` 后，factory 构造的子 executor 必须声明不高于该上限的 `BudgetConfig`。子预算缺失或更宽松时会在任何工具启动前拒绝，避免先超支、事后才报错。
 
+**隔离与取消（v0.36.0）。** 启用 `require_isolated_workspace()` 时还必须调用
+`SubagentTool::with_parent_workspace(...)`：框架会规范化目录并拒绝相等或互相
+包含的父子路径；同一进程内的不同工具实例也不能并发共用同一子目录。取消 token 在子任务运行期间生效：触发后
+取消子 executor 的 token、父 journal 记录 `ChildStatus::Unknown` 并立即返回，
+不等待子任务自然结束。
+
 ## 第六章 · 检索与知识
 
 ### 6.1 文档加载器
@@ -7170,11 +7176,47 @@ record = store.activate(&record.id, record.version, record.revision).await?;
 发出的 prompt。
 
 `FeedbackCandidateExtractor` 把 Comment/Modify/Reject 文本转成候选，绑定 run 与
-feedback 来源，不自动验证或激活。`LexicalExperienceIndex` 是本地词频实现
-（支持中文）；每次搜索都回读 store，只返回精确 scope 内的 Active 记录，过期索引
-不能返回已撤销经验。`export_shared_jsonl` / `import_shared_jsonl` 需要宿主提供
-`ShareAuthorizer`（默认 `DenyAll`），只导出精确 scope 的 Active 记录，导入时在
-接收 scope 下生成带 External 来源的 Candidate。
+feedback 来源，不自动验证或激活；目标 run 与调用方 `run_id` 不一致的反馈会被
+跳过，避免候选来源追溯错误。`LexicalExperienceIndex` 是本地词频实现
+（支持中文）；`EmbeddingExperienceIndex` 用任意 `Embeddings` 做向量检索，
+同义不同词也能召回。每次搜索都回读 store，只返回精确 scope 内的 Active 记录，
+过期索引不能返回已撤销经验；宿主需在内容变化时 `upsert` 或 `rebuild`。
+
+把 `AgentExperiencePlanner::new(runtime)` 交给
+`AgentExecutor::with_experience_planner(...)`，经验就进入真实 invoke/stream
+规划边界：每轮重新检索和复核，返回的块会前插到 `input` 并写入 `experience`
+输入键；两阶段执行：`experience_for_plan` 只准备文本、不记 usage，token 预算 hook
+在包含经验的最终输入上检查，通过后 `prepare_experience` 记录 Prepared，框架尝试
+发起模型调用时 `start_experience` 记录 Started。配置 planner
+时会绕过响应缓存。usage 分两态：`Prepared` 表示通过调用前检查、准备使用，`Started`
+表示框架**已尝试发起**模型调用；统计使用次数只计 `Started`。prepared 后超时或约束
+失败的记录仍可查询，但不算一次使用。写记录与调用模型是两个独立异步操作：写
+`Started` 期间超时或写后进程崩溃，可能留下 `Started` 但模型未调用；写失败也可能
+调用模型却没有 `Started`。`Started` 不保证远端模型收到或完成处理。hook 拒绝、经验准备失败或最终预算耗尽都不会写入
+`Started`，也不会留下预留额度。运行中撤销后，下一轮不会再注入。`ExperienceRuntime::with_index(...)` 可换上
+语义索引，检索结果仍逐条回读复核。
+
+`export_shared_jsonl_with_id` 的每一行带
+`share:<share_id>:<id>:v<version>:r<revision>`；`export_shared_revocations`
+生成撤销清单，`apply_shared_revocations` 在接收方只撤销匹配的导入副本，并把
+撤销标记持久化到 store。记录的“检查标记 + 创建候选”和“写标记 + 撤销副本”在
+store 的同一并发边界内完成（file 后端用 `.share.lock`）。导入会检查记录携带的
+**所有**继承 `share:` 来源（A→B→C 转发时任一来源撤销都会阻止导入），即使撤销
+清单先到、旧副本后导入，也会跳过并计入 `ShareImportSummary::skipped_revoked`。
+撤销标记绑定接收方 scope：同一存储里团队 B 的撤销只影响 B 的副本，不会把团队 C
+的同一份导入记录标成 Revoked。文件后端在读取记录时会再次应用撤销标记：即使
+“写标记 → 扫描副本”之间进程中断，重开存储后旧副本也会被视为 Revoked，不会被
+查询或注入；扫描统计使用原始记录，已存在的匹配副本仍计为 matched。日志尾行损坏
+时按字节容错（包括多字节字符只写了一半的情况）；追加新标记前，完整 JSON 但缺
+结尾换行的尾行会保留并补换行，只有真正无法解析的碎片才截断。未带清单的副本或已经复制
+到框架外的文件无法回收，这是共享撤销的明确边界。
+
+`EmbeddingExperienceIndex::rebuild` 只索引 Active 记录；`rebuild_scoped`
+进一步只把授权精确 scope 内的 Active 内容发给 embedding 服务，避免把其他团队
+或已撤销内容外发。
+`export_shared_jsonl` / `import_shared_jsonl` 需要宿主提供 `ShareAuthorizer`
+（默认 `DenyAll`），只导出精确 scope 的 Active 记录，导入时在接收 scope 下
+生成带 External 来源的 Candidate。
 
 ### 10.4 离线对照
 
@@ -7211,7 +7253,11 @@ id+version 重新读取。若经验在无经验组或更早阶段被撤销、失
 `with_verifier(case_id, verifier)` 检查：验证器接收含 `workspace` 的
 `ExperimentOutput`，文本断言与业务验证都通过才算 pass，验证器错误计执行错误。
 `with_repeats(n)` 要求每次重复都通过，tokens/cost/tool_calls/耗时求和；
-`with_config(map)` 原样记录到报告。
+每次重复真正运行前都会重新读取已验证经验并要求 Active，重复之间发生撤销会让
+后续重复变成执行错误。`with_config(map)` 原样记录到报告。报告字段
+`environment_isolation` 默认 `CallerManaged`，即工作目录隔离由调用方/工厂保证；
+宿主确实提供了统一隔离时才用 `with_environment_isolation(FrameworkManaged)` 声明，
+报告不会把调用方的责任写成框架保证。
 
 ### 10.5 回归用例
 
@@ -7262,8 +7308,18 @@ println!("{}", outcome.status());
 输入会被标为不可信，`from_run` 拒绝创建用例。`RegressionCase::with_config`
 记录调用方配置；`RegressionRunner::run_report` 返回结果、耗时、snapshot id 和
 配置。`compare_failure_variants` 从同一 case/snapshot 运行 baseline 与变体，报告
-Rescued / Degraded / NotReproduced / StillPassing / Incomparable、配置差异以及是否
-单因素；缺快照明确不可比较。
+Rescued / Degraded / NotReproduced / StillPassing / Incomparable、配置差异以及
+`FactorStatus::{None, Single, Multiple, Unknown}`；只有基线和变体配置都已核验且
+恰好一个键变化才是 `Single`，零变化是 `None`。`comparable` 在运行后按实际结果
+重算：任一变体 `NotExecutable`、快照不一致或 baseline 未复现原失败都会写入
+notes；`baseline_passed` 明确标出“原失败未复现”。配置为空或 `config_verified`
+为 false 时不再声称单因素。
+
+`compare_failure_variants_from_checkpoint` 接收 `FailureCheckpoint`
+（checkpointer、thread、snapshot）和一组 `FailureResumeVariant`；每个变体先用
+`branch_from_checkpoint` 恢复原步骤、规划状态、工作区和工具状态，再从同一位置
+继续，而不是重新运行整个 case。CLI 可用 `lc report failure --input <json>`
+渲染已保存的对照报告。
 
 存储边界：文件后端是单机后端。experience 的变更由进程内锁加
 `.experience.lock` OS 文件锁串行化，同机协作进程之间具备 CAS；绕过该 API 的
@@ -7309,13 +7365,19 @@ executor 声明目录并启用严格绑定。
 `source_checkpoint_id`。
 
 `RoleConfig` 按角色选择 provider/model 和限额（planner、executor 等），
-`config_map()` 生成扁平配置供实验/回归报告记录。Subagent 支持可选 deadline、
-在委派边界检查的取消 token，以及 `require_isolated_workspace()`。
+`executor_for` 通过宿主 `RoleModelFactory` 构造实际模型；预算合并取宿主已有值与
+角色配置的较小值，只能收紧不能放宽。`max_tokens` 是运行级累计输出预算（依赖模型
+报告 usage），`request_max_tokens` 要求工厂设置 provider 的请求级输出上限；
+`deadline_ms` 不仅检查循环边界，也会对单次模型请求设置硬超时。`config_map()`
+生成扁平配置供实验/回归报告记录。Subagent 支持 deadline、运行中取消和 `require_isolated_workspace()`；父子
+目录相等或互相包含都会拒绝，工作区占用表在进程内跨工具实例共享。
 
 CLI：`lc experience list|show|activate|revoke`、`lc feedback list`，用 `--dir`
-指定文件后端目录；`lc report experiment|regression --input <json>` 渲染已保存的
-报告，`lc ui --dir ./experience --port 8090` 在 127.0.0.1 提供最小经验列表/撤销
-界面。快照占用可用 `LocalWorkspaceAdapter::storage_usage()` 查询；
+指定文件后端目录；`lc report experiment|regression|failure --input <json>`
+渲染已保存的报告。`lc ui --dir ./experience --port 8090` 在 127.0.0.1 提供最小
+经验列表/撤销界面；再加 `--journal-dir <journals> --reports-dir <reports>` 可
+只读查看运行 journal 和对照报告。页面用 `data-*` 属性加事件委托读取外部导入的
+ID/文件名，不把它们拼进 `onclick` 代码。快照占用可用 `LocalWorkspaceAdapter::storage_usage()` 查询；
 `garbage_collect_objects()` 删除未被任何快照 workspace 引用的对象，capture 与
 GC 通过 `.snapshot.lock` 串行化（协作进程之间同样生效）。基准记录见
 `docs/internal/v0.36.0/SNAPSHOT_BENCHMARK.md`。

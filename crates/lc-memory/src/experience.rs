@@ -97,6 +97,25 @@ pub struct EvidenceRef {
 /// Persisted experience schema version.
 pub const EXPERIENCE_SCHEMA_VERSION: u32 = 1;
 
+/// How far a recorded use progressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperienceUsageState {
+    /// The request was prepared but not yet sent. It is auditable but does not
+    /// count as a use.
+    Prepared,
+    /// The framework attempted to start the model request. Usage statistics
+    /// count this state, but it does not prove the remote model received or
+    /// completed anything.
+    ///
+    /// Writing this state and invoking the model are separate asynchronous
+    /// operations. A timeout while the write is in flight, or a process crash
+    /// between the write and the call, can leave `Started` for a request that
+    /// never ran; a failed write can leave a request without `Started`.
+    #[default]
+    Started,
+}
+
 /// One recorded use of an experience version.
 ///
 /// The framework does not infer usage: callers record it when they inject an
@@ -116,6 +135,10 @@ pub struct ExperienceUsage {
     pub case_id: Option<String>,
     /// Record time (Unix ms).
     pub used_at_ms: u64,
+    /// Progress of this use. Records written before this field existed load as
+    /// [`ExperienceUsageState::Started`].
+    #[serde(default)]
+    pub state: ExperienceUsageState,
 }
 
 impl ExperienceUsage {
@@ -131,6 +154,7 @@ impl ExperienceUsage {
             run_id: Some(run_id.into()),
             case_id: None,
             used_at_ms: now_ms(),
+            state: ExperienceUsageState::Started,
         }
     }
 
@@ -146,7 +170,38 @@ impl ExperienceUsage {
             run_id: None,
             case_id: Some(case_id.into()),
             used_at_ms: now_ms(),
+            state: ExperienceUsageState::Started,
         }
+    }
+
+    /// Records a run-level prepared use.
+    pub fn prepared_for_run(
+        experience_id: impl Into<String>,
+        version: u64,
+        run_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            state: ExperienceUsageState::Prepared,
+            ..Self::for_run(experience_id, version, run_id)
+        }
+    }
+
+    /// Records a case-level prepared use.
+    pub fn prepared_for_case(
+        experience_id: impl Into<String>,
+        version: u64,
+        case_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            state: ExperienceUsageState::Prepared,
+            ..Self::for_case(experience_id, version, case_id)
+        }
+    }
+
+    /// Overrides the progress state.
+    pub fn with_state(mut self, state: ExperienceUsageState) -> Self {
+        self.state = state;
+        self
     }
 }
 
@@ -306,6 +361,130 @@ pub trait ExperienceStore: Send + Sync {
     /// exists. Used by import; normal lifecycle writes go through the
     /// transition methods.
     async fn import_record(&self, record: ExperienceRecord) -> Result<bool, ExperienceError>;
+
+    /// Persists a source-team revocation marker.
+    ///
+    /// The default refuses, so a store that cannot keep the marker never
+    /// silently accepts a revocation that would be forgotten. Backends that
+    /// support sharing override this and
+    /// [`is_share_revoked`](Self::is_share_revoked).
+    async fn record_share_revocation(
+        &self,
+        _share_id: &str,
+        _experience_id: &str,
+        _version: u64,
+        _recipient_scope: &ExperienceScope,
+    ) -> Result<(), ExperienceError> {
+        Err(ExperienceError::Backend(
+            "this store does not persist share revocations".to_string(),
+        ))
+    }
+
+    /// Returns whether a source-team revocation marker exists.
+    ///
+    /// Import checks this before creating a candidate, so a revocation that
+    /// arrives before the record still blocks a later import.
+    async fn is_share_revoked(
+        &self,
+        _share_id: &str,
+        _experience_id: &str,
+        _version: u64,
+        _recipient_scope: &ExperienceScope,
+    ) -> Result<bool, ExperienceError> {
+        Ok(false)
+    }
+
+    /// Checks every inherited revocation and creates the candidate in one
+    /// concurrency boundary.
+    ///
+    /// Returns `Ok(None)` when any source already revoked this version. The
+    /// default is sequential; backends that can take a lock should override it
+    /// so a concurrent revocation cannot slip between the check and the write.
+    async fn import_shared_candidate(
+        &self,
+        revocations: &[ShareRevocationKey],
+        draft: ExperienceDraft,
+    ) -> Result<Option<ExperienceRecord>, ExperienceError> {
+        for marker in revocations {
+            if self
+                .is_share_revoked(
+                    &marker.share_id,
+                    &marker.experience_id,
+                    marker.version,
+                    &draft.scope,
+                )
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+        self.create_candidate(draft).await.map(Some)
+    }
+
+    /// Persists revocations and revokes matching existing copies atomically.
+    ///
+    /// Returns one boolean per marker: whether at least one local copy was
+    /// revoked by this call. The default is sequential; backends that can take
+    /// a lock should override it so an import cannot create a copy between the
+    /// marker write and the scan.
+    async fn apply_share_revocations(
+        &self,
+        revocations: &[ShareRevocationKey],
+        recipient_scope: &ExperienceScope,
+    ) -> Result<Vec<bool>, ExperienceError> {
+        let mut matched = vec![false; revocations.len()];
+        for marker in revocations {
+            self.record_share_revocation(
+                &marker.share_id,
+                &marker.experience_id,
+                marker.version,
+                recipient_scope,
+            )
+            .await?;
+        }
+        for (index, marker) in revocations.iter().enumerate() {
+            let mut records = self.list_all().await?;
+            for record in &mut records {
+                if !record.scope.matches(recipient_scope)
+                    || record.state == ExperienceState::Revoked
+                {
+                    continue;
+                }
+                if source_matches_revocation(record, marker) {
+                    self.revoke(
+                        &record.id,
+                        record.version,
+                        "source shared a revocation",
+                        record.revision,
+                    )
+                    .await?;
+                    matched[index] = true;
+                }
+            }
+        }
+        Ok(matched)
+    }
+}
+
+/// One inherited `share:` source that may have been revoked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareRevocationKey {
+    /// Share id used at export time.
+    pub share_id: String,
+    /// Exported experience id.
+    pub experience_id: String,
+    /// Exported version.
+    pub version: u64,
+}
+
+fn source_matches_revocation(record: &ExperienceRecord, marker: &ShareRevocationKey) -> bool {
+    let prefix = format!(
+        "share:{}:{}:v{}:",
+        marker.share_id, marker.experience_id, marker.version
+    );
+    record.sources.iter().any(|source| {
+        matches!(source, SourceRef::External { reference } if reference.starts_with(&prefix))
+    })
 }
 
 /// Process-local store for tests and single-process applications.
@@ -313,6 +492,7 @@ pub trait ExperienceStore: Send + Sync {
 pub struct MemoryExperienceStore {
     records: Mutex<HashMap<String, Vec<ExperienceRecord>>>,
     usages: Mutex<HashMap<(String, u64), Vec<ExperienceUsage>>>,
+    share_revocations: Mutex<HashMap<(String, String, u64), Vec<ExperienceScope>>>,
 }
 
 impl MemoryExperienceStore {
@@ -599,11 +779,20 @@ impl ExperienceStore for MemoryExperienceStore {
         let entry = usages
             .entry((usage.experience_id.clone(), usage.version))
             .or_default();
-        if !entry
-            .iter()
-            .any(|existing| existing.run_id == usage.run_id && existing.case_id == usage.case_id)
+        match entry
+            .iter_mut()
+            .find(|existing| existing.run_id == usage.run_id && existing.case_id == usage.case_id)
         {
-            entry.push(usage);
+            Some(existing) => {
+                // Prepared -> Started is the only transition; never downgrade.
+                if existing.state == ExperienceUsageState::Prepared
+                    && usage.state == ExperienceUsageState::Started
+                {
+                    existing.state = ExperienceUsageState::Started;
+                    existing.used_at_ms = usage.used_at_ms;
+                }
+            }
+            None => entry.push(usage),
         }
         Ok(())
     }
@@ -649,6 +838,114 @@ impl ExperienceStore for MemoryExperienceStore {
         versions.push(record);
         Ok(true)
     }
+
+    async fn record_share_revocation(
+        &self,
+        share_id: &str,
+        experience_id: &str,
+        version: u64,
+        recipient_scope: &ExperienceScope,
+    ) -> Result<(), ExperienceError> {
+        let mut revocations = self.share_revocations.lock().await;
+        let scopes = revocations
+            .entry((share_id.to_string(), experience_id.to_string(), version))
+            .or_default();
+        if !scopes.contains(recipient_scope) {
+            scopes.push(recipient_scope.clone());
+        }
+        Ok(())
+    }
+
+    async fn is_share_revoked(
+        &self,
+        share_id: &str,
+        experience_id: &str,
+        version: u64,
+        recipient_scope: &ExperienceScope,
+    ) -> Result<bool, ExperienceError> {
+        Ok(self
+            .share_revocations
+            .lock()
+            .await
+            .get(&(share_id.to_string(), experience_id.to_string(), version))
+            .is_some_and(|scopes| scopes.contains(recipient_scope)))
+    }
+
+    async fn import_shared_candidate(
+        &self,
+        revocations: &[ShareRevocationKey],
+        draft: ExperienceDraft,
+    ) -> Result<Option<ExperienceRecord>, ExperienceError> {
+        // Hold the revocation set across the check and the write. Revocation
+        // takes the same guard before scanning records, so either the copy is
+        // created before the scan (and gets revoked) or the marker is seen
+        // here (and the copy is refused).
+        let revocations_guard = self.share_revocations.lock().await;
+        for marker in revocations {
+            let revoked = revocations_guard
+                .get(&(
+                    marker.share_id.clone(),
+                    marker.experience_id.clone(),
+                    marker.version,
+                ))
+                .is_some_and(|scopes| scopes.contains(&draft.scope));
+            if revoked {
+                return Ok(None);
+            }
+        }
+        self.create_candidate(draft).await.map(Some)
+    }
+
+    async fn apply_share_revocations(
+        &self,
+        revocations: &[ShareRevocationKey],
+        recipient_scope: &ExperienceScope,
+    ) -> Result<Vec<bool>, ExperienceError> {
+        let mut revocation_guard = self.share_revocations.lock().await;
+        for marker in revocations {
+            let scopes = revocation_guard
+                .entry((
+                    marker.share_id.clone(),
+                    marker.experience_id.clone(),
+                    marker.version,
+                ))
+                .or_default();
+            if !scopes.contains(recipient_scope) {
+                scopes.push(recipient_scope.clone());
+            }
+        }
+        let mut matched = vec![false; revocations.len()];
+        let mut records = self.records.lock().await;
+        for (index, marker) in revocations.iter().enumerate() {
+            for versions in records.values_mut() {
+                for record in versions {
+                    if !record.scope.matches(recipient_scope)
+                        || record.state == ExperienceState::Revoked
+                    {
+                        continue;
+                    }
+                    if source_matches_revocation(record, marker) {
+                        record.state = ExperienceState::Revoked;
+                        record.reason = Some("source shared a revocation".to_string());
+                        record.revision += 1;
+                        matched[index] = true;
+                    }
+                }
+            }
+        }
+        Ok(matched)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShareRevocationMarker {
+    share_id: String,
+    experience_id: String,
+    version: u64,
+    /// Recipient scope this revocation applies to. Older markers without the
+    /// field are treated as global for backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<ExperienceScope>,
 }
 
 /// Single-process, single-machine file store.
@@ -708,8 +1005,8 @@ impl FileExperienceStore {
     }
 
     /// Serializes a read-modify-write across processes sharing this directory.
-    async fn lock_file(&self) -> Result<std::fs::File, ExperienceError> {
-        let path = self.dir.join(".experience.lock");
+    async fn lock_path(&self, name: &str) -> Result<std::fs::File, ExperienceError> {
+        let path = self.dir.join(name);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -725,9 +1022,9 @@ impl FileExperienceStore {
                 Ok(()) => return Ok(file),
                 Err(fs4::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
-                        return Err(ExperienceError::Backend(
-                            "timed out waiting for the experience directory lock".to_string(),
-                        ));
+                        return Err(ExperienceError::Backend(format!(
+                            "timed out waiting for {name}"
+                        )));
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
@@ -741,19 +1038,116 @@ impl FileExperienceStore {
         }
     }
 
+    async fn lock_file(&self) -> Result<std::fs::File, ExperienceError> {
+        self.lock_path(".experience.lock").await
+    }
+
+    /// Serializes the two multi-step share operations: import's
+    /// check-then-create and revocation's write-then-scan.
+    async fn share_lock(&self) -> Result<std::fs::File, ExperienceError> {
+        self.lock_path(".share.lock").await
+    }
+
     async fn read(
         &self,
         id: &str,
         version: u64,
     ) -> Result<Option<ExperienceRecord>, ExperienceError> {
-        read_record(&self.path(id, version))
+        let record = read_record(&self.path(id, version))
             .await
             .map_err(|error| match error {
                 ExperienceError::Backend(message) => {
                     ExperienceError::Backend(format!("read experience {id} v{version}: {message}"))
                 }
                 other => other,
-            })
+            })?;
+        match record {
+            Some(record) => Ok(Some(self.apply_revocation_markers(record).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Applies persisted revocation markers to a record read from disk.
+    ///
+    /// Revocation writes the marker before scanning copies. If the process
+    /// dies between those steps, the copy is still `Active` on disk; this
+    /// read-side check prevents it from being returned, activated or injected.
+    async fn apply_revocation_markers(
+        &self,
+        mut record: ExperienceRecord,
+    ) -> Result<ExperienceRecord, ExperienceError> {
+        if record.state == ExperienceState::Revoked {
+            return Ok(record);
+        }
+        for marker in self.revocation_markers().await? {
+            // Old markers without a scope remain global; new markers only
+            // affect the recipient team that applied the revocation.
+            let scope_matches = marker
+                .scope
+                .as_ref()
+                .is_none_or(|scope| scope == &record.scope);
+            let key = ShareRevocationKey {
+                share_id: marker.share_id,
+                experience_id: marker.experience_id,
+                version: marker.version,
+            };
+            if scope_matches && source_matches_revocation(&record, &key) {
+                record.state = ExperienceState::Revoked;
+                record.reason = Some("source shared a revocation".to_string());
+                break;
+            }
+        }
+        Ok(record)
+    }
+
+    /// Reads the marker file with one consistent torn-tail policy.
+    async fn revocation_markers(&self) -> Result<Vec<ShareRevocationMarker>, ExperienceError> {
+        let path = self.dir.join("share_revocations.jsonl");
+        // Read bytes: a crash can leave half of a multi-byte UTF-8 character in
+        // the tail, which `read_to_string` would reject before repair is even
+        // attempted.
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(ExperienceError::Backend(format!(
+                    "read {}: {error}",
+                    path.display()
+                )))
+            }
+        };
+        let ends_with_newline = bytes.last().is_none_or(|byte| *byte == b'\n');
+        let mut segments: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+        if ends_with_newline {
+            segments.pop();
+        }
+        let mut markers = Vec::with_capacity(segments.len());
+        for (index, segment) in segments.iter().enumerate() {
+            if segment.iter().all(|byte| byte.is_ascii_whitespace()) {
+                continue;
+            }
+            match serde_json::from_slice::<ShareRevocationMarker>(segment) {
+                Ok(marker) => markers.push(marker),
+                // Only an unterminated final segment may be a torn append. A
+                // malformed complete line (including invalid UTF-8) is
+                // corruption and must fail closed instead of being skipped.
+                Err(error) if !ends_with_newline && index + 1 == segments.len() => {
+                    log::warn!(
+                        target: "lc_memory::experience",
+                        "ignoring a torn share revocation tail in {}: {error}",
+                        path.display()
+                    );
+                    break;
+                }
+                Err(error) => {
+                    return Err(ExperienceError::Backend(format!(
+                        "parse {}: {error}",
+                        path.display()
+                    )))
+                }
+            }
+        }
+        Ok(markers)
     }
 
     async fn write(&self, record: &ExperienceRecord) -> Result<(), ExperienceError> {
@@ -1048,6 +1442,7 @@ impl ExperienceStore for FileExperienceStore {
                 continue;
             }
             if let Some(record) = read_record(&path).await? {
+                let record = self.apply_revocation_markers(record).await?;
                 if record.state == ExperienceState::Active && record.scope.matches(scope) {
                     match matches.get(&record.id) {
                         Some(existing) if existing.version >= record.version => {}
@@ -1072,11 +1467,16 @@ impl ExperienceStore for FileExperienceStore {
         let existing = self
             .read_usages(&usage.experience_id, usage.version)
             .await?;
-        if existing
+        if let Some(item) = existing
             .iter()
-            .any(|item| item.run_id == usage.run_id && item.case_id == usage.case_id)
+            .find(|item| item.run_id == usage.run_id && item.case_id == usage.case_id)
         {
-            return Ok(());
+            // Append only the Prepared -> Started upgrade.
+            if item.state != ExperienceUsageState::Prepared
+                || usage.state != ExperienceUsageState::Started
+            {
+                return Ok(());
+            }
         }
         let path = self.usage_path(&usage.experience_id, usage.version);
         let line = serde_json::to_string(&usage)
@@ -1146,7 +1546,7 @@ impl ExperienceStore for FileExperienceStore {
                 continue;
             }
             if let Some(record) = read_record(&path).await? {
-                records.push(record);
+                records.push(self.apply_revocation_markers(record).await?);
             }
         }
         sort_experience(&mut records);
@@ -1194,6 +1594,211 @@ impl ExperienceStore for FileExperienceStore {
             ))),
         }
     }
+
+    async fn record_share_revocation(
+        &self,
+        share_id: &str,
+        experience_id: &str,
+        version: u64,
+        recipient_scope: &ExperienceScope,
+    ) -> Result<(), ExperienceError> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+
+        let _guard = self.lock.lock().await;
+        let _file_lock = self.lock_file().await?;
+        if self
+            .is_share_revoked_unlocked(share_id, experience_id, version, recipient_scope)
+            .await?
+        {
+            return Ok(());
+        }
+        let path = self.dir.join("share_revocations.jsonl");
+        let line = serde_json::to_string(&ShareRevocationMarker {
+            share_id: share_id.to_string(),
+            experience_id: experience_id.to_string(),
+            version,
+            scope: Some(recipient_scope.clone()),
+        })
+        .map_err(|error| ExperienceError::Backend(error.to_string()))?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .await
+            .map_err(|error| {
+                ExperienceError::Backend(format!("open {}: {error}", path.display()))
+            })?;
+        // Repair the tail before appending. A complete JSON object without a
+        // trailing newline is a valid, already-acknowledged marker: keep it and
+        // add the separator. Only an unparseable fragment is truncated.
+        let mut existing = Vec::new();
+        file.read_to_end(&mut existing).await.map_err(|error| {
+            ExperienceError::Backend(format!("read {}: {error}", path.display()))
+        })?;
+        let keep = existing
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |last| last + 1);
+        let tail = &existing[keep..];
+        let tail_is_complete =
+            !tail.is_empty() && serde_json::from_slice::<ShareRevocationMarker>(tail).is_ok();
+        if !tail.is_empty() && !tail_is_complete {
+            file.set_len(keep as u64).await.map_err(|error| {
+                ExperienceError::Backend(format!("truncate {}: {error}", path.display()))
+            })?;
+        }
+        file.seek(SeekFrom::End(0)).await.map_err(|error| {
+            ExperienceError::Backend(format!("seek {}: {error}", path.display()))
+        })?;
+        if tail_is_complete {
+            file.write_all(b"\n").await.map_err(|error| {
+                ExperienceError::Backend(format!("append newline {}: {error}", path.display()))
+            })?;
+        }
+        file.write_all(format!("{line}\n").as_bytes())
+            .await
+            .map_err(|error| {
+                ExperienceError::Backend(format!("append {}: {error}", path.display()))
+            })?;
+        file.sync_all()
+            .await
+            .map_err(|error| ExperienceError::Backend(format!("sync {}: {error}", path.display())))
+    }
+
+    async fn is_share_revoked(
+        &self,
+        share_id: &str,
+        experience_id: &str,
+        version: u64,
+        recipient_scope: &ExperienceScope,
+    ) -> Result<bool, ExperienceError> {
+        let _guard = self.lock.lock().await;
+        let _file_lock = self.lock_file().await?;
+        self.is_share_revoked_unlocked(share_id, experience_id, version, recipient_scope)
+            .await
+    }
+
+    async fn import_shared_candidate(
+        &self,
+        revocations: &[ShareRevocationKey],
+        draft: ExperienceDraft,
+    ) -> Result<Option<ExperienceRecord>, ExperienceError> {
+        let _share_lock = self.share_lock().await?;
+        for marker in revocations {
+            if self
+                .is_share_revoked(
+                    &marker.share_id,
+                    &marker.experience_id,
+                    marker.version,
+                    &draft.scope,
+                )
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+        self.create_candidate(draft).await.map(Some)
+    }
+
+    async fn apply_share_revocations(
+        &self,
+        revocations: &[ShareRevocationKey],
+        recipient_scope: &ExperienceScope,
+    ) -> Result<Vec<bool>, ExperienceError> {
+        let _share_lock = self.share_lock().await?;
+        for marker in revocations {
+            self.record_share_revocation(
+                &marker.share_id,
+                &marker.experience_id,
+                marker.version,
+                recipient_scope,
+            )
+            .await?;
+        }
+        let mut matched = vec![false; revocations.len()];
+        // Use raw records: the display path already downgrades marker-matched
+        // copies to Revoked, but the scan must still count the match (and must
+        // not mistake "already revoked on disk" for "not found").
+        for record in self.list_all_raw().await? {
+            if !record.scope.matches(recipient_scope) {
+                continue;
+            }
+            let mut hit = false;
+            for (index, marker) in revocations.iter().enumerate() {
+                if source_matches_revocation(&record, marker) {
+                    matched[index] = true;
+                    hit = true;
+                }
+            }
+            if hit && record.state != ExperienceState::Revoked {
+                self.revoke(
+                    &record.id,
+                    record.version,
+                    "source shared a revocation",
+                    record.revision,
+                )
+                .await?;
+            }
+        }
+        Ok(matched)
+    }
+}
+
+impl FileExperienceStore {
+    /// Reads the marker file without taking the store locks.
+    ///
+    /// Callers either hold both locks (`record_share_revocation`) or take them
+    /// first (`is_share_revoked`), so a reader never observes a half-written
+    /// append from a cooperating process.
+    async fn is_share_revoked_unlocked(
+        &self,
+        share_id: &str,
+        experience_id: &str,
+        version: u64,
+        recipient_scope: &ExperienceScope,
+    ) -> Result<bool, ExperienceError> {
+        for marker in self.revocation_markers().await? {
+            if marker.share_id == share_id
+                && marker.experience_id == experience_id
+                && marker.version == version
+                && marker
+                    .scope
+                    .as_ref()
+                    .is_none_or(|scope| scope == recipient_scope)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lists records without applying revocation markers.
+    ///
+    /// Used by the revocation scan itself: a marker written earlier makes the
+    /// display path report `Revoked`, but the scan still needs the raw copy to
+    /// record a match and to avoid bumping an already-revoked record.
+    async fn list_all_raw(&self) -> Result<Vec<ExperienceRecord>, ExperienceError> {
+        let mut entries = tokio::fs::read_dir(&self.dir).await.map_err(|error| {
+            ExperienceError::Backend(format!("read {}: {error}", self.dir.display()))
+        })?;
+        let mut records = Vec::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|error| ExperienceError::Backend(error.to_string()))?
+        {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(record) = read_record(&path).await? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
 }
 
 impl FileExperienceStore {
@@ -1213,7 +1818,7 @@ impl FileExperienceStore {
                 )))
             }
         };
-        let mut usages = Vec::new();
+        let mut merged: HashMap<(Option<String>, Option<String>), ExperienceUsage> = HashMap::new();
         for (index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -1225,8 +1830,21 @@ impl FileExperienceStore {
                     index + 1
                 ))
             })?;
-            usages.push(usage);
+            let key = (usage.run_id.clone(), usage.case_id.clone());
+            match merged.get(&key) {
+                Some(existing)
+                    if existing.state == ExperienceUsageState::Prepared
+                        && usage.state == ExperienceUsageState::Started =>
+                {
+                    merged.insert(key, usage);
+                }
+                Some(_) => {}
+                None => {
+                    merged.insert(key, usage);
+                }
+            }
         }
+        let mut usages: Vec<ExperienceUsage> = merged.into_values().collect();
         usages.sort_by_key(|usage| usage.used_at_ms);
         Ok(usages)
     }
@@ -1863,6 +2481,283 @@ mod tests {
             second.content
         );
         assert_eq!(second.state, ExperienceState::Candidate);
+    }
+
+    #[tokio::test]
+    async fn share_revocation_markers_persist_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = FileExperienceStore::new(dir.path()).unwrap();
+        let project = scope("project-a");
+        first
+            .record_share_revocation("share-1", "exp-1", 1, &project)
+            .await
+            .unwrap();
+        // Recording the same marker twice must not fail or duplicate state.
+        first
+            .record_share_revocation("share-1", "exp-1", 1, &project)
+            .await
+            .unwrap();
+        drop(first);
+
+        let reopened = FileExperienceStore::new(dir.path()).unwrap();
+        assert!(reopened
+            .is_share_revoked("share-1", "exp-1", 1, &project)
+            .await
+            .unwrap());
+        assert!(!reopened
+            .is_share_revoked("share-1", "exp-1", 2, &project)
+            .await
+            .unwrap());
+        assert!(!reopened
+            .is_share_revoked("share-2", "exp-1", 1, &project)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_crashed_revocation_scan_does_not_leave_an_active_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileExperienceStore::new(dir.path()).unwrap();
+        let candidate = store
+            .create_candidate(ExperienceDraft {
+                content: "imported shared rule".to_string(),
+                scope: scope("project-a"),
+                sources: vec![SourceRef::External {
+                    reference: "share:share-1:external-1:v1:r0".to_string(),
+                }],
+            })
+            .await
+            .unwrap();
+        let with_evidence = store
+            .attach_evidence(
+                &candidate.id,
+                candidate.version,
+                EvidenceRef {
+                    reference: "review:1".to_string(),
+                    note: None,
+                },
+                candidate.revision,
+            )
+            .await
+            .unwrap();
+        let validated = store
+            .validate(&candidate.id, candidate.version, with_evidence.revision)
+            .await
+            .unwrap();
+        store
+            .activate(&candidate.id, candidate.version, validated.revision)
+            .await
+            .unwrap();
+
+        // Simulate a crash after the marker is durable but before the scan
+        // revokes the existing copy.
+        store
+            .record_share_revocation("share-1", "external-1", 1, &scope("project-a"))
+            .await
+            .unwrap();
+        drop(store);
+
+        let reopened = FileExperienceStore::new(dir.path()).unwrap();
+        let record = reopened.get(&candidate.id, 1).await.unwrap().unwrap();
+        assert_eq!(record.state, ExperienceState::Revoked);
+        assert!(reopened
+            .query_active(&scope("project-a"), 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn revocation_markers_are_scoped_and_count_existing_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileExperienceStore::new(dir.path()).unwrap();
+        let team_b = scope("team-b");
+        let team_c = scope("team-c");
+        let source = SourceRef::External {
+            reference: "share:share-1:external-1:v1:r0".to_string(),
+        };
+        let draft = |scope: &ExperienceScope| ExperienceDraft {
+            content: "same shared rule".to_string(),
+            scope: scope.clone(),
+            sources: vec![source.clone()],
+        };
+        let b = store
+            .import_shared_candidate(&[], draft(&team_b))
+            .await
+            .unwrap()
+            .expect("team B copy");
+        let c = store
+            .import_shared_candidate(&[], draft(&team_c))
+            .await
+            .unwrap()
+            .expect("team C copy");
+
+        // Marker written first (simulating an interrupted scan), then the scan
+        // must still count the existing B copy even though reads already show
+        // it as Revoked.
+        store
+            .record_share_revocation("share-1", "external-1", 1, &team_b)
+            .await
+            .unwrap();
+        let matched = store
+            .apply_share_revocations(
+                &[ShareRevocationKey {
+                    share_id: "share-1".to_string(),
+                    experience_id: "external-1".to_string(),
+                    version: 1,
+                }],
+                &team_b,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            matched,
+            vec![true],
+            "an existing copy must count as matched"
+        );
+
+        let b = store.get(&b.id, b.version).await.unwrap().unwrap();
+        let c = store.get(&c.id, c.version).await.unwrap().unwrap();
+        assert_eq!(b.state, ExperienceState::Revoked);
+        assert_ne!(
+            c.state,
+            ExperienceState::Revoked,
+            "a revocation for team B must not revoke team C's copy"
+        );
+        assert_eq!(c.state, ExperienceState::Candidate);
+    }
+
+    #[tokio::test]
+    async fn torn_revocation_tail_is_consistent_and_repaired_before_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = scope("project-a");
+        let path = dir.path().join("share_revocations.jsonl");
+        let valid = serde_json::json!({
+            "share_id": "share-1",
+            "experience_id": "external-1",
+            "version": 1,
+            "scope": project,
+        });
+        std::fs::write(&path, format!("{valid}\n{{\"share_id\":\"torn")).unwrap();
+
+        let store = FileExperienceStore::new(dir.path()).unwrap();
+        let draft = ExperienceDraft {
+            content: "shared rule".to_string(),
+            scope: project.clone(),
+            sources: vec![SourceRef::External {
+                reference: "share:share-1:external-1:v1:r0".to_string(),
+            }],
+        };
+        let copy = store
+            .import_shared_candidate(&[], draft)
+            .await
+            .unwrap()
+            .expect("copy");
+        let read = store.get(&copy.id, copy.version).await.unwrap().unwrap();
+        assert_eq!(
+            read.state,
+            ExperienceState::Revoked,
+            "the complete marker must apply even with a torn tail"
+        );
+
+        store
+            .record_share_revocation("share-2", "external-2", 1, &project)
+            .await
+            .unwrap();
+        assert!(store
+            .is_share_revoked("share-1", "external-1", 1, &project)
+            .await
+            .unwrap());
+        assert!(store
+            .is_share_revoked("share-2", "external-2", 1, &project)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn complete_tail_without_newline_is_preserved_before_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = scope("project-a");
+        let path = dir.path().join("share_revocations.jsonl");
+        // A crash after writing a complete object but before the trailing
+        // newline must not turn the acknowledged marker into a torn fragment.
+        let first = serde_json::json!({
+            "share_id": "share-1",
+            "experience_id": "external-1",
+            "version": 1,
+            "scope": project,
+        });
+        std::fs::write(&path, serde_json::to_string(&first).unwrap()).unwrap();
+
+        let store = FileExperienceStore::new(dir.path()).unwrap();
+        assert!(store
+            .is_share_revoked("share-1", "external-1", 1, &project)
+            .await
+            .unwrap());
+        // Re-submitting the same revocation is idempotent.
+        store
+            .record_share_revocation("share-1", "external-1", 1, &project)
+            .await
+            .unwrap();
+        // Appending a different marker must add the missing separator instead
+        // of truncating the first line.
+        store
+            .record_share_revocation("share-2", "external-2", 1, &project)
+            .await
+            .unwrap();
+
+        assert!(store
+            .is_share_revoked("share-1", "external-1", 1, &project)
+            .await
+            .unwrap());
+        assert!(store
+            .is_share_revoked("share-2", "external-2", 1, &project)
+            .await
+            .unwrap());
+        let lines = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            lines.lines().filter(|line| !line.trim().is_empty()).count(),
+            2,
+            "both complete markers must remain in the log"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_multibyte_tail_can_still_be_read_and_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = scope("project-a");
+        let path = dir.path().join("share_revocations.jsonl");
+        let first = serde_json::json!({
+            "share_id": "share-1",
+            "experience_id": "external-1",
+            "version": 1,
+            "scope": project,
+        });
+        let mut bytes = serde_json::to_vec(&first).unwrap();
+        bytes.push(b'\n');
+        // First two bytes of the UTF-8 encoding of 中: a crash mid-character.
+        bytes.extend_from_slice(&[0xE4, 0xB8]);
+        std::fs::write(&path, bytes).unwrap();
+
+        let store = FileExperienceStore::new(dir.path()).unwrap();
+        assert!(store
+            .is_share_revoked("share-1", "external-1", 1, &project)
+            .await
+            .unwrap());
+        store
+            .record_share_revocation("share-2", "external-2", 1, &project)
+            .await
+            .unwrap();
+        assert!(store
+            .is_share_revoked("share-1", "external-1", 1, &project)
+            .await
+            .unwrap());
+        assert!(store
+            .is_share_revoked("share-2", "external-2", 1, &project)
+            .await
+            .unwrap());
+        let repaired = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(repaired.lines().count(), 2);
     }
 
     #[tokio::test]

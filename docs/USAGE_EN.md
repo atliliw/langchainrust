@@ -7260,13 +7260,63 @@ records usage for that run/case, and detects revocation races. With
 external model call: a later revocation does not rewrite a prompt already sent.
 
 `FeedbackCandidateExtractor` turns Comment/Modify/Reject text into candidates
-tied to the run and feedback; it never validates or activates them.
+tied to the run and feedback; it never validates or activates them. Feedback
+whose target run differs from the caller's `run_id` is skipped, so provenance
+cannot point at the wrong run.
 `LexicalExperienceIndex` implements `ExperienceIndex` locally (term frequency,
-CJK supported); every search re-reads the store and returns only Active records
-in the exact scope, so a stale index cannot serve revoked experience.
-`export_shared_jsonl` / `import_shared_jsonl` require a host
-`ShareAuthorizer` (default `DenyAll`), export only Active records from the exact
-scope, and import them as candidates with an External origin source.
+CJK supported); `EmbeddingExperienceIndex` ranks with any `Embeddings` backend,
+so different words with the same meaning can match. Every search re-reads the
+store and returns only Active records in the exact scope, so a stale index
+cannot serve revoked experience; hosts upsert or rebuild after content changes.
+
+Attach `AgentExperiencePlanner::new(runtime)` through
+`AgentExecutor::with_experience_planner(...)` to put experience on the real
+invoke/stream planning boundary. Every round re-selects and re-verifies; the
+block is prepended to `input` and also exposed under `experience`. The flow is
+two-phase: `experience_for_plan` only prepares the text, the token-budget hook
+checks the final input (experience included), `prepare_experience` records
+`Prepared` after the hook admits it, and `start_experience` records `Started`
+when the framework attempts to begin the model request. A configured planner bypasses the
+response cache. Usage has two states: `Prepared` (pre-call checks passed and the
+run intends to use these versions) and `Started` (the framework attempted to
+begin the model request). Usage statistics count only `Started`; prepared records that time out
+or fail constraints remain auditable but are not a use. Writing the record and
+calling the model are separate asynchronous operations: a timeout during the
+`Started` write or a crash right after it can leave `Started` without a model
+call, and a failed write can leave a model call without `Started`. `Started`
+does not prove the remote model received or completed the request. A rejected hook, failed
+preparation, or exhausted final budget writes no `Started` state and leaves no
+reservation behind. Revoking between rounds
+stops the next injection. `ExperienceRuntime::with_index(...)` swaps in a semantic index; every
+candidate is still re-read and re-verified.
+
+`export_shared_jsonl_with_id` tags each line with
+`share:<share_id>:<id>:v<version>:r<revision>`. `export_shared_revocations`
+produces a revocation list and `apply_shared_revocations` revokes only matching
+imported copies and persists a revocation marker in the store. Import's
+check-then-create and revocation's write-then-scan share one store-level
+concurrency boundary (the file backend uses `.share.lock`). Import checks
+**every** inherited `share:` source, so in an A→B→C forward a revocation at any
+hop blocks the copy. If the list arrives before an older copy is imported, the
+import is skipped and counted as `ShareImportSummary::skipped_revoked`.
+Markers are bound to the recipient scope: a revocation applied for team B in a
+shared file store does not mark team C's copy of the same import as Revoked. The
+file backend also applies markers when reading a record: if the process dies
+between writing the marker and scanning copies, a reopened store reports the old
+copy as Revoked and never queues or injects it. The scan uses raw records, so an
+existing matching copy still counts as matched. A torn log tail is tolerated on
+read at the byte level, including a half-written multi-byte character. Before
+appending, a complete JSON object without its trailing newline is preserved and
+given a separator; only a genuinely unparseable fragment is truncated. Copies without the list, or
+files copied outside the framework, cannot be recalled; that is the documented
+limit of sharing revocation.
+
+`EmbeddingExperienceIndex::rebuild` indexes Active records only;
+`rebuild_scoped` further limits embeddings to Active records in the exact
+authorized scope, so other teams' or revoked content is not sent out.
+`export_shared_jsonl` / `import_shared_jsonl` require a host `ShareAuthorizer`
+(default `DenyAll`), export only Active records from the exact scope, and import
+them as candidates with an External origin source.
 
 ### 10.4 Offline comparison
 
@@ -7307,7 +7357,13 @@ Business results are checked with `with_verifier(case_id, verifier)`: the
 verifier receives `ExperimentOutput` (including `workspace`) and the text
 assertion and verifier must both pass; a verifier error is an execution error.
 `with_repeats(n)` requires every repetition to pass and sums tokens/cost/tool
-calls/elapsed time. `with_config(map)` is recorded verbatim in the report.
+calls/elapsed time. Validated experience is re-read before **every** repetition,
+so a revocation between repeats turns later repetitions into execution errors.
+`with_config(map)` is recorded verbatim in the report. `environment_isolation`
+defaults to `CallerManaged`: workspace isolation is the factory/caller's
+responsibility. Use `with_environment_isolation(FrameworkManaged)` only when the
+host actually provides unified isolation; the report never claims a guarantee
+the runner does not enforce.
 
 ### 10.5 From-run regression cases
 
@@ -7365,8 +7421,20 @@ and `from_run` refuses the case. `RegressionCase::with_config` records caller
 configuration; `RegressionRunner::run_report` returns the outcome plus elapsed
 time, snapshot id and config. `compare_failure_variants` runs a baseline and
 variants from the same case/snapshot and reports Rescued / Degraded /
-NotReproduced / StillPassing / Incomparable, config differences and whether the
-change is single-factor; a missing snapshot is explicitly incomparable.
+NotReproduced / StillPassing / Incomparable, config differences and
+`FactorStatus::{None, Single, Multiple, Unknown}`. Only one verified key change
+with both configurations verified is `Single`; no change is `None`.
+`comparable` is recomputed after the
+runs: any `NotExecutable` variant, snapshot mismatch or an unreproduced baseline
+failure is recorded in `notes`, and `baseline_passed` states that the original
+failure did not reproduce. Empty configuration or `config_verified == false`
+means no single-factor claim.
+
+`compare_failure_variants_from_checkpoint` takes a `FailureCheckpoint`
+(checkpointer, thread, snapshot) and `FailureResumeVariant`s. Each variant uses
+`branch_from_checkpoint` to restore the saved steps, planning state, workspace
+and tool state, then continues from that position instead of rerunning the case.
+`lc report failure --input <json>` renders a saved comparison report.
 
 Storage boundary: the file backends are single-machine. Experience mutations
 are serialized by an in-process lock plus a `.experience.lock` OS file lock, so
@@ -7432,16 +7500,31 @@ content once in an `objects/` directory, hard-linking identical files across
 snapshots. `SnapshotPolicy::with_max_bytes` rejects oversized workspaces before
 copying. Branch state records `parent_run_id` and `source_checkpoint_id`.
 
-`RoleConfig` selects provider/model and limits per role (`planner`, `executor`,
-...), and `config_map()` produces a flat map for experiment/regression reports.
-Subagents accept an optional deadline, a cancellation token checked at
-delegation boundaries, and `require_isolated_workspace()`.
+`RoleConfig` resolves a role (`planner`, `executor`, ...) through a host
+`RoleModelFactory`, builds that provider model, and merges the role's token,
+cost and deadline limits into the executor budget
+(`RoleConfig::executor_for`). Merging keeps the smaller value, so a role can
+tighten but never loosen an existing host budget. `max_tokens` is the run-level
+cumulative output budget (it relies on reported usage); `request_max_tokens`
+asks the factory to set the provider's per-request output cap; `deadline_ms`
+also imposes a hard timeout on a single model request, not only on loop
+boundaries. A missing role or factory failure is an error, not a fallback. `config_map()` produces a flat map for experiment/regression
+reports. Subagents accept an optional deadline and cancellation token; a
+cancellation during execution stops the child and records `Unknown`.
+`require_isolated_workspace()` also needs `with_parent_workspace(...)`, which
+canonicalizes and rejects equal or nested/containing parent-child directories
+and excludes a workspace already used by an in-flight subagent in any tool
+instance in this process.
 
 CLI: `lc experience list|show|activate|revoke` and `lc feedback list` operate on
 the file-backed stores; `--dir` selects the store directory. `lc report
-experiment|regression --input <json>` renders a saved report, and `lc ui --dir
-./experience --port 8090` serves a minimal 127.0.0.1 interface for listing and
-revoking experience. Snapshot storage can be inspected with
+experiment|regression|failure --input <json>` renders a saved report.
+`lc ui --dir ./experience --port 8090` serves a minimal 127.0.0.1 interface for
+listing and revoking experience; adding `--journal-dir <journals>
+--reports-dir <reports>` also lists runs and renders comparison reports
+read-only. Imported IDs and file names are read from escaped `data-*`
+attributes by event listeners; they are never concatenated into `onclick`
+code. Snapshot storage can be inspected with
 `LocalWorkspaceAdapter::storage_usage()`;
 `garbage_collect_objects()` removes objects that no snapshot workspace
 references, and capture and GC serialize through `.snapshot.lock` (also across

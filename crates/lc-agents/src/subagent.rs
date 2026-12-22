@@ -148,6 +148,34 @@ pub struct SubagentTool {
     run_context: Option<RunContext>,
     /// Optional durable parent run: each call becomes a child run in the tree.
     durable_parent: Option<crate::durable::RunHandle>,
+    /// Parent workspace used to prove that an "isolated" child is not the
+    /// parent directory or a sibling's directory.
+    parent_workspace: Option<std::path::PathBuf>,
+}
+
+/// Process-wide workspace reservations.
+///
+/// Shared by every `SubagentTool` instance so two different subagent tools in
+/// the same process cannot hand the same directory to concurrent children.
+/// Cross-process coordination remains the caller's responsibility.
+fn active_workspaces() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static ACTIVE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Releases a child workspace reservation when the delegated call returns.
+struct WorkspaceReservation {
+    path: std::path::PathBuf,
+}
+
+impl Drop for WorkspaceReservation {
+    fn drop(&mut self) {
+        if let Ok(mut active) = active_workspaces().lock() {
+            active.remove(&self.path);
+        }
+    }
 }
 
 impl SubagentTool {
@@ -159,7 +187,19 @@ impl SubagentTool {
             depth: 0,
             run_context: None,
             durable_parent: None,
+            parent_workspace: None,
         }
+    }
+
+    /// Declares the parent's managed workspace.
+    ///
+    /// Required with [`SubagentConfig::require_isolated_workspace`]: the child
+    /// directory is canonicalized and must not equal, contain, or be contained
+    /// by this directory. The same path cannot be used by two in-flight calls
+    /// of any subagent tool in this process.
+    pub fn with_parent_workspace(mut self, workspace: impl Into<std::path::PathBuf>) -> Self {
+        self.parent_workspace = Some(workspace.into());
+        self
     }
 
     /// Records each delegated call as a child run of `parent` (0.35.0).
@@ -188,6 +228,12 @@ impl SubagentTool {
     pub fn max_depth(&self) -> usize {
         self.config.max_depth
     }
+}
+
+enum ChildCall {
+    Done(Result<String, AgentError>),
+    TimedOut,
+    Cancelled,
 }
 
 #[derive(Debug, Deserialize)]
@@ -478,16 +524,78 @@ impl SubagentTool {
                 )));
             }
         }
-        if self.config.require_isolated_workspace && child.workspace_directory().is_none() {
-            if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
-                let _ = parent
-                    .finish_child(child, crate::durable::ChildStatus::Failed, None)
-                    .await;
+        let mut _workspace_reservation = None;
+        if self.config.require_isolated_workspace {
+            let reason = match (
+                self.parent_workspace.as_deref(),
+                child.workspace_directory(),
+            ) {
+                (_, None) => Some("requires an isolated managed workspace".to_string()),
+                (None, Some(_)) => Some(
+                    "requires with_parent_workspace so the child directory can be compared \
+                     with the parent"
+                        .to_string(),
+                ),
+                (Some(parent), Some(workspace)) => {
+                    let parent = parent.canonicalize().map_err(|error| {
+                        ToolError::ExecutionFailed(format!(
+                            "subagent '{}' parent workspace cannot be resolved: {error}",
+                            self.config.name
+                        ))
+                    })?;
+                    let workspace = workspace.canonicalize().map_err(|error| {
+                        ToolError::ExecutionFailed(format!(
+                            "subagent '{}' workspace cannot be resolved: {error}",
+                            self.config.name
+                        ))
+                    })?;
+                    if parent == workspace {
+                        Some(format!(
+                            "child workspace {} is the parent workspace, not an isolated directory",
+                            workspace.display()
+                        ))
+                    } else if parent.starts_with(&workspace) || workspace.starts_with(&parent) {
+                        Some(format!(
+                            "child workspace {} overlaps the parent workspace {}, not an \
+                             isolated directory",
+                            workspace.display(),
+                            parent.display()
+                        ))
+                    } else {
+                        let mut active = active_workspaces().lock().map_err(|_| {
+                            ToolError::ExecutionFailed(
+                                "subagent workspace registry is poisoned".to_string(),
+                            )
+                        })?;
+                        let overlaps = active.iter().any(|existing| {
+                            existing == &workspace
+                                || existing.starts_with(&workspace)
+                                || workspace.starts_with(existing)
+                        });
+                        if overlaps {
+                            Some(format!(
+                                "child workspace {} overlaps another in-flight subagent workspace",
+                                workspace.display()
+                            ))
+                        } else {
+                            active.insert(workspace.clone());
+                            _workspace_reservation = Some(WorkspaceReservation { path: workspace });
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(reason) = reason {
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    let _ = parent
+                        .finish_child(child, crate::durable::ChildStatus::Failed, None)
+                        .await;
+                }
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subagent '{}' {reason}",
+                    self.config.name
+                )));
             }
-            return Err(ToolError::ExecutionFailed(format!(
-                "subagent '{}' requires an isolated managed workspace",
-                self.config.name
-            )));
         }
         if let Some(ctx) = &child_ctx {
             if let Err(error) = ctx.check_governor() {
@@ -505,42 +613,52 @@ impl SubagentTool {
                 return Err(ToolError::ExecutionFailed(error.to_string()));
             }
         }
-        let invoked = match self.config.deadline {
-            Some(deadline) => match tokio::time::timeout(deadline, child.invoke(args.task)).await {
-                Ok(result) => result,
-                Err(_) => {
-                    if let Some(token) = child.cancellation_token() {
-                        token.cancel();
+        // Race the child against the parent's cancellation token so a cancel
+        // during execution actually stops the child loop. Without a deadline,
+        // the child would otherwise run to completion before the post-check.
+        let invoke_child = async {
+            match self.config.deadline {
+                Some(deadline) => {
+                    match tokio::time::timeout(deadline, child.invoke(args.task)).await {
+                        Ok(result) => ChildCall::Done(result),
+                        Err(_) => ChildCall::TimedOut,
                     }
-                    if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
-                        let _ = parent
-                            .finish_child(child, crate::durable::ChildStatus::Unknown, None)
-                            .await;
-                    }
-                    return Err(ToolError::ExecutionFailed(format!(
-                        "subagent '{}' exceeded its deadline; side effects are unknown",
-                        self.config.name
-                    )));
                 }
-            },
-            None => child.invoke(args.task).await,
-        };
-        if self
-            .config
-            .cancellation
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
-                let _ = parent
-                    .finish_child(child, crate::durable::ChildStatus::Unknown, None)
-                    .await;
+                None => ChildCall::Done(child.invoke(args.task).await),
             }
-            return Err(ToolError::ExecutionFailed(format!(
-                "subagent '{}' was cancelled during execution; side effects are unknown",
-                self.config.name
-            )));
-        }
+        };
+        let call = match &self.config.cancellation {
+            Some(token) => {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => ChildCall::Cancelled,
+                    call = invoke_child => call,
+                }
+            }
+            None => invoke_child.await,
+        };
+        let invoked = match call {
+            ChildCall::Done(result) => result,
+            ChildCall::TimedOut | ChildCall::Cancelled => {
+                if let Some(token) = child.cancellation_token() {
+                    token.cancel();
+                }
+                if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
+                    let _ = parent
+                        .finish_child(child, crate::durable::ChildStatus::Unknown, None)
+                        .await;
+                }
+                let reason = if matches!(call, ChildCall::TimedOut) {
+                    "exceeded its deadline"
+                } else {
+                    "was cancelled during execution"
+                };
+                return Err(ToolError::ExecutionFailed(format!(
+                    "subagent '{}' {reason}; side effects are unknown",
+                    self.config.name
+                )));
+            }
+        };
         let output = match invoked {
             Ok(output) => {
                 if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
@@ -735,6 +853,279 @@ mod tests {
         assert!(
             error.to_string().contains("isolated managed workspace"),
             "{error}"
+        );
+    }
+
+    fn workspace_factory(
+        workspace: std::path::PathBuf,
+        agent: Arc<dyn crate::BaseAgent>,
+        token: lc_core::runnables::CancellationToken,
+    ) -> SubagentFactory {
+        Arc::new(move |_| {
+            Ok(Arc::new(
+                AgentExecutor::new(Arc::clone(&agent), vec![])
+                    .with_workspace_directory(&workspace)
+                    .unwrap()
+                    .with_cancellation(token.clone()),
+            ))
+        })
+    }
+
+    #[tokio::test]
+    async fn rejects_a_child_that_reuses_the_parent_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let tool = SubagentTool::new(
+            SubagentConfig::default().require_isolated_workspace(),
+            workspace_factory(
+                workspace.clone(),
+                Arc::new(EchoAgent),
+                lc_core::runnables::CancellationToken::new(),
+            ),
+        )
+        .with_parent_workspace(&workspace);
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("is the parent workspace"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_two_in_flight_children_with_the_same_workspace() {
+        struct StartedAgent(Arc<tokio::sync::Notify>);
+        #[async_trait]
+        impl crate::BaseAgent for StartedAgent {
+            async fn plan(
+                &self,
+                _: &[AgentStep],
+                _: &HashMap<String, String>,
+                _: Option<&RunnableConfig>,
+            ) -> Result<AgentOutput, AgentError> {
+                self.0.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        let child = dir.path().join("child");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        let tool = Arc::new(
+            SubagentTool::new(
+                SubagentConfig::default().require_isolated_workspace(),
+                workspace_factory(
+                    child.clone(),
+                    Arc::new(StartedAgent(Arc::clone(&started))),
+                    lc_core::runnables::CancellationToken::new(),
+                ),
+            )
+            .with_parent_workspace(&parent),
+        );
+        let first = tokio::spawn({
+            let tool = Arc::clone(&tool);
+            async move { tool.run(json!({"task": "a"}).to_string()).await }
+        });
+        started.notified().await;
+        let error = tool
+            .run(json!({"task": "b"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("overlaps another"), "{error}");
+        assert!(first.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn rejects_a_child_workspace_nested_inside_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("project");
+        let child = parent.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        let tool = SubagentTool::new(
+            SubagentConfig::default().require_isolated_workspace(),
+            workspace_factory(
+                child,
+                Arc::new(EchoAgent),
+                lc_core::runnables::CancellationToken::new(),
+            ),
+        )
+        .with_parent_workspace(&parent);
+        let error = tool
+            .run(json!({"task": "x"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("overlaps the parent workspace"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_reservations_are_shared_across_tool_instances() {
+        struct SlowAgent(Arc<tokio::sync::Notify>);
+        #[async_trait]
+        impl crate::BaseAgent for SlowAgent {
+            async fn plan(
+                &self,
+                _: &[AgentStep],
+                _: &HashMap<String, String>,
+                _: Option<&RunnableConfig>,
+            ) -> Result<AgentOutput, AgentError> {
+                self.0.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        let parent_a = dir.path().join("parent-a");
+        let parent_b = dir.path().join("parent-b");
+        for path in [&child, &parent_a, &parent_b] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let make_tool = |parent: &std::path::Path, token| {
+            Arc::new(
+                SubagentTool::new(
+                    SubagentConfig::default().require_isolated_workspace(),
+                    workspace_factory(
+                        child.clone(),
+                        Arc::new(SlowAgent(Arc::clone(&started))),
+                        token,
+                    ),
+                )
+                .with_parent_workspace(parent),
+            )
+        };
+        let first = make_tool(&parent_a, lc_core::runnables::CancellationToken::new());
+        let second = make_tool(&parent_b, lc_core::runnables::CancellationToken::new());
+        let run = tokio::spawn({
+            let first = Arc::clone(&first);
+            async move { first.run(json!({"task": "a"}).to_string()).await }
+        });
+        started.notified().await;
+        let error = second
+            .run(json!({"task": "b"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("overlaps another"), "{error}");
+        assert!(run.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn active_child_workspaces_are_checked_for_containment() {
+        struct SlowAgent(Arc<tokio::sync::Notify>);
+        #[async_trait]
+        impl crate::BaseAgent for SlowAgent {
+            async fn plan(
+                &self,
+                _: &[AgentStep],
+                _: &HashMap<String, String>,
+                _: Option<&RunnableConfig>,
+            ) -> Result<AgentOutput, AgentError> {
+                self.0.notify_one();
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+            }
+        }
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dir = tempfile::tempdir().unwrap();
+        let first_workspace = dir.path().join("work/a");
+        let nested_workspace = first_workspace.join("nested");
+        let parent_a = dir.path().join("parent-a");
+        let parent_b = dir.path().join("parent-b");
+        for path in [&first_workspace, &nested_workspace, &parent_a, &parent_b] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let make_tool = |parent: &std::path::Path, workspace: &std::path::Path| {
+            Arc::new(
+                SubagentTool::new(
+                    SubagentConfig::default().require_isolated_workspace(),
+                    workspace_factory(
+                        workspace.to_path_buf(),
+                        Arc::new(SlowAgent(Arc::clone(&started))),
+                        lc_core::runnables::CancellationToken::new(),
+                    ),
+                )
+                .with_parent_workspace(parent),
+            )
+        };
+        let first = make_tool(&parent_a, &first_workspace);
+        let second = make_tool(&parent_b, &nested_workspace);
+        let run = tokio::spawn({
+            let first = Arc::clone(&first);
+            async move { first.run(json!({"task": "a"}).to_string()).await }
+        });
+        started.notified().await;
+        let error = second
+            .run(json!({"task": "b"}).to_string())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("overlaps another"), "{error}");
+        assert!(run.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_a_running_child_without_a_deadline() {
+        struct StartedAgent(Arc<tokio::sync::Notify>);
+        #[async_trait]
+        impl crate::BaseAgent for StartedAgent {
+            async fn plan(
+                &self,
+                _: &[AgentStep],
+                _: &HashMap<String, String>,
+                _: Option<&RunnableConfig>,
+            ) -> Result<AgentOutput, AgentError> {
+                self.0.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok(AgentOutput::Finish(AgentFinish::new("late", "")))
+            }
+        }
+        let started = Arc::new(tokio::sync::Notify::new());
+        let parent_token = lc_core::runnables::CancellationToken::new();
+        let child_token = lc_core::runnables::CancellationToken::new();
+        let dir = tempfile::tempdir().unwrap();
+        let child_token_for_factory = child_token.clone();
+        let tool = Arc::new(
+            SubagentTool::new(
+                SubagentConfig::default().with_cancellation(parent_token.clone()),
+                workspace_factory(
+                    dir.path().to_path_buf(),
+                    Arc::new(StartedAgent(Arc::clone(&started))),
+                    child_token_for_factory,
+                ),
+            )
+            .with_parent_workspace(dir.path().join("parent")),
+        );
+        let started_at = std::time::Instant::now();
+        let run = tokio::spawn({
+            let tool = Arc::clone(&tool);
+            async move { tool.run(json!({"task": "x"}).to_string()).await }
+        });
+        started.notified().await;
+        parent_token.cancel();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), run)
+            .await
+            .expect("cancellation must interrupt the running child")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cancelled during execution"),
+            "{error}"
+        );
+        assert!(
+            child_token.is_cancelled(),
+            "the child token must be cancelled"
+        );
+        assert!(
+            started_at.elapsed() < std::time::Duration::from_secs(2),
+            "the call must not wait for the child to finish"
         );
     }
 

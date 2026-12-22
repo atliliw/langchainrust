@@ -206,32 +206,54 @@ is opt-in:
 - **Experience** (`experience`): `Candidate → Validated → Active →
   Invalidated/Revoked` with evidence, CAS revisions, exact scope, usage
   tracking per run/case, JSONL import/export and a schema version.
-  Host-authorized runtime injection (`ExperienceRuntime`), automatic feedback
-  candidate extraction, a pluggable retrieval index with a local lexical
-  implementation, and explicitly authorized cross-scope sharing are included.
+  Host-authorized runtime injection is wired into the `AgentExecutor` planning
+  boundary (`AgentExperiencePlanner`): it is prepared without recording usage,
+  the budget hooks inspect the final input, and usage moves from `Prepared` to
+  `Started` when the framework attempts to start the model request. `Started`
+  is an attempted start, not proof of remote receipt; the write/call boundary
+  is documented. A revocation stops the next round. Automatic feedback
+  candidate extraction (targeting the same run), a
+  pluggable retrieval index with lexical and embedding implementations
+  (`rebuild_scoped` keeps external embeddings inside the authorized scope), and
+  explicitly authorized cross-scope sharing with persisted revocation markers
+  (import checks every inherited share source under the same lock as
+  revocation; markers are recipient-scoped and read-side applied after a crash)
+  are included.
 - **Experiment** (`experiment`): offline no/validated/incorrect comparison with
   per-case deltas, negative-transfer reporting and a markdown report. Execution
-  errors are incomparable, not regressions. A runner can re-read validated
-  records before running, so a revoked experience becomes an execution error
-  instead of a stale prompt injection. Business verifiers, repeated runs,
-  recorded configuration and elapsed time are supported.
+  errors are incomparable, not regressions. A runner re-reads validated
+  records before every run and repetition, so a revoked experience becomes an
+  execution error instead of a stale prompt injection. Business verifiers,
+  repeated runs, recorded configuration and elapsed time are supported, and the
+  report states whether environment isolation is caller- or framework-managed.
 - **Regression** (`regression`): freeze a run into a saved case with assertions
   and a workspace snapshot; rerun across processes and report
   Passed / Failed / NotExecutable, with a report of failed assertions or
   missing material. Case ids are never overwritten, file-backed stores flush
   records before acknowledging a write, and `run_report` adds timing/config.
   `compare_failure_variants` compares baseline and variant policies from the
-  same case/snapshot.
+  same case/snapshot; `compare_failure_variants_from_checkpoint` continues each
+  variant from the saved steps and tool state. Reports recompute comparability
+  from actual outcomes, treat model/network/configuration failures as
+  not-executable (never a rescue), and mark single-factor claims unknown unless
+  both configurations were verified.
 - **Branches** (`branch`): capture checkpoint state plus a managed workspace and
   continue in an isolated directory with a new run id. Stateful tools can
   capture/restore external state alongside the workspace; branch state records
   its parent run and source checkpoint.
 - **Run control**: `RunControl` pauses at a planning boundary (checkpointed),
   `continue_run()` resumes, and a shared constraint set accepts live updates.
-- **Roles & subagents**: `RoleConfig` selects provider/model/limits per role;
-  subagents support deadlines, cancellation boundaries and an isolated-workspace
-  requirement.
-- **CLI**: `lc experience list|show|activate|revoke` and `lc feedback list`.
+- **Roles & subagents**: `RoleConfig` resolves a role through a host
+  `RoleModelFactory`, builds the executor around that model, and merges the
+  role's token/cost/deadline limits into the executor budget, keeping the
+  stricter value so a role cannot loosen a host limit. `request_max_tokens`
+  carries the provider-side request cap, and the run deadline also bounds a
+  single model call. Subagents support
+  deadlines, cancellation during execution, and workspace isolation that
+  rejects equal/nested parent-child paths and concurrent reuse across tool
+  instances.
+- **CLI/UI**: `lc experience | feedback | report | ui`; the UI can list
+  experience, runs and comparison reports (read-only for runs/reports).
 - **Automatic snapshots**: `with_auto_environment_capture` captures the managed
   workspace at committed, tool-idle step boundaries on the invoke and stream
   paths and records the snapshot id in the journal (requires a journal, a

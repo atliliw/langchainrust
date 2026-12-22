@@ -2140,7 +2140,7 @@ graph.validate()?;
                     <div class="feature-card"><h3>权限不提升</h3><p>工具子集 / 预算 / 审批由 factory 构造的 executor 决定</p></div>
                 </div>
                 <div class="card">
-                    <p><strong>预算事前校验（v0.36.0）。</strong>设置 <code>with_max_tool_calls</code> / <code>with_max_tokens</code> 后，父 executor 在委派前检查子 executor 的 <code>BudgetConfig</code>；子预算缺失或更宽松时直接拒绝，工具不会启动。</p>
+                    <p><strong>预算与隔离（v0.36.0）。</strong>设置 <code>with_max_tool_calls</code> / <code>with_max_tokens</code> 后，父 executor 在委派前检查子 executor 的 <code>BudgetConfig</code>；子预算缺失或更宽松时直接拒绝。<code>require_isolated_workspace()</code> 还需 <code>with_parent_workspace()</code>，会规范化比较目录，拒绝相等或父子包含的路径，并在进程内排除并发子任务复用的工作区；运行中取消会终止子任务并记录 Unknown。</p>
                 </div>
                 <hr class="divider">
             </section>
@@ -3622,9 +3622,9 @@ store.add_documents(vec![
 <div class="card-grid">
 <div class="feature-card"><h3>运行 → 评测</h3><p><code>durable-eval</code>：<code>annotate_run</code> 把 journal 投影成带字段级完整性的 <code>AnnotatedRun</code>；严格投影对未知数据返回 <code>NotEvaluable</code>，不调用模型或工具。保留策略截断单独标记为 <code>TruncatedPayload</code>；已执行的步骤必须唯一匹配一条工具开始事件，否则运行判为不完整。</p></div>
 <div class="feature-card"><h3>人类反馈</h3><p><code>feedback</code>：可按运行或具体事件记录，幂等；Allow/Deny/Modify 审批可导入为反馈；事件引用先校验，未配置 journal 时 fail-closed。</p></div>
-<div class="feature-card"><h3>受控经验</h3><p><code>experience</code>：<code>Candidate → Validated → Active → Invalidated/Revoked</code>，验证必须有证据，CAS 版本控制，scope 精确匹配，撤销重启后仍生效；支持按运行/用例记录使用关系、JSONL 导入导出和 schema 版本；新增宿主授权的运行时注入、反馈自动转候选、可插拔检索（本地词频实现）和默认拒绝的跨范围共享。</p></div>
-<div class="feature-card"><h3>离线对照</h3><p><code>experiment</code>：无经验 / 已验证 / 错误经验三组跑 <code>Test</code> case，逐 case 报告改善、退化与负迁移，可输出 markdown 报告；执行错误标记为 <code>incomparable</code>，不算策略退化；已验证经验组会按 case 记录使用关系，运行前重新读取经验状态，已撤销的经验不会被旧副本注入；支持业务验证器、重复运行、配置和耗时记录。</p></div>
-<div class="feature-card"><h3>回归用例</h3><p><code>regression</code>：把运行固化成带断言和快照的用例，跨进程重跑，报告 Passed / Failed / NotExecutable；文件断言拒绝符号链接，快照做内容摘要校验；重复 case id 会被拒绝，文件存储在确认写入前先刷盘；结果报告列出失败断言或缺失材料；<code>run_report</code> 增加耗时/配置，<code>compare_failure_variants</code> 从同一快照比较 baseline 与变体。</p></div>
+<div class="feature-card"><h3>受控经验</h3><p><code>experience</code>：<code>Candidate → Validated → Active → Invalidated/Revoked</code>，验证必须有证据，CAS 版本控制，scope 精确匹配，撤销重启后仍生效；支持按运行/用例记录使用关系、JSONL 导入导出和 schema 版本；宿主授权的注入已接入 <code>AgentExecutor</code> 的 invoke/stream 规划边界（每轮重新复核，撤销后下一轮停止注入；usage 分 Prepared/Started，Started 表示已尝试发起，不保证远端收到或完成）；反馈自动转候选（校验目标 run）、词频与 embedding 两种检索（重建可按授权 scope 限定）、带 share id 且持久生效的共享撤销清单（检查所有继承来源，与导入原子化）均已提供。</p></div>
+<div class="feature-card"><h3>离线对照</h3><p><code>experiment</code>：无经验 / 已验证 / 错误经验三组跑 <code>Test</code> case，逐 case 报告改善、退化与负迁移，可输出 markdown 报告；执行错误标记为 <code>incomparable</code>，不算策略退化；已验证经验组会按 case 记录使用关系，运行前重新读取经验状态，已撤销的经验不会被旧副本注入；支持业务验证器、重复运行（每次重复前复核经验 Active）、配置和耗时记录；报告标明环境隔离由调用方还是框架保证。</p></div>
+<div class="feature-card"><h3>回归用例</h3><p><code>regression</code>：把运行固化成带断言和快照的用例，跨进程重跑，报告 Passed / Failed / NotExecutable；文件断言拒绝符号链接，快照做内容摘要校验；重复 case id 会被拒绝，文件存储在确认写入前先刷盘；结果报告列出失败断言或缺失材料；<code>run_report</code> 增加耗时/配置，<code>compare_failure_variants</code> 从同一快照比较 baseline 与变体，<code>compare_failure_variants_from_checkpoint</code> 从同一检查点恢复步骤和工具状态续跑；模型/网络/配置故障记为不可执行，不构成 Rescued；报告按实际结果重算 <code>comparable</code>，<code>FactorStatus</code> 在配置未核验时为 Unknown。</p></div>
 <div class="feature-card"><h3>检查点分支</h3><p><code>branch</code>：把检查点和受管工作区恢复到新目录、新 run id，源状态和源目录不变；有状态工具可通过 <code>capture_state</code>/<code>restore_state</code> 一起恢复外部状态。</p></div>
 <div class="feature-card"><h3>自动快照</h3><p><code>with_auto_environment_capture</code> 在已提交、无在途工具的步骤边界（invoke 和 stream 两条路径）复制工作区，并记录 <code>Custom("environment_snapshot")</code> 事件。需要 durable journal、checkpointer 和受管工作目录。复制失败会记录 <code>Custom("environment_snapshot_failed")</code>，不会打断已经提交的运行。</p></div>
 </div>

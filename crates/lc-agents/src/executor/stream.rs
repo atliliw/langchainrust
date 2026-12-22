@@ -21,7 +21,7 @@ use super::AgentError;
 use crate::hooks::{HookError, StreamAction, StreamId};
 use crate::metrics::AgentMetrics;
 use crate::streaming::state::AgentStreamEvent;
-use crate::types::{AgentAction, AgentOutput, AgentStep, ToolInput};
+use crate::types::{AgentAction, AgentFinish, AgentOutput, AgentStep, ToolInput};
 use futures_util::Stream;
 use lc_callbacks::{semconv::GEN_AI_OPERATION_NAME, CallbackManager, RunTree, RunType};
 use lc_core::observability::{MetricsSink, ObsEvent};
@@ -1038,23 +1038,8 @@ impl AgentExecutor {
                     return;
                 }
 
-                // P2-9: rate-limit / quota check before the LLM call (also applies on
-                // the streaming path).
-                if let Err(e) = run_before_completion_hooks(&hooks, &inputs) {
-                    let msg = e.to_string();
-                    record_stream_failed(&task_executor, &root_run, &msg).await;
-                    emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg).await;
-                    publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
-                    let _ = tx.send(Err(AgentError::Other(msg))).await;
-                    return;
-                }
-                // F3: streaming planning — the agent forwards model text token by token
-                // through on_token as Text events. ReAct / FunctionCalling override
-                // plan_stream to go through `stream_chat` for a real word-by-word stream;
-                // other agents use the default implementation (the whole answer as a
-                // single Text event), matching the old path's behavior.
-                // 0.21.0 S6.1: context compaction before planning — same semantics as
-                // the invoke path (`run_agent_loop_from`), so the two paths cannot diverge.
+                // 0.21.0 S6.1: context compaction before planning — same
+                // semantics as the invoke path, so the two paths cannot diverge.
                 if let Some(config) = &compaction {
                     let tokens = metrics.total_tokens.unwrap_or(0);
                     let (kept, dropped) = config.compact(&intermediate_steps, tokens);
@@ -1070,45 +1055,218 @@ impl AgentExecutor {
                         metrics.compactions += 1;
                     }
                 }
-                let (plan_result, usage) = match task_executor
-                    .steps_with_constraints(&intermediate_steps)
-                {
-                    Ok(plan_steps) => {
-                        // Must not shadow the outer tx: the closure's `move` would carry it
-                        // away, and the ToolStart/FinalAnswer below would no longer be able
-                        // to use the outer tx.
-                        let send_tx = tx.clone();
-                        // B5: stream hooks inspect every token via `on_stream_chunk` and
-                        // can Forward / Filter / Replace it (the token loop previously
-                        // skipped these hooks entirely). The closure captures the hooks by
-                        // Arc clone so it stays 'static.
-                        let stream_hooks = hooks.clone();
-                        // The callback receives its own String (F3): the async block owns
-                        // the token directly instead of borrowing the argument, so the future
-                        // is 'static and can be cast to a trait object with `as`.
-                        let mut on_token = move |token: String| {
-                            let tx = send_tx.clone();
-                            let hooks = stream_hooks.clone();
-                            Box::pin(async move {
-                                // Filtered tokens are dropped; Forward / Replace are emitted.
-                                if let Some(content) = apply_stream_hooks(&hooks, stream_id, &token)
-                                {
-                                    let _ = tx.send(Ok(AgentStreamEvent::Text { content })).await;
-                                }
-                            })
-                                as Pin<Box<dyn Future<Output = ()> + Send>>
+                // Constraint validation must happen before any usage record is
+                // written; a failure here means no model request.
+                let plan_steps = match task_executor.steps_with_constraints(&intermediate_steps) {
+                    Ok(steps) => steps,
+                    Err(error) => {
+                        let msg = error.to_string();
+                        record_stream_failed(&task_executor, &root_run, &msg).await;
+                        emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
+                            .await;
+                        publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
+                };
+                // 0.36.0: prepare experience first (without usage), so the
+                // budget hooks below estimate the final input.
+                let planning_run_id = super::agent_loop::current_run_id(&root_run);
+                let prepared = if let Some(planner) = task_executor.experience_planner.as_ref() {
+                    let context = super::experience_planner::PlanExperienceContext {
+                        run_id: &planning_run_id,
+                        iteration,
+                        steps: &intermediate_steps,
+                        inputs: &inputs,
+                    };
+                    match planner.experience_for_plan(&context).await {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            let msg = error.to_string();
+                            record_stream_failed(&task_executor, &root_run, &msg).await;
+                            emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
+                                .await;
+                            publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start)
+                                .await;
+                            let _ = tx.send(Err(AgentError::Other(msg))).await;
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let experience_inputs;
+                let plan_inputs = match &prepared {
+                    Some(experience) if !experience.prompt.trim().is_empty() => {
+                        experience_inputs = {
+                            let mut augmented = inputs.clone();
+                            let original = augmented.get("input").cloned().unwrap_or_default();
+                            augmented.insert(
+                                "input".to_string(),
+                                format!("{}\n{original}", experience.prompt),
+                            );
+                            augmented.insert(
+                                super::experience_planner::EXPERIENCE_INPUT_KEY.to_string(),
+                                experience.prompt.clone(),
+                            );
+                            augmented
                         };
+                        &experience_inputs
+                    }
+                    _ => &inputs,
+                };
+                // P2-9: rate-limit / quota check before the LLM call, on the
+                // final input (experience included).
+                let request_id = match run_before_completion_hooks(&hooks, plan_inputs) {
+                    Ok(request_id) => request_id,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        record_stream_failed(&task_executor, &root_run, &msg).await;
+                        emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
+                            .await;
+                        publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
+                        let _ = tx.send(Err(AgentError::Other(msg))).await;
+                        return;
+                    }
+                };
+                // Final deadline check before committing usage: preparation and
+                // hooks may have consumed the remaining budget, so the request
+                // is never sent.
+                if let Some(limit) = budget.as_ref().and_then(|config| config.max_duration) {
+                    if loop_start.elapsed() >= limit {
+                        super::hooks::cancel_completion_hooks(&hooks, request_id);
+                        let error =
+                            AgentError::BudgetExceeded(crate::executor::BudgetExceeded::Duration {
+                                limit,
+                                elapsed: loop_start.elapsed(),
+                            });
+                        let msg = error.to_string();
+                        record_stream_failed(&task_executor, &root_run, &msg).await;
+                        emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
+                            .await;
+                        publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
+                }
+                // Prepared state: audit what this request intends to use.
+                if let (Some(planner), Some(experience)) =
+                    (task_executor.experience_planner.as_ref(), &prepared)
+                {
+                    if let Err(error) = planner
+                        .prepare_experience(&planning_run_id, &experience.uses)
+                        .await
+                    {
+                        super::hooks::cancel_completion_hooks(&hooks, request_id);
+                        let msg = error.to_string();
+                        record_stream_failed(&task_executor, &root_run, &msg).await;
+                        emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
+                            .await;
+                        publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
+                        let _ = tx.send(Err(AgentError::Other(msg))).await;
+                        return;
+                    }
+                }
+                // The prepare write may itself consume the remaining budget.
+                if let Some(limit) = budget.as_ref().and_then(|config| config.max_duration) {
+                    if loop_start.elapsed() >= limit {
+                        super::hooks::cancel_completion_hooks(&hooks, request_id);
+                        let error =
+                            AgentError::BudgetExceeded(crate::executor::BudgetExceeded::Duration {
+                                limit,
+                                elapsed: loop_start.elapsed(),
+                            });
+                        let msg = error.to_string();
+                        record_stream_failed(&task_executor, &root_run, &msg).await;
+                        emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
+                            .await;
+                        publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
+                }
+                // F3: streaming planning — the agent forwards model text token by token
+                // through on_token as Text events. ReAct / FunctionCalling override
+                // plan_stream to go through `stream_chat` for a real word-by-word stream;
+                // other agents use the default implementation (the whole answer as a
+                // single Text event), matching the old path's behavior.
+                // Must not shadow the outer tx: the closure's `move` would carry it
+                // away, and the ToolStart/FinalAnswer below would no longer be able
+                // to use the outer tx.
+                let send_tx = tx.clone();
+                // B5: stream hooks inspect every token via `on_stream_chunk` and
+                // can Forward / Filter / Replace it (the token loop previously
+                // skipped these hooks entirely). The closure captures the hooks by
+                // Arc clone so it stays 'static.
+                let stream_hooks = hooks.clone();
+                // The callback receives its own String (F3): the async block owns
+                // the token directly instead of borrowing the argument, so the future
+                // is 'static and can be cast to a trait object with `as`.
+                let mut on_token = move |token: String| {
+                    let tx = send_tx.clone();
+                    let hooks = stream_hooks.clone();
+                    Box::pin(async move {
+                        // Filtered tokens are dropped; Forward / Replace are emitted.
+                        if let Some(content) = apply_stream_hooks(&hooks, stream_id, &token) {
+                            let _ = tx.send(Ok(AgentStreamEvent::Text { content })).await;
+                        }
+                    }) as Pin<Box<dyn Future<Output = ()> + Send>>
+                };
+                let plan_future = async {
+                    // Started is recorded when this future is first polled, i.e.
+                    // when the framework actually begins the model request.
+                    if let (Some(planner), Some(experience)) =
+                        (task_executor.experience_planner.as_ref(), &prepared)
+                    {
+                        planner
+                            .start_experience(&planning_run_id, &experience.uses)
+                            .await?;
+                    }
+                    Ok::<_, AgentError>(
                         agent
                             .plan_stream_measured(
                                 &plan_steps,
-                                &inputs,
+                                plan_inputs,
                                 &mut on_token,
                                 plan_config.as_ref(),
                             )
-                            .await
-                    }
-                    Err(error) => (Err(error), None),
+                            .await,
+                    )
                 };
+                let (plan_result, usage) =
+                    if let Some(limit) = budget.as_ref().and_then(|config| config.max_duration) {
+                        let remaining = limit.saturating_sub(loop_start.elapsed());
+                        if remaining.is_zero() {
+                            (
+                                Err(AgentError::BudgetExceeded(
+                                    crate::executor::BudgetExceeded::Duration {
+                                        limit,
+                                        elapsed: loop_start.elapsed(),
+                                    },
+                                )),
+                                None,
+                            )
+                        } else {
+                            match tokio::time::timeout(remaining, plan_future).await {
+                                Ok(Ok(result)) => result,
+                                Ok(Err(error)) => (Err(error), None),
+                                Err(_) => (
+                                    Err(AgentError::BudgetExceeded(
+                                        crate::executor::BudgetExceeded::Duration {
+                                            limit,
+                                            elapsed: loop_start.elapsed(),
+                                        },
+                                    )),
+                                    None,
+                                ),
+                            }
+                        }
+                    } else {
+                        match plan_future.await {
+                            Ok(result) => result,
+                            Err(error) => (Err(error), None),
+                        }
+                    };
                 // P2-9: accumulate the real token usage after the LLM call (same semantics
                 // as plan_cached on the invoke path), including a failed planning round.
                 metrics.llm_calls += 1;
@@ -1118,6 +1276,14 @@ impl AgentExecutor {
                 let mut output = match plan_result {
                     Ok(output) => output,
                     Err(error) => {
+                        if let Some(usage) = usage.as_ref() {
+                            // The request reached the model; settle the
+                            // reservation against the measured usage.
+                            let empty = AgentOutput::Finish(AgentFinish::new("", ""));
+                            run_after_completion_hooks(&hooks, request_id, &empty, Some(usage));
+                        } else {
+                            super::hooks::cancel_completion_hooks(&hooks, request_id);
+                        }
                         let msg = error.to_string();
                         record_stream_failed(&task_executor, &root_run, &msg).await;
                         emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
@@ -1131,7 +1297,7 @@ impl AgentExecutor {
                     }
                 };
                 ensure_tool_call_ids(&mut output, &run_id, iteration);
-                run_after_completion_hooks(&hooks, &output, usage.as_ref());
+                run_after_completion_hooks(&hooks, request_id, &output, usage.as_ref());
 
                 // 0.35.0: record the planning decision before tools run.
                 if let Err(error) = task_executor

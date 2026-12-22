@@ -7,9 +7,13 @@
 //! [`LexicalExperienceIndex`] needs no model or network.
 
 use std::collections::HashMap;
+#[cfg(feature = "vectorstore-memory")]
+use std::sync::Arc;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
+#[cfg(feature = "vectorstore-memory")]
+use lc_embeddings::Embeddings;
 
 use crate::{ExperienceError, ExperienceRecord, ExperienceScope, ExperienceState, ExperienceStore};
 
@@ -22,6 +26,19 @@ pub trait ExperienceIndex: Send + Sync {
     async fn remove(&self, id: &str, version: u64) -> Result<(), ExperienceError>;
     /// Rebuilds the whole index from the store.
     async fn rebuild(&self, store: &dyn ExperienceStore) -> Result<(), ExperienceError>;
+    /// Rebuilds only Active records inside `scope`.
+    ///
+    /// Backends that call an external embedding service should override this
+    /// so a rebuild never sends other teams' or revoked content out. The
+    /// default delegates to [`rebuild`](Self::rebuild) for purely local
+    /// indexes.
+    async fn rebuild_scoped(
+        &self,
+        store: &dyn ExperienceStore,
+        _scope: &ExperienceScope,
+    ) -> Result<(), ExperienceError> {
+        self.rebuild(store).await
+    }
     /// Returns active, in-scope records ordered by relevance.
     async fn search(
         &self,
@@ -172,6 +189,195 @@ impl ExperienceIndex for LexicalExperienceIndex {
     }
 }
 
+#[cfg(feature = "vectorstore-memory")]
+/// Stored vector plus the scope it belongs to.
+type EmbeddingEntry = (ExperienceScope, Vec<f32>);
+
+/// Embedding-backed semantic index.
+///
+/// Vectors are held in memory; the store remains the source of truth. Search
+/// re-reads every candidate and filters `Active` plus exact scope, so a stale
+/// index cannot serve a revoked or out-of-scope record. Hosts must call
+/// [`ExperienceIndex::upsert`] when content changes or `rebuild` after bulk
+/// changes; `remove` is called on deletion.
+#[cfg(feature = "vectorstore-memory")]
+pub struct EmbeddingExperienceIndex<E: Embeddings> {
+    embeddings: Arc<E>,
+    /// Each entry keeps its scope so a scoped rebuild only replaces its own
+    /// partition instead of clearing other teams' vectors.
+    entries: RwLock<HashMap<(String, u64), EmbeddingEntry>>,
+}
+
+#[cfg(feature = "vectorstore-memory")]
+impl<E: Embeddings> EmbeddingExperienceIndex<E> {
+    /// Creates an empty index over `embeddings`.
+    pub fn new(embeddings: Arc<E>) -> Self {
+        Self {
+            embeddings,
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    async fn rebuild_filtered(
+        &self,
+        store: &dyn ExperienceStore,
+        scope: Option<&ExperienceScope>,
+    ) -> Result<(), ExperienceError> {
+        let records = store.list_all().await?;
+        let mut vectors = Vec::with_capacity(records.len());
+        for record in records {
+            // Never send Candidate, Invalidated or Revoked content to an
+            // embedding service, and honour the host-authorized scope.
+            if record.state != ExperienceState::Active {
+                continue;
+            }
+            if let Some(scope) = scope {
+                if !record.scope.matches(scope) {
+                    continue;
+                }
+            }
+            let vector = self.vector_for(&record).await?;
+            vectors.push(((record.id.clone(), record.version), record.scope, vector));
+        }
+        let mut entries = self
+            .entries
+            .write()
+            .map_err(|_| ExperienceError::Backend("experience index poisoned".to_string()))?;
+        match scope {
+            Some(scope) => {
+                // Replace only this scope's partition; other teams stay indexed.
+                entries.retain(|_, (stored, _)| stored != scope);
+            }
+            None => entries.clear(),
+        }
+        for (key, scope, vector) in vectors {
+            entries.insert(key, (scope, vector));
+        }
+        Ok(())
+    }
+
+    async fn vector_for(&self, record: &ExperienceRecord) -> Result<Vec<f32>, ExperienceError> {
+        self.embeddings
+            .embed_query(&record.content)
+            .await
+            .map_err(|error| {
+                ExperienceError::Backend(format!(
+                    "embed experience {} v{}: {error}",
+                    record.id, record.version
+                ))
+            })
+    }
+}
+
+#[cfg(feature = "vectorstore-memory")]
+#[async_trait]
+impl<E: Embeddings + 'static> ExperienceIndex for EmbeddingExperienceIndex<E> {
+    async fn upsert(&self, record: &ExperienceRecord) -> Result<(), ExperienceError> {
+        let vector = self.vector_for(record).await?;
+        self.entries
+            .write()
+            .map_err(|_| ExperienceError::Backend("experience index poisoned".to_string()))?
+            .insert(
+                (record.id.clone(), record.version),
+                (record.scope.clone(), vector),
+            );
+        Ok(())
+    }
+
+    async fn remove(&self, id: &str, version: u64) -> Result<(), ExperienceError> {
+        self.entries
+            .write()
+            .map_err(|_| ExperienceError::Backend("experience index poisoned".to_string()))?
+            .remove(&(id.to_string(), version));
+        Ok(())
+    }
+
+    async fn rebuild(&self, store: &dyn ExperienceStore) -> Result<(), ExperienceError> {
+        self.rebuild_filtered(store, None).await
+    }
+
+    async fn rebuild_scoped(
+        &self,
+        store: &dyn ExperienceStore,
+        scope: &ExperienceScope,
+    ) -> Result<(), ExperienceError> {
+        self.rebuild_filtered(store, Some(scope)).await
+    }
+
+    async fn search(
+        &self,
+        store: &dyn ExperienceStore,
+        query: &str,
+        scope: &ExperienceScope,
+        limit: usize,
+    ) -> Result<Vec<ExperienceRecord>, ExperienceError> {
+        if limit == 0 || query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let query_vector = self
+            .embeddings
+            .embed_query(query)
+            .await
+            .map_err(|error| ExperienceError::Backend(format!("embed query: {error}")))?;
+        let query_norm = vector_norm(&query_vector);
+        if query_norm == 0.0 {
+            return Ok(Vec::new());
+        }
+        let mut ranked: Vec<(f32, String, u64)> = {
+            let entries = self
+                .entries
+                .read()
+                .map_err(|_| ExperienceError::Backend("experience index poisoned".to_string()))?;
+            entries
+                .iter()
+                .filter_map(|((id, version), (_, vector))| {
+                    let score = cosine(&query_vector, query_norm, vector);
+                    (score > 0.0).then(|| (score, id.clone(), *version))
+                })
+                .collect()
+        };
+        ranked.sort_by(|left, right| {
+            right
+                .0
+                .partial_cmp(&left.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        let mut results = Vec::new();
+        for (_, id, version) in ranked {
+            if results.len() >= limit {
+                break;
+            }
+            let Some(record) = store.get(&id, version).await? else {
+                continue;
+            };
+            if record.state == ExperienceState::Active && record.scope.matches(scope) {
+                results.push(record);
+            }
+        }
+        Ok(results)
+    }
+}
+
+#[cfg(feature = "vectorstore-memory")]
+fn vector_norm(vector: &[f32]) -> f32 {
+    vector.iter().map(|value| value * value).sum::<f32>().sqrt()
+}
+
+#[cfg(feature = "vectorstore-memory")]
+fn cosine(query: &[f32], query_norm: f32, vector: &[f32]) -> f32 {
+    if query.len() != vector.len() {
+        return 0.0;
+    }
+    let norm = vector_norm(vector);
+    if norm == 0.0 {
+        return 0.0;
+    }
+    let dot: f32 = query.iter().zip(vector).map(|(a, b)| a * b).sum();
+    dot / (query_norm * norm)
+}
+
 fn tokenize(text: &str) -> HashMap<String, usize> {
     let mut tokens = HashMap::new();
     let mut ascii = String::new();
@@ -304,5 +510,121 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[cfg(feature = "vectorstore-memory")]
+    struct KeywordEmbeddings {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "vectorstore-memory")]
+    #[async_trait]
+    impl lc_embeddings::Embeddings for KeywordEmbeddings {
+        fn dimension(&self) -> usize {
+            2
+        }
+
+        fn model_name(&self) -> &str {
+            "keyword-test"
+        }
+
+        async fn embed_query(&self, text: &str) -> Result<Vec<f32>, lc_embeddings::EmbeddingError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let text = text.to_lowercase();
+            let compiler = ["rust", "toolchain", "compiler", "msrv", "1.85"]
+                .iter()
+                .any(|keyword| text.contains(keyword));
+            let cooking = ["cook", "recipe", "bread", "bake"]
+                .iter()
+                .any(|keyword| text.contains(keyword));
+            Ok(if compiler {
+                vec![1.0, 0.0]
+            } else if cooking {
+                vec![0.0, 1.0]
+            } else {
+                vec![0.0, 0.0]
+            })
+        }
+    }
+
+    #[cfg(feature = "vectorstore-memory")]
+    #[tokio::test]
+    async fn embedding_index_retrieves_similar_meaning_and_filters_revoked_records() {
+        let store = Arc::new(MemoryExperienceStore::new());
+        let rust = active(&store, "checkout", "Pin the Rust toolchain to 1.85.").await;
+        let cooking = active(&store, "checkout", "Bake the bread for ten minutes.").await;
+        active(&store, "other-team", "Other team's Rust rule.").await;
+        let revoked = active(&store, "checkout", "Revoked cake recipe.").await;
+        store
+            .revoke(&revoked.id, revoked.version, "old", revoked.revision)
+            .await
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let index = EmbeddingExperienceIndex::new(Arc::new(KeywordEmbeddings {
+            calls: Arc::clone(&calls),
+        }));
+        index
+            .rebuild_scoped(store.as_ref(), &scope("checkout"))
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "only Active records in the authorized scope may be sent to embeddings"
+        );
+
+        // "compiler version" shares no tokens with "Rust toolchain", but the
+        // embedding maps both to the same concept.
+        let results = index
+            .search(
+                store.as_ref(),
+                "which compiler version should I use",
+                &scope("checkout"),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, rust.id);
+        assert_ne!(results[0].id, cooking.id);
+
+        // Rebuilding another scope must not remove the checkout partition.
+        index
+            .rebuild_scoped(store.as_ref(), &scope("other-team"))
+            .await
+            .unwrap();
+        let after_other = index
+            .search(
+                store.as_ref(),
+                "which compiler version should I use",
+                &scope("checkout"),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_other.len(),
+            1,
+            "a scoped rebuild must leave other scopes indexed"
+        );
+        assert_eq!(after_other[0].id, rust.id);
+
+        store
+            .revoke(&rust.id, rust.version, "obsolete", rust.revision)
+            .await
+            .unwrap();
+        assert!(
+            index
+                .search(
+                    store.as_ref(),
+                    "which compiler version should I use",
+                    &scope("checkout"),
+                    10
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "a stale vector index must not serve a revoked record"
+        );
     }
 }

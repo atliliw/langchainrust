@@ -34,12 +34,20 @@
   <div class="toolbar">
     <input id="project" placeholder="project scope" aria-label="project scope">
     <input id="user" placeholder="user scope" aria-label="user scope">
-    <button class="primary" onclick="load()">Refresh</button>
+    <button class="primary" id="refresh">Refresh</button>
   </div>
   <table>
     <thead><tr><th>Id</th><th>Version</th><th>Revision</th><th>State</th><th>Content</th><th>Actions</th></tr></thead>
     <tbody id="rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
   </table>
+
+  <h2>Runs</h2>
+  <ul id="runs"><li class="empty">No journal directory configured.</li></ul>
+  <pre id="run-events"></pre>
+
+  <h2>Comparison reports</h2>
+  <ul id="reports"><li class="empty">No reports directory configured.</li></ul>
+  <pre id="report-body"></pre>
 </main>
 <script>
 async function load() {
@@ -62,13 +70,12 @@ async function load() {
       <td>${escapeHtml(record.content)}</td>
       <td>
         ${record.state === 'Active'
-          ? `<button class="danger" onclick="revoke('${attribute(record.id)}', ${record.version}, ${record.revision})">Revoke</button>`
-          : `<button class="primary" onclick="activate('${attribute(record.id)}', ${record.version}, ${record.revision})">Activate</button>`}
+          ? `<button class="danger" data-action="revoke" data-id="${escapeHtml(record.id)}" data-version="${record.version}" data-revision="${record.revision}">Revoke</button>`
+          : `<button class="primary" data-action="activate" data-id="${escapeHtml(record.id)}" data-version="${record.version}" data-revision="${record.revision}">Activate</button>`}
       </td>
     </tr>`).join('');
 }
-async function activate(encodedId, version, revision) {
-  const id = decodeURIComponent(encodedId);
+async function activate(id, version, revision) {
   const response = await fetch('/api/activate', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({id, version, revision})
@@ -76,8 +83,7 @@ async function activate(encodedId, version, revision) {
   if (!response.ok) alert(await response.text());
   load();
 }
-async function revoke(encodedId, version, revision) {
-  const id = decodeURIComponent(encodedId);
+async function revoke(id, version, revision) {
   const reason = prompt('Revocation reason', 'revoked from UI');
   if (reason === null) return;
   const response = await fetch('/api/revoke', {
@@ -90,8 +96,54 @@ async function revoke(encodedId, version, revision) {
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
-function attribute(value) { return encodeURIComponent(String(value)); }
+document.getElementById('refresh').addEventListener('click', load);
+document.getElementById('rows').addEventListener('click', event => {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  const id = button.dataset.id;
+  const version = Number(button.dataset.version);
+  const revision = Number(button.dataset.revision);
+  if (button.dataset.action === 'revoke') revoke(id, version, revision);
+  else activate(id, version, revision);
+});
+async function loadMeta() {
+  const runs = document.getElementById('runs');
+  const runResponse = await fetch('/api/runs');
+  if (runResponse.ok) {
+    const names = await runResponse.json();
+    runs.innerHTML = names.length
+      ? names.map(name => `<li><button data-run="${escapeHtml(name.replace(/\.jsonl$/, ''))}">${escapeHtml(name)}</button></li>`).join('')
+      : '<li class="empty">No runs.</li>';
+  }
+  const reports = document.getElementById('reports');
+  const reportResponse = await fetch('/api/reports');
+  if (reportResponse.ok) {
+    const names = await reportResponse.json();
+    reports.innerHTML = names.length
+      ? names.map(name => `<li><button data-report="${escapeHtml(name)}">${escapeHtml(name)}</button></li>`).join('')
+      : '<li class="empty">No reports.</li>';
+  }
+}
+document.getElementById('runs').addEventListener('click', event => {
+  const button = event.target.closest('button[data-run]');
+  if (button) showRun(button.dataset.run);
+});
+document.getElementById('reports').addEventListener('click', event => {
+  const button = event.target.closest('button[data-report]');
+  if (button) showReport(button.dataset.report);
+});
+async function showRun(runId) {
+  const response = await fetch('/api/runs/' + encodeURIComponent(runId));
+  const target = document.getElementById('run-events');
+  target.textContent = response.ok ? JSON.stringify(await response.json(), null, 2) : await response.text();
+}
+async function showReport(name) {
+  const response = await fetch('/api/reports/' + encodeURIComponent(name));
+  const target = document.getElementById('report-body');
+  target.textContent = response.ok ? JSON.stringify(await response.json(), null, 2) : await response.text();
+}
 load();
+loadMeta();
 </script>
 </body>
 </html>

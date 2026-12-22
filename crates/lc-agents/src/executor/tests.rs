@@ -5787,6 +5787,476 @@ impl BaseAgent for RecoverAgent {
 }
 
 #[tokio::test]
+async fn a_duration_budget_hard_stops_a_slow_planning_request() {
+    struct SlowPlanAgent;
+    #[async_trait]
+    impl BaseAgent for SlowPlanAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            Ok(AgentOutput::Finish(AgentFinish::new("late", "")))
+        }
+    }
+
+    let executor = AgentExecutor::new(Arc::new(SlowPlanAgent), vec![]).with_budget(
+        crate::executor::BudgetConfig {
+            max_duration: Some(std::time::Duration::from_millis(50)),
+            ..crate::executor::BudgetConfig::default()
+        },
+    );
+    let started = std::time::Instant::now();
+    let error = executor.invoke("slow".to_string()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AgentError::BudgetExceeded(crate::executor::BudgetExceeded::Duration { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the model request itself must be bounded, not only the loop boundary"
+    );
+}
+
+#[tokio::test]
+async fn budget_exhausted_during_experience_preparation_does_not_record_usage() {
+    use crate::executor::{
+        ExperiencePlanner, ExperienceUse, PlanExperience, PlanExperienceContext,
+    };
+
+    struct SlowPlanner {
+        commits: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ExperiencePlanner for SlowPlanner {
+        async fn experience_for_plan(
+            &self,
+            _: &PlanExperienceContext<'_>,
+        ) -> Result<Option<PlanExperience>, AgentError> {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            Ok(Some(PlanExperience {
+                prompt: "<experience_context>slow</experience_context>".to_string(),
+                uses: vec![ExperienceUse {
+                    experience_id: "exp-1".to_string(),
+                    version: 1,
+                }],
+            }))
+        }
+
+        async fn prepare_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn start_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ImmediateAgent;
+    #[async_trait]
+    impl BaseAgent for ImmediateAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let commits = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(Arc::new(ImmediateAgent), vec![])
+        .with_budget(crate::executor::BudgetConfig {
+            max_duration: Some(std::time::Duration::from_millis(20)),
+            ..crate::executor::BudgetConfig::default()
+        })
+        .with_experience_planner(Arc::new(SlowPlanner {
+            commits: Arc::clone(&commits),
+        }));
+    let error = executor.invoke("task".to_string()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AgentError::BudgetExceeded(crate::executor::BudgetExceeded::Duration { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        0,
+        "usage must not be committed for a request that was never sent"
+    );
+}
+
+#[tokio::test]
+async fn stream_budget_exhausted_before_commit_does_not_record_usage() {
+    use crate::executor::{
+        ExperiencePlanner, ExperienceUse, PlanExperience, PlanExperienceContext,
+    };
+
+    struct SlowPlanner {
+        commits: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ExperiencePlanner for SlowPlanner {
+        async fn experience_for_plan(
+            &self,
+            _: &PlanExperienceContext<'_>,
+        ) -> Result<Option<PlanExperience>, AgentError> {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            Ok(Some(PlanExperience {
+                prompt: "<experience_context>slow</experience_context>".to_string(),
+                uses: vec![ExperienceUse {
+                    experience_id: "exp-1".to_string(),
+                    version: 1,
+                }],
+            }))
+        }
+
+        async fn prepare_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn start_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ImmediateAgent;
+    #[async_trait]
+    impl BaseAgent for ImmediateAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let commits = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(Arc::new(ImmediateAgent), vec![])
+        .with_budget(crate::executor::BudgetConfig {
+            max_duration: Some(std::time::Duration::from_millis(20)),
+            ..crate::executor::BudgetConfig::default()
+        })
+        .with_experience_planner(Arc::new(SlowPlanner {
+            commits: Arc::clone(&commits),
+        }));
+    let mut stream = executor.stream("task".to_string());
+    let mut failure = None;
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            failure = Some(error);
+            break;
+        }
+    }
+    assert!(
+        matches!(
+            failure,
+            Some(AgentError::BudgetExceeded(
+                crate::executor::BudgetExceeded::Duration { .. }
+            ))
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        0,
+        "stream usage must not be committed for a request that was never sent"
+    );
+}
+
+#[tokio::test]
+async fn slow_prepared_write_times_out_without_started_or_model_call() {
+    use crate::executor::{
+        ExperiencePlanner, ExperienceUse, PlanExperience, PlanExperienceContext,
+    };
+
+    struct SlowPreparePlanner {
+        prepares: Arc<AtomicUsize>,
+        starts: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ExperiencePlanner for SlowPreparePlanner {
+        async fn experience_for_plan(
+            &self,
+            _: &PlanExperienceContext<'_>,
+        ) -> Result<Option<PlanExperience>, AgentError> {
+            Ok(Some(PlanExperience {
+                prompt: "<experience_context>prepared</experience_context>".to_string(),
+                uses: vec![ExperienceUse {
+                    experience_id: "exp-1".to_string(),
+                    version: 1,
+                }],
+            }))
+        }
+
+        async fn prepare_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            self.prepares.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn start_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct CountingPlanAgent {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseAgent for CountingPlanAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let plan_calls = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(
+        Arc::new(CountingPlanAgent {
+            calls: Arc::clone(&plan_calls),
+        }),
+        vec![],
+    )
+    .with_budget(crate::executor::BudgetConfig {
+        max_duration: Some(std::time::Duration::from_millis(20)),
+        ..crate::executor::BudgetConfig::default()
+    })
+    .with_experience_planner(Arc::new(SlowPreparePlanner {
+        prepares: Arc::clone(&prepares),
+        starts: Arc::clone(&starts),
+    }));
+    let error = executor.invoke("task".to_string()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AgentError::BudgetExceeded(crate::executor::BudgetExceeded::Duration { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(prepares.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        0,
+        "a request that timed out during prepare must never reach Started"
+    );
+    assert_eq!(
+        plan_calls.load(Ordering::SeqCst),
+        0,
+        "the model must not be called"
+    );
+}
+
+#[tokio::test]
+async fn timeout_after_started_write_keeps_attempt_but_does_not_call_model() {
+    use crate::executor::{
+        ExperiencePlanner, ExperienceUse, PlanExperience, PlanExperienceContext,
+    };
+
+    struct SlowStartedPlanner {
+        starts: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ExperiencePlanner for SlowStartedPlanner {
+        async fn experience_for_plan(
+            &self,
+            _: &PlanExperienceContext<'_>,
+        ) -> Result<Option<PlanExperience>, AgentError> {
+            Ok(Some(PlanExperience {
+                prompt: "<experience_context>attempted</experience_context>".to_string(),
+                uses: vec![ExperienceUse {
+                    experience_id: "exp-1".to_string(),
+                    version: 1,
+                }],
+            }))
+        }
+
+        async fn prepare_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn start_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            // Simulate a durable write that completed just before the timeout,
+            // while the future itself has not returned yet.
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            Ok(())
+        }
+    }
+
+    struct CountingPlanAgent {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseAgent for CountingPlanAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    let plan_calls = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(
+        Arc::new(CountingPlanAgent {
+            calls: Arc::clone(&plan_calls),
+        }),
+        vec![],
+    )
+    .with_budget(crate::executor::BudgetConfig {
+        max_duration: Some(std::time::Duration::from_millis(20)),
+        ..crate::executor::BudgetConfig::default()
+    })
+    .with_experience_planner(Arc::new(SlowStartedPlanner {
+        starts: Arc::clone(&starts),
+    }));
+    let error = executor.invoke("task".to_string()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AgentError::BudgetExceeded(crate::executor::BudgetExceeded::Duration { .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "the attempt record may survive a timeout during its own write"
+    );
+    assert_eq!(
+        plan_calls.load(Ordering::SeqCst),
+        0,
+        "the model must not be called when the timeout fires first"
+    );
+}
+
+#[tokio::test]
+async fn stream_constraint_failure_records_no_usage() {
+    use crate::executor::{
+        CompactionConfig, CompactionStrategy, CompactionTrigger, ExperiencePlanner, ExperienceUse,
+        PlanExperience, PlanExperienceContext,
+    };
+
+    struct CountingPlanner {
+        prepares: Arc<AtomicUsize>,
+        starts: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl ExperiencePlanner for CountingPlanner {
+        async fn experience_for_plan(
+            &self,
+            _: &PlanExperienceContext<'_>,
+        ) -> Result<Option<PlanExperience>, AgentError> {
+            Ok(Some(PlanExperience {
+                prompt: "block".to_string(),
+                uses: vec![ExperienceUse {
+                    experience_id: "exp-1".to_string(),
+                    version: 1,
+                }],
+            }))
+        }
+
+        async fn prepare_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            self.prepares.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn start_experience(&self, _: &str, _: &[ExperienceUse]) -> Result<(), AgentError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct CountingPlanAgent {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl BaseAgent for CountingPlanAgent {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentOutput::Finish(AgentFinish::new("done", "")))
+        }
+    }
+
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let plan_calls = Arc::new(AtomicUsize::new(0));
+    let executor = AgentExecutor::new(
+        Arc::new(CountingPlanAgent {
+            calls: Arc::clone(&plan_calls),
+        }),
+        vec![],
+    )
+    .with_compaction(CompactionConfig::new(
+        CompactionTrigger::TurnCount(1),
+        CompactionStrategy::TokenBudget {
+            max_tokens: 1,
+            keep_recent_turns: 0,
+        },
+    ))
+    .with_experience_planner(Arc::new(CountingPlanner {
+        prepares: Arc::clone(&prepares),
+        starts: Arc::clone(&starts),
+    }));
+    let constraints = TaskConstraintSet::new(vec![TaskConstraint::new(
+        "constraint-that-cannot-fit",
+        1,
+        "project",
+        "test",
+        "a constraint whose token estimate is larger than the compaction budget",
+    )])
+    .unwrap();
+    let mut stream = executor
+        .stream_with_constraint_set("task".to_string(), constraints)
+        .unwrap();
+    let mut failure = None;
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            failure = Some(error);
+            break;
+        }
+    }
+    assert!(failure.is_some(), "the stream must fail on constraints");
+    assert_eq!(
+        prepares.load(Ordering::SeqCst),
+        0,
+        "prepared usage must not be written when constraints fail"
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(plan_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn crash_child_writes_checkpoint_and_exits() {
     let Ok(dir) = std::env::var("LC_CRASH_CHILD_DIR") else {
         return;

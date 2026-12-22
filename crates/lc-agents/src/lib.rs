@@ -91,8 +91,9 @@ pub use deep_research::{Citation, DeepResearchAgent, ResearchError, ResearchRepo
 pub use executor::{
     estimate_step_tokens, AgentError, AgentExecutor, AgentRunState, AutoCaptureConfig, BaseAgent,
     BudgetConfig, BudgetExceeded, CompactionConfig, CompactionStrategy, CompactionTrigger,
-    FileRunCheckpointer, MemoryRunCheckpointer, RunCheckpointer, TaskConstraint,
-    CONSTRAINT_STEP_TOOL,
+    ExperiencePlanner, ExperienceUse, FileRunCheckpointer, MemoryRunCheckpointer, PlanExperience,
+    PlanExperienceContext, RunCheckpointer, TaskConstraint, CONSTRAINT_STEP_TOOL,
+    EXPERIENCE_INPUT_KEY,
 };
 pub use function_calling::{FunctionCallingAgent, ToolCallingMode};
 #[cfg(feature = "graph")]
@@ -101,7 +102,7 @@ pub use graph_approval::ApprovalGate;
 pub use graph_tool::GraphTool;
 pub use handoffs::HandoffManager;
 pub use hooks::{
-    AgentHook, ApprovalHook, CompletionAction, CompletionContext, CompletionResult,
+    AgentHook, ApprovalHook, CompletionAction, CompletionContext, CompletionId, CompletionResult,
     ContentFilterHook, ErrorAction, HookError, LoggingHook, PromptInjectionHook, StreamAction,
     StreamId, TokenBudgetHook, ToolCallAction, ToolCallContext, ToolErrorContext,
     ToolResultContext,

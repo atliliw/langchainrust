@@ -268,6 +268,7 @@ mod budget;
 mod compaction;
 mod constraints;
 mod engine;
+mod experience_planner;
 mod file_memory_tool;
 mod hooks;
 mod run_checkpoint;
@@ -285,6 +286,9 @@ pub use compaction::{
     estimate_step_tokens, CompactionConfig, CompactionStrategy, CompactionTrigger,
 };
 pub use constraints::{TaskConstraint, TaskConstraintSet, CONSTRAINT_STEP_TOOL};
+pub use experience_planner::{
+    ExperiencePlanner, ExperienceUse, PlanExperience, PlanExperienceContext, EXPERIENCE_INPUT_KEY,
+};
 
 /// Cooperative pause/continue/constraint control for a running executor.
 ///

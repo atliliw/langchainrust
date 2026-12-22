@@ -15,7 +15,7 @@ use async_trait::async_trait;
 
 use crate::{
     ExperienceError, ExperienceRecord, ExperienceScope, ExperienceState, ExperienceStore,
-    ExperienceUsage,
+    ExperienceUsage, ExperienceUsageState,
 };
 
 /// What to do when usage cannot be recorded.
@@ -112,6 +112,7 @@ pub struct ExperienceRuntime {
     access: ExperienceAccess,
     audit: UsageAuditMode,
     usage_sink: Arc<dyn ExperienceUsageSink>,
+    index: Option<Arc<dyn crate::ExperienceIndex>>,
 }
 
 impl std::fmt::Debug for ExperienceRuntime {
@@ -135,7 +136,18 @@ impl ExperienceRuntime {
             access,
             audit: UsageAuditMode::BestEffort,
             usage_sink: sink,
+            index: None,
         }
+    }
+
+    /// Routes retrieval through a semantic (or other) index.
+    ///
+    /// The index only ranks; every candidate is still re-read and checked for
+    /// `Active` state and exact scope. The host is responsible for upserting
+    /// changed records or rebuilding the index.
+    pub fn with_index(mut self, index: Arc<dyn crate::ExperienceIndex>) -> Self {
+        self.index = Some(index);
+        self
     }
 
     /// Sets the audit mode.
@@ -160,11 +172,33 @@ impl ExperienceRuntime {
     /// Records that disappeared or changed state between the query and the
     /// re-read are skipped.
     pub async fn select(&self) -> Result<Vec<ExperienceRecord>, ExperienceRuntimeError> {
-        let candidates = self
-            .store
-            .query_active(&self.access.scope, self.access.limit)
-            .await
-            .map_err(|error| ExperienceRuntimeError::Backend(error.to_string()))?;
+        self.select_for("").await
+    }
+
+    /// Retrieves active records for `query`.
+    ///
+    /// With an index configured, the index ranks candidates; without one, or
+    /// with an empty query, the store's deterministic query order is used.
+    pub async fn select_for(
+        &self,
+        query: &str,
+    ) -> Result<Vec<ExperienceRecord>, ExperienceRuntimeError> {
+        let candidates = match &self.index {
+            Some(index) if !query.trim().is_empty() => index
+                .search(
+                    self.store.as_ref(),
+                    query,
+                    &self.access.scope,
+                    self.access.limit,
+                )
+                .await
+                .map_err(|error| ExperienceRuntimeError::Backend(error.to_string()))?,
+            _ => self
+                .store
+                .query_active(&self.access.scope, self.access.limit)
+                .await
+                .map_err(|error| ExperienceRuntimeError::Backend(error.to_string()))?,
+        };
         let mut selected = Vec::new();
         for candidate in candidates {
             let Some(current) = self
@@ -218,7 +252,55 @@ impl ExperienceRuntime {
         run_id: Option<&str>,
         case_id: Option<&str>,
     ) -> Result<InjectedExperience, ExperienceRuntimeError> {
-        let records = self.select().await?;
+        self.inject_for(run_id, case_id, "").await
+    }
+
+    /// Like [`inject`](Self::inject) but retrieves with a task query.
+    ///
+    /// With an [`ExperienceRuntime::with_index`] semantic index, this is the
+    /// path that turns "similar meaning, different words" into a candidate
+    /// set. Records are still re-read and re-verified before rendering.
+    pub async fn inject_for(
+        &self,
+        run_id: Option<&str>,
+        case_id: Option<&str>,
+        query: &str,
+    ) -> Result<InjectedExperience, ExperienceRuntimeError> {
+        let prepared = self.prepare_for(query).await?;
+        let uses: Vec<lc_agents::executor::ExperienceUse> = prepared
+            .records
+            .iter()
+            .map(|record| lc_agents::executor::ExperienceUse {
+                experience_id: record.id.clone(),
+                version: record.version,
+            })
+            .collect();
+        let mut warnings = self.prepare_usage(run_id, case_id, &uses).await?;
+        for warning in self.start_usage(run_id, case_id, &uses).await? {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        Ok(InjectedExperience {
+            warnings,
+            ..prepared
+        })
+    }
+
+    /// Selects, re-checks and renders without recording usage.
+    ///
+    /// Used by the planning seam: a budget hook may still reject the request,
+    /// so usage is committed separately by [`commit_usage`](Self::commit_usage).
+    pub async fn prepare(&self) -> Result<InjectedExperience, ExperienceRuntimeError> {
+        self.prepare_for("").await
+    }
+
+    /// Selects, re-checks and renders for `query` without recording usage.
+    pub async fn prepare_for(
+        &self,
+        query: &str,
+    ) -> Result<InjectedExperience, ExperienceRuntimeError> {
+        let records = self.select_for(query).await?;
         if records.is_empty() {
             return Ok(InjectedExperience {
                 records,
@@ -227,34 +309,190 @@ impl ExperienceRuntime {
             });
         }
         self.verify(&records).await?;
+        Ok(InjectedExperience {
+            prompt: render_experience_prompt(&records),
+            records,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Records the Prepared state for a set of experiences.
+    ///
+    /// Strict mode returns an error, so the caller must not send the model
+    /// request; best-effort mode returns warnings and still proceeds.
+    pub async fn prepare_usage(
+        &self,
+        run_id: Option<&str>,
+        case_id: Option<&str>,
+        uses: &[lc_agents::executor::ExperienceUse],
+    ) -> Result<Vec<String>, ExperienceRuntimeError> {
+        self.record_usage_state(run_id, case_id, uses, true).await
+    }
+
+    /// Records the Started state once the framework attempts to start the
+    /// model request.
+    ///
+    /// The write and the model call are not atomic: a timeout during the write
+    /// or a crash between the write and the call may leave Started without a
+    /// request. Treat it as an attempted start, not proof of remote receipt.
+    pub async fn start_usage(
+        &self,
+        run_id: Option<&str>,
+        case_id: Option<&str>,
+        uses: &[lc_agents::executor::ExperienceUse],
+    ) -> Result<Vec<String>, ExperienceRuntimeError> {
+        self.record_usage_state(run_id, case_id, uses, false).await
+    }
+
+    /// Backwards-compatible alias for [`prepare_usage`](Self::prepare_usage).
+    pub async fn commit_usage(
+        &self,
+        run_id: Option<&str>,
+        case_id: Option<&str>,
+        uses: &[lc_agents::executor::ExperienceUse],
+    ) -> Result<Vec<String>, ExperienceRuntimeError> {
+        self.prepare_usage(run_id, case_id, uses).await
+    }
+
+    async fn record_usage_state(
+        &self,
+        run_id: Option<&str>,
+        case_id: Option<&str>,
+        uses: &[lc_agents::executor::ExperienceUse],
+        prepared: bool,
+    ) -> Result<Vec<String>, ExperienceRuntimeError> {
         let mut warnings = Vec::new();
-        for record in &records {
-            let usage = ExperienceUsage {
-                experience_id: record.id.clone(),
-                version: record.version,
-                run_id: run_id.map(str::to_string),
-                case_id: case_id.map(str::to_string),
-                used_at_ms: now_ms(),
+        for experience in uses {
+            let mut usage = match (run_id, case_id) {
+                (Some(run_id), Some(case_id)) => ExperienceUsage {
+                    experience_id: experience.experience_id.clone(),
+                    version: experience.version,
+                    run_id: Some(run_id.to_string()),
+                    case_id: Some(case_id.to_string()),
+                    used_at_ms: now_ms(),
+                    state: ExperienceUsageState::Prepared,
+                },
+                (Some(run_id), None) => ExperienceUsage::for_run(
+                    experience.experience_id.clone(),
+                    experience.version,
+                    run_id,
+                ),
+                (None, Some(case_id)) => ExperienceUsage::for_case(
+                    experience.experience_id.clone(),
+                    experience.version,
+                    case_id,
+                ),
+                (None, None) => ExperienceUsage {
+                    experience_id: experience.experience_id.clone(),
+                    version: experience.version,
+                    run_id: None,
+                    case_id: None,
+                    used_at_ms: now_ms(),
+                    state: ExperienceUsageState::Prepared,
+                },
             };
+            if prepared {
+                usage.state = ExperienceUsageState::Prepared;
+            } else {
+                usage.state = ExperienceUsageState::Started;
+            }
             if let Err(error) = self.usage_sink.record_usage(usage).await {
                 if self.audit == UsageAuditMode::Strict {
                     return Err(ExperienceRuntimeError::Audit {
-                        id: record.id.clone(),
-                        version: record.version,
+                        id: experience.experience_id.clone(),
+                        version: experience.version,
                         message: error.to_string(),
                     });
                 }
                 warnings.push(format!(
                     "usage for {} v{} was not recorded: {error}",
-                    record.id, record.version
+                    experience.experience_id, experience.version
                 ));
             }
         }
-        Ok(InjectedExperience {
-            prompt: render_experience_prompt(&records),
-            records,
-            warnings,
-        })
+        Ok(warnings)
+    }
+}
+
+/// Adapts [`ExperienceRuntime`] to the executor's planning seam.
+///
+/// Attach it with [`AgentExecutor::with_experience_planner`], replacing the
+/// runtime name with the concrete type in scope. The provider is asked once
+/// per planning round; it re-selects and re-verifies Active/in-scope records
+/// each time, so a revocation between rounds takes effect on the next request.
+pub struct AgentExperiencePlanner {
+    runtime: Arc<ExperienceRuntime>,
+}
+
+impl AgentExperiencePlanner {
+    /// Wraps an authorized runtime.
+    pub fn new(runtime: Arc<ExperienceRuntime>) -> Self {
+        Self { runtime }
+    }
+}
+
+#[async_trait]
+impl lc_agents::executor::ExperiencePlanner for AgentExperiencePlanner {
+    async fn experience_for_plan(
+        &self,
+        context: &lc_agents::executor::PlanExperienceContext<'_>,
+    ) -> Result<Option<lc_agents::executor::PlanExperience>, lc_agents::AgentError> {
+        let query = context
+            .inputs
+            .get("input")
+            .map(String::as_str)
+            .unwrap_or("");
+        let prepared = self
+            .runtime
+            .prepare_for(query)
+            .await
+            .map_err(|error| lc_agents::AgentError::Other(error.to_string()))?;
+        if prepared.prompt.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(lc_agents::executor::PlanExperience {
+            prompt: prepared.prompt,
+            uses: prepared
+                .records
+                .iter()
+                .map(|record| lc_agents::executor::ExperienceUse {
+                    experience_id: record.id.clone(),
+                    version: record.version,
+                })
+                .collect(),
+        }))
+    }
+
+    async fn prepare_experience(
+        &self,
+        run_id: &str,
+        uses: &[lc_agents::executor::ExperienceUse],
+    ) -> Result<(), lc_agents::AgentError> {
+        let warnings = self
+            .runtime
+            .prepare_usage(Some(run_id), None, uses)
+            .await
+            .map_err(|error| lc_agents::AgentError::Other(error.to_string()))?;
+        for warning in &warnings {
+            log::warn!(target: "lc::experience", "{warning}");
+        }
+        Ok(())
+    }
+
+    async fn start_experience(
+        &self,
+        run_id: &str,
+        uses: &[lc_agents::executor::ExperienceUse],
+    ) -> Result<(), lc_agents::AgentError> {
+        let warnings = self
+            .runtime
+            .start_usage(Some(run_id), None, uses)
+            .await
+            .map_err(|error| lc_agents::AgentError::Other(error.to_string()))?;
+        for warning in &warnings {
+            log::warn!(target: "lc::experience", "{warning}");
+        }
+        Ok(())
     }
 }
 
@@ -359,6 +597,212 @@ mod tests {
         assert_eq!(usages.len(), 1);
         assert_eq!(usages[0].run_id.as_deref(), Some("run-1"));
         assert_eq!(usages[0].case_id.as_deref(), Some("case-1"));
+    }
+
+    struct CapturingAgent {
+        store: Arc<crate::MemoryExperienceStore>,
+        id: String,
+        version: u64,
+        seen: Arc<tokio::sync::Mutex<Vec<String>>>,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl lc_agents::BaseAgent for CapturingAgent {
+        async fn plan(
+            &self,
+            steps: &[lc_agents::AgentStep],
+            inputs: &std::collections::HashMap<String, String>,
+            _: Option<&lc_core::runnables::RunnableConfig>,
+        ) -> Result<lc_agents::AgentOutput, lc_agents::AgentError> {
+            let input = inputs.get("input").cloned().unwrap_or_default();
+            self.seen.lock().await.push(input);
+            if steps.is_empty() {
+                if !self.revoked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let record = self
+                        .store
+                        .get(&self.id, self.version)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    self.store
+                        .revoke(&self.id, self.version, "during run", record.revision)
+                        .await
+                        .unwrap();
+                }
+                Ok(lc_agents::AgentOutput::Action(lc_agents::AgentAction {
+                    tool: "tick".to_string(),
+                    tool_input: lc_agents::ToolInput::String {
+                        value: String::new(),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some("tick-1".to_string()),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(lc_agents::AgentOutput::Finish(lc_agents::AgentFinish::new(
+                    "done", "",
+                )))
+            }
+        }
+    }
+
+    struct TickTool;
+    #[async_trait]
+    impl lc_core::tools::BaseTool for TickTool {
+        fn name(&self) -> &str {
+            "tick"
+        }
+        fn description(&self) -> &str {
+            "ticks"
+        }
+        async fn run(&self, _: String) -> Result<String, lc_core::tools::ToolError> {
+            Ok("tick".to_string())
+        }
+    }
+
+    fn capturing_executor(
+        store: &Arc<crate::MemoryExperienceStore>,
+        record: &ExperienceRecord,
+        seen: Arc<tokio::sync::Mutex<Vec<String>>>,
+    ) -> lc_agents::AgentExecutor {
+        let runtime = Arc::new(ExperienceRuntime::new(
+            Arc::clone(store) as Arc<dyn ExperienceStore>,
+            access("checkout"),
+        ));
+        lc_agents::AgentExecutor::new(
+            Arc::new(CapturingAgent {
+                store: Arc::clone(store),
+                id: record.id.clone(),
+                version: record.version,
+                seen,
+                revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            vec![Arc::new(TickTool)],
+        )
+        .with_experience_planner(Arc::new(AgentExperiencePlanner::new(runtime)))
+    }
+
+    #[tokio::test]
+    async fn executor_injects_experience_and_stops_after_revocation() {
+        let store = Arc::new(crate::MemoryExperienceStore::new());
+        let record = active(&store, "checkout", "The checkout crate must use Rust 1.85.").await;
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let executor = capturing_executor(&store, &record, Arc::clone(&seen));
+        assert_eq!(executor.invoke("job".to_string()).await.unwrap(), "done");
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 2, "one plan per iteration");
+        assert!(
+            seen[0].contains("<experience_context>") && seen[0].contains("Rust 1.85"),
+            "the first planning request must contain the experience block: {}",
+            seen[0]
+        );
+        assert!(
+            !seen[1].contains("<experience_context>"),
+            "a revocation before the second round must remove the block: {}",
+            seen[1]
+        );
+        let usages = store.usages(&record.id, record.version).await.unwrap();
+        assert_eq!(
+            usages.len(),
+            1,
+            "usage must be recorded once, for the request that carried the block"
+        );
+        assert!(usages[0].run_id.is_some(), "usage must name the run");
+        assert_eq!(
+            usages[0].state,
+            ExperienceUsageState::Started,
+            "a completed planning request must be recorded as Started"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_injects_experience_at_the_same_planning_boundary() {
+        use futures_util::StreamExt;
+
+        let store = Arc::new(crate::MemoryExperienceStore::new());
+        let record = active(&store, "checkout", "Streaming rule: pin Rust 1.85.").await;
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let executor = capturing_executor(&store, &record, Arc::clone(&seen));
+        let mut stream = executor.stream("job".to_string());
+        let mut events = 0usize;
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+            events += 1;
+        }
+        assert!(events > 0);
+        let seen = seen.lock().await;
+        assert!(
+            seen[0].contains("<experience_context>"),
+            "stream planning must carry the same block: {}",
+            seen[0]
+        );
+        assert!(!seen[1].contains("<experience_context>"));
+    }
+
+    struct RecordingIndex {
+        queries: std::sync::Mutex<Vec<String>>,
+        record: ExperienceRecord,
+    }
+
+    #[async_trait]
+    impl crate::ExperienceIndex for RecordingIndex {
+        async fn upsert(&self, _: &ExperienceRecord) -> Result<(), crate::ExperienceError> {
+            Ok(())
+        }
+        async fn remove(&self, _: &str, _: u64) -> Result<(), crate::ExperienceError> {
+            Ok(())
+        }
+        async fn rebuild(&self, _: &dyn ExperienceStore) -> Result<(), crate::ExperienceError> {
+            Ok(())
+        }
+        async fn search(
+            &self,
+            _: &dyn ExperienceStore,
+            query: &str,
+            _: &ExperienceScope,
+            _: usize,
+        ) -> Result<Vec<ExperienceRecord>, crate::ExperienceError> {
+            self.queries.lock().unwrap().push(query.to_string());
+            Ok(vec![self.record.clone()])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_index_drives_retrieval_and_is_still_revalidated() {
+        let store = Arc::new(crate::MemoryExperienceStore::new());
+        let record = active(&store, "checkout", "Pin the Rust toolchain to 1.85.").await;
+        let index = Arc::new(RecordingIndex {
+            queries: std::sync::Mutex::new(Vec::new()),
+            record: record.clone(),
+        });
+        let runtime = ExperienceRuntime::new(
+            Arc::clone(&store) as Arc<dyn ExperienceStore>,
+            access("checkout"),
+        )
+        .with_index(index.clone());
+        let injected = runtime
+            .inject_for(Some("run-1"), None, "which compiler version")
+            .await
+            .unwrap();
+        assert_eq!(injected.records.len(), 1);
+        assert_eq!(injected.records[0].id, record.id);
+        assert_eq!(
+            index.queries.lock().unwrap().as_slice(),
+            ["which compiler version"]
+        );
+
+        // A stale index result is discarded after the store re-read.
+        store
+            .revoke(&record.id, record.version, "done", record.revision)
+            .await
+            .unwrap();
+        assert!(runtime
+            .inject_for(Some("run-2"), None, "which compiler version")
+            .await
+            .unwrap()
+            .records
+            .is_empty());
     }
 
     #[tokio::test]

@@ -134,9 +134,40 @@ pub enum ErrorAction {
     Ignore,
 }
 
+/// Identity of one planning request.
+///
+/// A concurrent run gets its own id, so cancelling request B cannot release a
+/// reservation made by request A.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CompletionId(u64);
+
+impl CompletionId {
+    /// Creates a new unique request id.
+    ///
+    /// Public so external hooks and tests can build `CompletionContext` /
+    /// `CompletionResult` values directly.
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn next() -> Self {
+        Self::new()
+    }
+}
+
+impl Default for CompletionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Context for a completion (LLM call) hook.
 #[derive(Debug, Clone)]
 pub struct CompletionContext {
+    /// Request identity used to key reservations.
+    pub request_id: CompletionId,
     /// The messages being sent to the LLM.
     pub messages: Vec<Message>,
     /// The model being used.
@@ -145,13 +176,44 @@ pub struct CompletionContext {
     pub metadata: HashMap<String, Value>,
 }
 
+impl CompletionContext {
+    /// Builds a context with a fresh request id and empty metadata.
+    pub fn new(messages: Vec<Message>, model: impl Into<String>) -> Self {
+        Self {
+            request_id: CompletionId::new(),
+            messages,
+            model: model.into(),
+            metadata: HashMap::new(),
+        }
+    }
+}
+
 /// Result context after a completion (LLM call).
 #[derive(Debug, Clone)]
 pub struct CompletionResult {
+    /// Request identity used to key reservations.
+    pub request_id: CompletionId,
     /// The response message from the LLM.
     pub message: Message,
     /// Token usage if available.
     pub tokens_used: Option<lc_core::language_models::TokenUsage>,
+}
+
+impl CompletionResult {
+    /// Builds a result with a fresh request id.
+    ///
+    /// Hooks that correlate a result with a before-completion reservation
+    /// should overwrite `request_id` with the context's id.
+    pub fn new(
+        message: Message,
+        tokens_used: Option<lc_core::language_models::TokenUsage>,
+    ) -> Self {
+        Self {
+            request_id: CompletionId::new(),
+            message,
+            tokens_used,
+        }
+    }
 }
 
 /// Context for a tool call hook.
@@ -206,6 +268,14 @@ pub trait AgentHook: Send + Sync {
     fn on_after_completion(&self, _ctx: &mut CompletionResult) -> Result<(), HookError> {
         Ok(())
     }
+
+    /// Called when an admitted completion will not run.
+    ///
+    /// Hooks that reserve budget in `on_before_completion` must release it
+    /// here. The executor calls this when a later hook rejects the call, when
+    /// experience/usage preparation fails, or when the model call itself
+    /// returns an error, so a failed request cannot strand reserved quota.
+    fn on_completion_cancelled(&self, _request_id: CompletionId) {}
 
     /// Called before a tool call. Can approve, reject, modify, or skip.
     fn on_before_tool_call(&self, _ctx: &mut ToolCallContext) -> ToolCallAction {
@@ -364,8 +434,23 @@ mod tests {
     }
 
     #[test]
+    fn completion_contexts_have_public_constructors() {
+        let ctx = CompletionContext::new(vec![], "gpt-4");
+        assert!(ctx.messages.is_empty());
+        let result = CompletionResult::new(lc_schema::Message::ai("hi"), None);
+        assert_eq!(result.message.content, "hi");
+        assert_ne!(
+            CompletionId::new(),
+            CompletionId::new(),
+            "public ids must be unique"
+        );
+        let _: CompletionId = CompletionId::default();
+    }
+
+    #[test]
     fn test_completion_context_default() {
         let ctx = CompletionContext {
+            request_id: CompletionId::next(),
             messages: vec![],
             model: "gpt-4".to_string(),
             metadata: HashMap::new(),
@@ -398,6 +483,7 @@ mod tests {
     #[test]
     fn test_completion_result() {
         let result = CompletionResult {
+            request_id: CompletionId::next(),
             message: lc_schema::Message::ai("Hello!"),
             tokens_used: None,
         };
@@ -480,6 +566,7 @@ mod tests {
 
         // Simulate hook calls
         let mut ctx = CompletionContext {
+            request_id: CompletionId::next(),
             messages: vec![],
             model: "gpt-4".to_string(),
             metadata: HashMap::new(),

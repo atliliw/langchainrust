@@ -2,7 +2,9 @@
 //! Completion hooks run around each LLM call (rate limiting / quota).
 
 use super::AgentError;
-use crate::hooks::{AgentHook, CompletionAction, CompletionContext, CompletionResult};
+use crate::hooks::{
+    AgentHook, CompletionAction, CompletionContext, CompletionId, CompletionResult,
+};
 use crate::types::AgentOutput;
 use lc_core::language_models::TokenUsage;
 use lc_schema::Message;
@@ -19,12 +21,21 @@ use std::sync::Arc;
 pub(crate) fn run_before_completion_hooks(
     hooks: &[Arc<dyn AgentHook>],
     inputs: &HashMap<String, String>,
-) -> Result<(), AgentError> {
+) -> Result<CompletionId, AgentError> {
+    let input = inputs.get("input");
     let messages = inputs
-        .values()
-        .map(|v| Message::human(v.clone()))
+        .iter()
+        .filter(|(key, value)| {
+            // `experience` mirrors the block already prepended to `input`.
+            // Counting both would double the estimate for built-in agents.
+            !(key.as_str() == super::experience_planner::EXPERIENCE_INPUT_KEY
+                && input.is_some_and(|input| input.contains(value.as_str())))
+        })
+        .map(|(_, value)| Message::human(value.clone()))
         .collect::<Vec<_>>();
+    let request_id = CompletionId::next();
     let mut ctx = CompletionContext {
+        request_id,
         messages,
         model: "agent".to_string(),
         metadata: HashMap::new(),
@@ -39,13 +50,23 @@ pub(crate) fn run_before_completion_hooks(
                 );
             }
             CompletionAction::Reject { reason } => {
+                // Hooks earlier in the chain may already have reserved budget
+                // for THIS request; release only this request's reservation.
+                cancel_completion_hooks(hooks, request_id);
                 return Err(AgentError::Other(format!(
                     "LLM call rejected by hook: {reason}"
                 )));
             }
         }
     }
-    Ok(())
+    Ok(request_id)
+}
+
+/// Releases reservations made by hooks for a completion that will not run.
+pub(crate) fn cancel_completion_hooks(hooks: &[Arc<dyn AgentHook>], request_id: CompletionId) {
+    for hook in hooks {
+        hook.on_completion_cancelled(request_id);
+    }
 }
 
 /// P2-9: run completion hooks after each LLM call (accumulate token usage).
@@ -55,6 +76,7 @@ pub(crate) fn run_before_completion_hooks(
 /// `on_after_tool_call`).
 pub(crate) fn run_after_completion_hooks(
     hooks: &[Arc<dyn AgentHook>],
+    request_id: CompletionId,
     output: &AgentOutput,
     token_usage: Option<&TokenUsage>,
 ) {
@@ -63,6 +85,7 @@ pub(crate) fn run_after_completion_hooks(
         _ => String::new(),
     });
     let mut ctx = CompletionResult {
+        request_id,
         message,
         tokens_used: token_usage.cloned(),
     };
@@ -70,5 +93,45 @@ pub(crate) fn run_after_completion_hooks(
         if let Err(e) = hook.on_after_completion(&mut ctx) {
             log::warn!("Hook on_after_completion error: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hooks::CompletionAction;
+    use std::sync::Mutex;
+
+    struct CapturingMessages(Mutex<Vec<String>>);
+
+    impl AgentHook for CapturingMessages {
+        fn on_before_completion(&self, ctx: &mut CompletionContext) -> CompletionAction {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(ctx.messages.iter().map(|message| message.content.clone()));
+            CompletionAction::Continue
+        }
+    }
+
+    #[test]
+    fn experience_mirror_is_not_counted_twice_in_the_budget_context() {
+        let block = "<experience_context>rule</experience_context>";
+        let mut inputs = HashMap::new();
+        inputs.insert("input".to_string(), format!("{block}\nactual task"));
+        inputs.insert(
+            super::super::experience_planner::EXPERIENCE_INPUT_KEY.to_string(),
+            block.to_string(),
+        );
+        let hook = Arc::new(CapturingMessages(Mutex::new(Vec::new())));
+        let hooks: Vec<Arc<dyn AgentHook>> = vec![hook.clone()];
+        run_before_completion_hooks(&hooks, &inputs).unwrap();
+        let captured = hook.0.lock().unwrap();
+        assert_eq!(
+            captured.len(),
+            1,
+            "the mirrored experience field must not add a second message"
+        );
+        assert_eq!(captured[0], format!("{block}\nactual task"));
     }
 }

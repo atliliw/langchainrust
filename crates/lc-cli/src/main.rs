@@ -114,6 +114,12 @@ enum Command {
         /// Directory holding experience JSON files.
         #[arg(long, default_value = "./experience")]
         dir: PathBuf,
+        /// Directory holding `<run_id>.jsonl` durable journals (read-only).
+        #[arg(long)]
+        journal_dir: Option<PathBuf>,
+        /// Directory holding report JSON files (read-only).
+        #[arg(long)]
+        reports_dir: Option<PathBuf>,
         /// Port.
         #[arg(long, default_value = "8090")]
         port: u16,
@@ -131,6 +137,12 @@ enum ReportCommand {
     /// Render a RegressionRunReport JSON.
     Regression {
         /// JSON file produced from a RegressionRunReport.
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Render a FailureComparisonReport JSON.
+    Failure {
+        /// JSON file produced from a FailureComparisonReport.
         #[arg(long)]
         input: PathBuf,
     },
@@ -341,8 +353,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Report { command } => match command {
             ReportCommand::Experiment { input } => report::experiment(&input),
             ReportCommand::Regression { input } => report::regression(&input),
+            ReportCommand::Failure { input } => report::failure(&input),
         },
-        Command::Ui { dir, port } => ui::run(dir, port).await,
+        Command::Ui {
+            dir,
+            journal_dir,
+            reports_dir,
+            port,
+        } => ui::run(dir, journal_dir, reports_dir, port).await,
         Command::Runs { command } => match command {
             RunsCommand::List { dir } => runs::list(&dir).await,
             RunsCommand::Show { run_id, dir } => runs::show(&dir, &run_id).await,
@@ -410,7 +428,19 @@ mod tests {
         assert!(
             Cli::try_parse_from(["lc", "report", "experiment", "--input", "report.json",]).is_ok()
         );
+        assert!(
+            Cli::try_parse_from(["lc", "report", "failure", "--input", "failure.json",]).is_ok()
+        );
         assert!(Cli::try_parse_from(["lc", "ui", "--port", "8090"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "lc",
+            "ui",
+            "--journal-dir",
+            "journals",
+            "--reports-dir",
+            "reports",
+        ])
+        .is_ok());
     }
 
     #[test]

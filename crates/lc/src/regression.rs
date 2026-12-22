@@ -650,6 +650,43 @@ impl RegressionRunner {
     }
 }
 
+/// Evaluates a case's business assertions against one output and workspace.
+///
+/// Shared by the checkpoint-branch comparison path and the fresh-run path so
+/// both classify passes and failures identically.
+#[cfg(feature = "branch")]
+pub(crate) fn evaluate_output(
+    case: &RegressionCase,
+    output: &str,
+    workspace: &Path,
+    verifier: &dyn RegressionVerifier,
+) -> RegressionOutcome {
+    if case.assertions.is_empty() {
+        return RegressionOutcome::Failed {
+            output: output.to_string(),
+            failed: vec!["case has no business assertions".to_string()],
+        };
+    }
+    let mut failed = Vec::new();
+    for assertion in &case.assertions {
+        match evaluate_assertion(assertion, output, workspace, verifier) {
+            Ok(true) => {}
+            Ok(false) => failed.push(assertion.describe()),
+            Err(error) => failed.push(format!("{}: {error}", assertion.describe())),
+        }
+    }
+    if failed.is_empty() {
+        RegressionOutcome::Passed {
+            output: output.to_string(),
+        }
+    } else {
+        RegressionOutcome::Failed {
+            output: output.to_string(),
+            failed,
+        }
+    }
+}
+
 fn evaluate_assertion(
     assertion: &RegressionAssertion,
     output: &str,

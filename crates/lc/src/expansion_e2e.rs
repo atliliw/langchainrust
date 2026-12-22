@@ -185,11 +185,13 @@ mod tests {
                     label: "baseline".to_string(),
                     factory: Arc::new(FixedFactory { answer: "no" }),
                     config: BTreeMap::from([("model".to_string(), "a".to_string())]),
+                    config_verified: true,
                 },
                 FailureVariant {
                     label: "candidate".to_string(),
                     factory: Arc::new(FixedFactory { answer: "ok" }),
                     config: BTreeMap::from([("model".to_string(), "b".to_string())]),
+                    config_verified: true,
                 },
             ],
             &StandardRegressionVerifier,
@@ -197,7 +199,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(comparison.variants[1].relation, VariantRelation::Rescued);
-        assert!(comparison.variants[1].single_factor);
+        assert_eq!(comparison.variants[1].factor, crate::FactorStatus::Single);
 
         // Revocation stops retrieval/injection.
         store

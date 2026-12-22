@@ -137,15 +137,32 @@ At runtime, `ExperienceRuntime` receives the exact host-authorized scope, re-rea
 active records immediately before injection, records run/case usage, and reports
 or fails (strict audit) when usage cannot be recorded. A revocation race is
 detected by `verify`; a prompt already sent to a model is not retroactively
-changed. `FeedbackCandidateExtractor` only creates candidates, which still need
-evidence, validation and activation. `LexicalExperienceIndex` is a local
-`ExperienceIndex` implementation that re-checks the store on every search, so a
-stale index cannot serve revoked or out-of-scope records. Sharing requires a
-host `ShareAuthorizer`, denies by default, exports only active records in the
-exact scope, and imports them as candidates with an external origin source.
+changed. Attach `AgentExperiencePlanner::new(runtime)` with
+`AgentExecutor::with_experience_planner(...)` to put this on the real invoke and
+stream planning boundaries: every round re-selects and re-verifies, the block is
+prepended to `input`, and the response cache is bypassed. Preparation records no
+usage; the budget hooks inspect the final input, and usage is committed only
+after they admit the request. A rejected or failed request does not strand a
+token reservation. `FeedbackCandidateExtractor` only creates
+candidates, which still need evidence, validation and activation.
+`LexicalExperienceIndex` re-checks the store on every search;
+`EmbeddingExperienceIndex` does the same after ranking with any `Embeddings`
+backend, so similar meaning with different words can match. A stale index
+cannot serve revoked or out-of-scope records. `rebuild` indexes Active records
+only, and `rebuild_scoped` keeps external embedding calls inside the
+host-authorized scope. Sharing requires a host `ShareAuthorizer`, denies by
+default, exports only active records in the exact scope, and imports them as
+candidates with an external origin source. Exports carry a share id;
+`apply_shared_revocations` persists a marker and revokes matching imported
+copies in one store-level operation; import's check-and-create runs under the
+same boundary and checks every inherited `share:` source, so an A→B→C forward
+is blocked if any hop was revoked. A revocation that arrives before the import
+still blocks it, while files copied outside the framework cannot be recalled.
 
-The file backend is single-process and single-machine. Use a database backend
-for multi-process coordination.
+The experience file backend uses an in-process lock plus a `.experience.lock`
+OS file lock, so cooperating processes on one machine share revision CAS.
+Non-cooperating writers are outside the guarantee; use a database backend for
+multi-machine coordination.
 
 ## Offline comparison
 
@@ -171,15 +188,17 @@ execution errors carry `incomparable = true` and are excluded from the change
 counts. `report.to_markdown()` renders the per-case matrix, token/cost totals,
 errors, warnings and caveats; a runner built with `.with_usage_store(store)`
 records which cases used each validated experience and re-reads it immediately
-before the validated group is handed to the agent. A revocation during the
-no-experience group makes the validated group an execution error
-(`incomparable`) instead of injecting a stale copy; the reason is in
-`report.warnings`. Without a store, the report marks the records as fixed
-offline fixtures. Business results can be checked with
-`with_verifier(case_id, verifier)`: the verifier receives the output and its
-workspace, and both the text assertion and verifier must pass. `with_repeats`
-requires every repetition to pass (tokens/cost/tool calls/elapsed are summed),
-and `with_config` is reported verbatim.
+before every actual run, including every repetition. A revocation between runs
+or repetitions makes the next one an execution error (`incomparable`) instead
+of injecting a stale copy; the reason is in `report.warnings`. Without a store,
+the report marks the records as fixed offline fixtures. Business results can be
+checked with `with_verifier(case_id, verifier)`: the verifier receives the
+output and its workspace, and both the text assertion and verifier must pass.
+`with_repeats` requires every repetition to pass (tokens/cost/tool calls/elapsed
+are summed), and `with_config` is reported verbatim. The runner does not own a
+workspace; `environment_isolation` defaults to `CallerManaged` and the report
+states that the factory must isolate each run. Declare
+`FrameworkManaged` only when the host actually provides that guarantee.
 
 ## From-run regression cases
 
@@ -271,13 +290,26 @@ claimed approval for immediate retry. `RegressionCase::with_config` records
 configuration, and `RegressionRunner::run_report` adds elapsed time, snapshot id
 and config. `compare_failure_variants` runs a baseline and variants from the same
 case/snapshot, classifying Rescued / Degraded / NotReproduced / StillPassing /
-Incomparable and marking single-factor changes; a missing snapshot is explicitly
-incomparable. Branch state records its `parent_run_id` and
+Incomparable. `compare_failure_variants_from_checkpoint` instead resumes each
+variant through `branch_from_checkpoint`, so saved steps, planning state, the
+workspace and tool state continue from the same position. It refuses a case
+without assertions and a snapshot that does not match the checkpoint, and each
+attempt gets a unique target thread. Reports recompute `comparable` from actual
+outcomes, record an unreproduced baseline, and use `FactorStatus::{None, Single,
+Multiple, Unknown}`. `Single` needs both configurations verified and exactly
+one changed key; an unverified configuration cannot claim a single factor. Branch state records its `parent_run_id` and
 `source_checkpoint_id`; snapshots hash files as a stream, deduplicate identical
 content in an object directory and accept a `max_bytes` policy.
 `RunControl` pauses at planning boundaries and `continue_run()` resumes the
-checkpoint; `RoleConfig` maps roles to provider/model/limits; subagents accept
-deadlines and cancellation boundaries. Each snapshot records a content hash of the captured workspace; restore
+checkpoint. `RoleConfig` resolves a role through a host `RoleModelFactory`,
+builds that model, and merges the role's token/cost/deadline limits into the
+executor budget with `min`, so a role can tighten but never loosen a host cap.
+`request_max_tokens` carries the provider-side per-request cap, and the run
+deadline also bounds a single model request.
+Subagents accept deadlines and cancellation tokens; a cancel during execution
+stops the child. Isolated workspaces reject equal or nested parent/child paths,
+and the in-flight reservation is shared across all tool instances in the
+process. Each snapshot records a content hash of the captured workspace; restore
 recomputes it and refuses a snapshot whose files changed after capture. Manifests
 without a hash are refused as well (snapshots are new in 0.36, so there is no
 pre-hash format).

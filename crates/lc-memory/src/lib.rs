@@ -54,9 +54,11 @@ pub use decay::{ForgetConfig, ForgettingCurve, ForgettingMemory};
 pub use experience::{
     export_experience_jsonl, import_experience_jsonl, EvidenceRef, ExperienceDraft,
     ExperienceError, ExperienceImportSummary, ExperienceRecord, ExperienceScope, ExperienceState,
-    ExperienceStore, ExperienceUsage, FileExperienceStore, MemoryExperienceStore, SourceRef,
-    EXPERIENCE_SCHEMA_VERSION,
+    ExperienceStore, ExperienceUsage, ExperienceUsageState, FileExperienceStore,
+    MemoryExperienceStore, ShareRevocationKey, SourceRef, EXPERIENCE_SCHEMA_VERSION,
 };
+#[cfg(feature = "vectorstore-memory")]
+pub use experience_index::EmbeddingExperienceIndex;
 pub use experience_index::{ExperienceIndex, LexicalExperienceIndex};
 pub use file_memory::{FileMemoryError, FileMemoryStore, MemoryEntry};
 pub use persistent::{MemoryData, PersistenceConfig, PersistentMemory};

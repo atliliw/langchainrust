@@ -999,8 +999,17 @@ impl AgentExecutor {
             }
 
             let plan_steps = self.steps_with_constraints(&intermediate_steps)?;
+            let planning_run_id = current_run_id(root_run);
             let mut output = self
-                .plan_cached(&plan_steps, &inputs, metrics, config)
+                .plan_cached(
+                    &planning_run_id,
+                    iteration,
+                    &plan_steps,
+                    &inputs,
+                    metrics,
+                    config,
+                    loop_start,
+                )
                 .await?;
             ensure_tool_call_ids(&mut output, &current_run_id(root_run), iteration);
 

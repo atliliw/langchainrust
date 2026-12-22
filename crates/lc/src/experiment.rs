@@ -172,6 +172,19 @@ pub struct CaseComparison {
     pub incomparable: bool,
 }
 
+/// Who guarantees that experiment groups do not share a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentIsolation {
+    /// The factory/caller creates and isolates each workspace. This is the
+    /// default because the offline runner cannot know a factory's paths.
+    #[default]
+    CallerManaged,
+    /// The host wired a factory that provides a fresh isolated environment for
+    /// every run and declares that guarantee.
+    FrameworkManaged,
+}
+
 /// Aggregate report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExperimentReport {
@@ -200,6 +213,9 @@ pub struct ExperimentReport {
     pub config: BTreeMap<String, String>,
     /// Number of repetitions per (case, condition).
     pub repeats: usize,
+    /// Who is responsible for per-run workspace isolation.
+    #[serde(default)]
+    pub environment_isolation: EnvironmentIsolation,
 }
 
 impl ExperimentReport {
@@ -222,6 +238,10 @@ impl ExperimentReport {
         output.push_str(&format!(
             "\nTotals: none {}/{} · validated {}/{} · incorrect {}/{}\n",
             self.passed[0], self.total, self.passed[1], self.total, self.passed[2], self.total
+        ));
+        output.push_str(&format!(
+            "Environment isolation: {:?} (caller-managed by default; declare framework-managed only if the factory guarantees it)\n",
+            self.environment_isolation
         ));
         output.push_str(&format!(
             "Improved {} · regressed {} · negative transfers {} · errors {} · incomparable {}\n",
@@ -354,6 +374,7 @@ pub struct ExperimentRunner {
     verifiers: HashMap<String, Arc<dyn ExperimentVerifier>>,
     config: BTreeMap<String, String>,
     repeats: usize,
+    environment_isolation: EnvironmentIsolation,
 }
 
 impl std::fmt::Debug for ExperimentRunner {
@@ -392,7 +413,17 @@ impl ExperimentRunner {
             verifiers: HashMap::new(),
             config: BTreeMap::new(),
             repeats: 1,
+            environment_isolation: EnvironmentIsolation::CallerManaged,
         })
+    }
+
+    /// Declares who isolates the environment for each group run.
+    ///
+    /// The default is [`EnvironmentIsolation::CallerManaged`]; the report
+    /// records this so readers do not assume framework-managed isolation.
+    pub fn with_environment_isolation(mut self, isolation: EnvironmentIsolation) -> Self {
+        self.environment_isolation = isolation;
+        self
     }
 
     /// Registers a business verifier for one case id.
@@ -441,6 +472,40 @@ impl ExperimentRunner {
         self
     }
 
+    /// Re-reads the validated fixtures and requires every one to be Active.
+    async fn reload_active_validated(&self) -> Result<Vec<ExperienceRecord>, String> {
+        let Some(store) = &self.experience_store else {
+            return Ok(self.plan.validated.clone());
+        };
+        let mut resolved = Vec::with_capacity(self.plan.validated.len());
+        for record in &self.plan.validated {
+            match store.get(&record.id, record.version).await {
+                Ok(Some(current)) if current.state == ExperienceState::Active => {
+                    resolved.push(current)
+                }
+                Ok(Some(current)) => {
+                    return Err(format!(
+                        "validated experience {} v{} is {:?}, not active",
+                        record.id, record.version, current.state
+                    ))
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "validated experience {} v{} no longer exists",
+                        record.id, record.version
+                    ))
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "failed to reload validated experience {} v{}: {error}",
+                        record.id, record.version
+                    ))
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Runs only `Split::Test` cases. `Train`/`Validation` cases are ignored.
     pub async fn run(
         &self,
@@ -479,79 +544,50 @@ impl ExperimentRunner {
             .into_iter()
             .enumerate()
             {
-                let mut group_validated = self.plan.validated.clone();
-                let mut validated_error = None;
-                if group == ExperimentGroup::ValidatedExperience {
-                    // Re-read immediately before handing the records to the
-                    // agent: an earlier group (or an earlier case) may have
-                    // revoked them.
-                    if let Some(store) = &self.experience_store {
-                        let mut resolved = Vec::new();
-                        for record in &self.plan.validated {
-                            match store.get(&record.id, record.version).await {
-                                Ok(Some(current)) if current.state == ExperienceState::Active => {
-                                    resolved.push(current)
-                                }
-                                Ok(Some(current)) => {
-                                    validated_error = Some(format!(
-                                        "validated experience {} v{} is {:?}, not active",
-                                        record.id, record.version, current.state
-                                    ));
-                                    break;
-                                }
-                                Ok(None) => {
-                                    validated_error = Some(format!(
-                                        "validated experience {} v{} no longer exists",
-                                        record.id, record.version
-                                    ));
-                                    break;
-                                }
+                let mut factory_succeeded = false;
+                let mut aggregate: Option<CaseResult> = None;
+                let mut used_records: Vec<ExperienceRecord> = Vec::new();
+                for _ in 0..self.repeats.max(1) {
+                    let started = std::time::Instant::now();
+                    // A revocation can land between repetitions; re-read before
+                    // every actual run instead of reusing the group's snapshot.
+                    let repeat_experiences: Vec<ExperienceRecord> = match group {
+                        ExperimentGroup::NoExperience => Vec::new(),
+                        ExperimentGroup::IncorrectExperience => self.plan.incorrect.clone(),
+                        ExperimentGroup::ValidatedExperience => {
+                            match self.reload_active_validated().await {
+                                Ok(records) => records,
                                 Err(error) => {
-                                    validated_error = Some(format!(
-                                        "failed to reload validated experience {} v{}: {error}",
-                                        record.id, record.version
-                                    ));
+                                    warnings.push(format!("case {}: {error}", case.case_id));
+                                    let result = CaseResult {
+                                        case_id: case.case_id.clone(),
+                                        group,
+                                        passed: false,
+                                        error: Some(error),
+                                        tool_calls: 0,
+                                        tokens: None,
+                                        cost_usd: None,
+                                        elapsed_ms: 0,
+                                    };
+                                    merge_repeat(&mut aggregate, result);
                                     break;
                                 }
                             }
                         }
-                        if let Some(error) = &validated_error {
-                            warnings.push(format!("case {}: {error}", case.case_id));
-                        } else {
-                            group_validated = resolved;
+                    };
+                    for record in &repeat_experiences {
+                        if !used_records
+                            .iter()
+                            .any(|used| used.id == record.id && used.version == record.version)
+                        {
+                            used_records.push(record.clone());
                         }
                     }
-                    if let Some(error) = &validated_error {
-                        let result = CaseResult {
-                            case_id: case.case_id.clone(),
-                            group,
-                            passed: false,
-                            error: Some(error.clone()),
-                            tool_calls: 0,
-                            tokens: None,
-                            cost_usd: None,
-                            elapsed_ms: 0,
-                        };
-                        group_error[index] = true;
-                        errors[index] += 1;
-                        results.push(result);
-                        continue;
-                    }
-                }
-                let experiences = match group {
-                    ExperimentGroup::NoExperience => &[][..],
-                    ExperimentGroup::ValidatedExperience => &group_validated[..],
-                    ExperimentGroup::IncorrectExperience => &self.plan.incorrect[..],
-                };
-                let mut factory_succeeded = false;
-                let mut aggregate: Option<CaseResult> = None;
-                for _ in 0..self.repeats.max(1) {
-                    let started = std::time::Instant::now();
                     let created = factory.create(group, &case.case_id);
                     let result = match created {
                         Ok(agent) => {
                             factory_succeeded = true;
-                            match agent.run(&case.input, experiences).await {
+                            match agent.run(&case.input, &repeat_experiences).await {
                                 Ok(output) => {
                                     let mut passed = (case.assertion)(&output.answer);
                                     let mut error = None;
@@ -606,7 +642,7 @@ impl ExperimentRunner {
                 }
                 if factory_succeeded && group == ExperimentGroup::ValidatedExperience {
                     if let Some(store) = &self.usage_store {
-                        for record in &group_validated {
+                        for record in &used_records {
                             if let Err(error) = store
                                 .record_usage(ExperienceUsage::for_case(
                                     record.id.clone(),
@@ -680,6 +716,7 @@ impl ExperimentRunner {
             warnings,
             config: self.config.clone(),
             repeats: self.repeats,
+            environment_isolation: self.environment_isolation,
         }
     }
 }
@@ -1263,6 +1300,116 @@ mod tests {
                 .is_empty(),
             "the validated group never reached the agent"
         );
+    }
+
+    #[test]
+    fn environment_isolation_defaults_to_caller_and_can_be_declared() {
+        let runner = ExperimentRunner::new(ExperimentPlan::default()).unwrap();
+        assert_eq!(
+            runner.environment_isolation,
+            EnvironmentIsolation::CallerManaged
+        );
+        let runner = runner.with_environment_isolation(EnvironmentIsolation::FrameworkManaged);
+        assert_eq!(
+            runner.environment_isolation,
+            EnvironmentIsolation::FrameworkManaged
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_between_repetitions_stops_the_next_repeat() {
+        struct RevokeOnRun {
+            store: Arc<lc_memory::MemoryExperienceStore>,
+            id: String,
+            version: u64,
+            revision: u64,
+        }
+        #[async_trait]
+        impl ExperimentAgent for RevokeOnRun {
+            async fn run(
+                &self,
+                _: &str,
+                _: &[ExperienceRecord],
+            ) -> Result<ExperimentOutput, String> {
+                self.store
+                    .revoke(
+                        &self.id,
+                        self.version,
+                        "revoked between repeats",
+                        self.revision,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(ExperimentOutput {
+                    answer: "fixed".to_string(),
+                    tool_calls: 0,
+                    tokens: Some(1),
+                    cost_usd: None,
+                    workspace: None,
+                })
+            }
+        }
+        struct Factory {
+            store: Arc<lc_memory::MemoryExperienceStore>,
+            id: String,
+            version: u64,
+            revision: u64,
+        }
+        impl ExperimentAgentFactory for Factory {
+            fn create(
+                &self,
+                group: ExperimentGroup,
+                _case_id: &str,
+            ) -> Result<Arc<dyn ExperimentAgent>, String> {
+                match group {
+                    ExperimentGroup::ValidatedExperience => Ok(Arc::new(RevokeOnRun {
+                        store: Arc::clone(&self.store),
+                        id: self.id.clone(),
+                        version: self.version,
+                        revision: self.revision,
+                    })),
+                    _ => Ok(Arc::new(ScriptedAgent {
+                        experience: false,
+                        incorrect: group == ExperimentGroup::IncorrectExperience,
+                        tool_calls: 0,
+                    })),
+                }
+            }
+        }
+
+        let store = Arc::new(lc_memory::MemoryExperienceStore::new());
+        let active = stored_active(&store).await;
+        let runner = ExperimentRunner::new(ExperimentPlan {
+            validated: vec![active.clone()],
+            incorrect: vec![record(ExperienceState::Active)],
+        })
+        .unwrap()
+        .with_usage_store(Arc::clone(&store) as Arc<dyn ExperienceStore>)
+        .with_repeats(2);
+        let report = runner
+            .run(
+                &[case("c1", "task", ExperimentSplit::Test)],
+                &Factory {
+                    store: Arc::clone(&store),
+                    id: active.id.clone(),
+                    version: active.version,
+                    revision: active.revision,
+                },
+            )
+            .await;
+        let validated = report
+            .results
+            .iter()
+            .find(|result| result.group == ExperimentGroup::ValidatedExperience)
+            .unwrap();
+        assert!(
+            validated
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("not active")),
+            "the second repeat must re-check and refuse the revoked experience: {validated:?}"
+        );
+        assert_eq!(report.errors[1], 1);
     }
 
     #[tokio::test]

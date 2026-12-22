@@ -56,6 +56,11 @@ impl CandidateExtractor for FeedbackCandidateExtractor {
             ) {
                 continue;
             }
+            // The caller supplies one run id; feedback targeting another run
+            // must not be attributed to it.
+            if record.target.run_id() != source.run_id {
+                continue;
+            }
             let Some(content) = feedback_text(record) else {
                 continue;
             };
@@ -217,6 +222,31 @@ mod tests {
         let all = store.list_all().await.unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].content, "keep Rust 1.85");
+    }
+
+    #[tokio::test]
+    async fn feedback_from_another_run_is_not_attributed_to_the_requested_run() {
+        let store = Arc::new(MemoryExperienceStore::new());
+        let mut foreign = feedback(
+            "fb-other",
+            FeedbackKind::Comment,
+            json!({"text": "belongs to another run"}),
+        );
+        foreign.target = FeedbackTarget::Run {
+            run_id: "run-2".to_string(),
+        };
+        let feedback = vec![foreign];
+        let scope = ExperienceScope::default();
+        let source = CandidateSource {
+            run_id: "run-1",
+            scope: &scope,
+            feedback: &feedback,
+        };
+        let summary = extract_and_propose(store.as_ref(), &FeedbackCandidateExtractor, &source)
+            .await
+            .unwrap();
+        assert_eq!(summary.created, 0);
+        assert!(store.list_all().await.unwrap().is_empty());
     }
 
     #[tokio::test]

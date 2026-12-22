@@ -402,6 +402,11 @@ pub struct AgentExecutor {
     /// (history injected into the next prompt).
     pub(crate) semantic_memory: Option<SemanticMemoryHook>,
 
+    /// 0.36.0: planning-boundary experience provider. When present, the
+    /// response cache is bypassed and the provider is asked once per round,
+    /// immediately before the model request.
+    pub(crate) experience_planner: Option<Arc<dyn super::experience_planner::ExperiencePlanner>>,
+
     /// 0.22.0 C4 fix: what to do when the loop exhausts `max_iterations`
     /// without a final answer. Default **`Error`** — the previous placeholder
     /// string was indistinguishable from a real answer and downstream
@@ -591,6 +596,7 @@ impl AgentExecutor {
             metrics_sink: None,
             cost_tracker: None,
             semantic_memory: None,
+            experience_planner: None,
             max_chat_messages: 200,
             last_cost_usd: Arc::new(std::sync::Mutex::new(None)),
             on_max_iterations: MaxIterationsPolicy::default(),
@@ -660,6 +666,7 @@ impl AgentExecutor {
             metrics_sink: self.metrics_sink.clone(),
             cost_tracker: self.cost_tracker.clone(),
             semantic_memory: self.semantic_memory.clone(),
+            experience_planner: self.experience_planner.clone(),
             on_max_iterations: self.on_max_iterations,
             rule_of_two: self.rule_of_two,
             spotlight_tool_output: self.spotlight_tool_output,
@@ -2469,6 +2476,22 @@ impl AgentExecutor {
         self
     }
 
+    /// Attaches a planning-boundary experience provider (0.36.0).
+    ///
+    /// The provider is asked once per planning round, after the response cache
+    /// is bypassed and immediately before the model request. Its block is
+    /// prepended to `input` (and also stored under `experience`), so the
+    /// built-in ReAct and function-calling agents see it without template
+    /// changes. Because the provider is re-asked every round, a revocation or
+    /// revision between rounds takes effect on the next request.
+    pub fn with_experience_planner(
+        mut self,
+        planner: Arc<dyn super::experience_planner::ExperiencePlanner>,
+    ) -> Self {
+        self.experience_planner = Some(planner);
+        self
+    }
+
     /// Sets callback manager.
     pub fn with_callbacks(mut self, callbacks: Arc<CallbackManager>) -> Self {
         self.callbacks = Some(callbacks);
@@ -3044,14 +3067,26 @@ impl AgentExecutor {
     /// On a hit, returns the previous `AgentOutput` directly and records
     /// `metrics.cache_hits`, without calling the LLM; on a miss, calls `plan()` and
     /// serializes the result back. Corrupt cache content degrades to re-planning.
+    #[allow(clippy::too_many_arguments)] // run/iteration/steps/inputs/metrics/config/deadline are distinct planning inputs.
     pub(crate) async fn plan_cached(
         &self,
+        run_id: &str,
+        iteration: usize,
         intermediate_steps: &[AgentStep],
         inputs: &HashMap<String, String>,
         metrics: &mut AgentMetrics,
         config: Option<&RunnableConfig>,
+        loop_start: std::time::Instant,
     ) -> Result<AgentOutput, AgentError> {
-        let cache = self.response_cache.as_ref();
+        // An experience planner makes each round's prompt time-dependent:
+        // the same steps can carry a different (or revoked) experience set.
+        // Bypass the response cache so every round is a real model request and
+        // recorded usage corresponds to a request that was actually sent.
+        let cache = if self.experience_planner.is_some() {
+            None
+        } else {
+            self.response_cache.as_ref()
+        };
         let key = cache.map(|_| Self::cache_key(&self.cache_namespace, inputs, intermediate_steps));
 
         if let (Some(cache), Some(key)) = (cache, &key) {
@@ -3069,22 +3104,150 @@ impl AgentExecutor {
             }
         }
 
+        // 0.36.0: prepare experience first, without recording usage. It must be
+        // part of the final input that the budget hooks estimate.
+        let prepared = if let Some(planner) = &self.experience_planner {
+            let context = super::experience_planner::PlanExperienceContext {
+                run_id,
+                iteration,
+                steps: intermediate_steps,
+                inputs,
+            };
+            planner.experience_for_plan(&context).await?
+        } else {
+            None
+        };
+        // The block is prepended to `input` so the built-in agents use it, and
+        // also exposed under `experience` for custom agents.
+        let experience_inputs;
+        let plan_inputs = match &prepared {
+            Some(experience) if !experience.prompt.trim().is_empty() => {
+                experience_inputs = {
+                    let mut augmented = inputs.clone();
+                    let original = augmented.get("input").cloned().unwrap_or_default();
+                    augmented.insert(
+                        "input".to_string(),
+                        format!("{}\n{original}", experience.prompt),
+                    );
+                    augmented.insert(
+                        super::experience_planner::EXPERIENCE_INPUT_KEY.to_string(),
+                        experience.prompt.clone(),
+                    );
+                    augmented
+                };
+                &experience_inputs
+            }
+            _ => inputs,
+        };
+        // P2-9: rate-limit / quota check on the final input (experience
+        // included). A rejection releases any earlier reservations.
+        let request_id = run_before_completion_hooks(&self.hooks, plan_inputs)?;
+        // Final deadline check before committing usage: experience preparation
+        // and hooks may have consumed the remaining budget, in which case the
+        // model request is never sent.
+        if let Some(limit) = self.budget.as_ref().and_then(|budget| budget.max_duration) {
+            if loop_start.elapsed() >= limit {
+                super::hooks::cancel_completion_hooks(&self.hooks, request_id);
+                return Err(AgentError::BudgetExceeded(
+                    crate::executor::BudgetExceeded::Duration {
+                        limit,
+                        elapsed: loop_start.elapsed(),
+                    },
+                ));
+            }
+        }
+        // Prepared state: audit what this request intends to use. A strict
+        // audit failure stops the model call; the reservation is released.
+        if let (Some(planner), Some(experience)) = (&self.experience_planner, &prepared) {
+            if let Err(error) = planner.prepare_experience(run_id, &experience.uses).await {
+                super::hooks::cancel_completion_hooks(&self.hooks, request_id);
+                return Err(error);
+            }
+        }
+        // The prepare write may itself consume the remaining budget. Check
+        // again so a request that will not run never reaches Started.
+        if let Some(limit) = self.budget.as_ref().and_then(|budget| budget.max_duration) {
+            if loop_start.elapsed() >= limit {
+                super::hooks::cancel_completion_hooks(&self.hooks, request_id);
+                return Err(AgentError::BudgetExceeded(
+                    crate::executor::BudgetExceeded::Duration {
+                        limit,
+                        elapsed: loop_start.elapsed(),
+                    },
+                ));
+            }
+        }
         metrics.llm_calls += 1;
-        // P2-9: rate-limit / quota check before the LLM call (Reject → abort this round).
-        run_before_completion_hooks(&self.hooks, inputs)?;
-        let (plan_result, usage) = self
-            .agent
-            .plan_measured(intermediate_steps, inputs, config)
-            .await;
+        let duration_limit = self.budget.as_ref().and_then(|budget| budget.max_duration);
+        let plan_future = async {
+            // Started is recorded when this future is first polled, i.e. when
+            // the framework actually begins the model request.
+            if let (Some(planner), Some(experience)) = (&self.experience_planner, &prepared) {
+                planner.start_experience(run_id, &experience.uses).await?;
+            }
+            Ok::<_, AgentError>(
+                self.agent
+                    .plan_measured(intermediate_steps, plan_inputs, config)
+                    .await,
+            )
+        };
+        let (plan_result, usage) = match duration_limit {
+            Some(limit) => {
+                let remaining = limit.saturating_sub(loop_start.elapsed());
+                if remaining.is_zero() {
+                    (
+                        Err(AgentError::BudgetExceeded(
+                            crate::executor::BudgetExceeded::Duration {
+                                limit,
+                                elapsed: loop_start.elapsed(),
+                            },
+                        )),
+                        None,
+                    )
+                } else {
+                    match tokio::time::timeout(remaining, plan_future).await {
+                        Ok(Ok(result)) => result,
+                        Ok(Err(error)) => (Err(error), None),
+                        Err(_) => (
+                            Err(AgentError::BudgetExceeded(
+                                crate::executor::BudgetExceeded::Duration {
+                                    limit,
+                                    elapsed: loop_start.elapsed(),
+                                },
+                            )),
+                            None,
+                        ),
+                    }
+                }
+            }
+            None => match plan_future.await {
+                Ok(result) => result,
+                Err(error) => (Err(error), None),
+            },
+        };
         // Record usage before propagating an error: the model may have consumed
         // tokens and then failed in JSON repair/parsing.
         if let Some(usage) = &usage {
             metrics.add_token_usage(usage);
         }
-        let output = plan_result?;
+        let output = match plan_result {
+            Ok(output) => output,
+            Err(error) => {
+                if let Some(usage) = usage.as_ref() {
+                    // The request was sent (or at least consumed tokens): settle
+                    // the reservation against the real usage.
+                    let empty =
+                        crate::types::AgentOutput::Finish(crate::types::AgentFinish::new("", ""));
+                    run_after_completion_hooks(&self.hooks, request_id, &empty, Some(usage));
+                } else {
+                    super::hooks::cancel_completion_hooks(&self.hooks, request_id);
+                }
+                return Err(error);
+            }
+        };
         // P2-9: accumulate the real token usage after the LLM call (for the rate-limit
         // hook's accounting).
-        run_after_completion_hooks(&self.hooks, &output, usage.as_ref());
+        run_after_completion_hooks(&self.hooks, request_id, &output, usage.as_ref());
 
         if let (Some(cache), Some(key)) = (cache, &key) {
             if let Ok(serialized) = serde_json::to_string(&output) {
@@ -3506,6 +3669,7 @@ impl AgentExecutor {
             metrics_sink: self.metrics_sink.clone(),
             cost_tracker: self.cost_tracker.clone(),
             semantic_memory: self.semantic_memory.clone(),
+            experience_planner: self.experience_planner.clone(),
             max_chat_messages: self.max_chat_messages,
             last_cost_usd: self.last_cost_usd.clone(),
             on_max_iterations: self.on_max_iterations,

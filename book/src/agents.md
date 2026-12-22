@@ -448,6 +448,22 @@ limit. The parent checks this before delegating and refuses a missing or looser
 budget, so the limit is enforced before the first tool starts rather than after
 the child has already spent past it.
 
+`require_isolated_workspace()` needs `with_parent_workspace(...)`: the tool
+canonicalizes both directories, rejects equal and nested/containing paths, and
+reserves the child path in a process-wide table so two in-flight calls cannot
+share it, even through different tool instances. A cancellation token is raced
+against the child call: cancelling during execution cancels the child's token,
+records `ChildStatus::Unknown` in the parent journal, and returns without
+waiting for the child to finish.
+
+`RoleConfig` resolves a role through a host `RoleModelFactory`, builds that
+provider model, and merges the role's token/cost/deadline limits into the
+executor budget (`RoleConfig::executor_for`) using the stricter value.
+`max_tokens` is a run-level cumulative budget based on reported usage;
+`request_max_tokens` asks the factory to set the provider's per-request output
+cap; `deadline_ms` also bounds a single model call with a timeout. An unknown
+role or factory failure is an error, not a silent fallback.
+
 ## Parallel Tool Calls
 
 When a model emits several tool calls in one turn, the executor runs them **concurrently**

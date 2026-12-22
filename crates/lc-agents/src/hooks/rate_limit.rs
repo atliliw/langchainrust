@@ -9,9 +9,12 @@
 use async_trait::async_trait;
 use lc_core::token_counter::{CharRatioCounter, TokenCounter};
 use lc_schema::Message;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{AgentHook, CompletionAction, CompletionContext, CompletionResult, HookError};
+use super::{
+    AgentHook, CompletionAction, CompletionContext, CompletionId, CompletionResult, HookError,
+};
 
 /// Mutable accounting kept behind one mutex.
 ///
@@ -28,31 +31,14 @@ struct BudgetState {
     calls: usize,
     /// Sum of estimates reserved by calls that are still in flight.
     reserved_tokens: usize,
-    /// Per-call token reservations awaiting a completion.
-    reservations: Vec<usize>,
+    /// Per-request token reservations awaiting completion.
+    reservations: HashMap<CompletionId, usize>,
 }
 
 impl BudgetState {
-    /// Releases one reservation and returns its amount.
-    ///
-    /// Completions may finish out of order and `on_after_completion` carries no
-    /// call identity, so the caller can only know that *some* in-flight call
-    /// finished. Removing the **smallest** estimate leaves the largest ones
-    /// counted; the in-flight total is therefore never under-estimated, which is
-    /// the safe direction for admission control. The sum of releases still
-    /// equals the sum of admissions once every call has completed.
-    fn take_reservation(&mut self) -> usize {
-        let Some((index, value)) = self
-            .reservations
-            .iter()
-            .enumerate()
-            .min_by_key(|item| *item.1)
-            .map(|(index, value)| (index, *value))
-        else {
-            return 0;
-        };
-        self.reservations.swap_remove(index);
-        value
+    /// Releases the reservation belonging to `request_id`.
+    fn take_reservation(&mut self, request_id: CompletionId) -> Option<usize> {
+        self.reservations.remove(&request_id)
     }
 }
 
@@ -103,7 +89,7 @@ impl TokenBudgetHook {
                 tokens_used: 0,
                 calls: 0,
                 reserved_tokens: 0,
-                reservations: Vec::new(),
+                reservations: HashMap::new(),
             }),
             counter: None,
         }
@@ -208,16 +194,25 @@ impl AgentHook for TokenBudgetHook {
         // Admit: count the call and reserve its estimated cost while it runs.
         state.calls += 1;
         state.reserved_tokens = reserved.saturating_add(estimate);
-        state.reservations.push(estimate);
+        state.reservations.insert(ctx.request_id, estimate);
         CompletionAction::Continue
+    }
+
+    fn on_completion_cancelled(&self, request_id: CompletionId) {
+        let mut state = self.lock_state();
+        // Only roll back state if this request actually reserved. A request
+        // rejected before reaching this hook must not touch another request.
+        if let Some(reservation) = state.take_reservation(request_id) {
+            state.reserved_tokens = state.reserved_tokens.saturating_sub(reservation);
+            state.calls = state.calls.saturating_sub(1);
+        }
     }
 
     fn on_after_completion(&self, ctx: &mut CompletionResult) -> Result<(), HookError> {
         let mut state = self.lock_state();
-        // Release this completion's reservation. Completions can arrive out of
-        // order, so the release is intentionally conservative (see
-        // `BudgetState::take_reservation`).
-        let reservation = state.take_reservation();
+        // Release exactly this request's reservation; concurrent requests have
+        // their own ids and cannot steal each other's quota.
+        let reservation = state.take_reservation(ctx.request_id).unwrap_or(0);
         state.reserved_tokens = state.reserved_tokens.saturating_sub(reservation);
 
         match &ctx.tokens_used {
@@ -243,6 +238,7 @@ mod tests {
 
     fn completion_ctx(text: &str) -> CompletionContext {
         CompletionContext {
+            request_id: CompletionId::next(),
             messages: vec![Message::human(text.to_string())],
             model: "mock".to_string(),
             metadata: std::collections::HashMap::new(),
@@ -260,6 +256,54 @@ mod tests {
     }
 
     #[test]
+    fn test_cancellation_releases_an_admitted_reservation() {
+        use crate::hooks::AgentHook;
+
+        let hook = TokenBudgetHook::new(1_000);
+        let mut ctx = completion_ctx("abcdefghij");
+        assert!(matches!(
+            hook.on_before_completion(&mut ctx),
+            CompletionAction::Continue
+        ));
+        assert!(hook.reserved() > 0);
+        assert_eq!(hook.calls(), 1);
+        hook.on_completion_cancelled(ctx.request_id);
+        assert_eq!(
+            hook.reserved(),
+            0,
+            "a request that never ran must not strand quota"
+        );
+        assert_eq!(
+            hook.calls(),
+            0,
+            "a cancelled request must not consume quota"
+        );
+    }
+
+    #[test]
+    fn test_cancelling_one_request_cannot_release_another_reservation() {
+        let hook = TokenBudgetHook::new(1_000);
+        let mut first = completion_ctx("first request");
+        assert!(matches!(
+            hook.on_before_completion(&mut first),
+            CompletionAction::Continue
+        ));
+        let reserved = hook.reserved();
+        assert!(reserved > 0);
+
+        // A second request is rejected by an earlier hook, so it never reaches
+        // this hook. Cancelling it must not touch the first request.
+        let rejected_id = CompletionId::next();
+        hook.on_completion_cancelled(rejected_id);
+        assert_eq!(hook.reserved(), reserved);
+        assert_eq!(hook.calls(), 1);
+
+        hook.on_completion_cancelled(first.request_id);
+        assert_eq!(hook.reserved(), 0);
+        assert_eq!(hook.calls(), 0);
+    }
+
+    #[test]
     fn test_rejects_when_estimated_over_budget() {
         // Zero budget: any input (including message overhead) exceeds it.
         let hook = TokenBudgetHook::new(0);
@@ -273,6 +317,7 @@ mod tests {
     fn test_accumulates_real_usage_after_completion() {
         let hook = TokenBudgetHook::new(1_000);
         let mut result = CompletionResult {
+            request_id: CompletionId::next(),
             message: Message::ai("hi"),
             tokens_used: Some(TokenUsage {
                 prompt_tokens: 10,
@@ -311,6 +356,7 @@ mod tests {
         let hook = TokenBudgetHook::new(100);
         // Real usage is already 90; adding the input estimate (>10) exceeds it.
         let mut result = CompletionResult {
+            request_id: CompletionId::next(),
             message: Message::ai("hi"),
             tokens_used: Some(TokenUsage {
                 prompt_tokens: 0,
@@ -408,8 +454,9 @@ mod tests {
     #[test]
     fn test_reservation_is_refunded_when_actual_usage_is_known() {
         let hook = TokenBudgetHook::new(1_000);
+        let mut ctx = completion_ctx("abcdefghij");
         assert!(matches!(
-            hook.on_before_completion(&mut completion_ctx("abcdefghij")),
+            hook.on_before_completion(&mut ctx),
             CompletionAction::Continue
         ));
         let estimate = hook.reserved();
@@ -417,6 +464,7 @@ mod tests {
         assert_eq!(hook.remaining(), 1_000 - estimate);
 
         let mut result = CompletionResult {
+            request_id: ctx.request_id,
             message: Message::ai("hi"),
             tokens_used: Some(TokenUsage {
                 prompt_tokens: 2,
@@ -432,29 +480,30 @@ mod tests {
         assert_eq!(hook.remaining(), 997);
     }
 
-    /// FA-106: completions may arrive out of order and carry no call identity.
-    /// Releasing the smallest reservation keeps the larger in-flight call
-    /// accounted for, so a fast/cheap completion cannot free budget that a slow
-    /// call still holds.
+    /// A completion releases only its own reservation, even when a larger
+    /// request is still in flight.
     #[test]
-    fn test_out_of_order_completion_does_not_under_reserve() {
+    fn test_out_of_order_completion_releases_only_its_own_reservation() {
         let hook = TokenBudgetHook::new(10_000);
         let long = "a".repeat(100);
+        let mut big_ctx = completion_ctx(&long);
         assert!(matches!(
-            hook.on_before_completion(&mut completion_ctx(&long)),
+            hook.on_before_completion(&mut big_ctx),
             CompletionAction::Continue
         ));
         let big = hook.reserved();
 
+        let mut small_ctx = completion_ctx("ab");
         assert!(matches!(
-            hook.on_before_completion(&mut completion_ctx("ab")),
+            hook.on_before_completion(&mut small_ctx),
             CompletionAction::Continue
         ));
         let total = hook.reserved();
         let small = total - big;
         assert!(small < big);
 
-        let mut result = CompletionResult {
+        let mut big_result = CompletionResult {
+            request_id: big_ctx.request_id,
             message: Message::ai("hi"),
             tokens_used: Some(TokenUsage {
                 prompt_tokens: big,
@@ -463,15 +512,24 @@ mod tests {
                 ..TokenUsage::default()
             }),
         };
-        hook.on_after_completion(&mut result).unwrap();
-
+        hook.on_after_completion(&mut big_result).unwrap();
         assert_eq!(
             hook.reserved(),
-            big,
-            "the larger still-in-flight reservation must remain counted"
+            small,
+            "only the completed request's reservation is released"
         );
 
-        hook.on_after_completion(&mut result).unwrap();
+        let mut small_result = CompletionResult {
+            request_id: small_ctx.request_id,
+            message: Message::ai("hi"),
+            tokens_used: Some(TokenUsage {
+                prompt_tokens: small,
+                completion_tokens: 0,
+                total_tokens: small,
+                ..TokenUsage::default()
+            }),
+        };
+        hook.on_after_completion(&mut small_result).unwrap();
         assert_eq!(hook.reserved(), 0);
     }
 
@@ -480,13 +538,15 @@ mod tests {
     #[test]
     fn test_unreported_usage_consumes_reserved_estimate() {
         let hook = TokenBudgetHook::new(1_000);
+        let mut ctx = completion_ctx("abcdefghij");
         assert!(matches!(
-            hook.on_before_completion(&mut completion_ctx("abcdefghij")),
+            hook.on_before_completion(&mut ctx),
             CompletionAction::Continue
         ));
         let estimate = hook.reserved();
 
         let mut result = CompletionResult {
+            request_id: ctx.request_id,
             message: Message::ai("hi"),
             tokens_used: None,
         };

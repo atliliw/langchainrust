@@ -156,8 +156,8 @@ pub use feedback::{
 pub mod experience_runtime;
 #[cfg(feature = "experience")]
 pub use experience_runtime::{
-    render_experience_prompt, ExperienceAccess, ExperienceRuntime, ExperienceRuntimeError,
-    ExperienceUsageSink, InjectedExperience, UsageAuditMode,
+    render_experience_prompt, AgentExperiencePlanner, ExperienceAccess, ExperienceRuntime,
+    ExperienceRuntimeError, ExperienceUsageSink, InjectedExperience, UsageAuditMode,
 };
 
 /// 0.36.0: automatic candidate extraction from feedback (opt-in).
@@ -174,8 +174,9 @@ pub use experience_candidates::{
 pub mod experience_sharing;
 #[cfg(feature = "experience")]
 pub use experience_sharing::{
-    export_shared_jsonl, import_shared_jsonl, DenyAll, ShareAction, ShareAuthorizer, ShareError,
-    ShareImportSummary,
+    apply_shared_revocations, export_shared_jsonl, export_shared_jsonl_with_id,
+    export_shared_revocations, import_shared_jsonl, DenyAll, ShareAction, ShareAuthorizer,
+    ShareError, ShareImportSummary, ShareRevocation, ShareRevocationSummary,
 };
 
 /// 0.36.0: controlled experience memory (opt-in).
@@ -183,21 +184,23 @@ pub use experience_sharing::{
 pub use lc_memory::experience::{
     export_experience_jsonl, import_experience_jsonl, EvidenceRef, ExperienceDraft,
     ExperienceError, ExperienceImportSummary, ExperienceRecord, ExperienceScope, ExperienceState,
-    ExperienceStore, ExperienceUsage, FileExperienceStore, MemoryExperienceStore, SourceRef,
-    EXPERIENCE_SCHEMA_VERSION,
+    ExperienceStore, ExperienceUsage, ExperienceUsageState, FileExperienceStore,
+    MemoryExperienceStore, ShareRevocationKey, SourceRef, EXPERIENCE_SCHEMA_VERSION,
 };
 #[cfg(feature = "experience")]
-pub use lc_memory::experience_index::{ExperienceIndex, LexicalExperienceIndex};
+pub use lc_memory::experience_index::{
+    EmbeddingExperienceIndex, ExperienceIndex, LexicalExperienceIndex,
+};
 
 /// 0.36.0: offline controlled-experience experiments (opt-in).
 #[cfg(feature = "experiment")]
 pub mod experiment;
 #[cfg(feature = "experiment")]
 pub use experiment::{
-    compare_variants, CaseComparison, CaseResult, ExperimentAgent, ExperimentAgentFactory,
-    ExperimentCase, ExperimentGroup, ExperimentOutput, ExperimentPlan, ExperimentReport,
-    ExperimentRunner, ExperimentSplit, ExperimentVariant, VariantCaseChange, VariantCaseResult,
-    VariantReport,
+    compare_variants, CaseComparison, CaseResult, EnvironmentIsolation, ExperimentAgent,
+    ExperimentAgentFactory, ExperimentCase, ExperimentGroup, ExperimentOutput, ExperimentPlan,
+    ExperimentReport, ExperimentRunner, ExperimentSplit, ExperimentVariant, VariantCaseChange,
+    VariantCaseResult, VariantReport,
 };
 
 /// 0.36.0: from-run regression cases (opt-in).
@@ -216,8 +219,9 @@ pub use regression::{
 pub mod failure_compare;
 #[cfg(all(feature = "regression", feature = "branch"))]
 pub use failure_compare::{
-    compare_failure_variants, FailureComparisonError, FailureComparisonReport, FailureVariant,
-    FailureVariantReport, VariantRelation,
+    compare_failure_variants, compare_failure_variants_from_checkpoint, FactorStatus,
+    FailureCheckpoint, FailureComparisonError, FailureComparisonReport, FailureResumeVariant,
+    FailureVariant, FailureVariantReport, VariantRelation,
 };
 
 /// 0.36.0: checkpoint branches with managed workspace snapshots (opt-in).
@@ -232,7 +236,7 @@ pub use lc_agents::durable::{
     branch_state, EnvironmentError, EnvironmentSnapshot, LocalWorkspaceAdapter, SnapshotPolicy,
     SnapshotStorageUsage, ToolStateEntry,
 };
-pub use lc_agents::roles::{ModelLimits, RoleConfig, RoleConfigError, RoleModel};
+pub use lc_agents::roles::{ModelLimits, RoleConfig, RoleConfigError, RoleModel, RoleModelFactory};
 
 // T2-3 (0.27.0): feature-matrix export inventory. The facade gates 18 root/module exports
 // behind the following features (each is a real re-export in `lib.rs` — dropping a gate or
@@ -270,10 +274,11 @@ pub use agents::{
     consensus_score, group_chat_envelope, parse_group_chat_decision, parse_review_verdict,
     parse_supervisor_decision, review_envelope, supervisor_envelope, task_adapter,
     worker_failure_content, AdaptiveRAG, AdaptiveRAGError, AdaptiveRAGResult, AgentAction,
-    AgentBuilder, AgentError, AgentEventRunnable, AgentExecutor, AgentFinish, AgentOutput,
-    AgentRunnable, AgentStep, AgentStreamEvent, AgentTask, AllowAll, ApprovalDecision,
+    AgentBuilder, AgentError, AgentEventRunnable, AgentExecutor, AgentFinish, AgentHook,
+    AgentOutput, AgentRunnable, AgentStep, AgentStreamEvent, AgentTask, AllowAll, ApprovalDecision,
     ApprovalHandler, BaseAgent, BudgetConfig, BudgetExceeded, CRAGError, CRAGResult, Citation,
-    CorrectiveRAGAgent, DeepResearchAgent, DiscoveredStructure, ExecutorOrchestrator, FanOutFanIn,
+    CompletionAction, CompletionContext, CompletionId, CompletionResult, CorrectiveRAGAgent,
+    DeepResearchAgent, DiscoveredStructure, ExecutorOrchestrator, FanOutFanIn,
     FileGroupChatTranscriptStore, FileResumeStore, FunctionCallingAgent, GroupChat,
     GroupChatConfig, GroupChatDecision, GroupChatError, GroupChatResult, GroupChatTranscriptStore,
     GroupMessage, GroupMessageKind, GroupParticipant, HandoffManager, LatsAgent, LatsConfig,
