@@ -41,6 +41,7 @@ reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 async-trait = "0.1"
 futures-util = "0.3"
 schemars = "1.0"
@@ -97,7 +98,7 @@ a2a = ["dep:lc-a2a", "chains"]
 a2a-server = ["a2a", "lc-a2a/axum"]
 guardrails = ["dep:lc-guardrails"]
 chains = ["dep:lc-chains"]
-full = ["mcp", "a2a", "guardrails", "chains", "observability", "elasticsearch", "weaviate", "bedrock", "durable-eval", "feedback", "experience", "experiment", "regression", "branch", "catalog-pricing"]
+full = ["mcp", "a2a", "guardrails", "chains", "observability", "elasticsearch", "weaviate", "bedrock", "durable-eval", "feedback", "experience", "experiment", "regression", "branch", "collaboration", "catalog-pricing"]
 # 0.36.0: exact OpenAI/Anthropic model rates from the offline price catalog
 # before the substring table (fixes e.g. gpt-4.1-mini matching gpt-4.1).
 catalog-pricing = ["lc-callbacks/catalog-pricing"]
@@ -113,6 +114,8 @@ experiment = ["experience"]
 regression = ["durable-eval"]
 # 0.36.0: checkpoint branches with managed local workspace snapshots.
 branch = []
+# 0.37.0: planner/executor/evaluator collaboration template.
+collaboration = []
 qdrant-integration = ["qdrant-client", "lc-vector-stores/qdrant-integration"]
 mongodb-persistence = ["mongodb", "lc-memory/mongodb-persistence", "lc-vector-stores/mongodb-persistence", "lc-langgraph/mongodb-persistence"]
 redis-storage = ["redis", "lc-vector-stores/redis-storage"]
@@ -521,3 +524,8 @@ required-features = [
     "regression",
     "branch",
 ]
+
+[[example]]
+name = "collaboration_template"
+path = "examples/agent/collaboration_template.rs"
+required-features = ["collaboration"]

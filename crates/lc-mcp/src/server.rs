@@ -620,6 +620,7 @@ impl MCPServer {
             "skills/get" => self.handle_skills_get(req),
             "tasks/get" => self.handle_tasks_get(req).await,
             "tasks/cancel" => self.handle_tasks_cancel(req).await,
+            "tasks/update" => self.handle_tasks_update(req).await,
             _ => Self::method_not_found_response(req.id),
         }
     }
@@ -812,6 +813,35 @@ impl MCPServer {
         match provider.cancel_task(&id).await {
             Ok(cancelled) => Self::ok_response(req.id, json!({ "cancelled": cancelled })),
             Err(e) => Self::error_response(req.id, e),
+        }
+    }
+
+    /// `tasks/update` (2026-07-28 Tasks extension): sends `inputResponses` to a
+    /// task that reported `input_required`.
+    async fn handle_tasks_update(&self, req: MCPRequest) -> MCPResponse {
+        let provider = match &self.tasks {
+            Some(provider) => provider,
+            None => return Self::method_not_found_response(req.id),
+        };
+        let params = req.params.clone().unwrap_or(Value::Null);
+        let update: super::tasks::UpdateTaskParams = match serde_json::from_value(params) {
+            Ok(update) => update,
+            Err(error) => {
+                return Self::invalid_params_response(
+                    req.id,
+                    format!("invalid tasks/update params: {error}"),
+                )
+            }
+        };
+        match provider
+            .update_task_input(&update.id, &update.input_responses)
+            .await
+        {
+            Ok(result) => {
+                let value = serde_json::to_value(result).unwrap_or(Value::Null);
+                Self::ok_response(req.id, value)
+            }
+            Err(error) => Self::error_response(req.id, error),
         }
     }
 
@@ -1931,6 +1961,7 @@ mod tests {
                 status: TaskStatus {
                     state: TaskState::Completed,
                     reason: None,
+                    input_requests: Vec::new(),
                     extensions: None,
                 },
                 kind: "task".to_string(),
@@ -1950,6 +1981,19 @@ mod tests {
                 return Err(MCPError::invalid_params(format!("unknown task: {id}")));
             }
             Ok(true)
+        }
+        async fn update_task_input(
+            &self,
+            id: &str,
+            responses: &[crate::tasks::TaskInputResponse],
+        ) -> Result<TaskResponse, MCPError> {
+            if id != "t-1" {
+                return Err(MCPError::invalid_params(format!("unknown task: {id}")));
+            }
+            if responses.is_empty() {
+                return Err(MCPError::invalid_params("missing inputResponses"));
+            }
+            self.get_task(id).await
         }
     }
 
@@ -2061,6 +2105,39 @@ mod tests {
             .handle_request(MCPRequest::new(91, "tasks/get", Some(json!({"id": "t-1"}))))
             .await;
         assert!(resp.is_error());
+        assert_eq!(resp.error.unwrap().code, -32601);
+    }
+
+    #[tokio::test]
+    async fn test_tasks_update_registered_and_unregistered() {
+        let server = MCPServer::new().with_task_provider(Arc::new(MockTasks));
+        let resp = server
+            .handle_request(MCPRequest::new(
+                94,
+                "tasks/update",
+                Some(json!({
+                    "id": "t-1",
+                    "inputResponses": [{"request_id": "q1", "value": "full scope"}]
+                })),
+            ))
+            .await;
+        assert!(
+            !resp.is_error(),
+            "tasks/update should succeed: {:?}",
+            resp.error
+        );
+        let result: TaskResponse = serde_json::from_value(resp.result.unwrap()).unwrap();
+        assert_eq!(result.id, "t-1");
+        assert_eq!(result.status.state, TaskState::Completed);
+
+        let unregistered = MCPServer::new();
+        let resp = unregistered
+            .handle_request(MCPRequest::new(
+                95,
+                "tasks/update",
+                Some(json!({"id": "t-1", "inputResponses": []})),
+            ))
+            .await;
         assert_eq!(resp.error.unwrap().code, -32601);
     }
 

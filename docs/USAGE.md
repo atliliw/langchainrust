@@ -7439,6 +7439,84 @@ langchainrust = { version = "0.36", features = ["catalog-pricing"] }
 > 完整说明与限制：[book/src/experience-loop.md](../book/src/experience-loop.md)。
 > 迁移说明：[0.35 → 0.36](../book/src/migration/v0.35-to-v0.36.md)。
 
+### 10.8 长任务接手、可核验交付与交互（0.37.0）
+
+0.37 让长任务 Agent 在中断后安全接手，并在交付时给出可核验的结果。各模块默认保持关闭/增量：
+
+- **进度、控制与交接（F01）**：`lc-runtime` 从 journal + scheduler 重建进度
+  （`RunService::progress`、`progress_with_recovery`），支持 `pause` / `resume` /
+  `cancel`，协作式 pause 返回前持久化 `pause_requested`，重启后的 worker 会遵守该意图；并提供版本化 `HandoffRecord`（`FileHandoffStore`、`submit_handoff`）。
+  HTTP：`GET /v1/runs/{id}/progress|handoff`，`POST /v1/runs/{id}/pause|resume|cancel`。
+- **输入、报告与轨迹（F05/F06/F13）**：`POST /v1/runs/{id}/input`、
+  `GET|POST /v1/runs/{id}/report`（证据报告，内存或文件存储）、
+  `GET /v1/runs/{id}/trace|trace.txt|trace.html`（脱敏只读时间线；HTML 不含脚本与凭据）与 `POST /v1/runs/{id}/actions`（将回答、审批和操作核实分发到已配置存储）。
+  `TraceActionLog` 拒绝过期页面、重复提交和未授权调用；UI 与文本通道返回一致的结果和版本；trace version 为下一个 journal 序号，trace 会加载已配置的审批、操作和证据存储；action request id 记录到 journal，服务重启后重复提交仍保持幂等。
+  HTTP trace action 按 run 串行并在锁内重新读取最新 trace 校验版本；配置 `with_trace_owner(owner)` 时调用方必须通过 `with_trusted_actor_header` 指定的受信代理头提供匹配 owner 的身份（默认不信任客户端自带的 `x-run-actor`）。文件审批/操作/MCP 任务存储使用操作系统建议锁做跨进程 CAS，不再按时间抢锁。
+- **MCP Tasks（F02）**：`McpTaskCoordinator` 持久化任务绑定，将任务绑定到 tenant/service/run/step，并按请求 id 去重 `input_required` 响应；`lc-mcp` 增加 `tasks/update` 并兼容旧结果格式。远端更新失败会返回错误。
+- **远程操作（F03）**：发送前持久化意图和稳定操作 id；恢复重发前先持久化 `InFlight`，取消请求前先持久化取消意图；按句柄或业务 id 核实；仅在远端声明幂等时重发；
+  无法确认保持 `Unknown` / `NeedsReview`；所有权代次拒绝旧执行者写入。
+- **动态审批与凭据（F04）**：审批绑定租户、主体、动作、参数摘要、资源/策略版本与有效期；可选 `run_id` 关联 trace，消费后的幂等重放仍校验完整绑定和版本；文件型审批/操作/任务 CAS 存储的 create/replace 使用跨进程锁；执行策略取父子权限交集；凭据只存不透明引用、按需换取短期值，不落盘不序列化。
+- **业务验证与证据报告（F05）**：执行状态、工具结果、业务检查分开呈现
+  （`ExecutionState`、`CheckStatus`、`EvidenceConclusion`）；工具错误、旧版本、验证器异常、
+  缺失必选检查都不会被汇总为“已验证”；反序列化和 HTTP 报告会重新分类，`Unknown`/`Running` 执行保持不可验证，可选失败不会覆盖已验证的必选检查。
+- **A2A v1（F07）**：`A2AProgressView` 将 A2A 状态映射为共享的 `lc_core::AgentProgressPhase`
+  并保留原始 `TASK_STATE_*`；本地 run（`TaskProgress::to_common_view`）与 MCP
+  （`TaskStatus::progress_view`）使用同一共享进度行。v1.0.1 发现、委派、resubscribe 与跨租户检查见
+  `cargo test -p lc-a2a --features axum --test v1_conformance`；官方 `a2a-rs` SDK 互测已用
+  1.100.0 工具链执行：`cargo +1.100.0-x86_64-pc-windows-gnu test -p lc-a2a --features official-sdk --test official_sdk_interop`。
+- **Skills（F08，本地）**：`SKILL.md` SHA-256 内容 digest、权限声明与显式执行授权
+  （脚本需隔离环境；路径越界拒绝）。远程 Skills over MCP 尚未实现。
+- **可替换执行环境（F09）**：`lc_tools::execution_env::{ExecutionEnvironment,
+  LocalExecutionEnvironment, RemoteExecutionEnvironment, EnvironmentManager}`；
+  会话记录保存在环境之外，释放幂等且失败进入待清理，重连/重建校验 manifest 与工具状态，迁移检查列出阻塞项；本地 handle 必须解析到环境根目录内，命令超时会终止子进程，prepare 校验 requirements，SHA-256 manifest 记录 symlink 目标而不跟随。
+  本地后端是普通子进程，不声明 OS 沙箱能力。
+- **分层记忆与离线整理（F10）**：`lc_memory::{LayeredMemory, RunRecord, MemoryNote,
+  KnowledgeEntry}` 分离运行记录、笔记、带引用知识条目和预算注入；`consolidate` 幂等并标记冲突；
+  撤销来源立即阻断缓存/注入，重新验证后才恢复；审计日志与精确 scope 隔离禁止跨租户召回。
+- **可靠性评测与模型适配（F11）**：`lc_evaluation::aggregate_reliability` 对完整组报告
+  `pass@k` 与 `pass^k`（缺失/基础设施失败组单列并另给端到端比例）；`ReliabilityRunner`
+  为每次 trial attempt 在全新隔离工作目录中执行 `(task, group) × k` 次独立试验并比较两个及以上配置，`report.trials`
+  保留每条 trial 的轨迹引用、配置指纹、资源限制、trial 内重试与基础设施失败；
+  `lc_providers::select_role_model` 解析按角色的选项，必需选项不支持则报错，可选回退记录
+  请求值与实际值（fast mode 当前无 provider 映射，始终作为显式回退/必需报错），并记录计费依据；
+  `apply_to_openai_config` / `apply_to_anthropic_config` 只把已接受选项写入 provider 配置。
+- **协作模板（F12，feature `collaboration`）**：可选的规划者/执行者/独立评估者循环，
+  原子化并发发布版本化文件交接（`FileHandoffStore`），宿主只能收紧计划，SHA-256 摘要与独立评估者检查产物，
+  超预算/超返工次数停止，`compare_with_single` 对比单 Agent 与三角色的质量/耗时/费用。
+  可运行示例：`cargo run -p langchainrust --features collaboration --example collaboration_template`。
+
+无密钥可运行示例（模拟结果，不依赖 provider key）：
+
+```bash
+# 长任务：进度、输入、暂停/继续/取消、报告、交接、重启恢复，以及目标变更
+# （旧版本报告不可验证、旧审批失效，需重新检查与重新审批）
+cargo run -p lc-runtime --example long_running_task
+# 数据位置：示例打印的临时目录下 journal/、reports/、handoffs/，退出时自动清理。
+
+# 只读轨迹页面 + 文本入口 + 交互表单（127.0.0.1:8098）
+cargo run -p lc-runtime --example mcp_apps_trace
+curl -s http://127.0.0.1:8098/trace.txt
+
+# 协作模板：接受、伪造成功拒绝、单 Agent 与三角色对照、预算停止
+cargo run -p langchainrust --features collaboration --example collaboration_template
+```
+
+可选真实模型演示（指标与模拟示例分开，无 provider 环境时打印说明并成功退出）：
+
+```bash
+# 设置 OPENAI_API_KEY（或其他 provider 变量）；可选预算/价格估计：
+# LC_DEMO_MAX_TOKENS=2000 LC_DEMO_INPUT_PRICE_PER_M=... LC_DEMO_OUTPUT_PRICE_PER_M=...
+cargo run -p lc-runtime --example long_task_real_model
+```
+
+真实模型演示为可选且分开报告：由宿主自行配置 provider 与预算，以供应商实际计费依据为准；
+模拟示例的指标不能与真实模型运行直接比较。
+
+- **已知边界**：F03/F04 目前通过公开 API 与宿主适配器使用，尚未自动接入 `AgentExecutor`
+  全路径；F02 依赖远端幂等契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行，不在默认 MSRV 构建中编译；
+  F08 远程 Skills over MCP 未实现；F11 fast mode 无 provider 请求映射，模型/人工校准沿用
+  `judge_reliability` 未与 runner 自动串联；F13 示例为 MCP Apps 风格 HTTP 页面，未接入协议资源封装。
+
 ---
 
 ## 附录

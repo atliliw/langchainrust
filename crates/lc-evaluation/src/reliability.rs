@@ -1,0 +1,1615 @@
+//! Reliability evaluation across repeated independent trials (0.37.0 F11).
+//!
+//! A reliability plan fixes the number of independent trials `k`, the binary
+//! pass threshold, and the expected `(task, group)` pairs *before* any result
+//! is observed. Two ratios are reported side by side:
+//!
+//! - `pass@k`: at least one of the `k` independent trials passed;
+//! - `pass^k`: all `k` independent trials passed.
+//!
+//! Retries inside one trial are recorded on the trial but never counted as
+//! additional independent trials. Incomplete groups (fewer than `k` trials) and
+//! groups with an infrastructure failure are excluded from the primary ratios
+//! and listed separately. An end-to-end ratio that counts them as failures is
+//! reported alongside, with the denominator stated explicitly.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+/// Resource limits attached to a trial/group, recorded for traceability.
+///
+/// Enforcement: [`ReliabilityRunner`] enforces `max_duration_ms` per trial
+/// attempt with a timeout (a timeout is retryable and is recorded as an
+/// infrastructure failure once retries are exhausted).
+/// `max_tokens`, `max_cost_usd` and `max_memory_mb` are passed to the agent via
+/// [`TrialSpec::resource_limits`] and are advisory: the agent must honor them
+/// and report usage/errors itself. `max_concurrency` is also advisory; the
+/// runner currently executes trials sequentially (concurrency 1), so it never
+/// exceeds a declared limit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrialResourceLimits {
+    /// Wall-clock limit per trial attempt, in milliseconds (enforced by
+    /// [`ReliabilityRunner`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
+    /// Token limit per trial (advisory; the agent must honor it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// Cost limit per trial, in USD (advisory; the agent must honor it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    /// Memory limit per trial, in MB (advisory; the agent must honor it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
+    /// Maximum concurrent trials (advisory; the runner currently runs
+    /// sequentially, which never exceeds a declared limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
+}
+
+impl TrialResourceLimits {
+    /// Creates empty limits.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the wall-clock limit.
+    pub fn with_max_duration_ms(mut self, max_duration_ms: u64) -> Self {
+        self.max_duration_ms = Some(max_duration_ms);
+        self
+    }
+
+    /// Sets the token limit.
+    pub fn with_max_tokens(mut self, max_tokens: u64) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// Sets the cost limit.
+    pub fn with_max_cost_usd(mut self, max_cost_usd: f64) -> Self {
+        self.max_cost_usd = Some(max_cost_usd);
+        self
+    }
+
+    /// Sets the memory limit.
+    pub fn with_max_memory_mb(mut self, max_memory_mb: u64) -> Self {
+        self.max_memory_mb = Some(max_memory_mb);
+        self
+    }
+
+    /// Sets the maximum concurrency.
+    pub fn with_max_concurrency(mut self, max_concurrency: u32) -> Self {
+        self.max_concurrency = Some(max_concurrency);
+        self
+    }
+}
+
+/// How a trial verdict was produced.
+///
+/// Model judges should carry their version so human calibration records can be
+/// related to the exact judge that was used. Calibration statistics live in
+/// [`crate::judge_reliability`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JudgementSource {
+    /// Deterministic code assertion.
+    Code,
+    /// Model judge with its identifier and version.
+    ModelJudge {
+        /// Judge model identifier.
+        judge: String,
+        /// Judge prompt/version identifier.
+        version: String,
+    },
+    /// Human reviewer.
+    Human {
+        /// Reviewer identifier.
+        reviewer: String,
+    },
+}
+
+/// One independent trial result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrialResult {
+    /// Task id.
+    pub task_id: String,
+    /// Configuration/group id (for example a model or prompt variant).
+    pub group_id: String,
+    /// Zero-based independent trial index, `0..k`.
+    pub trial_index: usize,
+    /// Binary pass verdict from the judge when no score threshold applies.
+    pub passed: bool,
+    /// Optional partial score in `0.0..=1.0`. When present it is compared with
+    /// the plan's `pass_threshold` for the binary verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    /// Infrastructure failure (timeout, provider outage, sandbox failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra_error: Option<String>,
+    /// Wall-clock latency of the trial in milliseconds, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    /// Known cost of the trial in USD. `None` means unknown and is reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Retries performed inside this trial. They do not create new trials.
+    #[serde(default)]
+    pub retries: u32,
+    /// Who/what judged the trial.
+    pub source: JudgementSource,
+    /// Optional reference to the trace/run produced by the trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_ref: Option<String>,
+    /// Optional effective configuration fingerprint (model, options, hardware).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<String>,
+    /// Effective resource limits applied to this trial, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_limits: Option<TrialResourceLimits>,
+}
+
+impl TrialResult {
+    /// Creates a trial result with the required identity fields.
+    pub fn new(
+        task_id: impl Into<String>,
+        group_id: impl Into<String>,
+        trial_index: usize,
+        passed: bool,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            group_id: group_id.into(),
+            trial_index,
+            passed,
+            score: None,
+            infra_error: None,
+            latency_ms: None,
+            cost_usd: None,
+            retries: 0,
+            source: JudgementSource::Code,
+            trace_ref: None,
+            config_fingerprint: None,
+            resource_limits: None,
+        }
+    }
+
+    /// Attaches a partial score.
+    pub fn with_score(mut self, score: f64) -> Self {
+        self.score = Some(score);
+        self
+    }
+
+    /// Marks the trial as an infrastructure failure.
+    pub fn with_infra_error(mut self, error: impl Into<String>) -> Self {
+        self.infra_error = Some(error.into());
+        self
+    }
+
+    /// Records trial latency.
+    pub fn with_latency_ms(mut self, latency_ms: u64) -> Self {
+        self.latency_ms = Some(latency_ms);
+        self
+    }
+
+    /// Records trial cost.
+    pub fn with_cost_usd(mut self, cost_usd: f64) -> Self {
+        self.cost_usd = Some(cost_usd);
+        self
+    }
+
+    /// Records in-trial retries (never counted as independent trials).
+    pub fn with_retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self
+    }
+
+    /// Sets the judgement source.
+    pub fn with_source(mut self, source: JudgementSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Records the trace reference for this trial.
+    pub fn with_trace_ref(mut self, trace_ref: impl Into<String>) -> Self {
+        self.trace_ref = Some(trace_ref.into());
+        self
+    }
+
+    /// Records the effective configuration fingerprint.
+    pub fn with_config_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.config_fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    /// Records the effective resource limits applied to this trial.
+    pub fn with_resource_limits(mut self, limits: TrialResourceLimits) -> Self {
+        self.resource_limits = Some(limits);
+        self
+    }
+
+    fn effective_passed(&self, threshold: f64) -> bool {
+        if self.infra_error.is_some() {
+            return false;
+        }
+        match self.score {
+            Some(score) => score >= threshold,
+            None => self.passed,
+        }
+    }
+}
+
+/// One expected `(task, group)` cell in a reliability plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskGroupSpec {
+    /// Task id.
+    pub task_id: String,
+    /// Group/configuration id.
+    pub group_id: String,
+    /// Optional configuration fingerprint expected for this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<String>,
+}
+
+impl TaskGroupSpec {
+    /// Creates a group spec.
+    pub fn new(task_id: impl Into<String>, group_id: impl Into<String>) -> Self {
+        Self {
+            task_id: task_id.into(),
+            group_id: group_id.into(),
+            config_fingerprint: None,
+        }
+    }
+}
+
+/// Reliability plan fixed before running trials.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReliabilityPlan {
+    /// Number of independent trials per `(task, group)`.
+    pub k: usize,
+    /// Fixed binary pass threshold for partial scores.
+    pub pass_threshold: f64,
+    /// Expected `(task, group)` pairs.
+    pub groups: Vec<TaskGroupSpec>,
+}
+
+impl ReliabilityPlan {
+    /// Builds a plan with the default binary threshold of `1.0`.
+    pub fn new(k: usize, groups: Vec<TaskGroupSpec>) -> Result<Self, ReliabilityError> {
+        if k == 0 {
+            return Err(ReliabilityError::InvalidK);
+        }
+        let unique: BTreeSet<(&str, &str)> = groups
+            .iter()
+            .map(|group| (group.task_id.as_str(), group.group_id.as_str()))
+            .collect();
+        if unique.len() != groups.len() {
+            return Err(ReliabilityError::DuplicateGroup);
+        }
+        Ok(Self {
+            k,
+            pass_threshold: 1.0,
+            groups,
+        })
+    }
+
+    /// Sets the binary pass threshold applied to partial scores.
+    pub fn with_pass_threshold(mut self, threshold: f64) -> Result<Self, ReliabilityError> {
+        if !(0.0..=1.0).contains(&threshold) || threshold.is_nan() {
+            return Err(ReliabilityError::InvalidThreshold(threshold));
+        }
+        self.pass_threshold = threshold;
+        Ok(self)
+    }
+}
+
+/// Reliability aggregation errors.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ReliabilityError {
+    /// `k` must be at least 1.
+    #[error("k must be at least 1")]
+    InvalidK,
+    /// Pass threshold must be within `0.0..=1.0`.
+    #[error("pass threshold {0} must be within 0.0..=1.0")]
+    InvalidThreshold(f64),
+    /// The plan lists the same `(task, group)` twice.
+    #[error("plan contains a duplicate (task, group) pair")]
+    DuplicateGroup,
+    /// Two trials share the same `(task, group, trial_index)`.
+    #[error("duplicate trial {trial_index} for task '{task_id}' group '{group_id}'")]
+    DuplicateTrial {
+        /// Task id.
+        task_id: String,
+        /// Group id.
+        group_id: String,
+        /// Duplicated trial index.
+        trial_index: usize,
+    },
+    /// A trial index is outside `0..k`.
+    #[error("trial index {trial_index} is outside 0..{k}")]
+    TrialIndexOutOfRange {
+        /// Offending index.
+        trial_index: usize,
+        /// Planned number of trials.
+        k: usize,
+    },
+    /// A trial references a `(task, group)` that the plan did not declare.
+    #[error("trial for undeclared group task '{task_id}' group '{group_id}'")]
+    UndeclaredGroup {
+        /// Task id.
+        task_id: String,
+        /// Group id.
+        group_id: String,
+    },
+    /// A partial score is outside `0.0..=1.0`.
+    #[error("trial score {0} must be within 0.0..=1.0")]
+    InvalidScore(f64),
+    /// A planned task id has no task definition.
+    #[error("task '{0}' is declared in the plan but missing from the task list")]
+    MissingTask(String),
+    /// Two task definitions share the same task id.
+    #[error("duplicate task definition for task '{0}'")]
+    DuplicateTask(String),
+    /// A planned group id has no group configuration.
+    #[error("group '{0}' is declared in the plan but has no ReliabilityGroupConfig")]
+    MissingGroupConfig(String),
+    /// A group configuration is declared twice.
+    #[error("duplicate ReliabilityGroupConfig for group '{0}'")]
+    DuplicateGroupConfig(String),
+    /// Creating or cleaning an isolated trial workspace failed.
+    #[error("trial workspace error: {0}")]
+    Workspace(String),
+}
+
+/// Aggregated result for one `(task, group)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupReport {
+    /// Task id.
+    pub task_id: String,
+    /// Group id.
+    pub group_id: String,
+    /// Expected number of trials (`k`).
+    pub expected_trials: usize,
+    /// Observed trials.
+    pub observed_trials: usize,
+    /// Effective passed trials.
+    pub passed_trials: usize,
+    /// Trials with an infrastructure failure.
+    pub infra_failed_trials: usize,
+    /// Whether the group has exactly `k` trials and no infrastructure failure.
+    pub complete: bool,
+    /// `pass@k` for a complete group (`Some(true/false)`), otherwise `None`.
+    pub pass_at_k: Option<bool>,
+    /// `pass^k` for a complete group (`Some(true/false)`), otherwise `None`.
+    pub pass_pow_k: Option<bool>,
+    /// Mean partial score over trials that reported one.
+    pub mean_score: Option<f64>,
+    /// Mean latency over trials that reported it.
+    pub mean_latency_ms: Option<u64>,
+    /// Total cost when every observed trial reported a cost.
+    pub total_cost_usd: Option<f64>,
+    /// Number of observed trials whose cost is unknown.
+    pub unknown_cost_trials: usize,
+    /// Sum of in-trial retries (informational only).
+    pub total_retries: u32,
+}
+
+/// Reliability report over a whole plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrialReliabilityReport {
+    /// Planned independent trials per group.
+    pub k: usize,
+    /// Binary pass threshold.
+    pub pass_threshold: f64,
+    /// Per-group reports in plan order.
+    pub groups: Vec<GroupReport>,
+    /// Planned group count.
+    pub expected_groups: usize,
+    /// Groups included in the primary denominators.
+    pub complete_groups: usize,
+    /// `pass@k` over complete groups.
+    pub pass_at_k: Option<f64>,
+    /// `pass^k` over complete groups.
+    pub pass_pow_k: Option<f64>,
+    /// End-to-end `pass@k`: missing/infra groups count as failures.
+    pub e2e_pass_at_k: Option<f64>,
+    /// End-to-end `pass^k`: missing/infra groups count as failures.
+    pub e2e_pass_pow_k: Option<f64>,
+    /// Mean partial score across all trials that reported one.
+    pub mean_partial_score: Option<f64>,
+    /// Total observed trials.
+    pub total_trials: usize,
+    /// Total cost when every observed trial reported one.
+    pub total_cost_usd: Option<f64>,
+    /// Observed trials whose cost is unknown.
+    pub unknown_cost_trials: usize,
+    /// Mean latency across trials that reported it.
+    pub mean_latency_ms: Option<u64>,
+    /// Explicit caveats for missing data, infra failures and denominators.
+    pub caveats: Vec<String>,
+    /// Individual trial results, so every aggregate traces back to a single
+    /// trial (trace reference, retries, resource limits and configuration).
+    #[serde(default)]
+    pub trials: Vec<TrialResult>,
+}
+
+impl TrialReliabilityReport {
+    /// Single-line textual summary suitable for logs.
+    pub fn summary_line(&self) -> String {
+        let ratio = |value: Option<f64>| {
+            value.map_or_else(|| "n/a".to_string(), |value| format!("{value:.3}"))
+        };
+        format!(
+            "reliability k={} pass@k={} pass^k={} e2e_pass@k={} e2e_pass^k={} complete_groups={}/{} trials={}",
+            self.k,
+            ratio(self.pass_at_k),
+            ratio(self.pass_pow_k),
+            ratio(self.e2e_pass_at_k),
+            ratio(self.e2e_pass_pow_k),
+            self.complete_groups,
+            self.expected_groups,
+            self.total_trials,
+        )
+    }
+
+    /// Renders the report as a Markdown table plus caveats.
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::from(
+            "| Task | Group | Trials | Passed | Infra | pass@k | pass^k | Mean score | Mean latency (ms) | Cost (USD) |\n\
+             |---|---|---|---|---|---|---|---|---|---|\n",
+        );
+        for group in &self.groups {
+            let bool_cell = |value: Option<bool>| match value {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "n/a",
+            };
+            let number_cell = |value: Option<f64>| {
+                value.map_or_else(|| "n/a".to_string(), |value| format!("{value:.3}"))
+            };
+            let cost = match group.total_cost_usd {
+                Some(cost) => format!("{cost:.4}"),
+                None if group.unknown_cost_trials > 0 => {
+                    format!("unknown ({} trials)", group.unknown_cost_trials)
+                }
+                None => "n/a".to_string(),
+            };
+            out.push_str(&format!(
+                "| {} | {} | {}/{} | {} | {} | {} | {} | {} | {} | {} |\n",
+                group.task_id,
+                group.group_id,
+                group.observed_trials,
+                group.expected_trials,
+                group.passed_trials,
+                group.infra_failed_trials,
+                bool_cell(group.pass_at_k),
+                bool_cell(group.pass_pow_k),
+                number_cell(group.mean_score),
+                group
+                    .mean_latency_ms
+                    .map_or_else(|| "n/a".to_string(), |value| value.to_string()),
+                cost,
+            ));
+        }
+        out.push('\n');
+        out.push_str(&self.summary_line());
+        out.push('\n');
+        for caveat in &self.caveats {
+            out.push_str(&format!("- {caveat}\n"));
+        }
+        out
+    }
+}
+
+/// Aggregates trial results according to a pre-declared reliability plan.
+pub fn aggregate_reliability(
+    plan: &ReliabilityPlan,
+    trials: &[TrialResult],
+) -> Result<TrialReliabilityReport, ReliabilityError> {
+    if plan.k == 0 {
+        return Err(ReliabilityError::InvalidK);
+    }
+    if !(0.0..=1.0).contains(&plan.pass_threshold) || plan.pass_threshold.is_nan() {
+        return Err(ReliabilityError::InvalidThreshold(plan.pass_threshold));
+    }
+    let planned: BTreeSet<(String, String)> = plan
+        .groups
+        .iter()
+        .map(|group| (group.task_id.clone(), group.group_id.clone()))
+        .collect();
+    let mut buckets: BTreeMap<(String, String), Vec<&TrialResult>> = BTreeMap::new();
+    let mut seen: BTreeSet<(String, String, usize)> = BTreeSet::new();
+    for trial in trials {
+        if trial.trial_index >= plan.k {
+            return Err(ReliabilityError::TrialIndexOutOfRange {
+                trial_index: trial.trial_index,
+                k: plan.k,
+            });
+        }
+        if let Some(score) = trial.score {
+            if !(0.0..=1.0).contains(&score) || score.is_nan() {
+                return Err(ReliabilityError::InvalidScore(score));
+            }
+        }
+        let key = (trial.task_id.clone(), trial.group_id.clone());
+        if !planned.contains(&key) {
+            return Err(ReliabilityError::UndeclaredGroup {
+                task_id: trial.task_id.clone(),
+                group_id: trial.group_id.clone(),
+            });
+        }
+        if !seen.insert((key.0.clone(), key.1.clone(), trial.trial_index)) {
+            return Err(ReliabilityError::DuplicateTrial {
+                task_id: trial.task_id.clone(),
+                group_id: trial.group_id.clone(),
+                trial_index: trial.trial_index,
+            });
+        }
+        buckets.entry(key).or_default().push(trial);
+    }
+
+    let mut groups = Vec::with_capacity(plan.groups.len());
+    let mut complete_groups = 0usize;
+    let mut pass_at_k_hits = 0usize;
+    let mut pass_pow_k_hits = 0usize;
+    let mut e2e_pass_at_k_hits = 0usize;
+    let mut e2e_pass_pow_k_hits = 0usize;
+    let mut missing_groups = Vec::new();
+    let mut infra_groups = Vec::new();
+    let mut score_sum = 0.0f64;
+    let mut score_count = 0usize;
+    let mut latency_sum = 0u128;
+    let mut latency_count = 0usize;
+    let mut total_cost = 0.0f64;
+    let mut total_cost_known = true;
+    let mut unknown_cost_trials = 0usize;
+    let mut total_trials = 0usize;
+
+    for spec in &plan.groups {
+        let key = (spec.task_id.clone(), spec.group_id.clone());
+        let observed = buckets.remove(&key).unwrap_or_default();
+        let observed_trials = observed.len();
+        total_trials += observed_trials;
+        let passed_trials = observed
+            .iter()
+            .filter(|trial| trial.effective_passed(plan.pass_threshold))
+            .count();
+        let infra_failed_trials = observed
+            .iter()
+            .filter(|trial| trial.infra_error.is_some())
+            .count();
+        let complete = observed_trials == plan.k && infra_failed_trials == 0;
+        let group_scores: Vec<f64> = observed.iter().filter_map(|trial| trial.score).collect();
+        let mean_score = if group_scores.is_empty() {
+            None
+        } else {
+            Some(group_scores.iter().sum::<f64>() / group_scores.len() as f64)
+        };
+        let latencies: Vec<u64> = observed
+            .iter()
+            .filter_map(|trial| trial.latency_ms)
+            .collect();
+        let mean_latency_ms = if latencies.is_empty() {
+            None
+        } else {
+            Some(
+                (latencies.iter().map(|value| *value as u128).sum::<u128>()
+                    / latencies.len() as u128) as u64,
+            )
+        };
+        let mut group_cost = 0.0f64;
+        let mut group_unknown_cost = 0usize;
+        for trial in &observed {
+            match trial.cost_usd {
+                Some(cost) => {
+                    group_cost += cost;
+                    total_cost += cost;
+                }
+                None => {
+                    group_unknown_cost += 1;
+                    unknown_cost_trials += 1;
+                    total_cost_known = false;
+                }
+            }
+        }
+        let group_total_cost = if observed_trials > 0 && group_unknown_cost == 0 {
+            Some(group_cost)
+        } else {
+            None
+        };
+        let (pass_at_k, pass_pow_k) = if complete {
+            (Some(passed_trials >= 1), Some(passed_trials == plan.k))
+        } else {
+            (None, None)
+        };
+        if complete {
+            complete_groups += 1;
+            if passed_trials >= 1 {
+                pass_at_k_hits += 1;
+                e2e_pass_at_k_hits += 1;
+            }
+            if passed_trials == plan.k {
+                pass_pow_k_hits += 1;
+                e2e_pass_pow_k_hits += 1;
+            }
+        } else if observed_trials < plan.k {
+            missing_groups.push(format!("{}/{}", spec.task_id, spec.group_id));
+        } else {
+            // Complete in count but contaminated by infrastructure failures.
+            infra_groups.push(format!("{}/{}", spec.task_id, spec.group_id));
+        }
+        for trial in &observed {
+            if let Some(score) = trial.score {
+                score_sum += score;
+                score_count += 1;
+            }
+            if let Some(latency) = trial.latency_ms {
+                latency_sum += latency as u128;
+                latency_count += 1;
+            }
+        }
+        groups.push(GroupReport {
+            task_id: spec.task_id.clone(),
+            group_id: spec.group_id.clone(),
+            expected_trials: plan.k,
+            observed_trials,
+            passed_trials,
+            infra_failed_trials,
+            complete,
+            pass_at_k,
+            pass_pow_k,
+            mean_score,
+            mean_latency_ms,
+            total_cost_usd: group_total_cost,
+            unknown_cost_trials: group_unknown_cost,
+            total_retries: observed.iter().map(|trial| trial.retries).sum(),
+        });
+    }
+
+    let expected_groups = plan.groups.len();
+    let ratio = |hits: usize, denominator: usize| -> Option<f64> {
+        if denominator == 0 {
+            None
+        } else {
+            Some(hits as f64 / denominator as f64)
+        }
+    };
+    let pass_at_k = ratio(pass_at_k_hits, complete_groups);
+    let pass_pow_k = ratio(pass_pow_k_hits, complete_groups);
+    // End-to-end: every planned group contributes to the denominator; missing
+    // or infrastructure-contaminated groups cannot contribute a pass.
+    let e2e_pass_at_k = ratio(e2e_pass_at_k_hits, expected_groups);
+    let e2e_pass_pow_k = ratio(e2e_pass_pow_k_hits, expected_groups);
+
+    let mut caveats = Vec::new();
+    if complete_groups == 0 && expected_groups > 0 {
+        caveats.push(
+            "no complete group without infrastructure failures; pass@k and pass^k are not available"
+                .to_string(),
+        );
+    }
+    if !missing_groups.is_empty() {
+        caveats.push(format!(
+            "incomplete groups excluded from pass@k/pass^k: {}",
+            missing_groups.join(", ")
+        ));
+    }
+    if !infra_groups.is_empty() {
+        caveats.push(format!(
+            "infrastructure failures excluded from pass@k/pass^k: {}",
+            infra_groups.join(", ")
+        ));
+    }
+    if e2e_pass_at_k.is_some() {
+        caveats.push(format!(
+            "end-to-end ratios use all {expected_groups} planned groups as the denominator and count missing or infrastructure-failed groups as failures"
+        ));
+    }
+    if unknown_cost_trials > 0 {
+        caveats.push(format!(
+            "{unknown_cost_trials} trial(s) reported unknown cost; total cost is not shown"
+        ));
+    }
+    if trials.iter().any(|trial| trial.retries > 0) {
+        caveats.push(
+            "in-trial retries are recorded but never counted as independent trials".to_string(),
+        );
+    }
+
+    Ok(TrialReliabilityReport {
+        k: plan.k,
+        pass_threshold: plan.pass_threshold,
+        groups,
+        expected_groups,
+        complete_groups,
+        pass_at_k,
+        pass_pow_k,
+        e2e_pass_at_k,
+        e2e_pass_pow_k,
+        mean_partial_score: if score_count == 0 {
+            None
+        } else {
+            Some(score_sum / score_count as f64)
+        },
+        total_trials,
+        total_cost_usd: if total_cost_known && total_trials > 0 {
+            Some(total_cost)
+        } else {
+            None
+        },
+        unknown_cost_trials,
+        mean_latency_ms: if latency_count == 0 {
+            None
+        } else {
+            Some((latency_sum / latency_count as u128) as u64)
+        },
+        caveats,
+        trials: trials.to_vec(),
+    })
+}
+
+/// One task executed by a reliability trial.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReliabilityTask {
+    /// Task id (must match the plan's `task_id`).
+    pub task_id: String,
+    /// Task input/prompt.
+    pub input: String,
+}
+
+impl ReliabilityTask {
+    /// Creates a task.
+    pub fn new(task_id: impl Into<String>, input: impl Into<String>) -> Self {
+        Self {
+            task_id: task_id.into(),
+            input: input.into(),
+        }
+    }
+}
+
+/// Per-group configuration and limits used by [`ReliabilityRunner`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReliabilityGroupConfig {
+    /// Group/config id (for example `baseline` or `candidate`).
+    pub group_id: String,
+    /// Effective configuration fingerprint recorded with every trial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<String>,
+    /// Resource limits recorded with every trial.
+    #[serde(default)]
+    pub resource_limits: TrialResourceLimits,
+    /// Retries allowed *inside* one trial (never counted as independent trials).
+    #[serde(default)]
+    pub max_retries: u32,
+}
+
+impl ReliabilityGroupConfig {
+    /// Creates a group configuration.
+    pub fn new(group_id: impl Into<String>) -> Self {
+        Self {
+            group_id: group_id.into(),
+            config_fingerprint: None,
+            resource_limits: TrialResourceLimits::default(),
+            max_retries: 0,
+        }
+    }
+
+    /// Sets the configuration fingerprint.
+    pub fn with_config_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.config_fingerprint = Some(fingerprint.into());
+        self
+    }
+
+    /// Sets the resource limits.
+    pub fn with_resource_limits(mut self, limits: TrialResourceLimits) -> Self {
+        self.resource_limits = limits;
+        self
+    }
+
+    /// Sets the number of retries allowed inside one trial.
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+}
+
+/// Input passed to [`ReliabilityAgent::run_trial`] for one independent trial.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrialSpec {
+    /// Task id.
+    pub task_id: String,
+    /// Task input.
+    pub input: String,
+    /// Group/config id.
+    pub group_id: String,
+    /// Effective configuration fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_fingerprint: Option<String>,
+    /// Zero-based independent trial index.
+    pub trial_index: usize,
+    /// Zero-based attempt inside this trial (only `> 0` after a retry).
+    pub attempt: u32,
+    /// Fresh isolated workspace directory for this trial/attempt.
+    pub workspace: PathBuf,
+    /// Resource limits the agent should respect for this trial.
+    pub resource_limits: TrialResourceLimits,
+}
+
+/// Output of one trial attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrialRunOutput {
+    /// Binary pass verdict.
+    pub passed: bool,
+    /// Optional partial score in `0.0..=1.0`.
+    pub score: Option<f64>,
+    /// Cost in USD, when known.
+    pub cost_usd: Option<f64>,
+    /// Latency in milliseconds, when known.
+    pub latency_ms: Option<u64>,
+    /// Trace reference for this attempt.
+    pub trace_ref: Option<String>,
+    /// Judgement source.
+    pub source: JudgementSource,
+}
+
+impl TrialRunOutput {
+    /// Creates a passed/failed output.
+    pub fn new(passed: bool) -> Self {
+        Self {
+            passed,
+            score: None,
+            cost_usd: None,
+            latency_ms: None,
+            trace_ref: None,
+            source: JudgementSource::Code,
+        }
+    }
+
+    /// Attaches a partial score.
+    pub fn with_score(mut self, score: f64) -> Self {
+        self.score = Some(score);
+        self
+    }
+
+    /// Records cost.
+    pub fn with_cost_usd(mut self, cost_usd: f64) -> Self {
+        self.cost_usd = Some(cost_usd);
+        self
+    }
+
+    /// Records latency.
+    pub fn with_latency_ms(mut self, latency_ms: u64) -> Self {
+        self.latency_ms = Some(latency_ms);
+        self
+    }
+
+    /// Records the trace reference.
+    pub fn with_trace_ref(mut self, trace_ref: impl Into<String>) -> Self {
+        self.trace_ref = Some(trace_ref.into());
+        self
+    }
+
+    /// Sets the judgement source.
+    pub fn with_source(mut self, source: JudgementSource) -> Self {
+        self.source = source;
+        self
+    }
+}
+
+/// Executes one trial in a caller-owned isolated environment. An `Err` is an
+/// infrastructure failure and is retried up to the group's `max_retries`.
+#[async_trait]
+pub trait ReliabilityAgent: Send + Sync {
+    /// Runs one trial attempt. The workspace is a fresh directory dedicated to
+    /// this task/group/trial and must not be shared with other trials.
+    async fn run_trial(&self, spec: &TrialSpec) -> Result<TrialRunOutput, String>;
+}
+
+fn sanitize_component(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "unnamed".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Runs a [`ReliabilityPlan`] in isolated workspaces and aggregates the results.
+/// It is the executable counterpart to [`aggregate_reliability`]: every trial
+/// attempt runs in a fresh workspace, in-trial retries are recorded without
+/// changing the independent trial count, infrastructure failures are captured
+/// as `infra_error`, and each trial keeps its trace reference, configuration
+/// fingerprint and resource limits.
+///
+/// Resource-limit enforcement: `max_duration_ms` is enforced per trial attempt
+/// by wrapping [`ReliabilityAgent::run_trial`] in `tokio::time::timeout`; a
+/// timeout counts as a failed attempt (retried up to `max_retries`, then
+/// recorded as an infrastructure failure). `max_tokens`, `max_cost_usd`,
+/// `max_memory_mb` and `max_concurrency` are passed to the agent as advisory
+/// declarations; the runner executes trials sequentially.
+pub struct ReliabilityRunner {
+    plan: ReliabilityPlan,
+    groups: Vec<ReliabilityGroupConfig>,
+    agent: Arc<dyn ReliabilityAgent>,
+    workspace_root: PathBuf,
+}
+
+impl ReliabilityRunner {
+    /// Builds a runner. Every group referenced by the plan must have a
+    /// [`ReliabilityGroupConfig`].
+    pub fn new(
+        plan: ReliabilityPlan,
+        groups: Vec<ReliabilityGroupConfig>,
+        agent: Arc<dyn ReliabilityAgent>,
+        workspace_root: impl Into<PathBuf>,
+    ) -> Result<Self, ReliabilityError> {
+        let mut configured = BTreeSet::new();
+        for group in &groups {
+            if !configured.insert(group.group_id.clone()) {
+                return Err(ReliabilityError::DuplicateGroupConfig(
+                    group.group_id.clone(),
+                ));
+            }
+        }
+        for spec in &plan.groups {
+            if !configured.contains(&spec.group_id) {
+                return Err(ReliabilityError::MissingGroupConfig(spec.group_id.clone()));
+            }
+        }
+        Ok(Self {
+            plan,
+            groups,
+            agent,
+            workspace_root: workspace_root.into(),
+        })
+    }
+
+    /// Executes all planned `(task, group) × k` independent trials.
+    pub async fn run(
+        &self,
+        tasks: &[ReliabilityTask],
+    ) -> Result<TrialReliabilityReport, ReliabilityError> {
+        let mut by_task: BTreeMap<&str, &ReliabilityTask> = BTreeMap::new();
+        for task in tasks {
+            if by_task.insert(task.task_id.as_str(), task).is_some() {
+                return Err(ReliabilityError::DuplicateTask(task.task_id.clone()));
+            }
+        }
+        let mut configs: BTreeMap<&str, &ReliabilityGroupConfig> = BTreeMap::new();
+        for group in &self.groups {
+            configs.insert(group.group_id.as_str(), group);
+        }
+        std::fs::create_dir_all(&self.workspace_root).map_err(|error| {
+            ReliabilityError::Workspace(format!("{}: {error}", self.workspace_root.display()))
+        })?;
+        let mut trials = Vec::new();
+        for (group_index, spec) in self.plan.groups.iter().enumerate() {
+            let task = by_task
+                .get(spec.task_id.as_str())
+                .ok_or_else(|| ReliabilityError::MissingTask(spec.task_id.clone()))?;
+            let config = configs
+                .get(spec.group_id.as_str())
+                .ok_or_else(|| ReliabilityError::MissingGroupConfig(spec.group_id.clone()))?;
+            let fingerprint = config
+                .config_fingerprint
+                .clone()
+                .or_else(|| spec.config_fingerprint.clone());
+            for trial_index in 0..self.plan.k {
+                let workspace_prefix = format!(
+                    "{group_index}-{}-{}-trial-{trial_index}",
+                    sanitize_component(&spec.task_id),
+                    sanitize_component(&spec.group_id),
+                );
+                let mut attempt = 0u32;
+                let result = loop {
+                    let workspace = if attempt == 0 {
+                        self.workspace_root.join(&workspace_prefix)
+                    } else {
+                        self.workspace_root
+                            .join(format!("{workspace_prefix}-attempt-{attempt}"))
+                    };
+                    if workspace.exists() {
+                        std::fs::remove_dir_all(&workspace).map_err(|error| {
+                            ReliabilityError::Workspace(format!("{}: {error}", workspace.display()))
+                        })?;
+                    }
+                    std::fs::create_dir_all(&workspace).map_err(|error| {
+                        ReliabilityError::Workspace(format!("{}: {error}", workspace.display()))
+                    })?;
+                    let trial_spec = TrialSpec {
+                        task_id: task.task_id.clone(),
+                        input: task.input.clone(),
+                        group_id: spec.group_id.clone(),
+                        config_fingerprint: fingerprint.clone(),
+                        trial_index,
+                        attempt,
+                        workspace,
+                        resource_limits: config.resource_limits.clone(),
+                    };
+                    let trial_result = match config.resource_limits.max_duration_ms {
+                        Some(limit_ms) => match tokio::time::timeout(
+                            std::time::Duration::from_millis(limit_ms),
+                            self.agent.run_trial(&trial_spec),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(format!("trial timed out after {limit_ms}ms")),
+                        },
+                        None => self.agent.run_trial(&trial_spec).await,
+                    };
+                    match trial_result {
+                        Ok(output) => {
+                            let score = match output.score {
+                                Some(score) if !(0.0..=1.0).contains(&score) || score.is_nan() => {
+                                    return Err(ReliabilityError::InvalidScore(score));
+                                }
+                                other => other,
+                            };
+                            let mut result = TrialResult::new(
+                                &task.task_id,
+                                &spec.group_id,
+                                trial_index,
+                                output.passed,
+                            )
+                            .with_retries(attempt)
+                            .with_source(output.source)
+                            .with_resource_limits(config.resource_limits.clone());
+                            if let Some(score) = score {
+                                result = result.with_score(score);
+                            }
+                            if let Some(cost) = output.cost_usd {
+                                result = result.with_cost_usd(cost);
+                            }
+                            if let Some(latency) = output.latency_ms {
+                                result = result.with_latency_ms(latency);
+                            }
+                            if let Some(trace_ref) = output.trace_ref {
+                                result = result.with_trace_ref(trace_ref);
+                            }
+                            if let Some(fingerprint) = &fingerprint {
+                                result = result.with_config_fingerprint(fingerprint.clone());
+                            }
+                            break result;
+                        }
+                        Err(error) => {
+                            if attempt < config.max_retries {
+                                attempt += 1;
+                                continue;
+                            }
+                            let mut result =
+                                TrialResult::new(&task.task_id, &spec.group_id, trial_index, false)
+                                    .with_retries(attempt)
+                                    .with_resource_limits(config.resource_limits.clone())
+                                    .with_infra_error(if attempt == 0 {
+                                        error
+                                    } else {
+                                        format!("{error} (after {attempt} retries)")
+                                    });
+                            if let Some(fingerprint) = &fingerprint {
+                                result = result.with_config_fingerprint(fingerprint.clone());
+                            }
+                            break result;
+                        }
+                    }
+                };
+                trials.push(result);
+            }
+        }
+        aggregate_reliability(&self.plan, &trials)
+    }
+}
+
+/// Removes a trial workspace after inspection, if the caller wants to clean up.
+pub fn cleanup_trial_workspace(workspace: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(workspace) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", workspace.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(k: usize, tasks: &[&str]) -> ReliabilityPlan {
+        let groups = tasks
+            .iter()
+            .map(|task| TaskGroupSpec::new(*task, "baseline"))
+            .collect();
+        ReliabilityPlan::new(k, groups).expect("valid plan")
+    }
+
+    fn trials_for(task: &str, _k: usize, passed: &[bool]) -> Vec<TrialResult> {
+        passed
+            .iter()
+            .enumerate()
+            .map(|(index, passed)| TrialResult::new(task, "baseline", index, *passed))
+            .collect()
+    }
+
+    #[test]
+    fn pass_at_k_and_pass_pow_k_match_the_reference_example() {
+        // k = 3: one all-pass group, one single-pass group, one all-fail group.
+        // pass@k = 2/3, pass^k = 1/3.
+        let plan = plan(3, &["all_pass", "one_pass", "all_fail"]);
+        let mut trials = Vec::new();
+        trials.extend(trials_for("all_pass", 3, &[true, true, true]));
+        trials.extend(trials_for("one_pass", 3, &[true, false, false]));
+        trials.extend(trials_for("all_fail", 3, &[false, false, false]));
+
+        let report = aggregate_reliability(&plan, &trials).expect("aggregates");
+        assert_eq!(report.complete_groups, 3);
+        assert_eq!(report.pass_at_k, Some(2.0 / 3.0));
+        assert_eq!(report.pass_pow_k, Some(1.0 / 3.0));
+        assert_eq!(report.e2e_pass_at_k, Some(2.0 / 3.0));
+        assert_eq!(report.e2e_pass_pow_k, Some(1.0 / 3.0));
+        let groups = &report.groups;
+        assert_eq!(groups[0].pass_at_k, Some(true));
+        assert_eq!(groups[0].pass_pow_k, Some(true));
+        assert_eq!(groups[1].pass_at_k, Some(true));
+        assert_eq!(groups[1].pass_pow_k, Some(false));
+        assert_eq!(groups[2].pass_at_k, Some(false));
+        assert_eq!(groups[2].pass_pow_k, Some(false));
+    }
+
+    #[test]
+    fn retries_do_not_create_extra_trials() {
+        let plan = plan(3, &["task"]);
+        let mut trials = trials_for("task", 3, &[true, false, false]);
+        trials[1] = trials[1].clone().with_retries(5);
+        let report = aggregate_reliability(&plan, &trials).unwrap();
+        assert_eq!(report.total_trials, 3);
+        assert_eq!(report.complete_groups, 1);
+        assert_eq!(report.pass_at_k, Some(1.0));
+        assert_eq!(report.pass_pow_k, Some(0.0));
+        assert_eq!(report.groups[0].total_retries, 5);
+    }
+
+    #[test]
+    fn infra_failure_is_excluded_from_primary_and_counted_in_e2e() {
+        let plan = plan(3, &["ok", "flaky"]);
+        let mut trials = trials_for("ok", 3, &[true, true, false]);
+        let mut flaky = trials_for("flaky", 3, &[true, true, true]);
+        flaky[1] = flaky[1].clone().with_infra_error("provider timeout");
+        trials.extend(flaky);
+
+        let report = aggregate_reliability(&plan, &trials).unwrap();
+        assert_eq!(report.complete_groups, 1);
+        assert_eq!(report.pass_at_k, Some(1.0));
+        assert_eq!(report.pass_pow_k, Some(0.0));
+        // e2e counts the infra-contaminated group as a failure.
+        assert_eq!(report.e2e_pass_at_k, Some(1.0 / 2.0));
+        assert_eq!(report.e2e_pass_pow_k, Some(0.0));
+        assert_eq!(report.groups[1].infra_failed_trials, 1);
+        assert!(report
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("infrastructure failures")));
+    }
+
+    #[test]
+    fn missing_trials_are_listed_and_excluded_from_primary() {
+        let plan = plan(3, &["complete", "missing"]);
+        let mut trials = trials_for("complete", 3, &[true, false, true]);
+        trials.extend(trials_for("missing", 3, &[true, true]));
+        let report = aggregate_reliability(&plan, &trials).unwrap();
+        assert_eq!(report.complete_groups, 1);
+        assert_eq!(report.groups[1].observed_trials, 2);
+        assert!(!report.groups[1].complete);
+        assert_eq!(report.groups[1].pass_at_k, None);
+        assert_eq!(report.e2e_pass_at_k, Some(1.0 / 2.0));
+        assert!(report
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("missing/baseline")));
+    }
+
+    #[test]
+    fn partial_scores_use_the_fixed_threshold() {
+        let plan = plan(2, &["task"])
+            .with_pass_threshold(0.75)
+            .expect("valid threshold");
+        let trials = vec![
+            TrialResult::new("task", "baseline", 0, false).with_score(0.8),
+            TrialResult::new("task", "baseline", 1, true).with_score(0.5),
+        ];
+        let report = aggregate_reliability(&plan, &trials).unwrap();
+        // 0.8 passes, 0.5 fails regardless of the raw `passed` flags.
+        assert_eq!(report.groups[0].passed_trials, 1);
+        assert_eq!(report.mean_partial_score, Some(0.65));
+        assert_eq!(report.pass_at_k, Some(1.0));
+        assert_eq!(report.pass_pow_k, Some(0.0));
+    }
+
+    #[test]
+    fn unknown_cost_and_latency_are_reported_explicitly() {
+        let plan = plan(2, &["task"]);
+        let trials = vec![
+            TrialResult::new("task", "baseline", 0, true)
+                .with_cost_usd(0.25)
+                .with_latency_ms(100),
+            TrialResult::new("task", "baseline", 1, true).with_latency_ms(300),
+        ];
+        let report = aggregate_reliability(&plan, &trials).unwrap();
+        assert_eq!(report.total_cost_usd, None);
+        assert_eq!(report.unknown_cost_trials, 1);
+        assert_eq!(report.groups[0].total_cost_usd, None);
+        assert_eq!(report.mean_latency_ms, Some(200));
+        assert!(report
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("unknown cost")));
+    }
+
+    #[test]
+    fn duplicate_and_out_of_range_trials_are_rejected() {
+        let plan = plan(2, &["task"]);
+        let duplicate = vec![
+            TrialResult::new("task", "baseline", 0, true),
+            TrialResult::new("task", "baseline", 0, false),
+        ];
+        assert!(matches!(
+            aggregate_reliability(&plan, &duplicate),
+            Err(ReliabilityError::DuplicateTrial { .. })
+        ));
+        let out_of_range = vec![TrialResult::new("task", "baseline", 2, true)];
+        assert!(matches!(
+            aggregate_reliability(&plan, &out_of_range),
+            Err(ReliabilityError::TrialIndexOutOfRange { .. })
+        ));
+        let undeclared = vec![TrialResult::new("other", "baseline", 0, true)];
+        assert!(matches!(
+            aggregate_reliability(&plan, &undeclared),
+            Err(ReliabilityError::UndeclaredGroup { .. })
+        ));
+        assert!(matches!(
+            ReliabilityPlan::new(0, vec![TaskGroupSpec::new("task", "g")]),
+            Err(ReliabilityError::InvalidK)
+        ));
+    }
+
+    #[test]
+    fn markdown_report_contains_group_table_and_caveats() {
+        let plan = plan(2, &["task"]);
+        let trials = vec![
+            TrialResult::new("task", "baseline", 0, true)
+                .with_cost_usd(0.1)
+                .with_latency_ms(50),
+            TrialResult::new("task", "baseline", 1, false)
+                .with_score(0.4)
+                .with_cost_usd(0.2)
+                .with_latency_ms(70),
+        ];
+        let report = aggregate_reliability(&plan, &trials).unwrap();
+        let markdown = report.to_markdown();
+        assert!(markdown.contains("| task | baseline | 2/2 | 1 | 0 |"));
+        assert!(markdown.contains("pass@k=1.000"));
+        assert!(markdown.contains(&report.summary_line()));
+    }
+
+    struct IsolatedAgent {
+        workspaces: std::sync::Mutex<Vec<PathBuf>>,
+        transient_failure: Option<(&'static str, usize)>,
+    }
+
+    #[async_trait]
+    impl ReliabilityAgent for IsolatedAgent {
+        async fn run_trial(&self, spec: &TrialSpec) -> Result<TrialRunOutput, String> {
+            self.workspaces.lock().unwrap().push(spec.workspace.clone());
+            std::fs::write(
+                spec.workspace.join("marker.txt"),
+                format!("{}:{}:{}", spec.group_id, spec.trial_index, spec.attempt),
+            )
+            .map_err(|error| error.to_string())?;
+            if let Some((group, trial)) = self.transient_failure {
+                if group == spec.group_id && trial == spec.trial_index && spec.attempt == 0 {
+                    return Err("transient sandbox failure".to_string());
+                }
+            }
+            let passed = match spec.group_id.as_str() {
+                "candidate" => true,
+                "baseline" => spec.trial_index == 1,
+                _ => false,
+            };
+            Ok(TrialRunOutput::new(passed)
+                .with_cost_usd(0.01)
+                .with_latency_ms(10 + spec.trial_index as u64)
+                .with_trace_ref(format!(
+                    "trace:{}:{}:{}:{}",
+                    spec.task_id, spec.group_id, spec.trial_index, spec.attempt
+                )))
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_executes_two_configs_in_isolated_workspaces_and_keeps_traceability() {
+        let plan = ReliabilityPlan::new(
+            2,
+            vec![
+                TaskGroupSpec::new("t1", "baseline"),
+                TaskGroupSpec::new("t1", "candidate"),
+            ],
+        )
+        .unwrap();
+        let limits = TrialResourceLimits::new()
+            .with_max_duration_ms(5_000)
+            .with_max_tokens(1_000)
+            .with_max_cost_usd(0.05)
+            .with_max_memory_mb(256)
+            .with_max_concurrency(1);
+        let groups = vec![
+            ReliabilityGroupConfig::new("baseline")
+                .with_config_fingerprint("cfg-baseline")
+                .with_resource_limits(limits.clone())
+                .with_max_retries(1),
+            ReliabilityGroupConfig::new("candidate")
+                .with_config_fingerprint("cfg-candidate")
+                .with_resource_limits(limits.clone()),
+        ];
+        let agent = Arc::new(IsolatedAgent {
+            workspaces: std::sync::Mutex::new(Vec::new()),
+            transient_failure: Some(("baseline", 0)),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(plan, groups, agent.clone(), dir.path()).unwrap();
+        let tasks = vec![ReliabilityTask::new("t1", "solve the task")];
+        let report = runner.run(&tasks).await.unwrap();
+
+        // baseline passes only trial 1; candidate passes both.
+        assert_eq!(report.pass_at_k, Some(1.0));
+        assert_eq!(report.pass_pow_k, Some(0.5));
+        assert_eq!(report.total_trials, 4);
+        assert_eq!(report.trials.len(), 4);
+        // Every trial carries trace, config fingerprint, limits and retries.
+        assert!(report.trials.iter().all(|trial| trial.trace_ref.is_some()));
+        assert!(report
+            .trials
+            .iter()
+            .all(|trial| trial.resource_limits.as_ref() == Some(&limits)));
+        assert!(report
+            .trials
+            .iter()
+            .all(|trial| trial.config_fingerprint.is_some()));
+        let baseline_trial0 = report
+            .trials
+            .iter()
+            .find(|trial| trial.group_id == "baseline" && trial.trial_index == 0)
+            .unwrap();
+        assert_eq!(baseline_trial0.retries, 1);
+        assert!(!baseline_trial0.passed);
+        assert_eq!(
+            baseline_trial0.config_fingerprint.as_deref(),
+            Some("cfg-baseline")
+        );
+        let candidate = report
+            .trials
+            .iter()
+            .filter(|trial| trial.group_id == "candidate")
+            .collect::<Vec<_>>();
+        assert_eq!(candidate.len(), 2);
+        assert!(candidate.iter().all(|trial| trial.passed));
+
+        // Isolated workspaces: every attempt uses its own directory, including
+        // the retry after a transient failure.
+        let seen = agent.workspaces.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        let unique: BTreeSet<&PathBuf> = seen.iter().collect();
+        assert_eq!(unique.len(), 5);
+        for workspace in unique {
+            let marker = std::fs::read_to_string(workspace.join("marker.txt")).unwrap();
+            assert!(!marker.is_empty());
+            assert_eq!(std::fs::read_dir(workspace).unwrap().count(), 1);
+        }
+        assert!(cleanup_trial_workspace(&dir.path().join("0-t1-baseline-trial-0")).is_ok());
+        assert!(!dir.path().join("0-t1-baseline-trial-0").exists());
+    }
+
+    struct AlwaysFailingAgent;
+
+    #[async_trait]
+    impl ReliabilityAgent for AlwaysFailingAgent {
+        async fn run_trial(&self, _spec: &TrialSpec) -> Result<TrialRunOutput, String> {
+            Err("sandbox crashed".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_records_infrastructure_failure_and_retries_separately() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let groups = vec![ReliabilityGroupConfig::new("g")
+            .with_config_fingerprint("cfg-g")
+            .with_max_retries(1)];
+        let dir = tempfile::tempdir().unwrap();
+        let runner =
+            ReliabilityRunner::new(plan, groups, Arc::new(AlwaysFailingAgent), dir.path()).unwrap();
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        assert_eq!(report.complete_groups, 0);
+        assert_eq!(report.pass_at_k, None);
+        assert_eq!(report.e2e_pass_at_k, Some(0.0));
+        let trial = &report.trials[0];
+        assert!(trial.infra_error.is_some());
+        assert_eq!(trial.retries, 1);
+        assert!(!trial.passed);
+        assert_eq!(trial.config_fingerprint.as_deref(), Some("cfg-g"));
+        assert!(report
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("infrastructure")));
+    }
+
+    #[tokio::test]
+    async fn runner_reports_duplicate_task_definitions() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .unwrap();
+        let error = runner
+            .run(&[
+                ReliabilityTask::new("t1", "first"),
+                ReliabilityTask::new("t1", "second"),
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReliabilityError::DuplicateTask(_)));
+    }
+
+    #[tokio::test]
+    async fn runner_reports_missing_task_and_missing_group_config() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("missing", "g")]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let missing_config = ReliabilityRunner::new(
+            plan.clone(),
+            vec![ReliabilityGroupConfig::new("other")],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            missing_config,
+            ReliabilityError::MissingGroupConfig(_)
+        ));
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .unwrap();
+        let error = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReliabilityError::MissingTask(_)));
+    }
+
+    struct SlowAgent {
+        delay_ms: u64,
+    }
+
+    #[async_trait]
+    impl ReliabilityAgent for SlowAgent {
+        async fn run_trial(&self, _spec: &TrialSpec) -> Result<TrialRunOutput, String> {
+            tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            Ok(TrialRunOutput::new(true).with_trace_ref("trace-slow"))
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_enforces_max_duration_timeout_as_retryable_infra_failure() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let limits = TrialResourceLimits::new().with_max_duration_ms(50);
+        let groups = vec![ReliabilityGroupConfig::new("g")
+            .with_resource_limits(limits)
+            .with_max_retries(1)];
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(
+            plan,
+            groups,
+            Arc::new(SlowAgent { delay_ms: 10_000 }),
+            dir.path(),
+        )
+        .unwrap();
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        assert_eq!(report.complete_groups, 0);
+        assert_eq!(report.pass_at_k, None);
+        assert_eq!(report.e2e_pass_at_k, Some(0.0));
+        let trial = &report.trials[0];
+        let error = trial.infra_error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("timed out after 50ms"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(trial.retries, 1);
+        assert!(!trial.passed);
+    }
+
+    #[tokio::test]
+    async fn runner_timeout_without_retries_records_single_attempt() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let limits = TrialResourceLimits::new().with_max_duration_ms(50);
+        let groups = vec![ReliabilityGroupConfig::new("g").with_resource_limits(limits)];
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(
+            plan,
+            groups,
+            Arc::new(SlowAgent { delay_ms: 10_000 }),
+            dir.path(),
+        )
+        .unwrap();
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        let trial = &report.trials[0];
+        assert_eq!(trial.retries, 0);
+        assert!(!trial.passed);
+        assert!(trial
+            .infra_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("trial timed out after 50ms"));
+    }
+
+    #[tokio::test]
+    async fn runner_accepts_trial_that_finishes_within_limit_or_when_limit_unset() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let limited = ReliabilityRunner::new(
+            plan.clone(),
+            vec![ReliabilityGroupConfig::new("g")
+                .with_resource_limits(TrialResourceLimits::new().with_max_duration_ms(1_000))],
+            Arc::new(SlowAgent { delay_ms: 5 }),
+            dir.path(),
+        )
+        .unwrap();
+        let report = limited
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        assert_eq!(report.pass_at_k, Some(1.0));
+        assert_eq!(report.trials[0].infra_error, None);
+        assert_eq!(report.trials[0].retries, 0);
+        assert!(report.trials[0].passed);
+        assert_eq!(report.trials[0].trace_ref.as_deref(), Some("trace-slow"));
+
+        let unlimited = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")],
+            Arc::new(SlowAgent { delay_ms: 5 }),
+            dir.path(),
+        )
+        .unwrap();
+        let report = unlimited
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        assert_eq!(report.pass_at_k, Some(1.0));
+        assert!(report.trials[0].infra_error.is_none());
+    }
+}

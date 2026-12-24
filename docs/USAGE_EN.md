@@ -7581,6 +7581,138 @@ feature, the existing price table and estimates are unchanged.
 > Full walkthrough and limits: [book/src/experience-loop.md](../book/src/experience-loop.md).
 > Migration: [0.35 → 0.36](../book/src/migration/v0.35-to-v0.36.md).
 
+### 10.8 Long-running takeover, verifiable delivery & interaction (0.37.0)
+
+0.37 lets a long-running agent be safely taken over after an interruption and
+deliver a verifiable result. Modules are additive and opt-in unless noted:
+
+- **Progress, control & handoff (F01)**: `lc-runtime` rebuilds progress from the
+  journal + scheduler (`RunService::progress`, `progress_with_recovery`),
+  supports `pause` / `resume` / `cancel`, and builds versioned `HandoffRecord`s
+  (`FileHandoffStore`, `submit_handoff`). Cooperative pause persists a
+  `pause_requested` intent before returning, so a restarted worker honors it.
+  HTTP: `GET /v1/runs/{id}/progress|handoff`, `POST /v1/runs/{id}/pause|resume|cancel`.
+- **Input, reports & trace (F05/F06/F13)**: `POST /v1/runs/{id}/input`,
+  `GET|POST /v1/runs/{id}/report` (evidence reports, memory or file store) and
+  `GET /v1/runs/{id}/trace|trace.txt|trace.html` (redacted read-only timeline;
+  HTML has no scripts or credentials) and `POST /v1/runs/{id}/actions`, which
+  dispatches answers, approvals and operation resolutions to configured stores.
+  `TraceActionLog` rejects stale pages, duplicate submissions and unauthorized
+  callers; UI and text channels return the same result and version. Trace
+  versions are the next journal sequence, trace views load configured
+  approval/operation/evidence stores, and action request ids are recorded in the
+  journal for idempotency across service restarts.
+  HTTP trace actions serialize per run and re-validate the fresh trace version
+  inside the lock; when `with_trace_owner(owner)` is set, callers must present
+  the owner identity via the header named by `with_trusted_actor_header` (a
+  host proxy header; the default ignores client-supplied `x-run-actor`).
+  File-backed approval/operation/MCP-task stores use OS advisory locks for
+  cross-process CAS instead of age-based lock stealing.
+- **MCP Tasks (F02)**: `McpTaskCoordinator` persists task bindings and
+  deduplicates `input_required` responses by request id and binds a task to
+  its tenant/service/run/step; `lc-mcp` adds `tasks/update` and keeps legacy
+  result-shape compatibility. Failed remote updates are returned as errors.
+- **Remote operations (F03)**: persist intent and a stable operation id before
+  sending; recover by handle or business id; persist `InFlight` before
+  recovery resends and persist cancellation intent before calling the remote;
+  resend only when the remote declares idempotency; keep unknown outcomes as
+  `Unknown` / `NeedsReview`; ownership fencing rejects stale executors.
+- **Dynamic approvals & credentials (F04)**: approvals bind tenant, subject,
+  action, parameter digest, resource/policy versions and expiry; optional
+  `run_id` associates an approval with a trace, consumed replays re-check the
+  full binding and version, and file-backed approval/operation/task CAS stores
+  take a cross-process lock around create/replace; execution policy intersects
+  parent/child permissions; credentials are opaque references
+  resolved on demand and never persisted or serialized.
+- **Evidence reports (F05)**: execution, tool and business checks are reported
+  separately (`ExecutionState`, `CheckStatus`, `EvidenceConclusion`); tool
+  errors, old versions, verifier exceptions and missing required checks are
+  never summarized as verified. Serialized and HTTP reports are reclassified
+  from evidence, `Unknown`/`Running` execution stays unverifiable, and optional
+  failed checks do not override verified required checks.
+- **A2A v1 (F07)**: `A2AProgressView` maps A2A status to the shared
+  `lc_core::AgentProgressPhase` while preserving the raw `TASK_STATE_*` wire
+  status; local runs (`TaskProgress::to_common_view`) and MCP tasks
+  (`TaskStatus::progress_view`) use the same shared progress row. v1.0.1
+  discovery, delegation, resubscribe and cross-tenant checks live in
+  `cargo test -p lc-a2a --features axum --test v1_conformance`; the official
+  `a2a-rs` SDK interop test was run with the 1.100.0 toolchain:
+  `cargo +1.100.0-x86_64-pc-windows-gnu test -p lc-a2a --features official-sdk --test official_sdk_interop`.
+- **Skills (F08, local)**: `SKILL.md` SHA-256 content digest, declared
+  permissions and explicit execution approval (scripts require isolation; path
+  escapes rejected). Remote Skills over MCP is not implemented yet.
+- **Replaceable execution environments (F09)**:
+  `lc_tools::execution_env::{ExecutionEnvironment, LocalExecutionEnvironment,
+  RemoteExecutionEnvironment, EnvironmentManager}` with session records stored
+  outside the environment, idempotent release with pending-cleanup tracking,
+  manifest/tool-state checks on reconnect/rebuild and migration blockers. Local
+  handles must resolve under the environment root, command timeouts kill the
+  child process, local requirements are checked at prepare, and SHA-256
+  manifests record symlink targets without following them.
+  The local backend is a plain subprocess and does not claim OS sandbox capabilities.
+- **Layered memory & consolidation (F10)**:
+  `lc_memory::{LayeredMemory, RunRecord, MemoryNote, KnowledgeEntry}` separates
+  run records, notes, cited knowledge entries and budgeted injection;
+  `consolidate` is idempotent and marks conflicts; revoking a source immediately
+  blocks cached/injected content until re-verified; audit log and exact scope
+  isolation prevent cross-tenant recall.
+- **Reliability evaluation & model adaptation (F11)**:
+  `lc_evaluation::aggregate_reliability` reports `pass@k` and `pass^k` over
+  complete groups (missing/infra groups listed separately, end-to-end ratio
+  alongside), and `ReliabilityRunner` executes `(task, group) × k` independent
+  trials with a fresh isolated workspace per attempt for two or more configurations, recording
+  per-trial trace reference, configuration fingerprint, resource limits,
+  in-trial retries and infrastructure failures in `report.trials`.
+  `lc_providers::select_role_model` resolves per-role options, errors on
+  unsupported required options, records optional fallbacks (fast mode has no
+  provider mapping and is always an explicit fallback/error) and the billing
+  basis; `apply_to_openai_config` / `apply_to_anthropic_config` apply only the
+  accepted options to provider configs.
+- **Collaboration template (F12, feature `collaboration`)**: optional
+  planner/executor/evaluator loop with atomic versioned file handoffs
+  (`FileHandoffStore`), host-tightened plans, SHA-256 artifact digests,
+  independent artifact evaluation,
+  rework/budget stops, and `compare_with_single` for quality/time/cost. Runnable
+  example: `cargo run -p langchainrust --features collaboration --example collaboration_template`.
+
+Keyless walkthrough (simulated results, no provider key):
+
+```bash
+# Long-running task: progress, input, pause/resume/cancel, report, handoff,
+# restart, and target-change (old report/approval rejected for the new version)
+cargo run -p lc-runtime --example long_running_task
+# Data: journal/, reports/, handoffs/ under the printed temp directory (removed on exit).
+
+# Read-only trace page + text entry + action form on 127.0.0.1:8098
+cargo run -p lc-runtime --example mcp_apps_trace
+curl -s http://127.0.0.1:8098/trace.txt
+
+# Collaboration template: accepted run, forged-success rejection, single vs
+# three-role comparison and budget stop
+cargo run -p langchainrust --features collaboration --example collaboration_template
+```
+
+Optional real-model demo (separate metrics; skipped cleanly without a provider):
+
+```bash
+# Set OPENAI_API_KEY (or another provider variable); optional budget/prices:
+# LC_DEMO_MAX_TOKENS=2000 LC_DEMO_INPUT_PRICE_PER_M=... LC_DEMO_OUTPUT_PRICE_PER_M=...
+cargo run -p lc-runtime --example long_task_real_model
+```
+
+Real-model demos are optional and reported separately: provide your own
+provider client and budget, and treat the provider's billing basis as
+authoritative. Mock example metrics must not be compared with real-model runs.
+
+- **Known limits**: F03/F04 are exposed through public APIs and host adapters
+  and are not yet wired into every `AgentExecutor` path; F02 relies on the
+  remote idempotency contract; the F07 official SDK (a2a-rs) interop test was
+  run only with the 1.100.0 toolchain and is not compiled in the default MSRV
+  build; F08 remote Skills over MCP is not implemented; F11 fast mode has no
+  provider request mapping and model/human calibration still uses
+  `judge_reliability` rather than being wired into the runner; the F13 example
+  is an MCP Apps-style HTTP page, not a protocol resource wrapper.
+
 ---
 
 ## Appendix

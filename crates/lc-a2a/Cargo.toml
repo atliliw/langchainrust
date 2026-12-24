@@ -61,3 +61,8 @@ name = "official_sdk_interop"
 path = "tests/official_sdk_interop.rs"
 required-features = ["official-sdk"]
 
+
+[[test]]
+name = "v1_conformance"
+path = "tests/v1_conformance.rs"
+required-features = ["axum"]

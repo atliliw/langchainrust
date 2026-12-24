@@ -3599,6 +3599,35 @@ store.add_documents(vec![
 <hr class="divider">
 </section>
 
+<section class="module" id="long-running-037" style="animation-delay: 0.98s;">
+<div class="module-header"><span class="module-icon">🧭</span><h2>10.3 Long-running takeover, verifiable delivery &amp; interaction <span class="badge new">v0.37.0</span></h2></div>
+<div class="card"><p><strong>Let a long-running agent be safely taken over after an interruption and deliver a verifiable result.</strong>
+F01 progress/pause/resume/cancel/handoff (<code>RunService::progress</code>, <code>pause</code>, <code>resume</code>, <code>cancel</code>, <code>handoff</code>; HTTP <code>/v1/runs/{id}/progress|handoff</code>);
+F02 MCP Tasks durable bindings and deduplicated <code>tasks/update</code> mid-flight input;
+F03 remote operation intent/verification/ownership fencing;
+F04 dynamic approvals, execution policy and credential broker (credentials stored only as references, never persisted or serialized);
+F05 evidence reports separating execution state, tool result and business checks;
+F06 <code>POST /v1/runs/{id}/input</code>, <code>GET|POST /v1/runs/{id}/report</code> and the keyless <code>long_running_task</code> example (normal completion, reopen/continue, and target-change where old reports/approvals are rejected until re-checked and re-approved), plus the optional real-model example <code>long_task_real_model</code> (environment/budget/cost source stated; exits cleanly without a provider);
+F07 A2A v1 <code>A2AProgressView</code> and conformance tests, shared <code>lc_core::AgentProgressPhase</code> progress row, and official SDK interop (1.100.0 toolchain);
+F08 local Skills SHA-256 digest/permissions/explicit execution approval (remote Skills over MCP not implemented);
+F09 replaceable execution environments <code>ExecutionEnvironment</code>, <code>LocalExecutionEnvironment</code>, <code>RemoteExecutionEnvironment</code>, <code>EnvironmentManager</code> (with rebuild-success and mismatch-rejection tests);
+F10 layered memory <code>LayeredMemory</code>, offline consolidation, revocation propagation/audit and interrupted-batch incremental resume;
+F11 <code>aggregate_reliability</code> (<code>pass@k</code>/<code>pass^k</code>), <code>ReliabilityRunner</code> per-attempt isolated repeated trials/two-config comparison/trace and resource-limit traceability, and <code>select_role_model</code> + <code>apply_to_openai_config</code>/<code>apply_to_anthropic_config</code> model adaptation/billing basis;
+F12 opt-in <code>collaboration</code> three-role versioned file handoffs and single-agent comparison, with the runnable <code>collaboration_template</code> example;
+F13 read-only trace <code>/v1/runs/{id}/trace|trace.txt|trace.html</code>, per-run serialized <code>POST /v1/runs/{id}/actions</code> re-validating the fresh version inside the lock, trusted actor binding (<code>with_trace_owner</code> + <code>with_trusted_actor_header</code>), journal-backed cross-restart request-id + value-fingerprint idempotency, <code>TraceActionLog</code> (stale page/duplicate/unauthorized rejection), store-backed trace context, next-sequence versions, hardened redaction (Basic/multi-whitespace/spaced key-value), and the <code>mcp_apps_trace</code> example; file-backed approval/operation/MCP-task stores use OS advisory locks.</p></div>
+<div class="code-block">
+    <div class="code-header"><span class="code-lang">bash</span></div>
+<pre><code>cargo run -p lc-runtime --example long_running_task
+cargo run -p lc-runtime --example mcp_apps_trace
+curl -s http://127.0.0.1:8098/trace.txt
+cargo run -p langchainrust --features collaboration --example collaboration_template
+cargo run -p lc-runtime --example long_task_real_model</code></pre>
+</div>
+<div class="card"><p><strong>Data locations &amp; cleanup:</strong> <code>long_running_task</code> writes <code>journal/</code>, <code>reports/</code> and <code>handoffs/</code> under the printed temp directory and removes it on exit; <code>--dir</code> creates the temp directory inside an existing directory. Example metrics are simulated and must not be compared with real-model runs; real-model demos require host-owned provider, budget and billing basis.</p></div>
+<div class="card"><p><strong>Known limits:</strong> F03/F04 are not yet wired into every <code>AgentExecutor</code> path; F02 relies on the remote idempotency contract; the F07 official SDK interop test runs only on the 1.100.0 toolchain and is not compiled in the default MSRV build; F08 remote Skills over MCP is not implemented; F11 fast mode has no provider mapping (explicit fallback/error); the F13 example is an MCP Apps-style HTTP page.</p></div>
+<hr class="divider">
+</section>
+
             <!-- appx -->
             <section class="module chapter" id="appx"><div class="chapter-head"><h2>Appendix · Versions & Reference</h2></div><hr class="divider"></section>
 

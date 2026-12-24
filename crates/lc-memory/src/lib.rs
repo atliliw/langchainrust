@@ -28,6 +28,8 @@ pub mod decay;
 pub mod experience;
 pub mod experience_index;
 pub mod file_memory;
+/// 0.37.0: layered memory, citations and offline consolidation.
+pub mod layered;
 pub mod persistent;
 pub mod semantic;
 pub mod summary;
@@ -61,6 +63,11 @@ pub use experience::{
 pub use experience_index::EmbeddingExperienceIndex;
 pub use experience_index::{ExperienceIndex, LexicalExperienceIndex};
 pub use file_memory::{FileMemoryError, FileMemoryStore, MemoryEntry};
+pub use layered::{
+    AuditKind, AuditRecord, ConsolidationSummary, EntryState, InjectedEntry, InjectionResult,
+    KnowledgeEntry, LayeredMemory, LayeredMemoryError, MemoryCitation, MemoryNote, MemoryScope,
+    RunRecord,
+};
 pub use persistent::{MemoryData, PersistenceConfig, PersistentMemory};
 pub use semantic::{
     DecayWeights, HybridScorer, LexicalScorer, LongTermMemory, MemoryExtractor, MemoryHit,

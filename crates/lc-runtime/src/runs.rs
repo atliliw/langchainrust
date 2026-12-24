@@ -7,12 +7,13 @@
 //! - `GET /v1/runs/{id}` — queue state, run status and output
 //! - `GET /v1/runs/{id}/events` — the recorded event stream
 
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -21,7 +22,7 @@ use axum::{Json, Router};
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 
 use lc_agents::durable::{
@@ -30,6 +31,12 @@ use lc_agents::durable::{
 };
 use lc_agents::ChatBackend;
 use lc_schema::Message;
+
+use crate::progress::{progress_from_events, HandoffRecord, TaskProgress};
+use crate::trace::{
+    build_trace_with_queue, ActionChannel, TraceActionError, TraceActionLog, TraceActionRequest,
+    TraceActionResult, TraceActionStatus, TraceExtras, TracePendingKind, TraceView,
+};
 
 /// Error returned by the run service.
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +69,12 @@ pub enum RunError {
     /// will enqueue the run on the next worker start.
     #[error("resume intent recorded; queue update pending: {0}")]
     ResumePending(String),
+    /// Evidence report store failure.
+    #[error("evidence store: {0}")]
+    Evidence(String),
+    /// Trace context store failure.
+    #[error("trace context: {0}")]
+    TraceContext(String),
 }
 
 /// Typed result of one run.
@@ -117,6 +130,31 @@ pub trait RunRunner: Send + Sync {
         self.run_outcome(run_id, input).await
     }
 
+    /// Fenced variant with optional bounded context (for example a handoff
+    /// prompt) prepended for the model. The journal `RunStarted.input` remains
+    /// the original task input.
+    async fn run_outcome_fenced_with_context(
+        &self,
+        run_id: &str,
+        input: &str,
+        context: Option<&str>,
+        fence: u64,
+    ) -> Result<RunOutcome, String> {
+        match context.filter(|context| !context.trim().is_empty()) {
+            Some(context) => {
+                let combined = format!("{context}\n\n{input}");
+                self.run_outcome_fenced(run_id, &combined, fence).await
+            }
+            None => self.run_outcome_fenced(run_id, input, fence).await,
+        }
+    }
+
+    /// Requests a cooperative pause for a running run. Returns `true` when the
+    /// runner accepted the request; the run pauses at its next safe boundary.
+    fn request_pause(&self, _run_id: &str) -> bool {
+        false
+    }
+
     /// Whether the runner's executor writes `RunStarted` and the terminal
     /// events itself. When true the service does not duplicate them.
     fn owns_lifecycle(&self) -> bool {
@@ -168,6 +206,8 @@ pub type AgentExecutorFactory =
 pub struct AgentExecutorRunner {
     journal_store_id: String,
     factory: AgentExecutorFactory,
+    /// Active run controls so the service can request a cooperative pause.
+    controls: std::sync::Mutex<std::collections::HashMap<String, lc_agents::executor::RunControl>>,
 }
 
 impl AgentExecutorRunner {
@@ -180,6 +220,7 @@ impl AgentExecutorRunner {
         Self {
             journal_store_id: journal.store_id(),
             factory,
+            controls: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -197,7 +238,42 @@ impl AgentExecutorRunner {
         Arc::get_mut(&mut executor)
             .ok_or_else(|| "executor factory must return a fresh executor".to_string())?
             .set_durable_fence(fence);
-        Ok(executor)
+        let control = lc_agents::executor::RunControl::new();
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(run_id.to_string(), control.clone());
+        let owned = Arc::try_unwrap(executor)
+            .map_err(|_| "executor factory must return a fresh executor".to_string())?;
+        Ok(Arc::new(owned.with_run_control(control)))
+    }
+
+    async fn invoke_fenced(
+        &self,
+        run_id: &str,
+        input: &str,
+        fence: u64,
+        context: Option<&str>,
+    ) -> Result<RunOutcome, String> {
+        let executor = self.build(run_id, fence)?;
+        let combined = match context.filter(|context| !context.trim().is_empty()) {
+            Some(context) => format!("{context}\n\n{input}"),
+            None => input.to_string(),
+        };
+        let outcome = std::panic::AssertUnwindSafe(executor.invoke(combined))
+            .catch_unwind()
+            .await;
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(run_id);
+        match outcome {
+            Ok(Ok(output)) => Ok(RunOutcome::Succeeded { output }),
+            Ok(Err(error)) => Ok(agent_error_outcome(error)),
+            Err(_) => Ok(RunOutcome::Failed {
+                error: "agent executor panicked".to_string(),
+            }),
+        }
     }
 }
 
@@ -205,18 +281,21 @@ impl AgentExecutorRunner {
 impl RunRunner for AgentExecutorRunner {
     async fn run(&self, run_id: &str, input: &str) -> Result<String, String> {
         let executor = self.build(run_id, 0)?;
-        executor
-            .invoke(input.to_string())
-            .await
-            .map_err(|error| error.to_string())
+        let output = std::panic::AssertUnwindSafe(executor.invoke(input.to_string()))
+            .catch_unwind()
+            .await;
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(run_id);
+        match output {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => Err("agent executor panicked".to_string()),
+        }
     }
 
     async fn run_outcome(&self, run_id: &str, input: &str) -> Result<RunOutcome, String> {
-        let executor = self.build(run_id, 0)?;
-        match executor.invoke(input.to_string()).await {
-            Ok(output) => Ok(RunOutcome::Succeeded { output }),
-            Err(error) => Ok(agent_error_outcome(error)),
-        }
+        self.invoke_fenced(run_id, input, 0, None).await
     }
 
     async fn run_outcome_fenced(
@@ -225,11 +304,28 @@ impl RunRunner for AgentExecutorRunner {
         input: &str,
         fence: u64,
     ) -> Result<RunOutcome, String> {
-        let executor = self.build(run_id, fence)?;
-        match executor.invoke(input.to_string()).await {
-            Ok(output) => Ok(RunOutcome::Succeeded { output }),
-            Err(error) => Ok(agent_error_outcome(error)),
-        }
+        self.invoke_fenced(run_id, input, fence, None).await
+    }
+
+    async fn run_outcome_fenced_with_context(
+        &self,
+        run_id: &str,
+        input: &str,
+        context: Option<&str>,
+        fence: u64,
+    ) -> Result<RunOutcome, String> {
+        self.invoke_fenced(run_id, input, fence, context).await
+    }
+
+    fn request_pause(&self, run_id: &str) -> bool {
+        self.controls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(run_id)
+            .is_some_and(|control| {
+                control.request_pause();
+                true
+            })
     }
 
     fn owns_lifecycle(&self) -> bool {
@@ -264,6 +360,18 @@ pub struct RunService {
     worker: String,
     lease: Duration,
     policy: Arc<lc_agents::durable::DurablePolicy>,
+    evidence: Arc<dyn crate::evidence::EvidenceReportStore>,
+    approvals: Option<Arc<dyn crate::governance::ApprovalStore>>,
+    operations: Option<Arc<dyn crate::operations::RemoteOperationStore>>,
+    trace_actions: Mutex<HashMap<String, Arc<Mutex<TraceActionLog>>>>,
+    /// Owner/tenant exposed on every trace for this service. When set, trace
+    /// pages require an authenticated actor matching this owner.
+    trace_owner: Option<String>,
+    /// Header name trusted as the authenticated actor for trace actions (for
+    /// example set by a host proxy that strips client-supplied values). When
+    /// unset, the header is ignored and only ownerless runs accept the
+    /// default `http-client` actor.
+    trusted_actor_header: Option<String>,
     /// Test-only barrier between the cancellation check and the runner call.
     #[cfg(test)]
     before_start: Option<BeforeStartHook>,
@@ -309,6 +417,12 @@ impl RunService {
             worker: format!("worker-{}", uuid_like()),
             lease: Duration::from_secs(60),
             policy: Arc::new(lc_agents::durable::DurablePolicy::default()),
+            evidence: Arc::new(crate::evidence::MemoryEvidenceReportStore::new()),
+            approvals: None,
+            operations: None,
+            trace_actions: Mutex::new(HashMap::new()),
+            trace_owner: None,
+            trusted_actor_header: None,
             #[cfg(test)]
             before_start: None,
             #[cfg(test)]
@@ -343,6 +457,57 @@ impl RunService {
     pub fn with_lease(mut self, lease: Duration) -> Self {
         self.lease = lease;
         self
+    }
+
+    /// Uses a specific evidence report store (defaults to in-memory).
+    pub fn with_evidence_store(
+        mut self,
+        store: Arc<dyn crate::evidence::EvidenceReportStore>,
+    ) -> Self {
+        self.evidence = store;
+        self
+    }
+
+    /// Uses a specific approval store when projecting trace context and
+    /// applying trace-page approval decisions.
+    pub fn with_approval_store(mut self, store: Arc<dyn crate::governance::ApprovalStore>) -> Self {
+        self.approvals = Some(store);
+        self
+    }
+
+    /// Uses a specific remote-operation store when projecting trace context
+    /// and applying trace-page host resolutions.
+    pub fn with_operation_store(
+        mut self,
+        store: Arc<dyn crate::operations::RemoteOperationStore>,
+    ) -> Self {
+        self.operations = Some(store);
+        self
+    }
+
+    /// Sets the owner/tenant stamped on trace views and required for trace
+    /// actions. Without it the service behaves like the rest of the run API
+    /// (shared-token access) and only ownerless traces accept `http-client`.
+    pub fn with_trace_owner(mut self, owner: impl Into<String>) -> Self {
+        self.trace_owner = Some(owner.into());
+        self
+    }
+
+    /// Configures the header that carries the authenticated actor for trace
+    /// actions. Only set this when a trusted proxy strips any client-supplied
+    /// value; the default ignores the header entirely.
+    pub fn with_trusted_actor_header(mut self, header: impl Into<String>) -> Self {
+        self.trusted_actor_header = Some(header.into());
+        self
+    }
+
+    async fn trace_action_log(&self, run_id: &str) -> Arc<Mutex<TraceActionLog>> {
+        let mut actions = self.trace_actions.lock().await;
+        Arc::clone(
+            actions
+                .entry(run_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(TraceActionLog::new()))),
+        )
     }
 
     /// Returns whether the journal already contains a terminal event matching
@@ -444,6 +609,42 @@ impl RunService {
 
     /// Enqueues a run with a caller-supplied id.
     pub async fn submit_with_id(&self, run_id: String, input: String) -> Result<(), RunError> {
+        self.enqueue_run(run_id, input, None).await
+    }
+
+    /// Enqueues a run whose runner receives a bounded handoff prompt before the
+    /// original task input. The recorded `RunStarted.input` stays original.
+    pub async fn submit_handoff(
+        &self,
+        input: String,
+        handoff: &HandoffRecord,
+        max_bytes: usize,
+    ) -> Result<String, RunError> {
+        let run_id = self.journal.new_run_id();
+        let context = handoff.render_for_prompt(max_bytes);
+        self.enqueue_run(run_id.clone(), input, Some(context))
+            .await?;
+        Ok(run_id)
+    }
+
+    /// Enqueues a run with an explicit id and bounded context.
+    pub async fn submit_handoff_with_id(
+        &self,
+        run_id: String,
+        input: String,
+        handoff: &HandoffRecord,
+        max_bytes: usize,
+    ) -> Result<(), RunError> {
+        let context = handoff.render_for_prompt(max_bytes);
+        self.enqueue_run(run_id, input, Some(context)).await
+    }
+
+    async fn enqueue_run(
+        &self,
+        run_id: String,
+        input: String,
+        context: Option<String>,
+    ) -> Result<(), RunError> {
         if !lc_agents::durable::is_valid_run_id(&run_id) {
             return Err(RunError::Scheduler(format!("invalid run id: {run_id:?}")));
         }
@@ -464,7 +665,7 @@ impl RunService {
         }
         let inserted = self
             .scheduler
-            .enqueue_if_absent(RunRequest::new(run_id.clone(), input))
+            .enqueue_if_absent(RunRequest::new(run_id.clone(), input).with_context(context))
             .await
             .map_err(|error| RunError::Scheduler(error.to_string()))?;
         if !inserted {
@@ -505,6 +706,80 @@ impl RunService {
             let _ = self.scheduler.cancel(run_id).await;
         }
         Ok(())
+    }
+
+    /// Pauses a run.
+    ///
+    /// A running agent run receives a cooperative pause request and stops at
+    /// its next safe boundary; a queued run is paused before any worker claims
+    /// it. A leased run whose runner cannot observe pause requests returns an
+    /// explicit error rather than pretending it paused.
+    pub async fn pause(&self, run_id: &str) -> Result<(), RunError> {
+        let handle =
+            RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
+        let events = handle
+            .events()
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?;
+        if events.iter().any(|event| {
+            matches!(
+                event.event,
+                RunEventKind::RunFinished { .. }
+                    | RunEventKind::RunFailed { .. }
+                    | RunEventKind::RunCancelled { .. }
+            )
+        }) {
+            return Err(RunError::Scheduler(format!(
+                "run '{run_id}' is already terminal"
+            )));
+        }
+        let status = self
+            .scheduler
+            .status(run_id)
+            .await
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        match status {
+            None => Err(RunError::NotFound(run_id.to_string())),
+            Some(RunRequestStatus::Paused) => Ok(()),
+            Some(RunRequestStatus::Queued) => {
+                // Queue-level pause: the run has not started, so do not write a
+                // lifecycle event before RunStarted. Progress derives Paused
+                // from the queue state and resume re-enqueues it cleanly.
+                self.scheduler
+                    .pause(run_id)
+                    .await
+                    .map_err(|error| RunError::Scheduler(error.to_string()))
+            }
+            Some(RunRequestStatus::Leased { .. }) => {
+                // Persist the intent first. If this process crashes before the
+                // runner observes the request, the next worker sees the intent
+                // and pauses the run instead of continuing it.
+                handle
+                    .append_custom(
+                        "pause_requested",
+                        json!({"reason": "pause requested by caller"}),
+                    )
+                    .await
+                    .map_err(|error| RunError::Journal(error.to_string()))?;
+                if !self.runner.request_pause(run_id) {
+                    // The runner cannot pause cooperatively: clear the durable
+                    // intent so a later worker does not pause the run.
+                    let _ = handle
+                        .append_custom(
+                            "pause_aborted",
+                            json!({"reason": "runner does not support cooperative pause"}),
+                        )
+                        .await;
+                    return Err(RunError::Scheduler(format!(
+                        "run '{run_id}' is executing and its runner does not support cooperative pause"
+                    )));
+                }
+                Ok(())
+            }
+            Some(RunRequestStatus::Completed | RunRequestStatus::Cancelled) => Err(
+                RunError::Scheduler(format!("run '{run_id}' is already terminal")),
+            ),
+        }
     }
 
     /// Moves a paused run back to the queue so a worker can continue it.
@@ -638,8 +913,8 @@ impl RunService {
             .append_claim(
                 RunEventDraft::new(
                     request.run_id.clone(),
-                    root,
-                    parent,
+                    root.clone(),
+                    parent.clone(),
                     RunEventKind::RunClaimed {
                         worker: self.worker.clone(),
                         fence: request.fence,
@@ -655,6 +930,35 @@ impl RunService {
                 "run '{}': fencing generation {} is stale",
                 request.run_id, request.fence
             )));
+        }
+
+        if pause_intent_recorded(&existing) {
+            let paused = self
+                .journal
+                .append_fenced(
+                    RunEventDraft::new(
+                        request.run_id.clone(),
+                        root,
+                        parent,
+                        RunEventKind::RunPaused {
+                            reason: "pause requested by caller".to_string(),
+                        },
+                    ),
+                    request.fence,
+                )
+                .await
+                .map_err(|error| RunError::Journal(error.to_string()))?;
+            if paused.is_none() {
+                return Err(RunError::Scheduler(format!(
+                    "run '{}': pause event was rejected by the fence",
+                    request.run_id
+                )));
+            }
+            self.scheduler
+                .pause_owned(&request.run_id, &self.worker, request.fence)
+                .await
+                .map_err(|error| RunError::Scheduler(error.to_string()))?;
+            return Ok(None);
         }
 
         let has_started = existing
@@ -753,9 +1057,13 @@ impl RunService {
 
         let run_id = request.run_id.clone();
         let run_input = request.input.clone();
-        let run_future = self
-            .runner
-            .run_outcome_fenced(&run_id, &run_input, request.fence);
+        let run_context = request.context.clone();
+        let run_future = self.runner.run_outcome_fenced_with_context(
+            &run_id,
+            &run_input,
+            run_context.as_deref(),
+            request.fence,
+        );
         tokio::pin!(run_future);
         let period = (self.lease / 3).max(Duration::from_millis(10));
         let mut heartbeat = tokio::time::interval(period);
@@ -1207,14 +1515,473 @@ impl RunService {
             .output()
             .await
             .map_err(|error| RunError::Journal(error.to_string()))?;
+        let progress = progress_from_events(run_id, &events, queue.as_ref());
         Ok(Some(json!({
             "run_id": run_id,
             "status": status_name(status),
             "output": output,
             "queue": queue_name(queue),
             "event_count": events.len(),
+            "phase": progress.phase,
+            "progress": progress,
         })))
     }
+
+    /// Rebuilds the task progress view from the journal and queue state.
+    pub async fn progress(&self, run_id: &str) -> Result<Option<TaskProgress>, RunError> {
+        let queue = self
+            .scheduler
+            .status(run_id)
+            .await
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        let events = RunHandle::new(Arc::clone(&self.journal), run_id)
+            .events()
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?;
+        if events.is_empty() && queue.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(progress_from_events(run_id, &events, queue.as_ref())))
+    }
+
+    /// Rebuilds progress and applies external checkpoint/workspace/tool-state
+    /// recovery facts supplied by the executor or host.
+    pub async fn progress_with_recovery(
+        &self,
+        run_id: &str,
+        facts: &crate::progress::RecoveryFacts,
+    ) -> Result<Option<TaskProgress>, RunError> {
+        let Some(mut progress) = self.progress(run_id).await? else {
+            return Ok(None);
+        };
+        progress.apply_recovery_facts(facts);
+        Ok(Some(progress))
+    }
+
+    /// Builds a version-0 handoff snapshot from the current progress.
+    ///
+    /// Persist it through a [`crate::progress::HandoffStore`] to assign a
+    /// version and make it available to another executor.
+    pub async fn handoff(
+        &self,
+        run_id: &str,
+        constraints: Vec<String>,
+    ) -> Result<Option<HandoffRecord>, RunError> {
+        Ok(self
+            .progress(run_id)
+            .await?
+            .map(|progress| HandoffRecord::from_progress(&progress, constraints)))
+    }
+
+    /// Builds the read-only trace view for a run from its journal events and
+    /// configured evidence/approval/operation stores.
+    ///
+    /// Returns `None` when the run has no events and no queue entry.
+    pub async fn trace(&self, run_id: &str) -> Result<Option<TraceView>, RunError> {
+        self.trace_with_extras(run_id, TraceExtras::default()).await
+    }
+
+    /// Builds a trace view and fills any empty context slices from the stores
+    /// configured on this service. Caller-provided context is preserved.
+    pub async fn trace_with_extras(
+        &self,
+        run_id: &str,
+        mut extras: TraceExtras,
+    ) -> Result<Option<TraceView>, RunError> {
+        let queue = self
+            .scheduler
+            .status(run_id)
+            .await
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        let events = self.events(run_id).await?;
+        if events.is_empty() && queue.is_none() {
+            return Ok(None);
+        }
+        if extras.owner.is_none() {
+            extras.owner = self.trace_owner.clone();
+        }
+        if extras.operations.is_empty() {
+            if let Some(store) = &self.operations {
+                let mut operations = store
+                    .list()
+                    .await
+                    .map_err(|error| RunError::TraceContext(error.to_string()))?;
+                operations.retain(|record| record.run_id == run_id);
+                extras.operations = operations;
+            }
+        }
+        if extras.approvals.is_empty() {
+            if let Some(store) = &self.approvals {
+                let operation_ids: HashSet<&str> = extras
+                    .operations
+                    .iter()
+                    .filter(|record| !record.operation_id.is_empty())
+                    .map(|record| record.operation_id.as_str())
+                    .collect();
+                let mut approvals = store
+                    .list()
+                    .await
+                    .map_err(|error| RunError::TraceContext(error.to_string()))?;
+                approvals.retain(|approval| {
+                    approval.run_id.as_deref() == Some(run_id)
+                        || (!approval.operation_id.is_empty()
+                            && operation_ids.contains(approval.operation_id.as_str()))
+                });
+                extras.approvals = approvals;
+            }
+        }
+        extras
+            .operations
+            .sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
+        extras
+            .approvals
+            .sort_by(|left, right| left.approval_id.cmp(&right.approval_id));
+        if extras.evidence.is_empty() {
+            if let Some(report) = self
+                .evidence
+                .load(run_id)
+                .await
+                .map_err(|error| RunError::Evidence(error.to_string()))?
+            {
+                extras.evidence.push(report);
+            }
+        }
+        Ok(Some(build_trace_with_queue(
+            run_id,
+            &events,
+            queue.as_ref(),
+            &extras,
+        )))
+    }
+
+    /// Records a mid-flight answer for a run as a `task_input_provided` event.
+    ///
+    /// Answers to terminal runs are rejected. A later `progress` call clears
+    /// the matching open question.
+    pub async fn submit_input(
+        &self,
+        run_id: &str,
+        request_id: Option<&str>,
+        value: &str,
+    ) -> Result<RunEvent, RunError> {
+        let handle = RunHandle::new(Arc::clone(&self.journal), run_id);
+        let events = handle
+            .events()
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?;
+        let queue = self
+            .scheduler
+            .status(run_id)
+            .await
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        if events.is_empty() && queue.is_none() {
+            return Err(RunError::NotFound(run_id.to_string()));
+        }
+        if matches!(
+            run_status(&events),
+            RunStatus::Succeeded | RunStatus::Failed | RunStatus::Cancelled
+        ) {
+            return Err(RunError::Configuration(format!(
+                "run '{run_id}' is already terminal; input cannot be submitted"
+            )));
+        }
+        let normalized_request_id = request_id.filter(|value| !value.trim().is_empty());
+        if let Some(request_id) = normalized_request_id {
+            if let Some(existing) = events.iter().rev().find(|event| match &event.event {
+                RunEventKind::Custom { name, payload } if name == "task_input_provided" => {
+                    payload
+                        .get("request_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(request_id)
+                }
+                _ => false,
+            }) {
+                return Ok(existing.clone());
+            }
+            let progress = progress_from_events(run_id, &events, queue.as_ref());
+            if let Some(question) = &progress.open_question {
+                if !question.request_id.is_empty() && question.request_id != request_id {
+                    return Err(RunError::Configuration(format!(
+                        "request id '{request_id}' does not match open question '{}'",
+                        question.request_id
+                    )));
+                }
+            }
+        }
+        handle
+            .append_custom(
+                "task_input_provided",
+                json!({
+                    "request_id": normalized_request_id.unwrap_or(""),
+                    "value": value,
+                }),
+            )
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))
+    }
+
+    /// Persists an evidence report for a run.
+    pub async fn save_evidence_report(
+        &self,
+        report: &crate::evidence::EvidenceReport,
+    ) -> Result<(), RunError> {
+        let report = report.clone().reclassified();
+        self.evidence
+            .save(&report)
+            .await
+            .map_err(|error| RunError::Evidence(error.to_string()))
+    }
+
+    /// Loads the last persisted evidence report for a run.
+    pub async fn evidence_report(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::evidence::EvidenceReport>, RunError> {
+        self.evidence
+            .load(run_id)
+            .await
+            .map_err(|error| RunError::Evidence(error.to_string()))
+    }
+
+    async fn trace_action_result(
+        &self,
+        run_id: &str,
+        request_id: &str,
+        expected_action_id: &str,
+        expected_value: &str,
+    ) -> Result<Option<TraceActionResult>, RunError> {
+        let events = self.events(run_id).await?;
+        for event in events.iter().rev() {
+            let RunEventKind::Custom { name, payload } = &event.event else {
+                continue;
+            };
+            if name != "trace_action_recorded"
+                || payload
+                    .get("request_id")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(request_id)
+            {
+                continue;
+            }
+            let Some(action_id) = payload.get("action_id").and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let value_matches = payload
+                .get("value_hash")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|stored| stored == trace_action_value_hash(expected_value));
+            if action_id != expected_action_id || !value_matches {
+                return Err(RunError::Configuration(
+                    "request_id was already used with a different action or value".to_string(),
+                ));
+            }
+            let channel = payload
+                .get("channel")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<ActionChannel>(value).ok())
+                .unwrap_or(ActionChannel::Ui);
+            let resulting_version = payload
+                .get("resulting_version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| event.seq.saturating_add(1));
+            let message = payload
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("accepted")
+                .to_string();
+            return Ok(Some(TraceActionResult {
+                request_id: request_id.to_string(),
+                action_id: action_id.to_string(),
+                channel,
+                status: TraceActionStatus::Accepted,
+                resulting_version,
+                message,
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn append_trace_record(
+        &self,
+        run_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), RunError> {
+        let handle =
+            RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
+        handle
+            .append_custom("trace_action_recorded", payload)
+            .await
+            .map(|_| ())
+            .map_err(|error| RunError::Journal(error.to_string()))
+    }
+
+    async fn ensure_run_not_terminal(&self, run_id: &str) -> Result<(), RunError> {
+        let events = self.events(run_id).await?;
+        if matches!(
+            run_status(&events),
+            RunStatus::Succeeded | RunStatus::Failed | RunStatus::Cancelled
+        ) {
+            return Err(RunError::Configuration(format!(
+                "run '{run_id}' is already terminal"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn apply_trace_action(
+        &self,
+        run_id: &str,
+        actor: &str,
+        pending: &crate::trace::TracePendingAction,
+        value: &str,
+    ) -> Result<(), RunError> {
+        match pending.kind {
+            TracePendingKind::AnswerInput => {
+                let request_id =
+                    (pending.target_id.as_str() != "pending").then_some(pending.target_id.as_str());
+                self.submit_input(run_id, request_id, value)
+                    .await
+                    .map(|_| ())
+            }
+            TracePendingKind::ConfirmApproval => {
+                self.ensure_run_not_terminal(run_id).await?;
+                let approved = match value {
+                    "approve" => true,
+                    "deny" => false,
+                    _ => {
+                        return Err(RunError::Configuration(
+                            "approval value must be 'approve' or 'deny'".to_string(),
+                        ))
+                    }
+                };
+                let now = epoch_ms();
+                if let Some(store) = &self.approvals {
+                    let approvals = crate::governance::DynamicApprovals::new(Arc::clone(store));
+                    if let Some(approval) = approvals
+                        .get(&pending.target_id)
+                        .await
+                        .map_err(|error| RunError::TraceContext(error.to_string()))?
+                    {
+                        if approval
+                            .run_id
+                            .as_deref()
+                            .is_some_and(|approval_run| approval_run != run_id)
+                        {
+                            return Err(RunError::Configuration(format!(
+                                "approval '{}' belongs to another run",
+                                pending.target_id
+                            )));
+                        }
+                        let verdict = if approved {
+                            crate::governance::ApprovalVerdict::Allow
+                        } else {
+                            crate::governance::ApprovalVerdict::Deny
+                        };
+                        approvals
+                            .decide(&pending.target_id, verdict, actor, now)
+                            .await
+                            .map_err(|error| RunError::TraceContext(error.to_string()))?;
+                        return Ok(());
+                    }
+                }
+                let journal_pending = self.events(run_id).await?.iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        RunEventKind::ApprovalRequested {
+                            tool_call_id: Some(id),
+                            ..
+                        } if id == &pending.target_id
+                    )
+                });
+                if !journal_pending {
+                    return Err(RunError::Configuration(format!(
+                        "approval '{}' is not present in the configured approval store or journal",
+                        pending.target_id
+                    )));
+                }
+                let handle = RunHandle::new(Arc::clone(&self.journal), run_id)
+                    .with_policy(Arc::clone(&self.policy));
+                handle
+                    .append(RunEventKind::ApprovalDecided {
+                        tool_call_id: Some(pending.target_id.clone()),
+                        approved,
+                        decision: None,
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| RunError::Journal(error.to_string()))
+            }
+            TracePendingKind::ResolveOperation => {
+                let store = self.operations.as_ref().ok_or_else(|| {
+                    RunError::Configuration(
+                        "remote operation store is not configured for trace actions".to_string(),
+                    )
+                })?;
+                if let Some(operation) = store
+                    .load(&pending.target_id)
+                    .await
+                    .map_err(|error| RunError::TraceContext(error.to_string()))?
+                {
+                    if operation.run_id != run_id {
+                        return Err(RunError::Configuration(format!(
+                            "operation '{}' belongs to another run",
+                            pending.target_id
+                        )));
+                    }
+                }
+                let resolution = match value {
+                    "succeeded" => crate::operations::RemoteResolution::Succeeded(format!(
+                        "resolved via trace by {actor}"
+                    )),
+                    "failed" => crate::operations::RemoteResolution::Failed(format!(
+                        "failed via trace by {actor}"
+                    )),
+                    "cancelled" => crate::operations::RemoteResolution::Cancelled(format!(
+                        "cancelled via trace by {actor}"
+                    )),
+                    "unknown" => crate::operations::RemoteResolution::Unknown(format!(
+                        "kept unknown via trace by {actor}"
+                    )),
+                    "needs_review" => crate::operations::RemoteResolution::NeedsReview(format!(
+                        "sent to review via trace by {actor}"
+                    )),
+                    _ => {
+                        return Err(RunError::Configuration(
+                            "invalid operation resolution value".to_string(),
+                        ))
+                    }
+                };
+                crate::operations::resolve_host_decision(
+                    store.as_ref(),
+                    &pending.target_id,
+                    resolution,
+                )
+                .await
+                .map_err(|error| RunError::TraceContext(error.to_string()))?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Stable non-reversible fingerprint stored with trace action audit records so
+/// duplicate request ids with different values can be rejected after restart
+/// without persisting the submitted value itself.
+fn trace_action_value_hash(value: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.trim().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1276,6 +2043,379 @@ async fn list_events(
     }
 }
 
+async fn show_progress(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+) -> Response {
+    match service.progress(&run_id).await {
+        Ok(Some(progress)) => (StatusCode::OK, Json(progress)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "run not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn show_handoff(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+) -> Response {
+    match service.handoff(&run_id, Vec::new()).await {
+        Ok(Some(handoff)) => (StatusCode::OK, Json(handoff)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "run not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn show_trace(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+) -> Response {
+    match service.trace(&run_id).await {
+        Ok(Some(trace)) => (StatusCode::OK, Json(trace)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "run not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn show_trace_text(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+) -> Response {
+    match service.trace(&run_id).await {
+        Ok(Some(trace)) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            trace.render_text(),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "run not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn show_trace_html(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+) -> Response {
+    match service.trace(&run_id).await {
+        Ok(Some(trace)) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            trace.render_html(),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "run not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TraceActionForm {
+    action_id: String,
+    expected_version: u64,
+    request_id: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+async fn submit_trace_action(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<TraceActionForm>,
+) -> Response {
+    let channel = match form.channel.as_deref() {
+        Some("text") => ActionChannel::Text,
+        Some("api") => ActionChannel::Api,
+        _ => ActionChannel::Ui,
+    };
+    let request = TraceActionRequest::new(
+        form.action_id.clone(),
+        form.expected_version,
+        form.request_id.clone(),
+        channel,
+    )
+    .with_value(form.value.clone());
+    // Only a host-configured trusted header can carry an actor identity; the
+    // client-supplied `x-run-actor` convention is not trusted by default.
+    let trusted_actor = service
+        .trusted_actor_header
+        .as_deref()
+        .and_then(|header| headers.get(header))
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    // Serialize actions per run and read the trace *inside* the lock so two
+    // concurrent requests with the same old expected_version cannot both pass.
+    let log_arc = service.trace_action_log(&run_id).await;
+    let mut log = log_arc.lock().await;
+    let trace = match service
+        .trace_with_extras(&run_id, TraceExtras::default())
+        .await
+    {
+        Ok(Some(trace)) => trace,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "run not found"})),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let actor = match (&trace.owner, trusted_actor) {
+        (Some(owner), Some(actor)) if owner == &actor => actor,
+        (None, Some(actor)) => actor,
+        (None, None) => "http-client".to_string(),
+        (Some(_), None) | (Some(_), Some(_)) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "action rejected: unauthorized"})),
+            )
+                .into_response()
+        }
+    };
+    // The journal is the durable idempotency record across service restarts.
+    match service
+        .trace_action_result(&run_id, &form.request_id, &form.action_id, &form.value)
+        .await
+    {
+        Ok(Some(mut existing)) => {
+            existing.status = TraceActionStatus::Duplicate;
+            existing.channel = channel;
+            return (StatusCode::OK, Json(existing)).into_response();
+        }
+        Ok(None) => {}
+        Err(RunError::Configuration(error)) => {
+            return (StatusCode::CONFLICT, Json(json!({"error": error}))).into_response()
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    }
+    let pending = trace
+        .pending_actions
+        .iter()
+        .find(|action| action.action_id == form.action_id)
+        .cloned();
+    let result = match log.submit(&trace, Some(&actor), request) {
+        Ok(result) => result,
+        Err(error) => {
+            let status = match error {
+                TraceActionError::Unauthorized => StatusCode::FORBIDDEN,
+                TraceActionError::StalePage { .. } => StatusCode::CONFLICT,
+                TraceActionError::UnknownAction(_) | TraceActionError::InvalidValue(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+            };
+            return (status, Json(json!({"error": error.to_string()}))).into_response();
+        }
+    };
+    if result.status == TraceActionStatus::Duplicate {
+        return (StatusCode::OK, Json(result)).into_response();
+    }
+    let Some(pending) = pending else {
+        log.rollback(&form.request_id);
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "pending action disappeared before dispatch"})),
+        )
+            .into_response();
+    };
+    if let Err(error) = service
+        .apply_trace_action(&run_id, &actor, &pending, &form.value)
+        .await
+    {
+        log.rollback(&form.request_id);
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response();
+    }
+    let current_version = match service.trace(&run_id).await {
+        Ok(Some(trace)) => trace.version,
+        Ok(None) => result.resulting_version.saturating_sub(1),
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let resulting_version = current_version.saturating_add(1);
+    if let Err(error) = service
+        .append_trace_record(
+            &run_id,
+            json!({
+                "request_id": result.request_id,
+                "action_id": result.action_id,
+                "value_hash": trace_action_value_hash(&form.value),
+                "channel": result.channel,
+                "resulting_version": resulting_version,
+                "message": "accepted",
+                "actor": actor,
+            }),
+        )
+        .await
+    {
+        // The side effect already happened. Keep the in-memory result so a
+        // retry with the same request_id is a duplicate instead of re-applying.
+        log.update_result_version(&form.request_id, current_version);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": format!("action applied but audit record failed: {error}")
+            })),
+        )
+            .into_response();
+    }
+    let mut result = result;
+    result.resulting_version = resulting_version;
+    log.update_result_version(&form.request_id, resulting_version);
+    (StatusCode::OK, Json(result)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct InputBody {
+    #[serde(default)]
+    request_id: Option<String>,
+    value: String,
+}
+
+async fn submit_input(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+    Json(body): Json<InputBody>,
+) -> Response {
+    match service
+        .submit_input(&run_id, body.request_id.as_deref(), &body.value)
+        .await
+    {
+        Ok(event) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"run_id": run_id, "seq": event.seq, "status": "input_recorded"})),
+        )
+            .into_response(),
+        Err(RunError::NotFound(_)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "run not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn show_report(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+) -> Response {
+    match service.evidence_report(&run_id).await {
+        Ok(Some(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "evidence report not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_report(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+    Json(mut report): Json<crate::evidence::EvidenceReport>,
+) -> Response {
+    if report.run_id.is_empty() {
+        report.run_id = run_id.clone();
+    }
+    if report.run_id != run_id {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "report run_id does not match path run_id"})),
+        )
+            .into_response();
+    }
+    report = report.reclassified();
+    match service.save_evidence_report(&report).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({"run_id": run_id, "conclusion": report.conclusion})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 async fn cancel_run(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
@@ -1288,6 +2428,26 @@ async fn cancel_run(
             .into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn pause_run(State(service): State<Arc<RunService>>, Path(run_id): Path<String>) -> Response {
+    match service.pause(&run_id).await {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"run_id": run_id, "status": "paused"})),
+        )
+            .into_response(),
+        Err(RunError::NotFound(_)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "run not found"})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
             Json(json!({"error": error.to_string()})),
         )
             .into_response(),
@@ -1387,9 +2547,37 @@ pub fn router(service: Arc<RunService>) -> Router {
         .route("/v1/runs/{run_id}", get(show))
         .route("/v1/runs/{run_id}/events", get(list_events))
         .route("/v1/runs/{run_id}/events/stream", get(stream_events))
+        .route("/v1/runs/{run_id}/progress", get(show_progress))
+        .route("/v1/runs/{run_id}/handoff", get(show_handoff))
+        .route("/v1/runs/{run_id}/trace", get(show_trace))
+        .route("/v1/runs/{run_id}/trace.txt", get(show_trace_text))
+        .route("/v1/runs/{run_id}/trace.html", get(show_trace_html))
+        .route("/v1/runs/{run_id}/input", post(submit_input))
+        .route("/v1/runs/{run_id}/actions", post(submit_trace_action))
+        .route(
+            "/v1/runs/{run_id}/report",
+            get(show_report).post(save_report),
+        )
         .route("/v1/runs/{run_id}/cancel", post(cancel_run))
+        .route("/v1/runs/{run_id}/pause", post(pause_run))
         .route("/v1/runs/{run_id}/resume", post(resume_run))
         .with_state(service)
+}
+
+fn pause_intent_recorded(events: &[RunEvent]) -> bool {
+    for event in events.iter().rev() {
+        match &event.event {
+            RunEventKind::Custom { name, .. } if name == "pause_requested" => return true,
+            RunEventKind::Custom { name, .. } if name == "pause_aborted" => return false,
+            RunEventKind::RunPaused { .. }
+            | RunEventKind::RunResumed { .. }
+            | RunEventKind::RunFinished { .. }
+            | RunEventKind::RunFailed { .. }
+            | RunEventKind::RunCancelled { .. } => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn run_status(events: &[RunEvent]) -> RunStatus {
@@ -1673,6 +2861,791 @@ mod tests {
             Arc::new(InProcessScheduler::new()),
             Arc::new(EchoRunner),
         )
+    }
+
+    #[tokio::test]
+    async fn persisted_pause_intent_is_honored_after_restart() {
+        struct CountingRunner(Arc<AtomicUsize>);
+        #[async_trait]
+        impl RunRunner for CountingRunner {
+            async fn run(&self, _run_id: &str, _input: &str) -> Result<String, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("done".to_string())
+            }
+        }
+
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        RunHandle::new(Arc::clone(&journal), "paused-intent")
+            .append(RunEventKind::RunStarted {
+                input: "resume me".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        RunHandle::new(Arc::clone(&journal), "paused-intent")
+            .append_custom(
+                "pause_requested",
+                json!({"reason": "pause requested by caller"}),
+            )
+            .await
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let service = RunService::new(
+            journal,
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(CountingRunner(Arc::clone(&calls))),
+        );
+        service
+            .submit_with_id("paused-intent".to_string(), "resume me".to_string())
+            .await
+            .unwrap();
+        assert!(service.process_one().await.unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(service
+            .events("paused-intent")
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event.event, RunEventKind::RunPaused { .. })));
+
+        service.resume("paused-intent").await.unwrap();
+        assert_eq!(
+            service.process_one().await.unwrap().as_deref(),
+            Some("paused-intent")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn pause_queued_run_then_resume_completes_without_running_while_paused() {
+        let service = service();
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        service.pause(&run_id).await.unwrap();
+        assert!(
+            service.process_one().await.unwrap().is_none(),
+            "a paused queued run must not be claimed"
+        );
+        let progress = service.progress(&run_id).await.unwrap().unwrap();
+        assert_eq!(progress.phase, crate::progress::TaskPhase::Paused);
+        assert_eq!(progress.queue_status.as_deref(), Some("paused"));
+        // Pausing twice is idempotent.
+        service.pause(&run_id).await.unwrap();
+        service.resume(&run_id).await.unwrap();
+        let processed = service.process_one().await.unwrap();
+        assert_eq!(processed.as_deref(), Some(run_id.as_str()));
+        let events = service.events(&run_id).await.unwrap();
+        assert!(matches!(
+            events.last().unwrap().event,
+            RunEventKind::RunFinished { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn trace_http_routes_agree_with_json_text_and_html() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let service = Arc::new(service());
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        RunHandle::new(service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                serde_json::json!({"request_id": "q-1", "question": "<b>scope?</b> <script>x</script>"}),
+            )
+            .await
+            .unwrap();
+        let view = service.trace(&run_id).await.unwrap().expect("trace");
+        assert_eq!(view.pending_actions.len(), 1);
+        let action = view.pending_actions[0].clone();
+        let app = crate::runs::router(Arc::clone(&service));
+
+        let json_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/runs/{run_id}/trace"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_response.status(), StatusCode::OK);
+        let json_bytes = json_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let parsed: TraceView = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(parsed, view);
+
+        let text_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/runs/{run_id}/trace.txt"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text_response.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            text_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(text.contains(&action.action_id));
+        assert!(text.contains(&format!("expected_version={}", view.version)));
+
+        let html_response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/runs/{run_id}/trace.html"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            html_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(&action.action_id));
+        assert!(html.contains(&format!("value=\"{}\"", view.version)));
+        assert!(html.contains("&lt;b&gt;scope?&lt;/b&gt;"));
+        assert!(!html.contains("<script"));
+    }
+
+    #[tokio::test]
+    async fn trace_action_route_updates_approval_and_operation_stores() {
+        use crate::governance::{
+            ApprovalSnapshot, ApprovalState, ApprovalStore, DynamicApprovals, MemoryApprovalStore,
+        };
+        use crate::operations::{
+            MemoryRemoteOperationStore, RemoteOperationRecord, RemoteOperationState,
+            RemoteOperationStore,
+        };
+        use crate::trace::TraceActionResult;
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let approval_store: Arc<dyn ApprovalStore> = Arc::new(MemoryApprovalStore::new());
+        let operation_store: Arc<dyn RemoteOperationStore> =
+            Arc::new(MemoryRemoteOperationStore::new());
+        let service = Arc::new(
+            service()
+                .with_approval_store(Arc::clone(&approval_store))
+                .with_operation_store(Arc::clone(&operation_store)),
+        );
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        let now = epoch_ms();
+        operation_store
+            .create(RemoteOperationRecord {
+                operation_id: "op-1".to_string(),
+                tenant: "tenant-a".to_string(),
+                service: "remote".to_string(),
+                run_id: run_id.clone(),
+                params_hash: "hash".to_string(),
+                verification: Default::default(),
+                handle: None,
+                state: RemoteOperationState::Unknown,
+                owner_id: Some("worker".to_string()),
+                owner_fence: 1,
+                revision: 0,
+                observation: None,
+                error: Some("unknown outcome".to_string()),
+                first_attempt_at_ms: now,
+                cancel_requested_at_ms: None,
+                related_operation_id: None,
+                updated_at_ms: now,
+            })
+            .await
+            .unwrap();
+        let approvals = DynamicApprovals::new(Arc::clone(&approval_store));
+        approvals
+            .request(ApprovalSnapshot {
+                approval_id: "ap-1".to_string(),
+                tenant: "tenant-a".to_string(),
+                subject: "alice".to_string(),
+                run_id: Some(run_id.clone()),
+                action: "publish".to_string(),
+                params_hash: "hash".to_string(),
+                resource_id: "report".to_string(),
+                resource_version: "v1".to_string(),
+                policy_version: "p1".to_string(),
+                operation_id: "op-1".to_string(),
+                expires_at_ms: now + 60_000,
+                state: ApprovalState::Pending,
+                verdict: None,
+                decided_by: None,
+                consumed_by_operation_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let trace = service.trace(&run_id).await.unwrap().expect("trace");
+        assert_eq!(trace.pending_actions.len(), 2);
+        let app = crate::runs::router(Arc::clone(&service));
+
+        let approval_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-run-actor", "alice")
+                    .body(Body::from(format!(
+                        "action_id=approval%3Aap-1&expected_version={}&request_id=req-ap&value=approve",
+                        trace.version
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approval_response.status(), StatusCode::OK);
+        let result: TraceActionResult = serde_json::from_slice(
+            &approval_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(result.status, TraceActionStatus::Accepted);
+        assert_eq!(
+            approval_store.load("ap-1").await.unwrap().unwrap().state,
+            ApprovalState::Approved
+        );
+
+        let trace = service.trace(&run_id).await.unwrap().expect("trace");
+        assert_eq!(trace.version, result.resulting_version);
+        assert_eq!(trace.pending_actions.len(), 1);
+        let operation_response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-run-actor", "alice")
+                    .body(Body::from(format!(
+                        "action_id=operation%3Aop-1&expected_version={}&request_id=req-op&value=cancelled",
+                        trace.version
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(operation_response.status(), StatusCode::OK);
+        assert_eq!(
+            operation_store.load("op-1").await.unwrap().unwrap().state,
+            RemoteOperationState::Cancelled
+        );
+        assert!(service
+            .trace(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_actions
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn trace_action_route_dispatches_input_and_is_idempotent() {
+        use crate::trace::TraceActionResult;
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let service = Arc::new(service());
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        RunHandle::new(service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                serde_json::json!({"request_id": "q-1", "question": "which scope?"}),
+            )
+            .await
+            .unwrap();
+        let before = service.trace(&run_id).await.unwrap().expect("trace");
+        assert_eq!(before.pending_actions.len(), 1);
+        let app = crate::runs::router(Arc::clone(&service));
+        let body = format!(
+            "action_id=answer%3Aq-1&expected_version={}&request_id=req-1&value=scope+B",
+            before.version
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-run-actor", "alice")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let result: TraceActionResult = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result.status, TraceActionStatus::Accepted);
+        assert!(service
+            .progress(&run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .open_question
+            .is_none());
+
+        let duplicate = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-run-actor", "alice")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status(), StatusCode::OK);
+        let bytes = duplicate.into_body().collect().await.unwrap().to_bytes();
+        let duplicate: TraceActionResult = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(duplicate.status, TraceActionStatus::Duplicate);
+        assert_eq!(
+            service.trace(&run_id).await.unwrap().unwrap().version,
+            result.resulting_version
+        );
+
+        // Simulate a new process: the in-memory action log is gone, but the
+        // journal record still makes the request id idempotent.
+        service.trace_actions.lock().await.remove(&run_id);
+        let after_restart = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-run-actor", "alice")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_restart.status(), StatusCode::OK);
+        let bytes = after_restart
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let after_restart: TraceActionResult = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(after_restart.status, TraceActionStatus::Duplicate);
+        assert_eq!(after_restart.resulting_version, result.resulting_version);
+
+        // Reusing the same request_id with a different value is rejected even
+        // after restart (the journal stores a value fingerprint, not the value).
+        let mismatched = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(body.replace("scope+B", "different+scope")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatched.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn trace_actions_require_trusted_actor_matching_the_trace_owner() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let owned_service = Arc::new(
+            service()
+                .with_trace_owner("alice")
+                .with_trusted_actor_header("x-run-actor"),
+        );
+        let run_id = owned_service.submit("hello".to_string()).await.unwrap();
+        RunHandle::new(owned_service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                serde_json::json!({"request_id": "q-1", "question": "scope?"}),
+            )
+            .await
+            .unwrap();
+        let trace = owned_service.trace(&run_id).await.unwrap().unwrap();
+        assert_eq!(trace.owner.as_deref(), Some("alice"));
+        let body = format!(
+            "action_id=answer%3Aq-1&expected_version={}&request_id=req-auth&value=scope+B",
+            trace.version
+        );
+        let app = crate::runs::router(Arc::clone(&owned_service));
+        let post = |actor: Option<&'static str>| {
+            let app = app.clone();
+            let uri = format!("/v1/runs/{run_id}/actions");
+            let body = body.clone();
+            async move {
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/x-www-form-urlencoded");
+                if let Some(actor) = actor {
+                    builder = builder.header("x-run-actor", actor);
+                }
+                app.oneshot(builder.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(post(None).await, StatusCode::FORBIDDEN);
+        assert_eq!(post(Some("bob")).await, StatusCode::FORBIDDEN);
+        assert_eq!(post(Some("alice")).await, StatusCode::OK);
+
+        // Without a configured trusted header a client-supplied x-run-actor
+        // header cannot satisfy an owned trace.
+        let untrusted = Arc::new(service().with_trace_owner("alice"));
+        let run_id = untrusted.submit("hello".to_string()).await.unwrap();
+        RunHandle::new(untrusted.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                serde_json::json!({"request_id": "q-1", "question": "scope?"}),
+            )
+            .await
+            .unwrap();
+        let trace = untrusted.trace(&run_id).await.unwrap().unwrap();
+        let app = crate::runs::router(untrusted);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-run-actor", "alice")
+                    .body(Body::from(format!(
+                        "action_id=answer%3Aq-1&expected_version={}&request_id=req-spoof&value=scope+B",
+                        trace.version
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn concurrent_trace_actions_with_the_same_version_have_one_winner() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let service = Arc::new(service());
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        RunHandle::new(service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                serde_json::json!({"request_id": "q-1", "question": "scope?"}),
+            )
+            .await
+            .unwrap();
+        let trace = service.trace(&run_id).await.unwrap().unwrap();
+        let app = crate::runs::router(Arc::clone(&service));
+        let request_for = |request_id: &'static str| {
+            let app = app.clone();
+            let uri = format!("/v1/runs/{run_id}/actions");
+            let body = format!(
+                "action_id=answer%3Aq-1&expected_version={}&request_id={request_id}&value=scope+B",
+                trace.version
+            );
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        let (first, second) = tokio::join!(
+            request_for("req-concurrent-a"),
+            request_for("req-concurrent-b")
+        );
+        assert!(first == StatusCode::OK || second == StatusCode::OK);
+        assert!(first == StatusCode::CONFLICT || second == StatusCode::CONFLICT);
+        let events = service.events(&run_id).await.unwrap();
+        let input_events = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "task_input_provided")
+            })
+            .count();
+        let audit_events = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "trace_action_recorded")
+            })
+            .count();
+        assert_eq!(input_events, 1);
+        assert_eq!(audit_events, 1);
+    }
+
+    #[tokio::test]
+    async fn trace_action_appends_one_audit_record_for_an_approval_decision() {
+        use crate::governance::{
+            ApprovalSnapshot, ApprovalState, ApprovalStore, DynamicApprovals, MemoryApprovalStore,
+        };
+        use crate::trace::TraceActionResult;
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let store: Arc<dyn ApprovalStore> = Arc::new(MemoryApprovalStore::new());
+        let service = Arc::new(service().with_approval_store(Arc::clone(&store)));
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        let now = epoch_ms();
+        DynamicApprovals::new(Arc::clone(&store))
+            .request(ApprovalSnapshot {
+                approval_id: "ap-one".to_string(),
+                tenant: "tenant-a".to_string(),
+                subject: "alice".to_string(),
+                run_id: Some(run_id.clone()),
+                action: "publish".to_string(),
+                params_hash: "hash".to_string(),
+                resource_id: "report".to_string(),
+                resource_version: "v1".to_string(),
+                policy_version: "p1".to_string(),
+                operation_id: "op-one".to_string(),
+                expires_at_ms: now + 60_000,
+                state: ApprovalState::Pending,
+                verdict: None,
+                decided_by: None,
+                consumed_by_operation_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        let trace = service.trace(&run_id).await.unwrap().unwrap();
+        let app = crate::runs::router(Arc::clone(&service));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "action_id=approval%3Aap-one&expected_version={}&request_id=req-one&value=approve",
+                        trace.version
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: TraceActionResult =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let events = service.events(&run_id).await.unwrap();
+        let audit_events = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "trace_action_recorded")
+            })
+            .count();
+        assert_eq!(audit_events, 1);
+        assert_eq!(
+            service.trace(&run_id).await.unwrap().unwrap().version,
+            result.resulting_version
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_failure_on_unsupported_runner_clears_the_durable_intent() {
+        use tokio::sync::Notify;
+
+        struct BlockingRunner {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait]
+        impl RunRunner for BlockingRunner {
+            async fn run(&self, _run_id: &str, input: &str) -> Result<String, String> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(format!("echo:{input}"))
+            }
+        }
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let service = Arc::new(RunService::new(
+            Arc::new(MemoryRunJournal::new()),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(BlockingRunner {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+        ));
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        let worker = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move { service.process_one().await })
+        };
+        started.notified().await;
+        let error = service.pause(&run_id).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("does not support cooperative pause"));
+        release.notify_one();
+        worker.await.unwrap().unwrap();
+        let events = service.events(&run_id).await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.event,
+            RunEventKind::Custom { name, .. } if name == "pause_requested"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            &event.event,
+            RunEventKind::Custom { name, .. } if name == "pause_aborted"
+        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.event, RunEventKind::RunPaused { .. })));
+        assert!(matches!(
+            events.last().unwrap().event,
+            RunEventKind::RunFinished { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn input_report_and_trace_round_trip_through_the_service() {
+        use crate::evidence::{EvidenceCheck, EvidenceReport, ExecutionState};
+
+        let service = service();
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        RunHandle::new(service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                serde_json::json!({"request_id": "q-1", "question": "which scope?"}),
+            )
+            .await
+            .unwrap();
+        let waiting = service.progress(&run_id).await.unwrap().unwrap();
+        assert_eq!(waiting.phase, crate::progress::TaskPhase::WaitingInput);
+        let first_input = service
+            .submit_input(&run_id, Some("q-1"), "scope B")
+            .await
+            .unwrap();
+        let duplicate_input = service
+            .submit_input(&run_id, Some("q-1"), "scope B")
+            .await
+            .unwrap();
+        assert_eq!(duplicate_input.seq, first_input.seq);
+        let answered = service.progress(&run_id).await.unwrap().unwrap();
+        assert!(answered.open_question.is_none());
+
+        let report = EvidenceReport::assemble(
+            &run_id,
+            "v2",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::passed("c1", "v1", "v2")],
+        );
+        service.save_evidence_report(&report).await.unwrap();
+        assert_eq!(
+            service.evidence_report(&run_id).await.unwrap(),
+            Some(report)
+        );
+
+        service.process_one().await.unwrap();
+        assert!(matches!(
+            service.submit_input(&run_id, None, "late").await,
+            Err(RunError::Configuration(_))
+        ));
+        let trace = service.trace(&run_id).await.unwrap().expect("trace");
+        assert_eq!(trace.run_id, run_id);
+        assert!(trace
+            .entries
+            .iter()
+            .any(|entry| entry.kind == crate::trace::TraceEntryKind::Finish));
+    }
+
+    #[tokio::test]
+    async fn submit_handoff_prepends_context_but_records_the_original_goal() {
+        let service = service();
+        let handoff = HandoffRecord {
+            schema_version: crate::progress::HANDOFF_SCHEMA_VERSION,
+            run_id: "old-run".to_string(),
+            version: 2,
+            goal: Some("old goal".to_string()),
+            completed: vec!["check[c1] -> ok".to_string()],
+            pending: vec!["publish[c2]".to_string()],
+            open_questions: vec!["which scope?".to_string()],
+            constraints: vec!["must stay offline".to_string()],
+            artifacts: Vec::new(),
+            source_last_seq: Some(3),
+            source_event_count: 4,
+            created_at_ms: 1,
+        };
+        let run_id = service
+            .submit_handoff("continue the task".to_string(), &handoff, 4096)
+            .await
+            .unwrap();
+        let processed = service.process_one().await.unwrap();
+        assert_eq!(processed.as_deref(), Some(run_id.as_str()));
+        let events = service.events(&run_id).await.unwrap();
+        let recorded_input = events.iter().find_map(|event| match &event.event {
+            RunEventKind::RunStarted { input, .. } => Some(input.clone()),
+            _ => None,
+        });
+        assert_eq!(recorded_input.as_deref(), Some("continue the task"));
+        let output = events.iter().rev().find_map(|event| match &event.event {
+            RunEventKind::RunFinished { output, .. } => Some(output.clone()),
+            _ => None,
+        });
+        let output = output.unwrap();
+        assert!(output.contains("<handoff_context>"), "{output}");
+        assert!(output.contains("must stay offline"), "{output}");
+        assert!(output.contains("continue the task"), "{output}");
+        let progress = service.progress(&run_id).await.unwrap().unwrap();
+        assert_eq!(progress.input.as_deref(), Some("continue the task"));
     }
 
     #[tokio::test]

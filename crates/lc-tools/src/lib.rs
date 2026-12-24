@@ -23,6 +23,8 @@ mod calculator;
 pub mod connectors;
 mod datetime;
 pub mod email_tool;
+/// 0.37.0: replaceable execution environments and session records.
+pub mod execution_env;
 mod expr_eval;
 pub mod extended;
 pub mod hosted_search;
@@ -48,6 +50,15 @@ pub use connectors::{
 pub use datetime::{DateTimeInput, DateTimeOutput, DateTimeTool};
 pub use email_tool::{
     parse_email, split_mbox, EmailMessage, EmailTool, EmailToolInput, EmailToolOutput,
+};
+pub use execution_env::{
+    CommandOutput, EnvironmentCapabilities, EnvironmentCommand, EnvironmentError,
+    EnvironmentHandle, EnvironmentManager, EnvironmentRequirements, EnvironmentSession,
+    EnvironmentSessionStore, EnvironmentSpec, EnvironmentState, EnvironmentStatus,
+    ExecutionEnvironment, FileEnvironmentSessionStore, HttpRemoteEnvironmentTransport,
+    LocalExecutionEnvironment, MemoryEnvironmentSessionStore, MigrationCheck, RemoteEnvironment,
+    RemoteEnvironmentTransport, RemoteExecutionEnvironment, SessionEvent, SessionEventKind,
+    SessionState, WorkspaceManifest,
 };
 pub use extended::computer::ScreenBackend;
 pub use extended::{

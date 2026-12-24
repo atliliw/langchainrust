@@ -38,6 +38,7 @@ pub mod judge_reliability;
 mod pairwise;
 pub mod price;
 mod ragas;
+pub mod reliability;
 mod results;
 mod rules;
 mod run_annotations;
@@ -49,6 +50,12 @@ pub use judge_reliability::{
     cohen_kappa, order_swap_consistent, reliability_report, same_family, ReliabilityReport,
 };
 pub use price::{OverallCost, Price, PriceBook, TokenUsage};
+pub use reliability::{
+    aggregate_reliability, cleanup_trial_workspace, GroupReport, JudgementSource, ReliabilityAgent,
+    ReliabilityError, ReliabilityGroupConfig, ReliabilityPlan, ReliabilityRunner, ReliabilityTask,
+    TaskGroupSpec, TrialReliabilityReport, TrialResourceLimits, TrialResult, TrialRunOutput,
+    TrialSpec,
+};
 pub use verifier::{
     best_of_n, score_from_logprobs, BestOfNResult, JudgeVerifier, LogprobVerifier, ScoreSource,
     VerificationScore, Verifier,

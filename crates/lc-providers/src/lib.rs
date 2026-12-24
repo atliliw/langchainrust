@@ -36,6 +36,14 @@ pub mod openai;
 pub mod openai_compatible;
 /// Third-party provider integrations.
 pub mod providers;
+/// Role-based model/option selection and billing basis reporting (0.37.0 F11).
+pub mod role_selection;
+
+pub use role_selection::{
+    apply_to_anthropic_config, apply_to_openai_config, select_role_model, AppliedOptions,
+    BillingBasis, OptionFallback, PriceSource, ReasoningEffort, RequestOption, RolePolicy,
+    RoleSelection, RoleSelectionError,
+};
 
 pub use capabilities::{
     all_provider_capabilities, apply_provider_defaults, capability_matrix_markdown,

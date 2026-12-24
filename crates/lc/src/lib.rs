@@ -214,6 +214,19 @@ pub use regression::{
     RegressionVerifier, StandardRegressionVerifier, REGRESSION_SCHEMA_VERSION,
 };
 
+/// 0.37.0: planner/executor/evaluator collaboration template (opt-in).
+#[cfg(feature = "collaboration")]
+pub mod collaboration;
+#[cfg(feature = "collaboration")]
+pub use collaboration::{
+    artifact_digest, AcceptanceCriterion, ArtifactContent, ArtifactRef, ArtifactSource, Budget,
+    CheckResult, CollaborationError, CollaborationReport, CollaborationRunner, CollaborationStop,
+    CriterionVerifier, EvaluationReport, Evaluator as CollaborationEvaluator, EvaluatorInput,
+    ExecutionContext, ExecutionOutcome, Executor, FileHandoffStore, HandoffEnvelope,
+    HostConstraints, PathComparison, PathMetrics, Plan, PlanChangeRequest, PlanDraft, Planner,
+    PlannerInput, RevisionRecord, Role, RuleEvaluator, SingleAgent, Spend,
+};
+
 /// 0.36.0: failure-task comparison from one frozen case (opt-in).
 #[cfg(all(feature = "regression", feature = "branch"))]
 pub mod failure_compare;
@@ -390,13 +403,16 @@ pub use core::{
     ToolRegistry,
 };
 pub use evaluation::{
-    compare_reports, compare_reports_with, paired_significance, percentile, AnswerRelevancy, Bleu,
-    CompareOptions, ContainsKeyword, ContextPrecision, ContextRecall, Dataset, EmbeddingSimilarity,
-    EvalError, EvalRunner, Evaluator, ExactMatch, Example, Faithfulness, LLMAsJudge, LengthCheck,
-    MetricDelta, OverallCost, PairedSignificance, PairwiseEvaluator, PairwiseJudge, Predictor,
-    Price, PriceBook, RagEvaluator, RegexMatch, Regression, Report, ReportComparison, Score,
-    StringDistance, ToolExpectation, Trajectory, TrajectoryEvaluator, TrajectoryScore,
-    TrajectoryStep, Verdict,
+    aggregate_reliability, cleanup_trial_workspace, compare_reports, compare_reports_with,
+    paired_significance, percentile, AnswerRelevancy, Bleu, CompareOptions, ContainsKeyword,
+    ContextPrecision, ContextRecall, Dataset, EmbeddingSimilarity, EvalError, EvalRunner,
+    Evaluator, ExactMatch, Example, Faithfulness, GroupReport, JudgementSource, LLMAsJudge,
+    LengthCheck, MetricDelta, OverallCost, PairedSignificance, PairwiseEvaluator, PairwiseJudge,
+    Predictor, Price, PriceBook, RagEvaluator, RegexMatch, Regression, ReliabilityAgent,
+    ReliabilityError, ReliabilityGroupConfig, ReliabilityPlan, ReliabilityRunner, ReliabilityTask,
+    Report, ReportComparison, Score, StringDistance, TaskGroupSpec, ToolExpectation, Trajectory,
+    TrajectoryEvaluator, TrajectoryScore, TrajectoryStep, TrialReliabilityReport,
+    TrialResourceLimits, TrialResult, TrialRunOutput, TrialSpec, Verdict,
 };
 #[cfg(feature = "guardrails")]
 pub use guardrails::{
@@ -415,6 +431,12 @@ pub use language_models::{
 };
 #[cfg(feature = "bedrock")]
 pub use language_models::{BedrockChat, BedrockConfig, BedrockError};
+pub use lc_core::{AgentProgressPhase, ProgressSource, TaskProgressView};
+pub use lc_providers::{
+    apply_to_anthropic_config, apply_to_openai_config, select_role_model, AppliedOptions,
+    BillingBasis, OptionFallback, PriceSource, ReasoningEffort, RequestOption, RolePolicy,
+    RoleSelection, RoleSelectionError,
+};
 pub use memory::{
     BaseMemory, ChatMessageHistory, ContextWindow, ConversationBufferMemory,
     ConversationBufferWindowMemory, ConversationSummaryBufferMemory, ConversationSummaryMemory,

@@ -3659,6 +3659,35 @@ store.add_documents(vec![
 <hr class="divider">
 </section>
 
+<section class="module" id="long-running-037" style="animation-delay: 0.98s;">
+<div class="module-header"><span class="module-icon">🧭</span><h2>10.3 长任务接手、可核验交付与交互 <span class="badge new">v0.37.0</span></h2></div>
+<div class="card"><p><strong>让长任务 Agent 在中断后安全接手，在交付时给出可核验的结果。</strong>
+F01 进度/暂停/继续/取消/交接（<code>RunService::progress</code>、<code>pause</code>、<code>resume</code>、<code>cancel</code>、<code>handoff</code>，HTTP <code>/v1/runs/{id}/progress|handoff</code>）；
+F02 MCP Tasks 持久化绑定与 <code>tasks/update</code> 中途输入去重；
+F03 远程操作意图/核实/所有权 fencing；
+F04 动态审批、执行策略与凭据代理（凭据只存引用、不落盘不序列化）；
+F05 证据报告区分执行状态、工具结果与业务检查；
+F06 <code>POST /v1/runs/{id}/input</code>、<code>GET|POST /v1/runs/{id}/report</code> 与无密钥示例 <code>long_running_task</code>（含正常完成、重开续跑、目标变更后旧报告/旧审批失效并重新验证审批），以及可选真实模型示例 <code>long_task_real_model</code>（列明环境/预算/费用来源，无 provider 时安全退出）；
+F07 A2A v1 <code>A2AProgressView</code> 与 conformance 测试、共享 <code>lc_core::AgentProgressPhase</code> 进度行、官方 SDK 互测（1.100.0 工具链）；
+F08 本地 Skills SHA-256 摘要/权限/显式执行授权（远程 Skills over MCP 未实现）；
+F09 可替换执行环境 <code>ExecutionEnvironment</code>、<code>LocalExecutionEnvironment</code>、<code>RemoteExecutionEnvironment</code>、<code>EnvironmentManager</code>（含重建成功/不匹配拒绝测试）；
+F10 分层记忆 <code>LayeredMemory</code>、离线整理、撤销传播与审计、中断后续跑增量；
+F11 <code>aggregate_reliability</code>（<code>pass@k</code>/<code>pass^k</code>）、<code>ReliabilityRunner</code> 每次 attempt 隔离的重复试验/双配置对比/轨迹与资源限制追溯，及 <code>select_role_model</code> + <code>apply_to_openai_config</code>/<code>apply_to_anthropic_config</code> 模型适配/计费依据；
+F12 opt-in <code>collaboration</code> 三角色版本化文件交接与单 Agent 对照，含可运行示例 <code>collaboration_template</code>；
+F13 只读轨迹 <code>/v1/runs/{id}/trace|trace.txt|trace.html</code>、按 run 串行并锁内重读校验版本的 <code>POST /v1/runs/{id}/actions</code>、受信 actor 绑定（<code>with_trace_owner</code> + <code>with_trusted_actor_header</code>）、基于 journal 的 request id + 值指纹跨重启幂等、<code>TraceActionLog</code>（过期页面/重复提交/越权拒绝）、存储驱动的 trace 上下文、下一序号版本与增强脱敏（Basic/多空白/带空格键值对），以及交互示例 <code>mcp_apps_trace</code>；文件审批/操作/MCP 任务存储使用 OS 建议锁。</p></div>
+<div class="code-block">
+    <div class="code-header"><span class="code-lang">bash</span></div>
+<pre><code>cargo run -p lc-runtime --example long_running_task
+cargo run -p lc-runtime --example mcp_apps_trace
+curl -s http://127.0.0.1:8098/trace.txt
+cargo run -p langchainrust --features collaboration --example collaboration_template
+cargo run -p lc-runtime --example long_task_real_model</code></pre>
+</div>
+<div class="card"><p><strong>数据位置与清理：</strong> <code>long_running_task</code> 在打印的临时目录下写 <code>journal/</code>、<code>reports/</code>、<code>handoffs/</code>，退出即清理；<code>--dir</code> 可在指定已有目录内创建临时目录。示例结果为模拟结果，不能与真实模型指标直接比较；真实模型需宿主配置 provider、预算与计费依据。</p></div>
+<div class="card"><p><strong>已知边界：</strong>F03/F04 尚未自动接入 <code>AgentExecutor</code> 全路径；F02 依赖远端幂等契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行，不在默认 MSRV 构建中编译；F08 远程 Skills over MCP 未实现；F11 fast mode 无 provider 映射（显式回退/必需报错）；F13 示例为 MCP Apps 风格 HTTP 页面。</p></div>
+<hr class="divider">
+</section>
+
             <!-- appx -->
             <section class="module chapter" id="appx"><div class="chapter-head"><h2>附录 · 版本与参考</h2></div><hr class="divider"></section>
 

@@ -61,6 +61,7 @@ pub mod client;
 pub mod discovery;
 #[doc(hidden)]
 pub mod gateway;
+pub mod progress;
 pub mod protocol;
 pub mod rate_limiter;
 pub mod resilient;
@@ -87,6 +88,7 @@ pub use client::{A2AClient, A2AClientBuilder, A2AError};
 pub use discovery::{AgentRegistry, RegistryClient, RegistryError};
 #[doc(hidden)]
 pub use gateway::{CallPolicy, DataContract, FederationGateway, GatewayError};
+pub use progress::{A2AProgressView, AgentProgressPhase};
 pub use protocol::{
     metadata_keys, A2AArtifact, A2AErrorData, A2AMessage, A2ARequest, A2AResponse, A2ATask,
     A2ATaskDetails, A2ATaskResult, A2AWorkflow, AgentCapabilities, AgentCard, AgentSkill, FilePart,

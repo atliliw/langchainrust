@@ -27,6 +27,10 @@ pub struct RunRequest {
     pub expires_at_ms: u64,
     /// Enqueue time (Unix ms).
     pub enqueued_at_ms: u64,
+    /// Optional bounded context (for example a rendered handoff) shown to the
+    /// runner before the task input. Kept out of the journal `RunStarted.input`
+    /// so the recorded goal stays the original task.
+    pub context: Option<String>,
 }
 
 impl RunRequest {
@@ -39,7 +43,15 @@ impl RunRequest {
             fence: 0,
             expires_at_ms: 0,
             enqueued_at_ms: now_ms(),
+            context: None,
         }
+    }
+
+    /// Attaches bounded context for the runner (not part of the recorded task
+    /// input, and never a grant of permissions).
+    pub fn with_context(mut self, context: Option<String>) -> Self {
+        self.context = context;
+        self
     }
 
     /// Sets the fencing generation (used when recovery seeds a fresh queue
@@ -158,6 +170,17 @@ pub trait RunScheduler: Send + Sync {
         let _ = (run_id, worker, fence);
         Err(SchedulerError::Backend(
             "pausing is not supported by this scheduler".to_string(),
+        ))
+    }
+    /// Pauses a queued run before a worker claims it.
+    ///
+    /// A leased run cannot be paused here because another worker owns it; the
+    /// service asks the runner to request a cooperative pause at its next
+    /// boundary instead.
+    async fn pause(&self, run_id: &str) -> Result<(), SchedulerError> {
+        let _ = run_id;
+        Err(SchedulerError::Backend(
+            "pausing queued runs is not supported by this scheduler".to_string(),
         ))
     }
     /// Moves a paused run back to the queue.
@@ -386,6 +409,25 @@ impl RunScheduler for InProcessScheduler {
             RunRequestStatus::Queued => Err(SchedulerError::Backend(format!(
                 "run '{run_id}' is queued, not leased"
             ))),
+        }
+    }
+
+    async fn pause(&self, run_id: &str) -> Result<(), SchedulerError> {
+        let mut entries = self.entries();
+        let Some((_, status)) = entries.get_mut(run_id) else {
+            return Err(SchedulerError::NotFound(run_id.to_string()));
+        };
+        match status {
+            RunRequestStatus::Queued | RunRequestStatus::Paused => {
+                *status = RunRequestStatus::Paused;
+                Ok(())
+            }
+            RunRequestStatus::Leased { .. } => Err(SchedulerError::Leased {
+                run_id: run_id.to_string(),
+            }),
+            RunRequestStatus::Completed | RunRequestStatus::Cancelled => Err(
+                SchedulerError::Backend(format!("run '{run_id}' is already terminal")),
+            ),
         }
     }
 

@@ -34,15 +34,51 @@
 pub mod auth;
 pub mod backend;
 pub mod config;
+pub mod evidence;
+mod file_lock;
+pub mod governance;
+pub mod mcp_tasks;
 pub mod metrics;
+pub mod operations;
+pub mod progress;
 pub mod runs;
 pub mod server;
 pub mod session;
+pub mod trace;
 
 pub use backend::ModelBackend;
 pub use config::RuntimeConfig;
+pub use evidence::{
+    CheckStatus, EvidenceCheck, EvidenceConclusion, EvidenceReport, EvidenceReportStore,
+    EvidenceStoreError, ExecutionState, FileEvidenceReportStore, MemoryEvidenceReportStore,
+};
+pub use governance::{
+    ApprovalContext, ApprovalError, ApprovalSnapshot, ApprovalState, ApprovalStore,
+    ApprovalVerdict, CredentialBroker, CredentialError, CredentialReference, CredentialResolver,
+    DynamicApprovals, ExecutionPolicy, FileApprovalStore, MemoryApprovalStore, ResolvedCredential,
+};
+pub use mcp_tasks::{
+    FileMcpTaskStore, McpInputRequest, McpRemoteTask, McpTaskBinding, McpTaskClient,
+    McpTaskCoordinator, McpTaskError, McpTaskState, McpTaskStore, MemoryMcpTaskStore,
+};
+pub use operations::{
+    resolve_host_decision, FileRemoteOperationStore, MemoryRemoteOperationStore, OperationOwner,
+    RemoteCancelOutcome, RemoteOperationBackend, RemoteOperationError, RemoteOperationRecord,
+    RemoteOperationSpec, RemoteOperationState, RemoteOperationStore, RemoteOperations,
+    RemoteQueryOutcome, RemoteResolution, RemoteSendOutcome, VerificationCapability,
+};
+pub use progress::{
+    progress_from_events, ArtifactRef, FileHandoffStore, HandoffError, HandoffRecord, HandoffStore,
+    MemoryHandoffStore, OpenQuestion, PendingApprovalView, RecoveryAssessment, RecoveryFacts,
+    TaskPhase, TaskProgress, TaskStepView, HANDOFF_SCHEMA_VERSION,
+};
 pub use runs::{
     AgentExecutorFactory, AgentExecutorRunner, BackendRunner, RunError, RunRunner, RunService,
 };
 pub use server::{router, run, RuntimeState};
 pub use session::{MemorySessionStore, SessionError, SessionLocks, SessionStore};
+pub use trace::{
+    build_trace, build_trace_with_queue, redact_trace_text, ActionChannel, TraceActionError,
+    TraceActionLog, TraceActionRequest, TraceActionResult, TraceActionStatus, TraceEntry,
+    TraceEntryKind, TraceExtras, TracePendingAction, TracePendingKind, TraceView,
+};

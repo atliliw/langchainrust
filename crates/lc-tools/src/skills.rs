@@ -31,6 +31,37 @@ pub enum SkillError {
     /// I/O failure reading the skill directory.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// A declared permission or isolation requirement is not satisfied.
+    #[error("skill execution not authorized: {0}")]
+    PermissionDenied(String),
+    /// A resource path escaped the skill directory or exceeded limits.
+    #[error("skill resource rejected: {0}")]
+    ResourcePath(String),
+}
+
+/// Capabilities declared by a skill bundle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillPermissions {
+    /// The skill may access the network when executed.
+    pub network: bool,
+    /// The skill may run auxiliary scripts when executed.
+    pub scripts: bool,
+}
+
+/// Explicit authorization to execute a skill's active parts.
+///
+/// The digest must match the current `SKILL.md`; any content change requires a
+/// new authorization decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillExecutionApproval {
+    /// Approved `SKILL.md` content digest.
+    pub digest: String,
+    /// Whether the host allows scripts for this skill.
+    pub scripts_allowed: bool,
+    /// Whether the host allows network access.
+    pub network_allowed: bool,
+    /// Whether the execution environment is isolated (not a bare process).
+    pub sandboxed: bool,
 }
 
 /// Required head matter of a SKILL.md file.
@@ -62,6 +93,8 @@ pub struct Skill {
     body: String,
     /// Directory containing the bundle (for resolving auxiliary files).
     dir: PathBuf,
+    /// Stable digest of the loaded SKILL.md bytes.
+    digest: String,
 }
 
 impl Skill {
@@ -76,10 +109,12 @@ impl Skill {
         }
         let raw = fs::read_to_string(&skill_path)?;
         let (frontmatter, body) = parse_frontmatter(&raw, &skill_path)?;
+        let digest = sha256_hex(raw.as_bytes());
         Ok(Self {
             frontmatter,
             body,
             dir,
+            digest,
         })
     }
 
@@ -132,29 +167,138 @@ impl Skill {
     pub fn directory(&self) -> &Path {
         &self.dir
     }
+
+    /// Stable digest of the loaded SKILL.md content.
+    pub fn content_digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// Capabilities declared in the frontmatter `permissions` object.
+    pub fn permissions(&self) -> SkillPermissions {
+        let permissions = self
+            .frontmatter
+            .extra
+            .get("permissions")
+            .and_then(serde_json::Value::as_object);
+        SkillPermissions {
+            network: permissions
+                .and_then(|map| map.get("network"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            scripts: permissions
+                .and_then(|map| map.get("scripts"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+
+    /// Checks whether the active parts of this skill may execute.
+    pub fn authorize_execution(&self, approval: &SkillExecutionApproval) -> Result<(), SkillError> {
+        if approval.digest != self.digest {
+            return Err(SkillError::PermissionDenied(
+                "skill content changed after approval; re-evaluate authorization".to_string(),
+            ));
+        }
+        let permissions = self.permissions();
+        if permissions.scripts && (!approval.scripts_allowed || !approval.sandboxed) {
+            return Err(SkillError::PermissionDenied(
+                "skill scripts require explicit approval and an isolated execution environment"
+                    .to_string(),
+            ));
+        }
+        if permissions.network && !approval.network_allowed {
+            return Err(SkillError::PermissionDenied(
+                "skill requires network access that is not authorized".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads one auxiliary resource confined to the skill directory.
+    ///
+    /// Rejects `..`, absolute paths, symlink escapes and files over 1 MiB.
+    pub fn read_resource(&self, relative: &str) -> Result<Vec<u8>, SkillError> {
+        const MAX_RESOURCE_BYTES: u64 = 1024 * 1024;
+        let relative_path = Path::new(relative);
+        if relative_path.is_absolute()
+            || relative
+                .split(['/', '\\'])
+                .any(|component| component == "..")
+        {
+            return Err(SkillError::ResourcePath(format!(
+                "resource '{relative}' is not a safe relative path"
+            )));
+        }
+        let root = self.dir.canonicalize()?;
+        let target = self.dir.join(relative_path);
+        let canonical = target
+            .canonicalize()
+            .map_err(|error| SkillError::ResourcePath(format!("resource '{relative}': {error}")))?;
+        if !canonical.starts_with(&root) {
+            return Err(SkillError::ResourcePath(format!(
+                "resource '{relative}' resolves outside the skill directory"
+            )));
+        }
+        let metadata = fs::metadata(&canonical)?;
+        if !metadata.is_file() {
+            return Err(SkillError::ResourcePath(format!(
+                "resource '{relative}' is not a file"
+            )));
+        }
+        if metadata.len() > MAX_RESOURCE_BYTES {
+            return Err(SkillError::ResourcePath(format!(
+                "resource '{relative}' is larger than {MAX_RESOURCE_BYTES} bytes"
+            )));
+        }
+        fs::read(canonical).map_err(SkillError::Io)
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("sha256:{hex}")
 }
 
 /// Splits a SKILL.md file into (frontmatter, body). Frontmatter is delimited by `---` lines.
 fn parse_frontmatter(raw: &str, path: &Path) -> Result<(SkillFrontmatter, String), SkillError> {
     let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw); // tolerate a leading BOM
-    if !stripped.trim_start().starts_with("---") {
+    let first_newline = stripped.find('\n').ok_or_else(|| {
+        SkillError::Frontmatter(format!("{}: no newline after opening ---", path.display()))
+    })?;
+    let opening = stripped[..first_newline].trim_end_matches('\r');
+    if opening.trim() != "---" {
         return Err(SkillError::MissingField(
             "frontmatter block (---...) missing".into(),
         ));
     }
-    // Find the closing `---`.
-    let after_open = stripped.find('\n').ok_or_else(|| {
-        SkillError::Frontmatter(format!("{}: no newline after opening ---", path.display()))
-    })?;
-    let rest = &stripped[after_open..];
-    let close = rest.find("\n---").ok_or_else(|| {
-        SkillError::Frontmatter(format!(
+    let rest = &stripped[first_newline + 1..];
+
+    // The closing delimiter must be a line containing only `---`, not a
+    // prefix such as `---metadata`.
+    let mut offset = 0usize;
+    let mut delimiters = None;
+    for line in rest.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if content.trim() == "---" {
+            delimiters = Some((offset, offset + line.len()));
+            break;
+        }
+        offset += line.len();
+    }
+    let Some((yaml_end, body_start)) = delimiters else {
+        return Err(SkillError::Frontmatter(format!(
             "{}: no closing --- for frontmatter",
             path.display()
-        ))
-    })?;
-    let yaml = &rest[..close];
-    let body = &rest[close + 4..];
+        )));
+    };
+    let yaml = &rest[..yaml_end];
+    let body = &rest[body_start..];
 
     let frontmatter: SkillFrontmatter = serde_yaml::from_str(yaml)
         .map_err(|e| SkillError::Frontmatter(format!("{}: {}", path.display(), e)))?;
@@ -217,12 +361,114 @@ mod tests {
     }
 
     #[test]
+    fn frontmatter_requires_exact_delimiter_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "valid", "Valid skill", "body");
+        let path = dir.path().join("SKILL.md");
+        let valid = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, valid.replace("---\n\nbody", "---metadata\n\nbody")).unwrap();
+        assert!(matches!(
+            Skill::load(dir.path()),
+            Err(SkillError::Frontmatter(_))
+        ));
+    }
+
+    #[test]
     fn missing_required_field_errors() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("SKILL.md");
         std::fs::write(&p, "---\ndescription: no name here\n---\n\nbody").unwrap();
         let err = Skill::load(dir.path()).unwrap_err();
         assert!(matches!(err, SkillError::MissingField(_)));
+    }
+
+    #[test]
+    fn skill_digest_permissions_and_authorization_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("SKILL.md"),
+            "---\nname: risky\ndescription: runs scripts\npermissions:\n  scripts: true\n  network: true\n---\n\nbody",
+        )
+        .unwrap();
+        let skill = Skill::load(dir.path()).unwrap();
+        let permissions = skill.permissions();
+        assert!(permissions.scripts && permissions.network);
+        let approval = SkillExecutionApproval {
+            digest: skill.content_digest().to_string(),
+            scripts_allowed: true,
+            network_allowed: true,
+            sandboxed: true,
+        };
+        assert!(skill.authorize_execution(&approval).is_ok());
+
+        let no_sandbox = SkillExecutionApproval {
+            sandboxed: false,
+            ..approval.clone()
+        };
+        assert!(matches!(
+            skill.authorize_execution(&no_sandbox),
+            Err(SkillError::PermissionDenied(_))
+        ));
+        let no_network = SkillExecutionApproval {
+            network_allowed: false,
+            ..approval.clone()
+        };
+        assert!(matches!(
+            skill.authorize_execution(&no_network),
+            Err(SkillError::PermissionDenied(_))
+        ));
+        let stale = SkillExecutionApproval {
+            digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .to_string(),
+            ..approval
+        };
+        assert!(matches!(
+            skill.authorize_execution(&stale),
+            Err(SkillError::PermissionDenied(_))
+        ));
+
+        // Pure text skills remain usable without script/network approval.
+        let text_dir = tempfile::tempdir().unwrap();
+        write_skill(text_dir.path(), "doc", "plain text", "instructions only");
+        let text = Skill::load(text_dir.path()).unwrap();
+        assert!(!text.permissions().scripts && !text.permissions().network);
+    }
+
+    #[test]
+    fn skill_resources_are_confined_to_the_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "res", "resources", "body");
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/data.txt"), "ok").unwrap();
+        let skill = Skill::load(dir.path()).unwrap();
+        assert_eq!(skill.read_resource("assets/data.txt").unwrap(), b"ok");
+        assert!(matches!(
+            skill.read_resource("../escape.txt"),
+            Err(SkillError::ResourcePath(_))
+        ));
+        assert!(matches!(
+            skill.read_resource("assets/../../escape.txt"),
+            Err(SkillError::ResourcePath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_resources_reject_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "nope").unwrap();
+        write_skill(dir.path(), "res", "resources", "body");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("link.txt"),
+        )
+        .unwrap();
+        let skill = Skill::load(dir.path()).unwrap();
+        assert!(matches!(
+            skill.read_resource("link.txt"),
+            Err(SkillError::ResourcePath(_))
+        ));
     }
 
     #[test]

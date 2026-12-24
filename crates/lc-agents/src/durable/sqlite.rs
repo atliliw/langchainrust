@@ -443,7 +443,8 @@ impl SqliteRunScheduler {
                          status TEXT NOT NULL,
                          worker TEXT,
                          expires_at_ms INTEGER,
-                         fence INTEGER NOT NULL DEFAULT 0
+                         fence INTEGER NOT NULL DEFAULT 0,
+                         context TEXT
                      );
                      CREATE INDEX IF NOT EXISTS idx_run_queue_status
                          ON run_queue(status, enqueued_at_ms);",
@@ -454,6 +455,7 @@ impl SqliteRunScheduler {
                 "ALTER TABLE run_queue ADD COLUMN fence INTEGER NOT NULL DEFAULT 0",
                 [],
             );
+            let _ = connection.execute("ALTER TABLE run_queue ADD COLUMN context TEXT", []);
             Ok(())
         })?;
         Ok(scheduler)
@@ -494,14 +496,15 @@ impl RunScheduler for SqliteRunScheduler {
                 connection
                     .execute(
                         "INSERT OR IGNORE INTO run_queue
-                            (run_id, input, agent, enqueued_at_ms, status, fence)
-                         VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
+                            (run_id, input, agent, enqueued_at_ms, status, fence, context)
+                         VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
                         params![
                             request.run_id,
                             request.input,
                             request.agent,
                             request.enqueued_at_ms as i64,
-                            request.fence as i64
+                            request.fence as i64,
+                            request.context
                         ],
                     )
                     .map_err(scheduler_backend)?;
@@ -533,14 +536,15 @@ impl RunScheduler for SqliteRunScheduler {
                 let changed = connection
                     .execute(
                         "INSERT OR IGNORE INTO run_queue
-                            (run_id, input, agent, enqueued_at_ms, status, fence)
-                         VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
+                            (run_id, input, agent, enqueued_at_ms, status, fence, context)
+                         VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
                         params![
                             request.run_id,
                             request.input,
                             request.agent,
                             request.enqueued_at_ms as i64,
-                            request.fence as i64
+                            request.fence as i64,
+                            request.context
                         ],
                     )
                     .map_err(scheduler_backend)?;
@@ -564,7 +568,7 @@ impl RunScheduler for SqliteRunScheduler {
                     .map_err(scheduler_backend)?;
                 let candidate = transaction
                     .query_row(
-                        "SELECT run_id, input, agent, enqueued_at_ms, fence
+                        "SELECT run_id, input, agent, enqueued_at_ms, fence, context
                          FROM run_queue
                          WHERE status = 'queued'
                             OR (status = 'leased' AND expires_at_ms <= ?1)
@@ -579,6 +583,7 @@ impl RunScheduler for SqliteRunScheduler {
                                 fence: row.get::<_, i64>(4)? as u64,
                                 expires_at_ms: 0,
                                 enqueued_at_ms: row.get::<_, i64>(3)? as u64,
+                                context: row.get(5)?,
                             })
                         },
                     )
@@ -743,6 +748,46 @@ impl RunScheduler for SqliteRunScheduler {
         .await
     }
 
+    async fn pause(&self, run_id: &str) -> Result<(), SchedulerError> {
+        let run_id = run_id.to_string();
+        self.run(move |scheduler| {
+            scheduler.with_connection(|connection| {
+                let changed = connection
+                    .execute(
+                        "UPDATE run_queue SET status = 'paused'
+                         WHERE run_id = ?1 AND status = 'queued'",
+                        params![run_id],
+                    )
+                    .map_err(scheduler_backend)?;
+                if changed == 0 {
+                    let current: Option<String> = connection
+                        .query_row(
+                            "SELECT status FROM run_queue WHERE run_id = ?1",
+                            params![run_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(scheduler_backend)?;
+                    return match current.as_deref() {
+                        Some("paused") => Ok(()),
+                        Some("leased") => Err(SchedulerError::Backend(
+                            "run is currently leased by a worker".to_string(),
+                        )),
+                        Some("completed" | "cancelled") => Err(SchedulerError::Backend(
+                            "run is already terminal".to_string(),
+                        )),
+                        Some(_) => Err(SchedulerError::Backend(
+                            "run could not be paused".to_string(),
+                        )),
+                        None => Err(SchedulerError::NotFound("run not found".to_string())),
+                    };
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
     async fn resume(&self, run_id: &str) -> Result<(), SchedulerError> {
         let run_id = run_id.to_string();
         self.run(move |scheduler| {
@@ -837,7 +882,7 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 connection
                     .query_row(
-                        "SELECT run_id, input, agent, enqueued_at_ms, fence, expires_at_ms
+                        "SELECT run_id, input, agent, enqueued_at_ms, fence, expires_at_ms, context
                          FROM run_queue WHERE run_id = ?1",
                         params![run_id],
                         |row| {
@@ -851,6 +896,7 @@ impl RunScheduler for SqliteRunScheduler {
                                     .get::<_, Option<i64>>(5)?
                                     .unwrap_or_default()
                                     .max(0) as u64,
+                                context: row.get(6)?,
                             })
                         },
                     )

@@ -22,6 +22,8 @@ pub mod math;
 pub mod model_registry;
 pub mod observability;
 pub mod output_parsers;
+/// Shared neutral progress phases (0.37.0).
+pub mod progress;
 pub mod prompt_cache;
 pub mod router_llm;
 pub mod runnables;
@@ -68,6 +70,7 @@ pub use output_parsers::{
     BaseOutputParser, CommaSeparatedListOutputParser, JsonOutputParser, OutputParserError,
     OutputParserResult, StrOutputParser, StructuredOutputParser, TypedOutputParser,
 };
+pub use progress::{AgentProgressPhase, ProgressSource, TaskProgressView};
 pub use prompt_cache::PromptCache;
 pub use runnables::{
     into_runnable_any, CancellationToken, LcelError, RetryConfig, RetryOn, Runnable, RunnableAny,
