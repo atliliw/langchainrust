@@ -32,9 +32,13 @@ pub(crate) fn forbidden(id: u64, message: impl Into<String>) -> A2AResponse {
 }
 
 /// Publish a status-update event on the optional event bus (P2-1).
+///
+/// `context_id` (when present) is echoed on the notification so a client
+/// multiplexing several subscriptions on one stream can route the push.
 pub(crate) fn publish_status(
     bus: &Option<Arc<broadcast::Sender<TaskPushNotification>>>,
     task_id: &str,
+    context_id: Option<&str>,
     status: TaskStatus,
     error: Option<&str>,
 ) {
@@ -42,6 +46,10 @@ pub(crate) fn publish_status(
         let event = match error {
             Some(e) => TaskPushNotification::status_with_error(task_id, status, e),
             None => TaskPushNotification::status(task_id, status),
+        };
+        let event = match context_id {
+            Some(context_id) => event.with_context_id(context_id),
+            None => event,
         };
         let _ = sender.send(event);
     }
@@ -54,9 +62,15 @@ pub(crate) fn publish_status(
 pub(crate) fn publish_artifact(
     bus: &Option<Arc<broadcast::Sender<TaskPushNotification>>>,
     task_id: &str,
+    context_id: Option<&str>,
     artifact: A2AArtifact,
 ) {
     if let Some(sender) = bus {
-        let _ = sender.send(TaskPushNotification::artifact(task_id, artifact));
+        let event = TaskPushNotification::artifact(task_id, artifact);
+        let event = match context_id {
+            Some(context_id) => event.with_context_id(context_id),
+            None => event,
+        };
+        let _ = sender.send(event);
     }
 }

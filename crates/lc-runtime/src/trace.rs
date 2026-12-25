@@ -179,16 +179,33 @@ fn redact_plain(text: &str) -> String {
             }
             *awaiting_separator = false;
         }
-        let redacted = if trimmed.starts_with("sk-") && trimmed.len() > 3 {
+        let bare = trimmed.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | '[' | '{' | '<' | ')' | ']' | '}' | '>'
+            )
+        });
+        let redacted = if bare.to_ascii_lowercase().starts_with("sk-") && bare.len() > 3 {
             "[REDACTED]".to_string()
         } else if let Some((key, value)) = trimmed.split_once('=') {
-            if is_sensitive_key(key.trim()) && !value.contains("[REDACTED]") {
+            let key_name = key
+                .trim()
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+            let value_bare = value
+                .trim()
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | '<'));
+            if (is_sensitive_key(key_name) || value_bare.to_ascii_lowercase().starts_with("sk-"))
+                && !value.contains("[REDACTED]")
+            {
                 format!("{key}=[REDACTED]")
             } else {
                 trimmed.to_string()
             }
         } else if let Some((key, value)) = trimmed.split_once(':') {
-            if is_sensitive_key(key.trim()) {
+            let key_name = key
+                .trim()
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+            if is_sensitive_key(key_name) {
                 if value.trim().is_empty() {
                     *redact_next = true;
                     format!("{key}:")
@@ -198,7 +215,7 @@ fn redact_plain(text: &str) -> String {
             } else {
                 trimmed.to_string()
             }
-        } else if is_sensitive_key(trimmed) {
+        } else if is_sensitive_key(bare) {
             // A bare sensitive key may be followed by a spaced `= value`.
             *awaiting_separator = true;
             trimmed.to_string()
@@ -870,8 +887,10 @@ pub fn build_trace_with_queue(
         });
     }
     if extras.owner.is_none() {
-        caveats
-            .push("run owner is unknown; action gateway will reject untrusted callers".to_string());
+        caveats.push(
+            "run owner is unknown; trace actions follow the service-level actor rules (single-tenant default or configured trusted actor)"
+                .to_string(),
+        );
     }
     if redacted_any {
         caveats.push("sensitive values were redacted".to_string());
@@ -1847,5 +1866,53 @@ mod tests {
         let html = view.render_html();
         assert!(html.contains("action=\"/v1/runs/run%20a%3Fb%23c/actions\""));
         assert!(!html.contains("run a?b#c/actions"));
+    }
+
+    #[test]
+    fn redaction_masks_quoted_and_punctuated_secret_tokens() {
+        let quoted = redact_trace_text(
+            "token is \"sk-quoted-secret\" and ('sk-paren-secret')",
+            4096,
+        );
+        assert!(!quoted.contains("sk-quoted-secret"));
+        assert!(!quoted.contains("sk-paren-secret"));
+        let assigned = redact_trace_text("public_key=\"sk-assigned-secret\"", 4096);
+        assert!(!assigned.contains("sk-assigned-secret"));
+        let colon = redact_trace_text("secret: 'sk-quoted-value'", 4096);
+        assert!(!colon.contains("sk-quoted-value"));
+        // Ordinary text without secrets is preserved.
+        let plain = redact_trace_text("normal text with quotes \"hello\"", 4096);
+        assert!(plain.contains("hello"));
+    }
+
+    #[test]
+    fn ownerless_caveat_matches_actual_single_tenant_actor_rules() {
+        let view = build_trace("run-1", &waiting_input_events(), &TraceExtras::default());
+        assert!(view.owner.is_none());
+        let caveat = view
+            .caveats
+            .iter()
+            .find(|caveat| caveat.contains("owner is unknown"))
+            .expect("ownerless caveat");
+        assert!(caveat.contains("single-tenant"));
+        assert!(!caveat.contains("reject untrusted"));
+        // The action gateway accepts the default actor for ownerless traces,
+        // which is what the caveat now describes.
+        let mut log = TraceActionLog::new();
+        let action = &view.pending_actions[0];
+        let result = log
+            .submit(
+                &view,
+                Some("http-client"),
+                TraceActionRequest::new(
+                    &action.action_id,
+                    view.version,
+                    "req-ownerless",
+                    ActionChannel::Api,
+                )
+                .with_value("scope B"),
+            )
+            .unwrap();
+        assert_eq!(result.status, TraceActionStatus::Accepted);
     }
 }

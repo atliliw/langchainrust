@@ -27,6 +27,8 @@ pub(crate) mod capability;
 /// LLMClient — zero-config unified entry point.
 pub mod capabilities;
 pub mod client;
+/// Provider authentication credential hook (0.37.0 F04).
+pub mod credential_auth;
 /// Ollama local LLM integration.
 pub mod ollama;
 /// OpenAI API integration.
@@ -40,9 +42,9 @@ pub mod providers;
 pub mod role_selection;
 
 pub use role_selection::{
-    apply_to_anthropic_config, apply_to_openai_config, select_role_model, AppliedOptions,
-    BillingBasis, OptionFallback, PriceSource, ReasoningEffort, RequestOption, RolePolicy,
-    RoleSelection, RoleSelectionError,
+    apply_to_anthropic_config, apply_to_openai_config, select_role_model,
+    select_role_model_with_registry, AppliedOptions, BillingBasis, OptionFallback, PriceSource,
+    ReasoningEffort, RequestOption, RolePolicy, RoleSelection, RoleSelectionError,
 };
 
 pub use capabilities::{
@@ -50,6 +52,7 @@ pub use capabilities::{
     provider_defaults, ProviderCapabilities,
 };
 pub use client::LLMClient;
+pub use credential_auth::CredentialResolver;
 pub use error::ProviderError;
 pub use ollama::{OllamaChat, OllamaConfig};
 pub use openai::{

@@ -306,23 +306,42 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   example also demonstrates the target-change path: an old-version report
   becomes `Unverifiable` for the new version and the old approval is rejected
   until re-checked and re-approved. File-backed approval, operation and
-  MCP-task stores use OS advisory locks for cross-process CAS.
-- **MCP Tasks (F02)**: `McpTaskCoordinator` persists task bindings and
-  deduplicates `input_required` responses and binds a task to its
-  tenant/service/run/step; `lc-mcp` adds `tasks/update` and legacy result-shape
-  compatibility. Failed remote updates are reported as errors.
+  MCP-task stores use OS advisory locks for cross-process CAS. Multi-tenant mode
+  (`with_multi_tenant`, `with_principal`, trusted identity headers, `_as`
+  APIs, `migrate_run_owner`) persists run ownership and enforces it on every
+  run/trace/report/input/control/event route; single-tenant ownerless runs stay
+  compatible. Trace actions and inputs take a shared `ClaimStore` atomic claim
+  (memory or file backend) so two service instances sharing a journal execute
+  each request id at most once.
+- **MCP Tasks (F02)**: `McpTaskCoordinator` persists task bindings bound to
+  tenant/service/run/step, optional `remote_task_id` and in-flight input/cancel
+  claims; input is claimed atomically in the store before the remote
+  `tasks/update`, lost responses are reconciled by `tasks/get` before resend,
+  and `HttpMcpTaskClient` is a production JSON-RPC/HTTP adapter for the
+  2026-07-28 Tasks extension (legacy result shapes stay compatible).
+  `lc-mcp` validates `tasks/update` params, maps authenticated claims to
+  `lc_core::Principal`, and enforces tenant/owner isolation in task handlers.
 - **Remote operations (F03)**: persist intent with a stable operation id
   before sending; recover by handle or business id; resend only when the
   remote declares idempotency; persist `InFlight` before recovery resends and
   persist cancellation intent before calling the remote service; keep unknown
-  outcomes as `Unknown` / `NeedsReview`; ownership fencing rejects stale executors.
+  outcomes as `Unknown` / `NeedsReview`; ownership fencing is checked in the
+  store CAS (`replace_if_owner`), so a stale executor's late write is rejected;
+  terminal resolutions cannot be overwritten, and cancellation is idempotent.
+  Tenant-aware reads (`get_for_tenant`, `for_run_in_tenant`) are available.
 - **Dynamic approvals & credentials (F04)**: approvals bind tenant, subject,
   action, parameter digest, resource/policy versions and expiry; optional
   `run_id` associates an approval with a trace, consumed replays re-check the
   full binding and version, and file-backed approval/operation/task CAS stores
   take a cross-process lock around create/replace; execution policy intersects
   parent/child permissions; credentials are opaque references
-  resolved on demand and never persisted or serialized.
+  resolved on demand and never persisted or serialized. Hosts explicitly enable
+  execution-time governance by attaching `GovernedExecutorConfig` /
+  `RuntimeToolGovernor` to an `AgentExecutor`; `ApprovalHandler` still collects
+  decisions, while policy and dynamic approvals are checked before actual tool
+  dispatch on invoke, stream, recovery and child agents. `CredentialResolver`
+  resolves provider secrets at HTTP send time (OpenAI/Anthropic) and secrets
+  never enter prompts, tool arguments or persisted records.
 - **Evidence reports (F05)**: execution, tool and business checks are reported
   separately (`ExecutionState`, `CheckStatus`, `EvidenceConclusion`); tool
   errors, old versions, verifier exceptions and missing required checks are
@@ -334,13 +353,19 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   status; local runs (`TaskProgress::to_common_view`) and MCP tasks
   (`TaskStatus::progress_view`) use the same shared progress row. v1.0.1
   discovery, delegation, resubscribe and cross-tenant checks are covered by
-  `cargo test -p lc-a2a --features axum --test v1_conformance`; the official
+  `cargo test -p lc-a2a --features axum --test v1_conformance`; completed tasks
+  persist artifacts for `tasks/get`/resubscribe, and authenticated identities
+  map to `lc_core::Principal` with tenant/owner isolation and admin owner
+  migration. The official
   `a2a-rs` SDK interop test was run with the 1.100.0 toolchain:
   `cargo +1.100.0-x86_64-pc-windows-gnu test -p lc-a2a --features official-sdk --test official_sdk_interop`.
-- **Skills (F08, local)**: `SKILL.md` SHA-256 content digest, declared
-  permissions and explicit execution approval (scripts require isolation; path
-  escapes rejected).
-  Remote Skills over MCP is not implemented yet.
+- **Skills (F08)**: local `SKILL.md` SHA-256 bundle manifests (SKILL.md plus
+  auxiliary files), strict permission parsing, execution approval that re-reads
+  and verifies the bundle on disk/resources, and path/symlink confinement.
+  Remote Skills over MCP is implemented for draft `sep-2640-2026-07-28-beta`:
+  `skills/list`, `skills/get`, controlled `resources/read`, source/version/
+  digest/permissions recording, legacy text-only compatibility, and script
+  execution only through an environment with isolation capabilities.
 - **Replaceable execution environments (F09)**:
   `lc_tools::execution_env::{ExecutionEnvironment, LocalExecutionEnvironment,
   RemoteExecutionEnvironment, EnvironmentManager}` with session records stored
@@ -366,8 +391,13 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   `lc_providers::select_role_model` resolves per-role options, errors on
   unsupported required options, records optional fallbacks (fast mode has no
   provider mapping and is always an explicit fallback/error) and the billing
-  basis; `apply_to_openai_config` / `apply_to_anthropic_config` apply only the
-  accepted options to provider configs.
+  basis; `select_role_model_with_registry` supports model-level capability
+  overrides; `apply_to_openai_config` / `apply_to_anthropic_config` validate the
+  provider and apply only accepted options. `EvaluationSplit` /
+  `SplitReliabilityRunner` keep exploration and regression sets separate, model
+  judges can be wired via `ReliabilityModelJudge`, and `calibrate_judge` /
+  `calibrate_judge_from_file` produce human-calibration reports. Fast mode and
+  reasoning/effort are mapped only where an explicit request contract exists.
 - **Collaboration template (F12, feature `collaboration`)**: optional
   planner/executor/evaluator loop with versioned file handoffs
   (`FileHandoffStore`, atomic concurrent version publication), host-tightened
@@ -388,16 +418,23 @@ cargo run -p lc-runtime --example long_running_task
 cargo run -p lc-runtime --example mcp_apps_trace
 curl -s http://127.0.0.1:8098/trace.txt
 
+# Protocol-level MCP Apps (stdio JSON-RPC host/server): trace UI, input, approval
+cargo run -p lc-runtime --example mcp_apps_host
+
+# True two-process recovery (process A exits while waiting for input, B takes over)
+cargo run -p lc-runtime --example long_task_dual_process
+
 # Collaboration template: accepted run, forged-success rejection, single vs
-# three-role comparison and budget stop
+# three-role comparison, budget/tool-policy stops
 cargo run -p langchainrust --features collaboration --example collaboration_template
 ```
 
 Optional real-model demo (separate metrics; skipped cleanly without a provider):
 
 ```bash
-# Set OPENAI_API_KEY (or another provider variable); optional budget/prices:
-# LC_DEMO_MAX_TOKENS=2000 LC_DEMO_INPUT_PRICE_PER_M=... LC_DEMO_OUTPUT_PRICE_PER_M=...
+# Set OPENAI_API_KEY or ANTHROPIC_API_KEY; framework-enforced budgets:
+# LC_DEMO_MAX_CALLS, LC_DEMO_MAX_TOKENS, LC_DEMO_TIMEOUT_MS, plus optional price
+# estimate variables LC_DEMO_INPUT_PRICE_PER_M / LC_DEMO_OUTPUT_PRICE_PER_M.
 cargo run -p lc-runtime --example long_task_real_model
 ```
 

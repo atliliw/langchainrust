@@ -37,7 +37,7 @@ use tokio_stream::StreamExt;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::protocol::{A2ARequest, A2AResponse, AgentCard, TaskPushNotification};
-use crate::server::A2AServer;
+use crate::server::{A2AServer, Caller};
 use crate::A2AError;
 
 #[cfg(feature = "ws")]
@@ -324,16 +324,16 @@ struct SseQuery {
 /// `None` when the event is filtered out or fails to serialize.
 async fn owned_notification(
     server: &A2AServer,
-    principal: Option<&str>,
+    caller: &Caller,
     task_id: &Option<String>,
     notification: TaskPushNotification,
 ) -> Option<String> {
     // 0.25.0 authz fix: the bus is process-global, so filter every event down
-    // to tasks this connection's principal owns. Previously any authenticated
-    // connection received every tenant's task notifications. B7 additionally
-    // honors an explicit `?taskId=` restriction.
+    // to tasks this connection's caller owns (tenant + owner). Previously any
+    // authenticated connection received every tenant's task notifications. B7
+    // additionally honors an explicit `?taskId=` restriction.
     let owned = server
-        .notification_visible(principal, notification.id())
+        .task_visible_to_caller(caller, notification.id())
         .await;
     let wanted = task_id
         .as_ref()
@@ -363,6 +363,7 @@ async fn sse_stream(
         Ok(principal) => principal,
         Err(resp) => return (StatusCode::UNAUTHORIZED, Json(resp)).into_response(),
     };
+    let caller = server.caller_for_principal(principal.as_ref());
     let Some(rx) = server.subscribe() else {
         return (
             StatusCode::NOT_FOUND,
@@ -371,11 +372,11 @@ async fn sse_stream(
             .into_response();
     };
 
-    // B7 cross-tenant guard: an identity-bound principal asking to subscribe to
-    // a task it does not own is refused before any event is emitted, so no
-    // foreign-task payload is even serialized onto the wire for this caller.
-    if let (Some(principal), Some(task_id)) = (&principal, &query.task_id) {
-        if !server.notification_visible(Some(principal), task_id).await {
+    // B7 cross-tenant guard: a caller asking to subscribe to a task it does not
+    // own is refused before any event is emitted, so no foreign-task payload is
+    // even serialized onto the wire for this caller.
+    if let Some(task_id) = &query.task_id {
+        if !server.task_visible_to_caller(&caller, task_id).await {
             return (
                 StatusCode::FORBIDDEN,
                 Json(A2AResponse::error(
@@ -392,12 +393,12 @@ async fn sse_stream(
     let stream = BroadcastStream::new(rx)
         .then(move |item| {
             let server = server.clone();
-            let principal = principal.clone();
+            let caller = caller.clone();
             let task_id = task_id.clone();
             async move {
                 match item {
                     Ok(notification) => {
-                        owned_notification(&server, principal.as_deref(), &task_id, notification)
+                        owned_notification(&server, &caller, &task_id, notification)
                             .await
                             .map(|data| Event::default().event("task").data(data))
                     }
@@ -432,6 +433,7 @@ async fn ws_stream(
         Ok(principal) => principal,
         Err(resp) => return (StatusCode::UNAUTHORIZED, Json(resp)).into_response(),
     };
+    let caller = server.caller_for_principal(principal.as_ref());
     let Some(rx) = server.subscribe() else {
         return (
             StatusCode::NOT_FOUND,
@@ -440,8 +442,8 @@ async fn ws_stream(
             .into_response();
     };
 
-    if let (Some(principal), Some(task_id)) = (&principal, &query.task_id) {
-        if !server.notification_visible(Some(principal), task_id).await {
+    if let Some(task_id) = &query.task_id {
+        if !server.task_visible_to_caller(&caller, task_id).await {
             return (
                 StatusCode::FORBIDDEN,
                 Json(A2AResponse::error(
@@ -456,7 +458,7 @@ async fn ws_stream(
 
     let server = server.clone();
     let task_id = query.task_id.clone();
-    upgrade.on_upgrade(move |socket| ws_serve(socket, server, principal, task_id, rx))
+    upgrade.on_upgrade(move |socket| ws_serve(socket, server, caller, task_id, rx))
 }
 
 /// Async task for a single WebSocket session: drain the broadcast bus and push
@@ -465,7 +467,7 @@ async fn ws_stream(
 async fn ws_serve(
     socket: WebSocket,
     server: Arc<A2AServer>,
-    principal: Option<String>,
+    caller: Caller,
     task_id: Option<String>,
     rx: tokio::sync::broadcast::Receiver<TaskPushNotification>,
 ) {
@@ -473,9 +475,7 @@ async fn ws_serve(
     let mut stream = BroadcastStream::new(rx);
     while let Some(item) = stream.next().await {
         let data = match item {
-            Ok(notification) => {
-                owned_notification(&server, principal.as_deref(), &task_id, notification).await
-            }
+            Ok(notification) => owned_notification(&server, &caller, &task_id, notification).await,
             // A slow subscriber dropped events: skip silently — the text
             // stream carries no reset event, so a lagged frame is best dropped
             // than mis-serialized as a task payload.
@@ -911,8 +911,8 @@ mod tests {
                 bearer: Option<&str>,
             ) -> Result<Option<crate::Principal>, crate::AuthError> {
                 match bearer {
-                    Some("alice") => Ok(Some(crate::Principal("alice".to_string()))),
-                    Some("bob") => Ok(Some(crate::Principal("bob".to_string()))),
+                    Some("alice") => Ok(Some(crate::Principal::from_owner("alice"))),
+                    Some("bob") => Ok(Some(crate::Principal::from_owner("bob"))),
                     _ => Err(crate::AuthError::Required),
                 }
             }

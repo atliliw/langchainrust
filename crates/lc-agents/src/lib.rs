@@ -31,6 +31,8 @@ pub mod adaptive_rag;
 /// off by default.
 pub mod approval;
 pub mod executor;
+/// 0.37.0: tool-dispatch governance hook (F04).
+pub mod governance;
 /// Module alias preserving the historical `lc_agents::base` path.
 pub use executor as base;
 pub mod builder;
@@ -96,6 +98,9 @@ pub use executor::{
     EXPERIENCE_INPUT_KEY,
 };
 pub use function_calling::{FunctionCallingAgent, ToolCallingMode};
+pub use governance::{
+    arguments_digest, canonical_json, ToolGovernanceDecision, ToolGovernanceRequest, ToolGovernor,
+};
 #[cfg(feature = "graph")]
 pub use graph_approval::ApprovalGate;
 #[cfg(feature = "graph")]

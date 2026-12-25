@@ -26,12 +26,17 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 
 use lc_agents::durable::{
-    RunEvent, RunEventDraft, RunEventKind, RunHandle, RunJournal, RunRequest, RunRequestStatus,
-    RunScheduler, RunStatus,
+    RedactionField, RunEvent, RunEventDraft, RunEventKind, RunHandle, RunJournal, RunRequest,
+    RunRequestStatus, RunScheduler, RunStatus,
 };
 use lc_agents::ChatBackend;
+use lc_core::{Principal, RunOwnership};
 use lc_schema::Message;
 
+use crate::claims::{ClaimOutcome, ClaimStore, MemoryClaimStore, DEFAULT_CLAIM_TTL_MS};
+use crate::identity::{
+    ownership_from_events, ownership_payload, IdentityConfig, RUN_OWNERSHIP_EVENT,
+};
 use crate::progress::{progress_from_events, HandoffRecord, TaskProgress};
 use crate::trace::{
     build_trace_with_queue, ActionChannel, TraceActionError, TraceActionLog, TraceActionRequest,
@@ -75,6 +80,15 @@ pub enum RunError {
     /// Trace context store failure.
     #[error("trace context: {0}")]
     TraceContext(String),
+    /// Caller is not authorized for this run (multi-tenant ownership).
+    #[error("run forbidden: {0}")]
+    Forbidden(String),
+    /// Another instance is currently executing this exact action/input.
+    #[error("run action in progress: {0}")]
+    InProgress(String),
+    /// Shared claim store failure.
+    #[error("run claim store: {0}")]
+    Claim(String),
 }
 
 /// Typed result of one run.
@@ -372,6 +386,8 @@ pub struct RunService {
     /// unset, the header is ignored and only ownerless runs accept the
     /// default `http-client` actor.
     trusted_actor_header: Option<String>,
+    identity: IdentityConfig,
+    claims: Arc<dyn ClaimStore>,
     /// Test-only barrier between the cancellation check and the runner call.
     #[cfg(test)]
     before_start: Option<BeforeStartHook>,
@@ -423,6 +439,8 @@ impl RunService {
             trace_actions: Mutex::new(HashMap::new()),
             trace_owner: None,
             trusted_actor_header: None,
+            identity: IdentityConfig::default(),
+            claims: Arc::new(MemoryClaimStore::new()),
             #[cfg(test)]
             before_start: None,
             #[cfg(test)]
@@ -499,6 +517,138 @@ impl RunService {
     pub fn with_trusted_actor_header(mut self, header: impl Into<String>) -> Self {
         self.trusted_actor_header = Some(header.into());
         self
+    }
+
+    /// Enables or disables multi-tenant ownership enforcement. Defaults to
+    /// `false`: legacy single-tenant behavior (including ownerless runs) stays
+    /// compatible.
+    pub fn with_multi_tenant(mut self, enabled: bool) -> Self {
+        self.identity.multi_tenant = enabled;
+        self
+    }
+
+    /// Registers a trusted bearer token mapped to an authenticated principal.
+    pub fn with_principal(mut self, token: impl Into<String>, principal: Principal) -> Self {
+        self.identity
+            .principals_by_token
+            .insert(token.into(), principal);
+        self
+    }
+
+    /// Configures trusted proxy headers (tenant, subject) for principal
+    /// resolution. Only use when the host proxy strips client-supplied values.
+    pub fn with_trusted_identity_headers(
+        mut self,
+        tenant_header: impl Into<String>,
+        subject_header: impl Into<String>,
+    ) -> Self {
+        self.identity.trusted_tenant_header = Some(tenant_header.into());
+        self.identity.trusted_subject_header = Some(subject_header.into());
+        self
+    }
+
+    /// Uses a shared claim store for cross-instance atomic action/input claims.
+    pub fn with_claim_store(mut self, store: Arc<dyn ClaimStore>) -> Self {
+        self.claims = store;
+        self
+    }
+
+    /// Returns whether multi-tenant ownership checks are enabled.
+    pub fn is_multi_tenant(&self) -> bool {
+        self.identity.multi_tenant
+    }
+
+    /// Returns the identity configuration.
+    pub fn identity_config(&self) -> &IdentityConfig {
+        &self.identity
+    }
+
+    /// Resolves the authenticated principal from trusted request context.
+    pub fn resolve_principal(&self, headers: &HeaderMap) -> Option<Principal> {
+        self.identity.resolve_headers(headers)
+    }
+
+    /// Authorizes `principal` for `run_id`.
+    ///
+    /// In single-tenant mode this is a no-op for compatibility. In multi-tenant
+    /// mode a principal is required and must match the run's persisted
+    /// ownership; legacy ownerless runs are rejected until an administrator
+    /// calls [`Self::migrate_run_owner`].
+    pub async fn authorize_run(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<(), RunError> {
+        if !self.identity.multi_tenant {
+            return Ok(());
+        }
+        let Some(principal) = principal else {
+            return Err(RunError::Forbidden(
+                "multi-tenant mode requires an authenticated principal".to_string(),
+            ));
+        };
+        let events = self.events_raw(run_id).await?;
+        let queue = self
+            .scheduler
+            .status(run_id)
+            .await
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        if events.is_empty() && queue.is_none() {
+            return Err(RunError::NotFound(run_id.to_string()));
+        }
+        let Some(owner) = ownership_from_events(&events) else {
+            return Err(RunError::Forbidden(format!(
+                "run '{run_id}' has no persisted owner; administrator migration required"
+            )));
+        };
+        if owner.is_owned_by(principal) {
+            Ok(())
+        } else {
+            Err(RunError::Forbidden(format!(
+                "run '{run_id}' is not owned by this principal"
+            )))
+        }
+    }
+
+    /// Returns the persisted ownership of a run, when present.
+    pub async fn run_ownership(&self, run_id: &str) -> Result<Option<RunOwnership>, RunError> {
+        let events = self.events_raw(run_id).await?;
+        Ok(ownership_from_events(&events))
+    }
+
+    /// Explicit administrator migration for a legacy ownerless run.
+    pub async fn migrate_run_owner(
+        &self,
+        run_id: &str,
+        owner: RunOwnership,
+    ) -> Result<(), RunError> {
+        let handle = RunHandle::new(Arc::clone(&self.journal), run_id);
+        let events = handle
+            .events()
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?;
+        let queue = self
+            .scheduler
+            .status(run_id)
+            .await
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        if events.is_empty() && queue.is_none() {
+            return Err(RunError::NotFound(run_id.to_string()));
+        }
+        match ownership_from_events(&events) {
+            Some(existing) if existing == owner => return Ok(()),
+            Some(_) => {
+                return Err(RunError::Configuration(format!(
+                    "run '{run_id}' already has a different owner"
+                )))
+            }
+            None => {}
+        }
+        handle
+            .append_custom(RUN_OWNERSHIP_EVENT, ownership_payload(&owner))
+            .await
+            .map(|_| ())
+            .map_err(|error| RunError::Journal(error.to_string()))
     }
 
     async fn trace_action_log(&self, run_id: &str) -> Arc<Mutex<TraceActionLog>> {
@@ -600,16 +750,50 @@ impl RunService {
         Ok(appended.is_some())
     }
 
-    /// Enqueues a run and returns its id.
+    /// Enqueues a run and returns its id (single-tenant legacy entry).
     pub async fn submit(&self, input: String) -> Result<String, RunError> {
+        if self.identity.multi_tenant {
+            return Err(RunError::Forbidden(
+                "multi-tenant mode requires a principal; use submit_as".to_string(),
+            ));
+        }
         let run_id = self.journal.new_run_id();
-        self.submit_with_id(run_id.clone(), input).await?;
+        self.enqueue_run_owned(run_id.clone(), input, None, None)
+            .await?;
         Ok(run_id)
     }
 
-    /// Enqueues a run with a caller-supplied id.
+    /// Enqueues a run for an authenticated principal and persists ownership.
+    pub async fn submit_as(
+        &self,
+        principal: &Principal,
+        input: String,
+    ) -> Result<String, RunError> {
+        let run_id = self.journal.new_run_id();
+        self.enqueue_run_owned(run_id.clone(), input, None, Some(principal.ownership()))
+            .await?;
+        Ok(run_id)
+    }
+
+    /// Enqueues a run with a caller-supplied id (single-tenant legacy entry).
     pub async fn submit_with_id(&self, run_id: String, input: String) -> Result<(), RunError> {
-        self.enqueue_run(run_id, input, None).await
+        if self.identity.multi_tenant {
+            return Err(RunError::Forbidden(
+                "multi-tenant mode requires a principal; use submit_with_id_as".to_string(),
+            ));
+        }
+        self.enqueue_run_owned(run_id, input, None, None).await
+    }
+
+    /// Enqueues a run with an explicit id for an authenticated principal.
+    pub async fn submit_with_id_as(
+        &self,
+        principal: &Principal,
+        run_id: String,
+        input: String,
+    ) -> Result<(), RunError> {
+        self.enqueue_run_owned(run_id, input, None, Some(principal.ownership()))
+            .await
     }
 
     /// Enqueues a run whose runner receives a bounded handoff prompt before the
@@ -620,10 +804,35 @@ impl RunService {
         handoff: &HandoffRecord,
         max_bytes: usize,
     ) -> Result<String, RunError> {
+        if self.identity.multi_tenant {
+            return Err(RunError::Forbidden(
+                "multi-tenant mode requires a principal; use submit_handoff_as".to_string(),
+            ));
+        }
         let run_id = self.journal.new_run_id();
         let context = handoff.render_for_prompt(max_bytes);
-        self.enqueue_run(run_id.clone(), input, Some(context))
+        self.enqueue_run_owned(run_id.clone(), input, Some(context), None)
             .await?;
+        Ok(run_id)
+    }
+
+    /// Handoff submission for an authenticated principal.
+    pub async fn submit_handoff_as(
+        &self,
+        principal: &Principal,
+        input: String,
+        handoff: &HandoffRecord,
+        max_bytes: usize,
+    ) -> Result<String, RunError> {
+        let run_id = self.journal.new_run_id();
+        let context = handoff.render_for_prompt(max_bytes);
+        self.enqueue_run_owned(
+            run_id.clone(),
+            input,
+            Some(context),
+            Some(principal.ownership()),
+        )
+        .await?;
         Ok(run_id)
     }
 
@@ -635,15 +844,36 @@ impl RunService {
         handoff: &HandoffRecord,
         max_bytes: usize,
     ) -> Result<(), RunError> {
+        if self.identity.multi_tenant {
+            return Err(RunError::Forbidden(
+                "multi-tenant mode requires a principal; use submit_handoff_with_id_as".to_string(),
+            ));
+        }
         let context = handoff.render_for_prompt(max_bytes);
-        self.enqueue_run(run_id, input, Some(context)).await
+        self.enqueue_run_owned(run_id, input, Some(context), None)
+            .await
     }
 
-    async fn enqueue_run(
+    /// Handoff submission with an explicit id for an authenticated principal.
+    pub async fn submit_handoff_with_id_as(
+        &self,
+        principal: &Principal,
+        run_id: String,
+        input: String,
+        handoff: &HandoffRecord,
+        max_bytes: usize,
+    ) -> Result<(), RunError> {
+        let context = handoff.render_for_prompt(max_bytes);
+        self.enqueue_run_owned(run_id, input, Some(context), Some(principal.ownership()))
+            .await
+    }
+
+    async fn enqueue_run_owned(
         &self,
         run_id: String,
         input: String,
         context: Option<String>,
+        owner: Option<RunOwnership>,
     ) -> Result<(), RunError> {
         if !lc_agents::durable::is_valid_run_id(&run_id) {
             return Err(RunError::Scheduler(format!("invalid run id: {run_id:?}")));
@@ -653,6 +883,9 @@ impl RunService {
             .events()
             .await
             .map_err(|error| RunError::Journal(error.to_string()))?;
+        // Never overwrite an existing run with a different input. Re-enqueueing
+        // with the same recorded input is allowed after a restart when the
+        // persistent queue entry was lost (recovery / pause intent).
         if events.iter().any(|event| {
             matches!(
                 event.event,
@@ -663,6 +896,14 @@ impl RunService {
         }) {
             return Err(RunError::Duplicate(run_id));
         }
+        match events.iter().find_map(|event| match &event.event {
+            RunEventKind::RunStarted { input, .. } => Some(input),
+            _ => None,
+        }) {
+            Some(recorded) if recorded == &input => {}
+            _ if events.is_empty() => {}
+            _ => return Err(RunError::Duplicate(run_id)),
+        }
         let inserted = self
             .scheduler
             .enqueue_if_absent(RunRequest::new(run_id.clone(), input).with_context(context))
@@ -671,12 +912,34 @@ impl RunService {
         if !inserted {
             return Err(RunError::Duplicate(run_id));
         }
+        if let Some(owner) = owner {
+            // Ownership is part of the durable run record; write it directly
+            // (not subject to payload redaction).
+            handle
+                .append_custom(RUN_OWNERSHIP_EVENT, ownership_payload(&owner))
+                .await
+                .map_err(|error| RunError::Journal(error.to_string()))?;
+        }
         Ok(())
     }
 
     /// Cancels a run: persists a terminal cancellation event and cancels its queue
     /// entry. A cancelled run is never re-enqueued by `recover_unfinished`.
     pub async fn cancel(&self, run_id: &str) -> Result<(), RunError> {
+        self.cancel_as(run_id, None).await
+    }
+
+    /// Cancels a run after ownership authorization.
+    pub async fn cancel_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<(), RunError> {
+        self.authorize_run(run_id, principal).await?;
+        self.cancel_inner(run_id).await
+    }
+
+    async fn cancel_inner(&self, run_id: &str) -> Result<(), RunError> {
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -715,6 +978,20 @@ impl RunService {
     /// it. A leased run whose runner cannot observe pause requests returns an
     /// explicit error rather than pretending it paused.
     pub async fn pause(&self, run_id: &str) -> Result<(), RunError> {
+        self.pause_as(run_id, None).await
+    }
+
+    /// Pauses a run after ownership authorization.
+    pub async fn pause_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<(), RunError> {
+        self.authorize_run(run_id, principal).await?;
+        self.pause_inner(run_id).await
+    }
+
+    async fn pause_inner(&self, run_id: &str) -> Result<(), RunError> {
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -784,6 +1061,20 @@ impl RunService {
 
     /// Moves a paused run back to the queue so a worker can continue it.
     pub async fn resume(&self, run_id: &str) -> Result<(), RunError> {
+        self.resume_as(run_id, None).await
+    }
+
+    /// Resumes a run after ownership authorization.
+    pub async fn resume_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<(), RunError> {
+        self.authorize_run(run_id, principal).await?;
+        self.resume_inner(run_id).await
+    }
+
+    async fn resume_inner(&self, run_id: &str) -> Result<(), RunError> {
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -1253,7 +1544,12 @@ impl RunService {
                 if !won {
                     let finished = self
                         .journal_has_terminal(&handle, |event| {
-                            matches!(event, RunEventKind::RunFinished { .. })
+                            matches!(
+                                event,
+                                RunEventKind::RunFinished { .. }
+                                    | RunEventKind::RunFailed { .. }
+                                    | RunEventKind::RunCancelled { .. }
+                            )
                         })
                         .await?;
                     if !finished {
@@ -1287,7 +1583,12 @@ impl RunService {
                 if !won {
                     let failed = self
                         .journal_has_terminal(&handle, |event| {
-                            matches!(event, RunEventKind::RunFailed { .. })
+                            matches!(
+                                event,
+                                RunEventKind::RunFinished { .. }
+                                    | RunEventKind::RunFailed { .. }
+                                    | RunEventKind::RunCancelled { .. }
+                            )
                         })
                         .await?;
                     if !failed {
@@ -1320,7 +1621,10 @@ impl RunService {
                         lc_agents::durable::status_from_events(&current),
                         RunStatus::Paused
                     )
-                } else if !has_terminal && !last_paused {
+                } else if last_paused {
+                    // The runner already wrote RunPaused itself.
+                    true
+                } else if !has_terminal {
                     let (root, parent) = handle
                         .identity()
                         .await
@@ -1372,7 +1676,12 @@ impl RunService {
                 } else {
                     let cancelled = self
                         .journal_has_terminal(&handle, |event| {
-                            matches!(event, RunEventKind::RunCancelled { .. })
+                            matches!(
+                                event,
+                                RunEventKind::RunFinished { .. }
+                                    | RunEventKind::RunFailed { .. }
+                                    | RunEventKind::RunCancelled { .. }
+                            )
                         })
                         .await?;
                     if !cancelled {
@@ -1434,7 +1743,13 @@ impl RunService {
             };
             let fence = lc_agents::durable::latest_claim_fence(&events).unwrap_or(0);
             let mut request = RunRequest::new(summary.run_id.clone(), input).with_fence(fence);
-            if let Some(agent) = scheduled.and_then(|request| request.agent) {
+            if let Some(context) = scheduled
+                .as_ref()
+                .and_then(|request| request.context.clone())
+            {
+                request = request.with_context(Some(context));
+            }
+            if let Some(agent) = scheduled.as_ref().and_then(|request| request.agent.clone()) {
                 request = request.with_agent(agent);
             }
             self.scheduler
@@ -1487,16 +1802,40 @@ impl RunService {
         })
     }
 
-    /// Returns the recorded events for one run.
-    pub async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, RunError> {
+    async fn events_raw(&self, run_id: &str) -> Result<Vec<RunEvent>, RunError> {
         RunHandle::new(Arc::clone(&self.journal), run_id)
             .events()
             .await
             .map_err(|error| RunError::Journal(error.to_string()))
     }
 
-    /// Returns the queue state, run status and output.
-    pub async fn inspect(&self, run_id: &str) -> Result<Option<serde_json::Value>, RunError> {
+    /// Returns the recorded events for one run after ownership authorization.
+    pub async fn events_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Vec<RunEvent>, RunError> {
+        self.authorize_run(run_id, principal).await?;
+        let events = self.events_raw(run_id).await?;
+        if events.is_empty() {
+            let queue = self
+                .scheduler
+                .status(run_id)
+                .await
+                .map_err(|error| RunError::Scheduler(error.to_string()))?;
+            if queue.is_none() {
+                return Err(RunError::NotFound(run_id.to_string()));
+            }
+        }
+        Ok(events)
+    }
+
+    /// Returns the recorded events for one run.
+    pub async fn events(&self, run_id: &str) -> Result<Vec<RunEvent>, RunError> {
+        self.events_as(run_id, None).await
+    }
+
+    async fn inspect_raw(&self, run_id: &str) -> Result<Option<serde_json::Value>, RunError> {
         let queue = self
             .scheduler
             .status(run_id)
@@ -1524,24 +1863,66 @@ impl RunService {
             "event_count": events.len(),
             "phase": progress.phase,
             "progress": progress,
+            "owner": ownership_from_events(&events),
         })))
     }
 
-    /// Rebuilds the task progress view from the journal and queue state.
-    pub async fn progress(&self, run_id: &str) -> Result<Option<TaskProgress>, RunError> {
+    /// Returns the queue state, run status and output after authorization.
+    pub async fn inspect_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Option<serde_json::Value>, RunError> {
+        self.authorize_run(run_id, principal).await?;
+        self.inspect_raw(run_id).await
+    }
+
+    /// Returns the queue state, run status and output.
+    pub async fn inspect(&self, run_id: &str) -> Result<Option<serde_json::Value>, RunError> {
+        self.inspect_as(run_id, None).await
+    }
+
+    async fn progress_raw(&self, run_id: &str) -> Result<Option<TaskProgress>, RunError> {
         let queue = self
             .scheduler
             .status(run_id)
             .await
             .map_err(|error| RunError::Scheduler(error.to_string()))?;
-        let events = RunHandle::new(Arc::clone(&self.journal), run_id)
-            .events()
-            .await
-            .map_err(|error| RunError::Journal(error.to_string()))?;
+        let events = self.events_raw(run_id).await?;
         if events.is_empty() && queue.is_none() {
             return Ok(None);
         }
         Ok(Some(progress_from_events(run_id, &events, queue.as_ref())))
+    }
+
+    /// Rebuilds task progress after ownership authorization.
+    pub async fn progress_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Option<TaskProgress>, RunError> {
+        self.authorize_run(run_id, principal).await?;
+        self.progress_raw(run_id).await
+    }
+
+    /// Rebuilds the task progress view from the journal and queue state.
+    pub async fn progress(&self, run_id: &str) -> Result<Option<TaskProgress>, RunError> {
+        self.progress_as(run_id, None).await
+    }
+
+    /// Rebuilds progress after authorization and applies external recovery facts.
+    pub async fn progress_with_recovery_as(
+        &self,
+        run_id: &str,
+        facts: &crate::progress::RecoveryFacts,
+        principal: Option<&Principal>,
+    ) -> Result<Option<TaskProgress>, RunError> {
+        self.authorize_run(run_id, principal).await?;
+        let Some(mut progress) = self.progress_raw(run_id).await? else {
+            return Ok(None);
+        };
+        progress.apply_recovery_facts(facts);
+        Ok(Some(progress))
     }
 
     /// Rebuilds progress and applies external checkpoint/workspace/tool-state
@@ -1551,62 +1932,83 @@ impl RunService {
         run_id: &str,
         facts: &crate::progress::RecoveryFacts,
     ) -> Result<Option<TaskProgress>, RunError> {
-        let Some(mut progress) = self.progress(run_id).await? else {
-            return Ok(None);
-        };
-        progress.apply_recovery_facts(facts);
-        Ok(Some(progress))
+        self.progress_with_recovery_as(run_id, facts, None).await
+    }
+
+    /// Builds a handoff snapshot after ownership authorization.
+    pub async fn handoff_as(
+        &self,
+        run_id: &str,
+        constraints: Vec<String>,
+        principal: Option<&Principal>,
+    ) -> Result<Option<HandoffRecord>, RunError> {
+        self.authorize_run(run_id, principal).await?;
+        Ok(self
+            .progress_raw(run_id)
+            .await?
+            .map(|progress| HandoffRecord::from_progress(&progress, constraints)))
     }
 
     /// Builds a version-0 handoff snapshot from the current progress.
-    ///
-    /// Persist it through a [`crate::progress::HandoffStore`] to assign a
-    /// version and make it available to another executor.
     pub async fn handoff(
         &self,
         run_id: &str,
         constraints: Vec<String>,
     ) -> Result<Option<HandoffRecord>, RunError> {
-        Ok(self
-            .progress(run_id)
-            .await?
-            .map(|progress| HandoffRecord::from_progress(&progress, constraints)))
+        self.handoff_as(run_id, constraints, None).await
+    }
+
+    /// Builds the read-only trace view after ownership authorization.
+    pub async fn trace_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Option<TraceView>, RunError> {
+        self.trace_with_extras_as(run_id, TraceExtras::default(), principal)
+            .await
     }
 
     /// Builds the read-only trace view for a run from its journal events and
     /// configured evidence/approval/operation stores.
-    ///
-    /// Returns `None` when the run has no events and no queue entry.
     pub async fn trace(&self, run_id: &str) -> Result<Option<TraceView>, RunError> {
-        self.trace_with_extras(run_id, TraceExtras::default()).await
+        self.trace_as(run_id, None).await
     }
 
-    /// Builds a trace view and fills any empty context slices from the stores
-    /// configured on this service. Caller-provided context is preserved.
-    pub async fn trace_with_extras(
+    /// Builds a trace view after ownership authorization, filling empty context
+    /// slices from configured stores (filtered to the run/tenant).
+    pub async fn trace_with_extras_as(
         &self,
         run_id: &str,
         mut extras: TraceExtras,
+        principal: Option<&Principal>,
     ) -> Result<Option<TraceView>, RunError> {
+        self.authorize_run(run_id, principal).await?;
         let queue = self
             .scheduler
             .status(run_id)
             .await
             .map_err(|error| RunError::Scheduler(error.to_string()))?;
-        let events = self.events(run_id).await?;
+        let events = self.events_raw(run_id).await?;
         if events.is_empty() && queue.is_none() {
             return Ok(None);
         }
+        let ownership = ownership_from_events(&events);
         if extras.owner.is_none() {
-            extras.owner = self.trace_owner.clone();
+            extras.owner = self
+                .trace_owner
+                .clone()
+                .or_else(|| ownership.as_ref().map(|owner| owner.owner.clone()));
         }
+        let tenant = ownership.as_ref().map(|owner| owner.tenant_id.as_str());
         if extras.operations.is_empty() {
             if let Some(store) = &self.operations {
                 let mut operations = store
                     .list()
                     .await
                     .map_err(|error| RunError::TraceContext(error.to_string()))?;
-                operations.retain(|record| record.run_id == run_id);
+                operations.retain(|record| {
+                    record.run_id == run_id && tenant.is_none_or(|tenant| record.tenant == tenant)
+                });
                 extras.operations = operations;
             }
         }
@@ -1623,9 +2025,10 @@ impl RunService {
                     .await
                     .map_err(|error| RunError::TraceContext(error.to_string()))?;
                 approvals.retain(|approval| {
-                    approval.run_id.as_deref() == Some(run_id)
-                        || (!approval.operation_id.is_empty()
-                            && operation_ids.contains(approval.operation_id.as_str()))
+                    (tenant.is_none_or(|tenant| approval.tenant == tenant))
+                        && (approval.run_id.as_deref() == Some(run_id)
+                            || (!approval.operation_id.is_empty()
+                                && operation_ids.contains(approval.operation_id.as_str())))
                 });
                 extras.approvals = approvals;
             }
@@ -1654,21 +2057,36 @@ impl RunService {
         )))
     }
 
-    /// Records a mid-flight answer for a run as a `task_input_provided` event.
-    ///
-    /// Answers to terminal runs are rejected. A later `progress` call clears
-    /// the matching open question.
-    pub async fn submit_input(
+    /// Builds a trace view and fills empty context slices from configured stores.
+    pub async fn trace_with_extras(
+        &self,
+        run_id: &str,
+        extras: TraceExtras,
+    ) -> Result<Option<TraceView>, RunError> {
+        self.trace_with_extras_as(run_id, extras, None).await
+    }
+
+    fn find_input_event<'a>(events: &'a [RunEvent], request_id: &str) -> Option<&'a RunEvent> {
+        events.iter().rev().find(|event| match &event.event {
+            RunEventKind::Custom { name, payload } if name == "task_input_provided" => {
+                payload
+                    .get("request_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(request_id)
+            }
+            _ => false,
+        })
+    }
+
+    async fn submit_input_raw(
         &self,
         run_id: &str,
         request_id: Option<&str>,
         value: &str,
     ) -> Result<RunEvent, RunError> {
-        let handle = RunHandle::new(Arc::clone(&self.journal), run_id);
-        let events = handle
-            .events()
-            .await
-            .map_err(|error| RunError::Journal(error.to_string()))?;
+        let handle =
+            RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
+        let events = self.events_raw(run_id).await?;
         let queue = self
             .scheduler
             .status(run_id)
@@ -1686,21 +2104,52 @@ impl RunService {
             )));
         }
         let normalized_request_id = request_id.filter(|value| !value.trim().is_empty());
+        let mut acquired_claim: Option<String> = None;
         if let Some(request_id) = normalized_request_id {
-            if let Some(existing) = events.iter().rev().find(|event| match &event.event {
-                RunEventKind::Custom { name, payload } if name == "task_input_provided" => {
-                    payload
-                        .get("request_id")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(request_id)
+            let claim_key = format!("input:{run_id}:{request_id}");
+            match self
+                .claims
+                .claim(&claim_key, &self.worker, DEFAULT_CLAIM_TTL_MS)
+                .await
+                .map_err(|error| RunError::Claim(error.to_string()))?
+            {
+                ClaimOutcome::Completed(_) => {
+                    if let Some(existing) = Self::find_input_event(&events, request_id) {
+                        return Ok(existing.clone());
+                    }
+                    return Err(RunError::InProgress(format!(
+                        "input request '{request_id}' was already processed"
+                    )));
                 }
-                _ => false,
-            }) {
+                ClaimOutcome::InProgress(_) => {
+                    if let Some(existing) = Self::find_input_event(&events, request_id) {
+                        let _ = self
+                            .claims
+                            .complete(&claim_key, &format!("seq:{}", existing.seq))
+                            .await;
+                        return Ok(existing.clone());
+                    }
+                    return Err(RunError::InProgress(format!(
+                        "input request '{request_id}' is already being processed"
+                    )));
+                }
+                ClaimOutcome::Acquired(_) => acquired_claim = Some(claim_key),
+            }
+            if let Some(existing) = Self::find_input_event(&events, request_id) {
+                if let Some(key) = &acquired_claim {
+                    let _ = self
+                        .claims
+                        .complete(key, &format!("seq:{}", existing.seq))
+                        .await;
+                }
                 return Ok(existing.clone());
             }
             let progress = progress_from_events(run_id, &events, queue.as_ref());
             if let Some(question) = &progress.open_question {
                 if !question.request_id.is_empty() && question.request_id != request_id {
+                    if let Some(key) = &acquired_claim {
+                        let _ = self.claims.release(key, &self.worker).await;
+                    }
                     return Err(RunError::Configuration(format!(
                         "request id '{request_id}' does not match open question '{}'",
                         question.request_id
@@ -1708,7 +2157,7 @@ impl RunService {
                 }
             }
         }
-        handle
+        let appended = handle
             .append_custom(
                 "task_input_provided",
                 json!({
@@ -1716,8 +2165,85 @@ impl RunService {
                     "value": value,
                 }),
             )
+            .await;
+        match appended {
+            Ok(event) => {
+                if let Some(key) = &acquired_claim {
+                    let _ = self
+                        .claims
+                        .complete(key, &format!("seq:{}", event.seq))
+                        .await;
+                }
+                Ok(event)
+            }
+            Err(error) => {
+                if let Some(key) = &acquired_claim {
+                    let _ = self.claims.release(key, &self.worker).await;
+                }
+                Err(RunError::Journal(error.to_string()))
+            }
+        }
+    }
+
+    /// Records a mid-flight answer after ownership authorization.
+    pub async fn submit_input_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+        request_id: Option<&str>,
+        value: &str,
+    ) -> Result<RunEvent, RunError> {
+        self.authorize_run(run_id, principal).await?;
+        self.submit_input_raw(run_id, request_id, value).await
+    }
+
+    /// Records a mid-flight answer for a run as a `task_input_provided` event.
+    ///
+    /// Answers to terminal runs are rejected. A later `progress` call clears
+    /// the matching open question.
+    pub async fn submit_input(
+        &self,
+        run_id: &str,
+        request_id: Option<&str>,
+        value: &str,
+    ) -> Result<RunEvent, RunError> {
+        self.submit_input_as(run_id, None, request_id, value).await
+    }
+
+    fn sanitize_evidence_report(
+        &self,
+        mut report: crate::evidence::EvidenceReport,
+    ) -> crate::evidence::EvidenceReport {
+        report = report.reclassified();
+        if let Some(redactor) = self.policy.redactor.as_ref() {
+            if let Some(error) = report.tool_error.as_mut() {
+                *error = redactor.redact(RedactionField::Error, error);
+            }
+            for check in &mut report.checks {
+                if let Some(reason) = check.reason.as_mut() {
+                    *reason = redactor.redact(RedactionField::Error, reason);
+                }
+                for evidence in &mut check.evidence_refs {
+                    *evidence = redactor.redact(RedactionField::Observation, evidence);
+                }
+            }
+        }
+        report
+    }
+
+    /// Persists an evidence report after ownership authorization and policy
+    /// redaction of free-text fields.
+    pub async fn save_evidence_report_as(
+        &self,
+        report: &crate::evidence::EvidenceReport,
+        principal: Option<&Principal>,
+    ) -> Result<(), RunError> {
+        self.authorize_run(&report.run_id, principal).await?;
+        let report = self.sanitize_evidence_report(report.clone());
+        self.evidence
+            .save(&report)
             .await
-            .map_err(|error| RunError::Journal(error.to_string()))
+            .map_err(|error| RunError::Evidence(error.to_string()))
     }
 
     /// Persists an evidence report for a run.
@@ -1725,9 +2251,18 @@ impl RunService {
         &self,
         report: &crate::evidence::EvidenceReport,
     ) -> Result<(), RunError> {
-        let report = report.clone().reclassified();
+        self.save_evidence_report_as(report, None).await
+    }
+
+    /// Loads the last persisted evidence report after ownership authorization.
+    pub async fn evidence_report_as(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Option<crate::evidence::EvidenceReport>, RunError> {
+        self.authorize_run(run_id, principal).await?;
         self.evidence
-            .save(&report)
+            .load(run_id)
             .await
             .map_err(|error| RunError::Evidence(error.to_string()))
     }
@@ -1737,10 +2272,7 @@ impl RunService {
         &self,
         run_id: &str,
     ) -> Result<Option<crate::evidence::EvidenceReport>, RunError> {
-        self.evidence
-            .load(run_id)
-            .await
-            .map_err(|error| RunError::Evidence(error.to_string()))
+        self.evidence_report_as(run_id, None).await
     }
 
     async fn trace_action_result(
@@ -1750,7 +2282,7 @@ impl RunService {
         expected_action_id: &str,
         expected_value: &str,
     ) -> Result<Option<TraceActionResult>, RunError> {
-        let events = self.events(run_id).await?;
+        let events = self.events_raw(run_id).await?;
         for event in events.iter().rev() {
             let RunEventKind::Custom { name, payload } = &event.event else {
                 continue;
@@ -1817,7 +2349,7 @@ impl RunService {
     }
 
     async fn ensure_run_not_terminal(&self, run_id: &str) -> Result<(), RunError> {
-        let events = self.events(run_id).await?;
+        let events = self.events_raw(run_id).await?;
         if matches!(
             run_status(&events),
             RunStatus::Succeeded | RunStatus::Failed | RunStatus::Cancelled
@@ -1840,7 +2372,7 @@ impl RunService {
             TracePendingKind::AnswerInput => {
                 let request_id =
                     (pending.target_id.as_str() != "pending").then_some(pending.target_id.as_str());
-                self.submit_input(run_id, request_id, value)
+                self.submit_input_raw(run_id, request_id, value)
                     .await
                     .map(|_| ())
             }
@@ -1885,15 +2417,19 @@ impl RunService {
                         return Ok(());
                     }
                 }
-                let journal_pending = self.events(run_id).await?.iter().any(|event| {
-                    matches!(
-                        &event.event,
-                        RunEventKind::ApprovalRequested {
-                            tool_call_id: Some(id),
-                            ..
-                        } if id == &pending.target_id
-                    )
-                });
+                let journal_pending =
+                    self.events_raw(run_id)
+                        .await?
+                        .iter()
+                        .any(|event| match &event.event {
+                            RunEventKind::ApprovalRequested { tool_call_id, tool } => {
+                                match tool_call_id {
+                                    Some(id) => id == &pending.target_id,
+                                    None => tool == &pending.target_id,
+                                }
+                            }
+                            _ => false,
+                        });
                 if !journal_pending {
                     return Err(RunError::Configuration(format!(
                         "approval '{}' is not present in the configured approval store or journal",
@@ -1991,13 +2527,56 @@ struct SubmitBody {
     run_id: Option<String>,
 }
 
-async fn submit(State(service): State<Arc<RunService>>, Json(body): Json<SubmitBody>) -> Response {
-    let result = match body.run_id {
-        Some(run_id) => service
+fn run_error_response(error: RunError) -> Response {
+    match error {
+        RunError::Forbidden(message) => {
+            (StatusCode::FORBIDDEN, Json(json!({"error": message}))).into_response()
+        }
+        RunError::NotFound(message) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("run not found: {message}")})),
+        )
+            .into_response(),
+        RunError::Duplicate(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("run id already exists: {message}")})),
+        )
+            .into_response(),
+        RunError::InProgress(message) | RunError::Configuration(message) => {
+            (StatusCode::CONFLICT, Json(json!({"error": message}))).into_response()
+        }
+        other => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": other.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn submit(
+    State(service): State<Arc<RunService>>,
+    headers: HeaderMap,
+    Json(body): Json<SubmitBody>,
+) -> Response {
+    let principal = service.resolve_principal(&headers);
+    if service.is_multi_tenant() && principal.is_none() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "multi-tenant mode requires an authenticated principal"})),
+        )
+            .into_response();
+    }
+    let result = match (body.run_id, principal.as_ref()) {
+        (Some(run_id), Some(principal)) => service
+            .submit_with_id_as(principal, run_id.clone(), body.input)
+            .await
+            .map(|()| run_id),
+        (None, Some(principal)) => service.submit_as(principal, body.input).await,
+        (Some(run_id), None) => service
             .submit_with_id(run_id.clone(), body.input)
             .await
             .map(|()| run_id),
-        None => service.submit(body.input).await,
+        (None, None) => service.submit(body.input).await,
     };
     match result {
         Ok(run_id) => (
@@ -2005,106 +2584,100 @@ async fn submit(State(service): State<Arc<RunService>>, Json(body): Json<SubmitB
             Json(json!({"run_id": run_id, "status": "queued"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
-async fn show(State(service): State<Arc<RunService>>, Path(run_id): Path<String>) -> Response {
-    match service.inspect(&run_id).await {
+async fn show(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = service.resolve_principal(&headers);
+    match service.inspect_as(&run_id, principal.as_ref()).await {
         Ok(Some(value)) => (StatusCode::OK, Json(value)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "run not found"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn list_events(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.events(&run_id).await {
+    let principal = service.resolve_principal(&headers);
+    match service.events_as(&run_id, principal.as_ref()).await {
         Ok(events) => (StatusCode::OK, Json(events)).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn show_progress(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.progress(&run_id).await {
+    let principal = service.resolve_principal(&headers);
+    match service.progress_as(&run_id, principal.as_ref()).await {
         Ok(Some(progress)) => (StatusCode::OK, Json(progress)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "run not found"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn show_handoff(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.handoff(&run_id, Vec::new()).await {
+    let principal = service.resolve_principal(&headers);
+    match service
+        .handoff_as(&run_id, Vec::new(), principal.as_ref())
+        .await
+    {
         Ok(Some(handoff)) => (StatusCode::OK, Json(handoff)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "run not found"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn show_trace(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.trace(&run_id).await {
+    let principal = service.resolve_principal(&headers);
+    match service.trace_as(&run_id, principal.as_ref()).await {
         Ok(Some(trace)) => (StatusCode::OK, Json(trace)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "run not found"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn show_trace_text(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.trace(&run_id).await {
+    let principal = service.resolve_principal(&headers);
+    match service.trace_as(&run_id, principal.as_ref()).await {
         Ok(Some(trace)) => (
             StatusCode::OK,
             [(
@@ -2119,19 +2692,17 @@ async fn show_trace_text(
             Json(json!({"error": "run not found"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn show_trace_html(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.trace(&run_id).await {
+    let principal = service.resolve_principal(&headers);
+    match service.trace_as(&run_id, principal.as_ref()).await {
         Ok(Some(trace)) => (
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -2143,11 +2714,7 @@ async fn show_trace_html(
             Json(json!({"error": "run not found"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
@@ -2160,6 +2727,36 @@ struct TraceActionForm {
     value: String,
     #[serde(default)]
     channel: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ClaimedActionResult {
+    fingerprint: String,
+    result: TraceActionResult,
+}
+
+fn trace_action_fingerprint(action_id: &str, value: &str) -> String {
+    format!("{action_id}\0{}", value.trim())
+}
+
+fn serialize_claimed_result(action_id: &str, value: &str, result: &TraceActionResult) -> String {
+    serde_json::to_string(&ClaimedActionResult {
+        fingerprint: trace_action_fingerprint(action_id, value),
+        result: result.clone(),
+    })
+    .unwrap_or_default()
+}
+
+async fn release_trace_claims(service: &RunService, keys: &[String], owner: &str) {
+    for key in keys {
+        let _ = service.claims.release(key, owner).await;
+    }
+}
+
+async fn complete_trace_claims(service: &RunService, keys: &[String], result: &str) {
+    for key in keys {
+        let _ = service.claims.complete(key, result).await;
+    }
 }
 
 async fn submit_trace_action(
@@ -2180,8 +2777,10 @@ async fn submit_trace_action(
         channel,
     )
     .with_value(form.value.clone());
-    // Only a host-configured trusted header can carry an actor identity; the
-    // client-supplied `x-run-actor` convention is not trusted by default.
+    let principal = service.resolve_principal(&headers);
+    if let Err(error) = service.authorize_run(&run_id, principal.as_ref()).await {
+        return run_error_response(error);
+    }
     let trusted_actor = service
         .trusted_actor_header
         .as_deref()
@@ -2191,40 +2790,105 @@ async fn submit_trace_action(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
-    // Serialize actions per run and read the trace *inside* the lock so two
-    // concurrent requests with the same old expected_version cannot both pass.
     let log_arc = service.trace_action_log(&run_id).await;
     let mut log = log_arc.lock().await;
+
+    // Cross-instance atomic claim for this request id.
+    if form.request_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "action rejected: request_id must not be empty"})),
+        )
+            .into_response();
+    }
+    let request_key = format!("trace:req:{run_id}:{}", form.request_id);
+    let claim_owner = format!("{}:{}", service.worker, form.request_id);
+    match service
+        .claims
+        .claim(&request_key, &claim_owner, DEFAULT_CLAIM_TTL_MS)
+        .await
+    {
+        Ok(ClaimOutcome::Completed(record)) => {
+            if let Some(serialized) = record.result {
+                if let Ok(claimed) = serde_json::from_str::<ClaimedActionResult>(&serialized) {
+                    if claimed.fingerprint != trace_action_fingerprint(&form.action_id, &form.value)
+                    {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "error": "request_id was already used with a different action or value"
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let mut existing = claimed.result;
+                    existing.status = TraceActionStatus::Duplicate;
+                    existing.channel = channel;
+                    return (StatusCode::OK, Json(existing)).into_response();
+                }
+            }
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "action already completed"})),
+            )
+                .into_response();
+        }
+        Ok(ClaimOutcome::InProgress(_)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "action is already in progress"})),
+            )
+                .into_response()
+        }
+        Ok(ClaimOutcome::Acquired(_)) => {}
+        Err(error) => return run_error_response(RunError::Claim(error.to_string())),
+    }
+    let mut held_claims = vec![request_key.clone()];
+
     let trace = match service
-        .trace_with_extras(&run_id, TraceExtras::default())
+        .trace_with_extras_as(&run_id, TraceExtras::default(), principal.as_ref())
         .await
     {
         Ok(Some(trace)) => trace,
         Ok(None) => {
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({"error": "run not found"})),
             )
-                .into_response()
+                .into_response();
         }
         Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            return run_error_response(error);
         }
     };
-    let actor = match (&trace.owner, trusted_actor) {
-        (Some(owner), Some(actor)) if owner == &actor => actor,
-        (None, Some(actor)) => actor,
-        (None, None) => "http-client".to_string(),
-        (Some(_), None) | (Some(_), Some(_)) => {
+    let actor = match (&trace.owner, &principal, trusted_actor) {
+        (_, Some(principal), _) => {
+            if trace
+                .owner
+                .as_deref()
+                .is_some_and(|owner| owner != principal.subject)
+            {
+                release_trace_claims(&service, &held_claims, &claim_owner).await;
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "action rejected: unauthorized"})),
+                )
+                    .into_response();
+            }
+            principal.subject.clone()
+        }
+        (Some(owner), None, Some(actor)) if owner == &actor => actor,
+        (None, None, Some(actor)) => actor,
+        (None, None, None) => "http-client".to_string(),
+        _ => {
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({"error": "action rejected: unauthorized"})),
             )
-                .into_response()
+                .into_response();
         }
     };
     // The journal is the durable idempotency record across service restarts.
@@ -2235,20 +2899,52 @@ async fn submit_trace_action(
         Ok(Some(mut existing)) => {
             existing.status = TraceActionStatus::Duplicate;
             existing.channel = channel;
+            let serialized = serialize_claimed_result(&form.action_id, &form.value, &existing);
+            complete_trace_claims(&service, &held_claims, &serialized).await;
             return (StatusCode::OK, Json(existing)).into_response();
         }
         Ok(None) => {}
         Err(RunError::Configuration(error)) => {
-            return (StatusCode::CONFLICT, Json(json!({"error": error}))).into_response()
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            return (StatusCode::CONFLICT, Json(json!({"error": error}))).into_response();
         }
         Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            return run_error_response(error);
         }
     }
+
+    // Version claim prevents two different request ids at the same trace
+    // version from both passing on different service instances.
+    let version_key = format!("trace:ver:{run_id}:v{}", form.expected_version);
+    match service
+        .claims
+        .claim(&version_key, &claim_owner, DEFAULT_CLAIM_TTL_MS)
+        .await
+    {
+        Ok(ClaimOutcome::Acquired(_)) => held_claims.push(version_key),
+        Ok(ClaimOutcome::Completed(_)) => {
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "action for this trace version already completed; reload the page"})),
+            )
+                .into_response();
+        }
+        Ok(ClaimOutcome::InProgress(_)) => {
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error": "another action for this trace version is in progress"})),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            return run_error_response(RunError::Claim(error.to_string()));
+        }
+    }
+
     let pending = trace
         .pending_actions
         .iter()
@@ -2257,6 +2953,7 @@ async fn submit_trace_action(
     let result = match log.submit(&trace, Some(&actor), request) {
         Ok(result) => result,
         Err(error) => {
+            release_trace_claims(&service, &held_claims, &claim_owner).await;
             let status = match error {
                 TraceActionError::Unauthorized => StatusCode::FORBIDDEN,
                 TraceActionError::StalePage { .. } => StatusCode::CONFLICT,
@@ -2268,10 +2965,13 @@ async fn submit_trace_action(
         }
     };
     if result.status == TraceActionStatus::Duplicate {
+        let serialized = serialize_claimed_result(&form.action_id, &form.value, &result);
+        complete_trace_claims(&service, &held_claims, &serialized).await;
         return (StatusCode::OK, Json(result)).into_response();
     }
     let Some(pending) = pending else {
         log.rollback(&form.request_id);
+        release_trace_claims(&service, &held_claims, &claim_owner).await;
         return (
             StatusCode::CONFLICT,
             Json(json!({"error": "pending action disappeared before dispatch"})),
@@ -2283,25 +2983,20 @@ async fn submit_trace_action(
         .await
     {
         log.rollback(&form.request_id);
+        release_trace_claims(&service, &held_claims, &claim_owner).await;
         return (
             StatusCode::CONFLICT,
             Json(json!({"error": error.to_string()})),
         )
             .into_response();
     }
-    let current_version = match service.trace(&run_id).await {
+    let current_version = match service.trace_as(&run_id, principal.as_ref()).await {
         Ok(Some(trace)) => trace.version,
         Ok(None) => result.resulting_version.saturating_sub(1),
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": error.to_string()})),
-            )
-                .into_response()
-        }
+        Err(error) => return run_error_response(error),
     };
     let resulting_version = current_version.saturating_add(1);
-    if let Err(error) = service
+    let record_result = service
         .append_trace_record(
             &run_id,
             json!({
@@ -2314,10 +3009,14 @@ async fn submit_trace_action(
                 "actor": actor,
             }),
         )
-        .await
-    {
-        // The side effect already happened. Keep the in-memory result so a
-        // retry with the same request_id is a duplicate instead of re-applying.
+        .await;
+    let mut result = result;
+    if let Err(error) = record_result {
+        // The side effect already happened. Keep the durable claim completed so
+        // a retry is a duplicate instead of re-applying the side effect.
+        result.resulting_version = current_version;
+        let serialized = serialize_claimed_result(&form.action_id, &form.value, &result);
+        complete_trace_claims(&service, &held_claims, &serialized).await;
         log.update_result_version(&form.request_id, current_version);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2327,9 +3026,10 @@ async fn submit_trace_action(
         )
             .into_response();
     }
-    let mut result = result;
     result.resulting_version = resulting_version;
     log.update_result_version(&form.request_id, resulting_version);
+    let serialized = serialize_claimed_result(&form.action_id, &form.value, &result);
+    complete_trace_claims(&service, &held_claims, &serialized).await;
     (StatusCode::OK, Json(result)).into_response()
 }
 
@@ -2343,10 +3043,17 @@ struct InputBody {
 async fn submit_input(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<InputBody>,
 ) -> Response {
+    let principal = service.resolve_principal(&headers);
     match service
-        .submit_input(&run_id, body.request_id.as_deref(), &body.value)
+        .submit_input_as(
+            &run_id,
+            principal.as_ref(),
+            body.request_id.as_deref(),
+            &body.value,
+        )
         .await
     {
         Ok(event) => (
@@ -2359,38 +3066,37 @@ async fn submit_input(
             Json(json!({"error": "run not found"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn show_report(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.evidence_report(&run_id).await {
+    let principal = service.resolve_principal(&headers);
+    match service
+        .evidence_report_as(&run_id, principal.as_ref())
+        .await
+    {
         Ok(Some(report)) => (StatusCode::OK, Json(report)).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"error": "evidence report not found"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn save_report(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
     Json(mut report): Json<crate::evidence::EvidenceReport>,
 ) -> Response {
+    let principal = service.resolve_principal(&headers);
     if report.run_id.is_empty() {
         report.run_id = run_id.clone();
     }
@@ -2401,74 +3107,64 @@ async fn save_report(
         )
             .into_response();
     }
-    report = report.reclassified();
-    match service.save_evidence_report(&report).await {
+    match service
+        .save_evidence_report_as(&report, principal.as_ref())
+        .await
+    {
         Ok(()) => (
             StatusCode::OK,
-            Json(json!({"run_id": run_id, "conclusion": report.conclusion})),
+            Json(json!({"run_id": run_id, "conclusion": report.reclassified().conclusion})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn cancel_run(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.cancel(&run_id).await {
+    let principal = service.resolve_principal(&headers);
+    match service.cancel_as(&run_id, principal.as_ref()).await {
         Ok(()) => (
             StatusCode::ACCEPTED,
             Json(json!({"run_id": run_id, "status": "cancelled"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
-async fn pause_run(State(service): State<Arc<RunService>>, Path(run_id): Path<String>) -> Response {
-    match service.pause(&run_id).await {
+async fn pause_run(
+    State(service): State<Arc<RunService>>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = service.resolve_principal(&headers);
+    match service.pause_as(&run_id, principal.as_ref()).await {
         Ok(()) => (
             StatusCode::ACCEPTED,
             Json(json!({"run_id": run_id, "status": "paused"})),
         )
             .into_response(),
-        Err(RunError::NotFound(_)) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "run not found"})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
 async fn resume_run(
     State(service): State<Arc<RunService>>,
     Path(run_id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    match service.resume(&run_id).await {
+    let principal = service.resolve_principal(&headers);
+    match service.resume_as(&run_id, principal.as_ref()).await {
         Ok(()) => (
             StatusCode::ACCEPTED,
             Json(json!({"run_id": run_id, "status": "queued"})),
         )
             .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error.to_string()})),
-        )
-            .into_response(),
+        Err(error) => run_error_response(error),
     }
 }
 
@@ -2483,7 +3179,31 @@ async fn stream_events(
     Path(run_id): Path<String>,
     Query(params): Query<StreamParams>,
     headers: HeaderMap,
-) -> Sse<ReceiverStream<Result<Event, Infallible>>> {
+) -> Response {
+    let principal = service.resolve_principal(&headers);
+    if let Err(error) = service.authorize_run(&run_id, principal.as_ref()).await {
+        return run_error_response(error);
+    }
+    match service.events_as(&run_id, principal.as_ref()).await {
+        Ok(events) => {
+            if events.is_empty()
+                && service
+                    .scheduler
+                    .status(&run_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+            {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": "run not found"})),
+                )
+                    .into_response();
+            }
+        }
+        Err(error) => return run_error_response(error),
+    }
     let mut after = params.after;
     if let Some(last) = headers
         .get("last-event-id")
@@ -2492,10 +3212,10 @@ async fn stream_events(
     {
         after = Some(after.map_or(last, |after| after.max(last)));
     }
-    let (tx, rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
         loop {
-            let events = match service.events(&run_id).await {
+            let events = match service.events_as(&run_id, principal.as_ref()).await {
                 Ok(events) => events,
                 Err(error) => {
                     let _ = tx
@@ -2537,7 +3257,7 @@ async fn stream_events(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     });
-    Sse::new(ReceiverStream::new(rx))
+    Sse::new(ReceiverStream::new(rx)).into_response()
 }
 
 /// HTTP routes for the run service.
@@ -4356,7 +5076,10 @@ mod tests {
         let service = service();
         let result = service.cancel("does-not-exist").await;
         assert!(matches!(result, Err(RunError::NotFound(_))));
-        assert!(service.events("does-not-exist").await.unwrap().is_empty());
+        assert!(matches!(
+            service.events("does-not-exist").await,
+            Err(RunError::NotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -5037,5 +5760,720 @@ mod tests {
             &events.last().unwrap().event,
             RunEventKind::RunFailed { .. }
         ));
+    }
+    async fn http_call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+        content_type: &str,
+    ) -> (StatusCode, String) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(body) => {
+                builder = builder.header("content-type", content_type);
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_http_enforces_ownership_and_admin_migration() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        let multi = Arc::new(
+            RunService::new(
+                Arc::clone(&journal),
+                Arc::clone(&scheduler),
+                Arc::new(EchoRunner),
+            )
+            .with_multi_tenant(true)
+            .with_principal("tok-alice", Principal::new("tenant-a", "alice"))
+            .with_principal("tok-bob", Principal::new("tenant-a", "bob"))
+            .with_principal("tok-carol", Principal::new("tenant-b", "carol")),
+        );
+        let app = crate::runs::router(Arc::clone(&multi));
+
+        // Missing principal and legacy direct submit are rejected in multi-tenant mode.
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(r#"{"input":"hi","run_id":"owned-run"}"#),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(matches!(
+            multi.submit("hi".to_string()).await,
+            Err(RunError::Forbidden(_))
+        ));
+
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs",
+            Some("tok-bob"),
+            Some(r#"{"input":"hi","run_id":"owned-run"}"#),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let ownership = multi.run_ownership("owned-run").await.unwrap().unwrap();
+        assert_eq!(ownership.tenant_id, "tenant-a");
+        assert_eq!(ownership.owner, "bob");
+
+        // Non-trace endpoints enforce the same ownership checks.
+        let protected = [
+            ("GET", "/v1/runs/owned-run"),
+            ("GET", "/v1/runs/owned-run/events"),
+            ("GET", "/v1/runs/owned-run/progress"),
+            ("GET", "/v1/runs/owned-run/handoff"),
+            ("GET", "/v1/runs/owned-run/trace"),
+            ("GET", "/v1/runs/owned-run/trace.txt"),
+            ("GET", "/v1/runs/owned-run/trace.html"),
+            ("GET", "/v1/runs/owned-run/report"),
+            ("POST", "/v1/runs/owned-run/input"),
+            ("POST", "/v1/runs/owned-run/pause"),
+            ("POST", "/v1/runs/owned-run/resume"),
+            ("POST", "/v1/runs/owned-run/cancel"),
+        ];
+        for (method, uri) in protected {
+            let body = if uri.ends_with("/input") {
+                Some(r#"{"value":"x"}"#)
+            } else {
+                None
+            };
+            for token in ["tok-alice", "tok-carol"] {
+                let (status, _) =
+                    http_call(&app, method, uri, Some(token), body, "application/json").await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} as {token}");
+            }
+        }
+
+        // Owner can read/control and write a report.
+        let (status, body) = http_call(
+            &app,
+            "GET",
+            "/v1/runs/owned-run/trace",
+            Some("tok-bob"),
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs/owned-run/input",
+            Some("tok-bob"),
+            Some(r#"{"value":"x"}"#),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let report = crate::evidence::EvidenceReport::assemble(
+            "owned-run",
+            "v1",
+            None,
+            crate::evidence::ExecutionState::Confirmed,
+            None,
+            vec![crate::evidence::EvidenceCheck::passed("c1", "v1", "v1")],
+        );
+        let report_json = serde_json::to_string(&report).unwrap();
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs/owned-run/report",
+            Some("tok-bob"),
+            Some(&report_json),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs/owned-run/pause",
+            Some("tok-bob"),
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs/owned-run/resume",
+            Some("tok-bob"),
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs/owned-run/cancel",
+            Some("tok-bob"),
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(matches!(
+            multi.events_as("owned-run", None).await,
+            Err(RunError::Forbidden(_))
+        ));
+        assert!(multi
+            .events_as("owned-run", Some(&Principal::new("tenant-a", "bob")))
+            .await
+            .is_ok());
+
+        // Legacy ownerless run requires explicit administrator migration.
+        let legacy_journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let legacy_scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        RunService::new(
+            Arc::clone(&legacy_journal),
+            Arc::clone(&legacy_scheduler),
+            Arc::new(EchoRunner),
+        )
+        .submit_with_id("legacy-run".to_string(), "legacy".to_string())
+        .await
+        .unwrap();
+        let mt = Arc::new(
+            RunService::new(
+                Arc::clone(&legacy_journal),
+                Arc::clone(&legacy_scheduler),
+                Arc::new(EchoRunner),
+            )
+            .with_multi_tenant(true)
+            .with_principal("tok-alice", Principal::new("tenant-a", "alice"))
+            .with_principal("tok-bob", Principal::new("tenant-a", "bob")),
+        );
+        let app = crate::runs::router(Arc::clone(&mt));
+        let (status, _) = http_call(
+            &app,
+            "GET",
+            "/v1/runs/legacy-run",
+            Some("tok-alice"),
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        mt.migrate_run_owner(
+            "legacy-run",
+            Principal::new("tenant-a", "alice").ownership(),
+        )
+        .await
+        .unwrap();
+        let (status, _) = http_call(
+            &app,
+            "GET",
+            "/v1/runs/legacy-run",
+            Some("tok-alice"),
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = http_call(
+            &app,
+            "GET",
+            "/v1/runs/legacy-run",
+            Some("tok-bob"),
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn two_services_sharing_journal_and_file_claims_execute_action_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        let claims_a: Arc<dyn crate::claims::ClaimStore> =
+            Arc::new(crate::claims::FileClaimStore::new(dir.path()).unwrap());
+        let claims_b: Arc<dyn crate::claims::ClaimStore> =
+            Arc::new(crate::claims::FileClaimStore::new(dir.path()).unwrap());
+        let service_a = Arc::new(
+            RunService::new(
+                Arc::clone(&journal),
+                Arc::clone(&scheduler),
+                Arc::new(EchoRunner),
+            )
+            .with_claim_store(claims_a),
+        );
+        let service_b = Arc::new(
+            RunService::new(
+                Arc::clone(&journal),
+                Arc::clone(&scheduler),
+                Arc::new(EchoRunner),
+            )
+            .with_claim_store(claims_b),
+        );
+
+        // Same request_id concurrently from two services.
+        service_a
+            .submit_with_id("shared-a".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        RunHandle::new(Arc::clone(&journal), "shared-a")
+            .append_custom(
+                "task_input_required",
+                json!({"request_id":"q-1","question":"scope?"}),
+            )
+            .await
+            .unwrap();
+        let trace = service_a.trace("shared-a").await.unwrap().unwrap();
+        let app_a = crate::runs::router(Arc::clone(&service_a));
+        let app_b = crate::runs::router(Arc::clone(&service_b));
+        let body = format!(
+            "action_id=answer%3Aq-1&expected_version={}&request_id=req-shared&value=scope+B",
+            trace.version
+        );
+        let uri = "/v1/runs/shared-a/actions";
+        let (left, right) = tokio::join!(
+            http_call(
+                &app_a,
+                "POST",
+                uri,
+                None,
+                Some(&body),
+                "application/x-www-form-urlencoded"
+            ),
+            http_call(
+                &app_b,
+                "POST",
+                uri,
+                None,
+                Some(&body),
+                "application/x-www-form-urlencoded"
+            )
+        );
+        for (status, body) in [&left, &right] {
+            assert!(
+                *status == StatusCode::OK || *status == StatusCode::CONFLICT,
+                "unexpected status {status}: {body}"
+            );
+        }
+        assert!(left.0 == StatusCode::OK || right.0 == StatusCode::OK);
+        let events = service_a.events("shared-a").await.unwrap();
+        let inputs = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "task_input_provided")
+            })
+            .count();
+        let records = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "trace_action_recorded")
+            })
+            .count();
+        assert_eq!(inputs, 1);
+        assert_eq!(records, 1);
+
+        // Different request ids at the same expected version: only one wins.
+        service_a
+            .submit_with_id("shared-b".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        RunHandle::new(Arc::clone(&journal), "shared-b")
+            .append_custom(
+                "task_input_required",
+                json!({"request_id":"q-2","question":"scope?"}),
+            )
+            .await
+            .unwrap();
+        let trace = service_a.trace("shared-b").await.unwrap().unwrap();
+        let body_a = format!(
+            "action_id=answer%3Aq-2&expected_version={}&request_id=req-a&value=scope+B",
+            trace.version
+        );
+        let body_b = format!(
+            "action_id=answer%3Aq-2&expected_version={}&request_id=req-b&value=scope+C",
+            trace.version
+        );
+        let uri = "/v1/runs/shared-b/actions";
+        let (left, right) = tokio::join!(
+            http_call(
+                &app_a,
+                "POST",
+                uri,
+                None,
+                Some(&body_a),
+                "application/x-www-form-urlencoded"
+            ),
+            http_call(
+                &app_b,
+                "POST",
+                uri,
+                None,
+                Some(&body_b),
+                "application/x-www-form-urlencoded"
+            )
+        );
+        let mut statuses = [left.0, right.0];
+        statuses.sort_by_key(|status| status.as_u16());
+        assert!(statuses.contains(&StatusCode::OK), "{left:?} {right:?}");
+        assert!(
+            statuses.contains(&StatusCode::CONFLICT),
+            "{left:?} {right:?}"
+        );
+        let events = service_a.events("shared-b").await.unwrap();
+        let inputs = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "task_input_provided")
+            })
+            .count();
+        assert_eq!(inputs, 1);
+    }
+
+    struct MaskSecrets;
+
+    fn mask_json(mut value: serde_json::Value) -> serde_json::Value {
+        match &mut value {
+            serde_json::Value::String(text) => {
+                *text = text.replace("SECRET", "[REDACTED]");
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    *item = mask_json(item.clone());
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for child in map.values_mut() {
+                    *child = mask_json(child.clone());
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+
+    impl lc_agents::durable::Redactor for MaskSecrets {
+        fn redact(&self, _field: lc_agents::durable::RedactionField, value: &str) -> String {
+            value.replace("SECRET", "[REDACTED]")
+        }
+
+        fn redact_json(
+            &self,
+            _field: lc_agents::durable::RedactionField,
+            value: serde_json::Value,
+        ) -> serde_json::Value {
+            mask_json(value)
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_input_and_evidence_reports_apply_policy_redaction() {
+        let policy = lc_agents::durable::DurablePolicy {
+            redactor: Some(Arc::new(MaskSecrets)),
+            ..Default::default()
+        };
+        let service = service().with_policy(policy);
+        let run_id = service.submit("task".to_string()).await.unwrap();
+        RunHandle::new(service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                json!({"request_id":"q-1","question":"scope?"}),
+            )
+            .await
+            .unwrap();
+        service
+            .submit_input(&run_id, Some("q-1"), "my SECRET answer")
+            .await
+            .unwrap();
+        let events = service.events_raw(&run_id).await.unwrap();
+        let input_event = events
+            .iter()
+            .rev()
+            .find(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "task_input_provided")
+            })
+            .unwrap();
+        let serialized = serde_json::to_string(&input_event.event).unwrap();
+        assert!(!serialized.contains("SECRET"), "{serialized}");
+        assert!(serialized.contains("[REDACTED]"), "{serialized}");
+
+        let report = crate::evidence::EvidenceReport::assemble(
+            &run_id,
+            "v1",
+            None,
+            crate::evidence::ExecutionState::Confirmed,
+            Some("SECRET tool error".to_string()),
+            vec![
+                crate::evidence::EvidenceCheck::failed("c1", "v1", "v1", "SECRET reason")
+                    .with_evidence("SECRET ref"),
+            ],
+        );
+        service.save_evidence_report(&report).await.unwrap();
+        let stored = service
+            .evidence_report(&run_id)
+            .await
+            .unwrap()
+            .expect("report");
+        let serialized = serde_json::to_string(&stored).unwrap();
+        assert!(!serialized.contains("SECRET"), "{serialized}");
+        assert_eq!(stored.tool_error.as_deref(), Some("[REDACTED] tool error"));
+        assert_eq!(
+            stored.checks[0].reason.as_deref(),
+            Some("[REDACTED] reason")
+        );
+        assert_eq!(stored.checks[0].evidence_refs, vec!["[REDACTED] ref"]);
+    }
+
+    #[tokio::test]
+    async fn runner_written_pause_and_terminal_type_mismatch_do_not_err() {
+        struct PausingRunner(Arc<dyn RunJournal>);
+        #[async_trait]
+        impl RunRunner for PausingRunner {
+            async fn run(&self, _: &str, _: &str) -> Result<String, String> {
+                unreachable!()
+            }
+            async fn run_outcome(&self, run_id: &str, _input: &str) -> Result<RunOutcome, String> {
+                RunHandle::new(Arc::clone(&self.0), run_id)
+                    .append(RunEventKind::RunPaused {
+                        reason: "paused by runner".to_string(),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(RunOutcome::Paused {
+                    reason: "paused by runner".to_string(),
+                })
+            }
+        }
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let service = RunService::new(
+            Arc::clone(&journal),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(PausingRunner(Arc::clone(&journal))),
+        );
+        let run_id = service.submit("task".to_string()).await.unwrap();
+        assert_eq!(
+            service.process_one().await.unwrap().as_deref(),
+            Some(run_id.as_str())
+        );
+        assert_eq!(
+            service.progress(&run_id).await.unwrap().unwrap().phase,
+            crate::progress::TaskPhase::Paused
+        );
+
+        struct LyingRunner(Arc<dyn RunJournal>);
+        #[async_trait]
+        impl RunRunner for LyingRunner {
+            async fn run(&self, _: &str, _: &str) -> Result<String, String> {
+                unreachable!()
+            }
+            fn owns_lifecycle(&self) -> bool {
+                true
+            }
+            async fn run_outcome(&self, run_id: &str, _input: &str) -> Result<RunOutcome, String> {
+                RunHandle::new(Arc::clone(&self.0), run_id)
+                    .append(RunEventKind::RunFailed {
+                        error: "executor failed".to_string(),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(RunOutcome::Succeeded {
+                    output: "claimed success".to_string(),
+                })
+            }
+        }
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let service = RunService::new(
+            Arc::clone(&journal),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(LyingRunner(Arc::clone(&journal))),
+        );
+        let run_id = service.submit("task".to_string()).await.unwrap();
+        assert_eq!(
+            service.process_one().await.unwrap().as_deref(),
+            Some(run_id.as_str())
+        );
+        let events = service.events(&run_id).await.unwrap();
+        assert!(matches!(
+            &events.last().unwrap().event,
+            RunEventKind::RunFailed { .. }
+        ));
+        let progress = service.progress(&run_id).await.unwrap().unwrap();
+        assert_eq!(progress.phase, crate::progress::TaskPhase::Failed);
+    }
+
+    #[tokio::test]
+    async fn recover_preserves_handoff_context_and_unknown_run_http_is_404() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        RunHandle::new(Arc::clone(&journal), "claim-only")
+            .append(RunEventKind::RunClaimed {
+                worker: "dead".to_string(),
+                fence: 1,
+                expires_at_ms: u64::MAX,
+            })
+            .await
+            .unwrap();
+        let scheduler = Arc::new(InProcessScheduler::new());
+        scheduler
+            .enqueue(
+                RunRequest::new("claim-only", "task")
+                    .with_fence(1)
+                    .with_context(Some("handoff prompt".to_string())),
+            )
+            .await
+            .unwrap();
+        let recovery_service = RunService::new(
+            Arc::clone(&journal) as Arc<dyn RunJournal>,
+            Arc::clone(&scheduler) as Arc<dyn RunScheduler>,
+            Arc::new(EchoRunner),
+        );
+        assert_eq!(recovery_service.recover_unfinished().await.unwrap(), 1);
+        let recovered = scheduler.request("claim-only").await.unwrap().unwrap();
+        assert_eq!(recovered.context.as_deref(), Some("handoff prompt"));
+
+        let web = Arc::new(service());
+        let app = crate::runs::router(web);
+        let (status, _) = http_call(
+            &app,
+            "GET",
+            "/v1/runs/missing/events",
+            None,
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = http_call(
+            &app,
+            "GET",
+            "/v1/runs/missing/events/stream",
+            None,
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn trace_action_decides_approval_without_tool_call_id() {
+        let service = Arc::new(service());
+        let run_id = service.submit("task".to_string()).await.unwrap();
+        RunHandle::new(service.journal(), &run_id)
+            .append(RunEventKind::ApprovalRequested {
+                tool_call_id: None,
+                tool: "shell".to_string(),
+            })
+            .await
+            .unwrap();
+        let trace = service.trace(&run_id).await.unwrap().unwrap();
+        assert_eq!(trace.pending_actions.len(), 1);
+        assert_eq!(trace.pending_actions[0].action_id, "approval:shell");
+        let app = crate::runs::router(Arc::clone(&service));
+        let body = format!(
+            "action_id=approval%3Ashell&expected_version={}&request_id=req-shell&value=approve",
+            trace.version
+        );
+        let (status, response) = http_call(
+            &app,
+            "POST",
+            &format!("/v1/runs/{run_id}/actions"),
+            None,
+            Some(&body),
+            "application/x-www-form-urlencoded",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let events = service.events(&run_id).await.unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.event,
+            RunEventKind::ApprovalDecided {
+                tool_call_id: Some(id),
+                approved: true,
+                ..
+            } if id == "shell"
+        )));
+    }
+    #[tokio::test]
+    async fn two_services_shared_input_claim_executes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        let service_a = Arc::new(
+            RunService::new(
+                Arc::clone(&journal),
+                Arc::clone(&scheduler),
+                Arc::new(EchoRunner),
+            )
+            .with_claim_store(Arc::new(
+                crate::claims::FileClaimStore::new(dir.path()).unwrap(),
+            )),
+        );
+        let service_b = Arc::new(
+            RunService::new(
+                Arc::clone(&journal),
+                Arc::clone(&scheduler),
+                Arc::new(EchoRunner),
+            )
+            .with_claim_store(Arc::new(
+                crate::claims::FileClaimStore::new(dir.path()).unwrap(),
+            )),
+        );
+        service_a
+            .submit_with_id("input-run".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        RunHandle::new(Arc::clone(&journal), "input-run")
+            .append_custom(
+                "task_input_required",
+                json!({"request_id":"q-1","question":"scope?"}),
+            )
+            .await
+            .unwrap();
+        let app_a = crate::runs::router(Arc::clone(&service_a));
+        let app_b = crate::runs::router(Arc::clone(&service_b));
+        let body = r#"{"request_id":"q-1","value":"scope B"}"#;
+        let uri = "/v1/runs/input-run/input";
+        let (left, right) = tokio::join!(
+            http_call(&app_a, "POST", uri, None, Some(body), "application/json"),
+            http_call(&app_b, "POST", uri, None, Some(body), "application/json")
+        );
+        for (status, body) in [&left, &right] {
+            assert!(
+                *status == StatusCode::ACCEPTED || *status == StatusCode::CONFLICT,
+                "unexpected status {status}: {body}"
+            );
+        }
+        assert!(left.0 == StatusCode::ACCEPTED || right.0 == StatusCode::ACCEPTED);
+        let events = service_a.events("input-run").await.unwrap();
+        let inputs = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "task_input_provided")
+            })
+            .count();
+        assert_eq!(inputs, 1);
     }
 }

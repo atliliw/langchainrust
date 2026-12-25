@@ -342,6 +342,34 @@ impl AgentCard {
             })
     }
 
+    /// v1.0.1 negotiation constrained to one tenant.
+    ///
+    /// Matches the first interface whose transport and protocol version match
+    /// AND whose `tenant` equals `tenant` (both `None` means a tenant-neutral
+    /// interface). Use this for multi-tenant cards that advertise one
+    /// interface per tenant; [`Self::negotiate`] keeps the legacy
+    /// tenant-agnostic behavior for older callers.
+    pub fn negotiate_for_tenant(
+        &self,
+        transport: A2ATransport,
+        client_versions: &[&str],
+        tenant: Option<&str>,
+    ) -> Result<AgentInterface, String> {
+        self.supported_interfaces
+            .iter()
+            .find(|interface| {
+                interface.transport == transport
+                    && client_versions.contains(&interface.protocol_version.as_str())
+                    && interface.tenant.as_deref() == tenant
+            })
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "no mutually supported interface: transport={transport:?} client_versions={client_versions:?} tenant={tenant:?}"
+                )
+            })
+    }
+
     /// Whether the card is v1.0.1-shaped (has at least one typed interface).
     pub fn is_v101(&self) -> bool {
         !self.supported_interfaces.is_empty()
@@ -388,5 +416,47 @@ impl AgentCard {
         let capability: String = capability.into();
         self.capabilities.enable(capability);
         self
+    }
+}
+
+#[cfg(test)]
+mod tenant_negotiation_tests {
+    use super::*;
+
+    #[test]
+    fn negotiate_for_tenant_selects_only_the_matching_tenant_interface() {
+        let card = AgentCard::new("multi", "multi-tenant agent", "http://example")
+            .with_protocol_version("1.0.1")
+            .with_supported_interface(
+                AgentInterface::new("1.0.1", A2ATransport::JsonRpc, "https://a.example")
+                    .with_tenant("tenant-a"),
+            )
+            .with_supported_interface(
+                AgentInterface::new("1.0.1", A2ATransport::JsonRpc, "https://b.example")
+                    .with_tenant("tenant-b"),
+            )
+            .with_supported_interface(AgentInterface::new(
+                "1.0.1",
+                A2ATransport::JsonRpc,
+                "https://shared.example",
+            ));
+        let a = card
+            .negotiate_for_tenant(A2ATransport::JsonRpc, &["1.0.1"], Some("tenant-a"))
+            .unwrap();
+        assert_eq!(a.url, "https://a.example");
+        let b = card
+            .negotiate_for_tenant(A2ATransport::JsonRpc, &["1.0.1"], Some("tenant-b"))
+            .unwrap();
+        assert_eq!(b.url, "https://b.example");
+        let neutral = card
+            .negotiate_for_tenant(A2ATransport::JsonRpc, &["1.0.1"], None)
+            .unwrap();
+        assert_eq!(neutral.url, "https://shared.example");
+        assert!(card
+            .negotiate_for_tenant(A2ATransport::JsonRpc, &["1.0.1"], Some("tenant-c"))
+            .is_err());
+        // Legacy tenant-agnostic negotiation still works.
+        let legacy = card.negotiate(A2ATransport::JsonRpc, &["1.0.1"]).unwrap();
+        assert_eq!(legacy.url, "https://a.example");
     }
 }

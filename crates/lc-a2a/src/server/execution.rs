@@ -15,7 +15,8 @@ use crate::store::{StoredTask, TaskStore};
 
 use super::handlers::{publish_artifact, publish_status};
 use super::message::{
-    build_chain_input, build_chain_input_from_history, extract_output, is_input_required,
+    build_chain_input, build_chain_input_from_history, extract_output, is_auth_required,
+    is_input_required,
 };
 use super::CancelSignal;
 
@@ -180,7 +181,13 @@ pub(crate) async fn run_task(
             // concurrently (e.g. tasks/cancel) is not clobbered by this write.
             if cas_apply(store, task_id, &stored).await {
                 tracing::debug!("task transitioning to working");
-                publish_status(&event_bus, task_id, TaskStatus::Working, None);
+                publish_status(
+                    &event_bus,
+                    task_id,
+                    stored.task.context_id.as_deref(),
+                    TaskStatus::Working,
+                    None,
+                );
             }
         }
     }
@@ -211,6 +218,19 @@ pub(crate) async fn run_task(
             let output = extract_output(&result, &chain.output_keys());
             if let Some(mut stored) = read_with_retry(store, task_id).await {
                 if stored.task.status.can_transition_to(&TaskStatus::Completed) {
+                    // Persist the artifact with the completed snapshot so a
+                    // client that missed the broadcast stream (or reconnects
+                    // later) can still read the output from resubscribe /
+                    // tasks/get instead of getting an empty artifact list.
+                    let artifact = A2AArtifact::text(task_id, output.clone());
+                    if !stored
+                        .task
+                        .artifacts
+                        .iter()
+                        .any(|existing| existing.artifact_id() == artifact.artifact_id())
+                    {
+                        stored.task.push_artifact(artifact.clone());
+                    }
                     stored.task.status = TaskStatus::Completed;
                     stored.result = Some(A2ATaskResult::new(output.clone()));
                     stored.error = None;
@@ -219,10 +239,17 @@ pub(crate) async fn run_task(
                     // cannot be overwritten (check-then-act race).
                     if cas_apply(store, task_id, &stored).await {
                         tracing::debug!(output_len = output.chars().count(), "task completed");
-                        publish_status(&event_bus, task_id, TaskStatus::Completed, None);
+                        let context_id = stored.task.context_id.clone();
+                        publish_status(
+                            &event_bus,
+                            task_id,
+                            context_id.as_deref(),
+                            TaskStatus::Completed,
+                            None,
+                        );
                         // The streamed artifact carries the output as a text
                         // part (A2A v0.3 TaskArtifact), not a bare string.
-                        publish_artifact(&event_bus, task_id, A2AArtifact::text(task_id, output));
+                        publish_artifact(&event_bus, task_id, context_id.as_deref(), artifact);
                     }
                 }
             } else {
@@ -237,25 +264,29 @@ pub(crate) async fn run_task(
             }
         }
         Err(e) => {
-            if is_input_required(&e) {
-                // P2-3: the chain is asking the client for more information.
+            if is_input_required(&e) || is_auth_required(&e) {
+                // P2-3: the chain is asking the client for more information, or
+                // for credentials (`auth-required`); both are resumable with
+                // another `tasks/send {taskId, message}`.
                 let prompt = e.to_string();
+                let target = if is_input_required(&e) {
+                    TaskStatus::InputRequired
+                } else {
+                    TaskStatus::AuthRequired
+                };
                 if let Some(mut stored) = read_with_retry(store, task_id).await {
-                    if stored
-                        .task
-                        .status
-                        .can_transition_to(&TaskStatus::InputRequired)
-                    {
-                        stored.task.status = TaskStatus::InputRequired;
+                    if stored.task.status.can_transition_to(&target) {
+                        stored.task.status = target;
                         stored.error = Some(prompt.clone());
                         stored.touch();
                         // 0.22.0 audit fix: CAS transition (see above).
                         if cas_apply(store, task_id, &stored).await {
-                            tracing::debug!("task awaiting more input");
+                            tracing::debug!("task awaiting input/auth");
                             publish_status(
                                 &event_bus,
                                 task_id,
-                                TaskStatus::InputRequired,
+                                stored.task.context_id.as_deref(),
+                                target,
                                 Some(&prompt),
                             );
                         }
@@ -272,6 +303,7 @@ pub(crate) async fn run_task(
                         publish_status(
                             &event_bus,
                             task_id,
+                            stored.task.context_id.as_deref(),
                             TaskStatus::Failed,
                             Some(&e.to_string()),
                         );
@@ -370,8 +402,12 @@ pub(crate) async fn run_workflow(
                 // the code only ever wrote `error` and never `result`. Surface
                 // the partial aggregation (may be empty when the first step
                 // failed) so callers see what completed before the failure.
+                let mut artifact = None;
                 if !aggregated.is_empty() {
                     finalize.result = Some(A2ATaskResult::new(aggregated.clone()));
+                    let partial = A2AArtifact::text(task_id, aggregated.clone());
+                    finalize.task.push_artifact(partial.clone());
+                    artifact = Some(partial);
                 }
                 finalize.error = Some(format!("step `{step_id}` failed: {message}"));
                 let error = finalize.error.clone();
@@ -379,7 +415,17 @@ pub(crate) async fn run_workflow(
                 // 0.22.0 audit fix: CAS so a concurrent cancel cannot be
                 // overwritten by the workflow's failure write.
                 if cas_apply(store, task_id, &finalize).await {
-                    publish_status(&event_bus, task_id, TaskStatus::Failed, error.as_deref());
+                    let context_id = finalize.task.context_id.clone();
+                    publish_status(
+                        &event_bus,
+                        task_id,
+                        context_id.as_deref(),
+                        TaskStatus::Failed,
+                        error.as_deref(),
+                    );
+                    if let Some(artifact) = artifact {
+                        publish_artifact(&event_bus, task_id, context_id.as_deref(), artifact);
+                    }
                 }
             }
         }
@@ -392,13 +438,22 @@ pub(crate) async fn run_workflow(
                 finalize.task.status = TaskStatus::Completed;
                 let task_result = A2ATaskResult::new(aggregated.clone());
                 finalize.result = Some(task_result);
+                let artifact = A2AArtifact::text(task_id, aggregated);
+                finalize.task.push_artifact(artifact.clone());
                 finalize.error = None;
                 finalize.touch();
                 // 0.22.0 audit fix: CAS so a concurrent cancel cannot be
                 // overwritten by the workflow's completion write.
                 if cas_apply(store, task_id, &finalize).await {
-                    publish_status(&event_bus, task_id, TaskStatus::Completed, None);
-                    publish_artifact(&event_bus, task_id, A2AArtifact::text(task_id, aggregated));
+                    let context_id = finalize.task.context_id.clone();
+                    publish_status(
+                        &event_bus,
+                        task_id,
+                        context_id.as_deref(),
+                        TaskStatus::Completed,
+                        None,
+                    );
+                    publish_artifact(&event_bus, task_id, context_id.as_deref(), artifact);
                 }
             }
         }

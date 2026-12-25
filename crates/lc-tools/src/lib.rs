@@ -31,6 +31,8 @@ pub mod hosted_search;
 mod math;
 mod python_filter;
 mod python_repl;
+/// 0.37.0: remote Skills over MCP (draft contract).
+pub mod remote_skills;
 pub mod s3_write;
 pub mod saas;
 pub mod sandbox;
@@ -67,6 +69,12 @@ pub use extended::{
 pub use hosted_search::HostedSearchTool;
 pub use math::{MathInput, MathOutput, SimpleMathTool};
 pub use python_repl::{PythonREPLInput, PythonREPLOutput, PythonREPLTool};
+pub use remote_skills::{
+    verify_script_environment, RemoteResourcePayload, RemoteSkill, RemoteSkillClient,
+    RemoteSkillError, RemoteSkillManifest, RemoteSkillResource, RemoteSkillSource,
+    RemoteSkillTransport, StatelessMcpSkillTransport, MAX_REMOTE_SKILL_BODY_BYTES,
+    MAX_REMOTE_SKILL_RESOURCES, MAX_REMOTE_SKILL_RESOURCE_BYTES, SKILLS_OVER_MCP_DRAFT_VERSION,
+};
 pub use s3_write::{
     gcs_upload_url, sign_v4, GcsPutInput, GcsPutTool, S3PutInput, S3PutTool, SigV4Request,
 };
@@ -77,7 +85,10 @@ pub use saas::{
 pub use sandbox::{CodeSandbox, Language, LocalSandbox, RunResult, SandboxError, SandboxTool};
 pub use schema::{parameters_from_schema, tool_parameters};
 pub use search::{DuckDuckGoSearchTool, SearchInput, SearchOutput};
-pub use skills::{Skill, SkillError, SkillFrontmatter};
+pub use skills::{
+    Skill, SkillBundleEntry, SkillError, SkillExecutionApproval, SkillFrontmatter,
+    SkillPermissions, MAX_BUNDLE_ENTRIES, MAX_RESOURCE_BYTES, MAX_SKILL_MD_BYTES,
+};
 pub use url_fetch::{URLFetchInput, URLFetchOutput, URLFetchTool};
 pub use webhooks::{DiscordWebhookInput, DiscordWebhookTool, SlackWebhookInput, SlackWebhookTool};
 pub use wikipedia::{WikipediaInput, WikipediaOutput, WikipediaTool};

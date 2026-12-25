@@ -1,4 +1,9 @@
 //! Constant-time Bearer authentication.
+//!
+//! The middleware validates service-level keys and preserves the
+//! `Authorization` header; multi-tenant run authorization resolves a
+//! `lc_core::Principal` from `RunService`'s trusted token mapping or trusted
+//! proxy headers (see `identity::IdentityConfig`).
 
 use axum::extract::Request;
 use axum::http::StatusCode;

@@ -15,11 +15,7 @@ impl A2AServer {
     /// (continuation, P2-2/P2-3), the message is appended to that task's
     /// history and it is re-run. A `message_id` makes the call idempotent
     /// (P1-6). A `skillId` param routes to a different chain (P2-4).
-    pub(crate) async fn handle_tasks_send(
-        &self,
-        req: A2ARequest,
-        owner: Option<&str>,
-    ) -> A2AResponse {
+    pub(crate) async fn handle_tasks_send(&self, req: A2ARequest, caller: Caller) -> A2AResponse {
         let params = match req.params.clone() {
             Some(p) => p,
             None => {
@@ -44,7 +40,7 @@ impl A2AServer {
                 Ok(Some(existing_id)) => {
                     match self.store.get(&existing_id).await {
                         Ok(Some(stored)) => {
-                            if !self.caller_owns(owner, &stored.task) {
+                            if !self.caller_owns(&caller, &stored.task) {
                                 return forbidden(req.id, "caller does not own the existing task");
                             }
                             return A2AResponse::ok(req.id, json!({ "task": stored.task }));
@@ -67,7 +63,7 @@ impl A2AServer {
         // P2-2/P2-3: continuation — append to an existing task and re-run.
         if let Some(task_id) = req.task_id().map(|s| s.to_string()) {
             return self
-                .handle_tasks_send_continue(req, task_id, message, message_id, owner)
+                .handle_tasks_send_continue(req, task_id, message, message_id, caller)
                 .await;
         }
 
@@ -100,10 +96,30 @@ impl A2AServer {
         // from the authenticated principal (always) or from a self-reported
         // metadata `owner` (only after `with_trust_metadata_owner` opted in), so
         // no raw `req.owner()` read happens here.
-        if let Some(owner) = owner {
-            task = task.with_owner(owner);
+        if let Some(owner) = &caller.owner {
+            task = task.with_owner(owner.clone());
         }
-        let mut stored = StoredTask::new(task.clone());
+        if let Some(tenant_id) = &caller.tenant_id {
+            task = task.with_tenant_id(tenant_id.clone());
+        }
+        // `tasks/sendSubscribe` may carry a client subscription `id` and/or a
+        // `contextId`; persist both and echo the context on pushed notifications.
+        let subscription_id = params
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let context_id = params
+            .get("contextId")
+            .or_else(|| params.get("context_id"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if let Some(context_id) = context_id.or_else(|| subscription_id.clone()) {
+            task = task.with_context_id(context_id);
+        }
+        let mut stored =
+            StoredTask::new(task.clone()).with_subscription_id(subscription_id.clone());
         // B1 (0.26.0): persist the `skillId` so a later `tasks/send {taskId,
         // message}` continuation resolves the *same* skill route this task
         // started on (previously a multi-turn skill task silently switched to
@@ -182,9 +198,9 @@ impl A2AServer {
     pub(crate) async fn handle_tasks_send_subscribe(
         &self,
         req: A2ARequest,
-        owner: Option<&str>,
+        caller: Caller,
     ) -> A2AResponse {
-        self.handle_tasks_send(req, owner).await
+        self.handle_tasks_send(req, caller).await
     }
 
     /// Append a message to an existing task and re-run it (P2-2/P2-3).
@@ -201,7 +217,7 @@ impl A2AServer {
         task_id: String,
         message: A2AMessage,
         message_id: Option<String>,
-        owner: Option<&str>,
+        caller: Caller,
     ) -> A2AResponse {
         // F-06: bound concurrent in-flight executions (see `handle_tasks_send`).
         // Rejected here we must also release the `message_id` reservation the
@@ -240,7 +256,7 @@ impl A2AServer {
         };
 
         // P1-4: ownership.
-        if !self.caller_owns(owner, &stored.task) {
+        if !self.caller_owns(&caller, &stored.task) {
             self.release_resume_id(&message_id).await;
             return forbidden(req.id, "caller does not own this task");
         }
@@ -342,11 +358,7 @@ impl A2AServer {
     ///
     /// Ownership (P1-4): tasks carrying an `owner` are only readable by the
     /// matching caller.
-    pub(crate) async fn handle_tasks_get(
-        &self,
-        req: A2ARequest,
-        owner: Option<&str>,
-    ) -> A2AResponse {
+    pub(crate) async fn handle_tasks_get(&self, req: A2ARequest, caller: Caller) -> A2AResponse {
         let task_id = req
             .params
             .as_ref()
@@ -365,7 +377,7 @@ impl A2AServer {
 
         match self.store.get(task_id).await {
             Ok(Some(stored)) => {
-                if !self.caller_owns(owner, &stored.task) {
+                if !self.caller_owns(&caller, &stored.task) {
                     return forbidden(req.id, "caller does not own this task");
                 }
                 if req.method == "GetTask" {
@@ -388,11 +400,7 @@ impl A2AServer {
     /// Cancellation is only legal from a non-terminal state; cancelling an
     /// already-terminal task is an idempotent no-op that returns it unchanged.
     /// Ownership (P1-4) is enforced like `tasks/get`.
-    pub(crate) async fn handle_tasks_cancel(
-        &self,
-        req: A2ARequest,
-        owner: Option<&str>,
-    ) -> A2AResponse {
+    pub(crate) async fn handle_tasks_cancel(&self, req: A2ARequest, caller: Caller) -> A2AResponse {
         let task_id = req
             .params
             .as_ref()
@@ -412,13 +420,24 @@ impl A2AServer {
             Ok(None) | Err(_) => return task_not_found(req.id, task_id),
         };
 
-        if !self.caller_owns(owner, &stored.task) {
+        if !self.caller_owns(&caller, &stored.task) {
             return forbidden(req.id, "caller does not own this task");
         }
 
+        // A2A v1 `CancelTask` returns the Task object directly; the legacy
+        // `tasks/cancel` keeps the v0.3 `{ "task": ... }` envelope.
+        let v1 = req.method == "CancelTask";
+        let ok_task = |task: A2ATask| {
+            if v1 {
+                A2AResponse::ok(req.id, serde_json::json!(task))
+            } else {
+                A2AResponse::ok(req.id, json!({ "task": task }))
+            }
+        };
+
         if stored.task.status.is_terminal() {
             // Idempotent: already finished, return it unchanged.
-            return A2AResponse::ok(req.id, json!({ "task": stored.task }));
+            return ok_task(stored.task);
         }
         // 0.22.0 audit fix: perform the transition through a compare-and-update
         // so the check and the write are atomic — a concurrent terminal write
@@ -430,20 +449,24 @@ impl A2AServer {
         let cancelled_task = cancelled.task.clone();
         match self.store.compare_and_update(task_id, cancelled).await {
             Ok(true) => {
-                publish_status(&self.event_bus, task_id, TaskStatus::Cancelled, None);
+                publish_status(
+                    &self.event_bus,
+                    task_id,
+                    cancelled_task.context_id.as_deref(),
+                    TaskStatus::Cancelled,
+                    None,
+                );
                 // B7 point 6: propagate the cancellation to the in-flight chain
                 // so execution actually stops (select! drops the invoke future).
                 if let Some(cancel) = self.cancellations.read().await.get(task_id) {
                     cancel.cancel();
                 }
-                A2AResponse::ok(req.id, json!({ "task": cancelled_task }))
+                ok_task(cancelled_task)
             }
             Ok(false) => {
                 // Lost the race: report the current state of the task.
                 match self.store.get(task_id).await {
-                    Ok(Some(now)) if now.task.status.is_terminal() => {
-                        A2AResponse::ok(req.id, json!({ "task": now.task }))
-                    }
+                    Ok(Some(now)) if now.task.status.is_terminal() => ok_task(now.task),
                     Ok(Some(now)) => A2AResponse::from_error_data(
                         req.id,
                         A2AErrorData::new(
@@ -474,7 +497,7 @@ impl A2AServer {
     pub(crate) async fn handle_tasks_resubscribe(
         &self,
         req: A2ARequest,
-        owner: Option<&str>,
+        caller: Caller,
     ) -> A2AResponse {
         if self.event_bus.is_none() {
             return A2AResponse::from_error_data(req.id, A2AErrorData::method_not_found());
@@ -494,10 +517,13 @@ impl A2AServer {
         self.cleanup_expired_tasks().await;
         match self.store.get(task_id).await {
             Ok(Some(stored)) => {
-                if !self.caller_owns(owner, &stored.task) {
+                if !self.caller_owns(&caller, &stored.task) {
                     return forbidden(req.id, "caller does not own this task");
                 }
-                A2AResponse::ok(req.id, json!({ "task": stored.task }))
+                // Return the persisted snapshot including artifacts (and the
+                // recorded result/error), so a client that reconnects after
+                // missing the broadcast still obtains the produced output.
+                task_details_response(req.id, &stored)
             }
             Ok(None) => task_not_found(req.id, task_id),
             Err(_) => A2AResponse::from_error_data(
@@ -515,11 +541,7 @@ impl A2AServer {
     /// are open to any caller. A caller that carries an `owner` identity and
     /// does not pass an explicit `owner` param additionally narrows the query
     /// to its own tasks.
-    pub(crate) async fn handle_tasks_list(
-        &self,
-        req: A2ARequest,
-        owner: Option<&str>,
-    ) -> A2AResponse {
+    pub(crate) async fn handle_tasks_list(&self, req: A2ARequest, caller: Caller) -> A2AResponse {
         self.cleanup_expired_tasks().await;
 
         let mut filter = TaskFilter::new();
@@ -547,7 +569,7 @@ impl A2AServer {
             // C-A2A-1: narrow to the resolved caller identity (authenticated
             // principal, or the opt-in metadata owner) rather than the raw
             // `req.owner()`.
-            if let Some(o) = owner {
+            if let Some(o) = caller.owner.as_deref() {
                 filter = filter.with_owner(o);
             }
         }
@@ -574,7 +596,7 @@ impl A2AServer {
                 // key) and the cursor addresses position within that order.
                 let mut visible: Vec<&A2ATask> = stored
                     .iter()
-                    .filter(|s| self.caller_owns(owner, &s.task))
+                    .filter(|s| self.caller_owns(&caller, &s.task))
                     .map(|s| &s.task)
                     .collect();
                 visible.sort_by(|a, b| a.id.cmp(&b.id));
@@ -620,11 +642,7 @@ impl A2AServer {
     /// marks the workflow task `failed` and stops execution — the results
     /// aggregated up to that point are still returned. Ownership (P1-4) and
     /// trace propagation (P1-5) apply to the backing task like `tasks/send`.
-    pub(crate) async fn handle_workflow_run(
-        &self,
-        req: A2ARequest,
-        owner: Option<&str>,
-    ) -> A2AResponse {
+    pub(crate) async fn handle_workflow_run(&self, req: A2ARequest, caller: Caller) -> A2AResponse {
         let params = match req.params.clone() {
             Some(p) => p,
             None => {
@@ -685,8 +703,11 @@ impl A2AServer {
         .with_status(TaskStatus::Working);
         // C-A2A-1: see `handle_tasks_send` — the resolved caller identity is
         // authoritative; no raw `req.owner()` read happens here.
-        if let Some(owner) = owner {
-            task = task.with_owner(owner);
+        if let Some(owner) = &caller.owner {
+            task = task.with_owner(owner.clone());
+        }
+        if let Some(tenant_id) = &caller.tenant_id {
+            task = task.with_tenant_id(tenant_id.clone());
         }
         let mut stored = StoredTask::new(task.clone());
         if let Some(trace_id) = req.trace_id() {
@@ -738,7 +759,13 @@ impl A2AServer {
                 );
             }
         }
-        publish_status(&self.event_bus, &task_id, TaskStatus::Working, None);
+        publish_status(
+            &self.event_bus,
+            &task_id,
+            task.context_id.as_deref(),
+            TaskStatus::Working,
+            None,
+        );
 
         // G2 (0.20.0): execute in the background (matching `tasks/send`), so the
         // handler is not blocked by a serial chain run. The client polls

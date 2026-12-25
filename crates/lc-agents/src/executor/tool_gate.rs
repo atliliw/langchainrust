@@ -49,6 +49,7 @@ use super::tools::{
 };
 use super::AgentError;
 use crate::approval::{ApprovalDecision, ApprovalHandler};
+use crate::governance::{ToolGovernanceDecision, ToolGovernanceRequest, ToolGovernor};
 use crate::hooks::{
     AgentHook, ToolCallAction, ToolCallContext, ToolErrorContext, ToolResultContext,
 };
@@ -61,6 +62,7 @@ use lc_callbacks::{
     semconv::{GEN_AI_TOOL_CALL_ID, GEN_AI_TOOL_DESCRIPTION},
     CallbackManager, RunTree, RunType,
 };
+use lc_core::identity::Principal;
 use lc_core::tools::{BaseTool, ToolError, ToolOperationContext, ToolReliability};
 use serde_json::json;
 use std::collections::HashMap;
@@ -206,6 +208,10 @@ pub(crate) struct ToolGate {
     durable_run_id: Option<String>,
     durable_policy: crate::durable::DurablePolicy,
     durable_fence: u64,
+    /// Optional tool-dispatch governance check (0.37.0 F04).
+    tool_governor: Option<Arc<dyn ToolGovernor>>,
+    /// Authenticated principal forwarded to the tool governor.
+    governance_principal: Option<Principal>,
 }
 
 impl ToolGate {
@@ -231,7 +237,20 @@ impl ToolGate {
         gate.durable_run_id = ex.durable_run_id.clone();
         gate.durable_policy = ex.durable_policy.clone();
         gate.durable_fence = ex.durable_fence;
+        gate.tool_governor = ex.tool_governor.clone();
+        gate.governance_principal = ex.governance_principal.clone();
         gate
+    }
+
+    /// Attaches the host tool-dispatch governor and authenticated principal.
+    pub(crate) fn with_governance(
+        mut self,
+        governor: Option<Arc<dyn ToolGovernor>>,
+        principal: Option<Principal>,
+    ) -> Self {
+        self.tool_governor = governor;
+        self.governance_principal = principal;
+        self
     }
 
     /// Attaches the durable journal for approval-decision recording.
@@ -287,6 +306,8 @@ impl ToolGate {
             durable_run_id: None,
             durable_policy: crate::durable::DurablePolicy::default(),
             durable_fence: 0,
+            tool_governor: None,
+            governance_principal: None,
         }
     }
 
@@ -654,6 +675,56 @@ impl ToolGate {
                 ))
             }
         };
+
+        // 5a. Host governance: dynamic approval, execution policy and
+        // credential/policy availability checks run on the final tool name and
+        // arguments immediately before any actual dispatch. A denial is a soft
+        // observation; a pause aborts with `AgentError::Resume` and leaves the
+        // approval checkpoint in place for re-authorization on resume.
+        if let Some(governor) = &self.tool_governor {
+            let run_id = self
+                .durable_run_id
+                .clone()
+                .or_else(|| {
+                    resume.and_then(|ctx| {
+                        ctx.pending
+                            .run_id
+                            .clone()
+                            .or_else(|| ctx.pending.trace_id.clone())
+                    })
+                })
+                .unwrap_or_else(|| super::agent_loop::current_run_id(root_run));
+            let governance_request = ToolGovernanceRequest {
+                run_id,
+                tool: tool_name.clone(),
+                tool_call_id: tool_ctx.tool_id.clone(),
+                arguments: tool_ctx.arguments.clone(),
+                resuming: resuming || resume.is_some(),
+                principal: self.governance_principal.clone(),
+                operation_id: reliable_call
+                    .as_ref()
+                    .map(|(_, context)| context.operation_id.clone()),
+            };
+            match governor.authorize(&governance_request).await {
+                Ok(ToolGovernanceDecision::Allow) => {}
+                Ok(ToolGovernanceDecision::Deny { reason }) => {
+                    Self::clear_resume(resume, resume_token.as_ref()).await;
+                    return Ok(ToolOutcome::Denied { reason });
+                }
+                Ok(ToolGovernanceDecision::Pause { reason }) => {
+                    return Err(AgentError::Resume(format!(
+                        "tool '{}' paused by governance: {reason}",
+                        governance_request.tool
+                    )));
+                }
+                Err(error) => {
+                    return Err(AgentError::Resume(format!(
+                        "tool '{}' governance check failed: {error}",
+                        governance_request.tool
+                    )));
+                }
+            }
+        }
 
         // 5b. The call is final here: every modifying hook and the approval
         // gate have run, and rejected/skipped/denied calls already returned.

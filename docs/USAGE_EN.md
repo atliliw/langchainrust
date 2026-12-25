@@ -7608,10 +7608,25 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   host proxy header; the default ignores client-supplied `x-run-actor`).
   File-backed approval/operation/MCP-task stores use OS advisory locks for
   cross-process CAS instead of age-based lock stealing.
-- **MCP Tasks (F02)**: `McpTaskCoordinator` persists task bindings and
-  deduplicates `input_required` responses by request id and binds a task to
-  its tenant/service/run/step; `lc-mcp` adds `tasks/update` and keeps legacy
-  result-shape compatibility. Failed remote updates are returned as errors.
+- **Identity, ownership & cross-instance claims (decisions #1/#7)**: trusted
+  authentication maps to `lc_core::Principal`; creating a run persists
+  `RunOwnership`. `with_multi_tenant` enforces ownership (403/404) on every
+  run/trace/report/input/control/event route; legacy ownerless runs stay
+  available in single-tenant mode and need an explicit admin `migrate_run_owner`.
+  `submit_as`/`*_as` APIs and trusted identity headers are provided. A
+  `ClaimStore` (memory or `FileClaimStore`) atomically claims trace actions and
+  inputs across service instances (request id, version and value fingerprint), so
+  the same request executes at most once when two services share a journal.
+  `submit_input` and evidence report persistence apply `DurablePolicy`
+  redaction; handoff prompts escape dynamic fields and keep the closing marker.
+- **MCP Tasks (F02)**: `McpTaskCoordinator` persists bindings (tenant/service/
+  run/step, optional `remote_task_id`, in-flight input/cancel claims); input is
+  claimed atomically in the store before `tasks/update`, lost responses are
+  reconciled by `tasks/get` before resend, and only previously attempted request
+  ids are reconciled. `HttpMcpTaskClient` is a production JSON-RPC/HTTP adapter
+  for the 2026-07-28 Tasks extension with legacy shape compatibility. `lc-mcp`
+  maps authenticated claims to `Principal`, enforces tenant/owner isolation on
+  task handlers and validates `tasks/update` params.
 - **Remote operations (F03)**: persist intent and a stable operation id before
   sending; recover by handle or business id; persist `InFlight` before
   recovery resends and persist cancellation intent before calling the remote;
@@ -7623,7 +7638,13 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   full binding and version, and file-backed approval/operation/task CAS stores
   take a cross-process lock around create/replace; execution policy intersects
   parent/child permissions; credentials are opaque references
-  resolved on demand and never persisted or serialized.
+  resolved on demand and never persisted or serialized. Hosts explicitly attach
+  `GovernedExecutorConfig` / `RuntimeToolGovernor` to an `AgentExecutor`;
+  `ApprovalHandler` still collects decisions while policy and dynamic approvals
+  are checked before tool dispatch on invoke, stream, recovery and child agents;
+  recovery without a policy/credential resolver pauses. `CredentialResolver`
+  resolves OpenAI/Anthropic provider secrets at HTTP send time and secrets never
+  enter prompts, tool arguments or persisted records.
 - **Evidence reports (F05)**: execution, tool and business checks are reported
   separately (`ExecutionState`, `CheckStatus`, `EvidenceConclusion`); tool
   errors, old versions, verifier exceptions and missing required checks are
@@ -7638,6 +7659,10 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   `cargo test -p lc-a2a --features axum --test v1_conformance`; the official
   `a2a-rs` SDK interop test was run with the 1.100.0 toolchain:
   `cargo +1.100.0-x86_64-pc-windows-gnu test -p lc-a2a --features official-sdk --test official_sdk_interop`.
+  Completed tasks persist artifacts for `tasks/get`/resubscribe; authenticated
+  identities map to `Principal` with tenant/owner isolation and admin owner
+  migration; `negotiate_for_tenant`, sendSubscribe contextId echo and
+  AuthRequired mapping are covered.
 - **Skills (F08, local)**: `SKILL.md` SHA-256 content digest, declared
   permissions and explicit execution approval (scripts require isolation; path
   escapes rejected). Remote Skills over MCP is not implemented yet.
@@ -7672,7 +7697,9 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   planner/executor/evaluator loop with atomic versioned file handoffs
   (`FileHandoffStore`), host-tightened plans, SHA-256 artifact digests,
   independent artifact evaluation,
-  rework/budget stops, and `compare_with_single` for quality/time/cost. Runnable
+  rework/budget/tool-policy stops, known-value budget checks despite unknown
+  steps, and `compare_with_single` with consistent usage accounting for
+  quality/time/cost. Runnable
   example: `cargo run -p langchainrust --features collaboration --example collaboration_template`.
 
 Keyless walkthrough (simulated results, no provider key):
@@ -7687,8 +7714,14 @@ cargo run -p lc-runtime --example long_running_task
 cargo run -p lc-runtime --example mcp_apps_trace
 curl -s http://127.0.0.1:8098/trace.txt
 
+# Protocol-level MCP Apps (stdio JSON-RPC host/server)
+cargo run -p lc-runtime --example mcp_apps_host
+
+# True two-process recovery (A exits waiting for input, B takes over)
+cargo run -p lc-runtime --example long_task_dual_process
+
 # Collaboration template: accepted run, forged-success rejection, single vs
-# three-role comparison and budget stop
+# three-role comparison, budget/tool-policy stops
 cargo run -p langchainrust --features collaboration --example collaboration_template
 ```
 
@@ -7704,14 +7737,16 @@ Real-model demos are optional and reported separately: provide your own
 provider client and budget, and treat the provider's billing basis as
 authoritative. Mock example metrics must not be compared with real-model runs.
 
-- **Known limits**: F03/F04 are exposed through public APIs and host adapters
-  and are not yet wired into every `AgentExecutor` path; F02 relies on the
-  remote idempotency contract; the F07 official SDK (a2a-rs) interop test was
-  run only with the 1.100.0 toolchain and is not compiled in the default MSRV
-  build; F08 remote Skills over MCP is not implemented; F11 fast mode has no
-  provider request mapping and model/human calibration still uses
-  `judge_reliability` rather than being wired into the runner; the F13 example
-  is an MCP Apps-style HTTP page, not a protocol resource wrapper.
+- **Known limits/scope**: F03 remote operations remain exposed through public
+  APIs/host adapters rather than every AgentExecutor path; F04 requires the
+  host to attach `GovernedExecutorConfig` explicitly (off by default for
+  compatibility) and provider credential resolution covers OpenAI/Anthropic;
+  F02 external side effects still rely on remote idempotency/verification
+  contracts; the F07 official SDK interop test runs only on the 1.100.0
+  toolchain; F09 provides an HTTP remote environment adapter contract; F11 fast
+  mode and providers without an explicit wire contract return unsupported or an
+  recorded fallback; F13 is a scoped protocol-level MCP Apps stdio example
+  (without host-specific JS bridge/CSP).
 
 ---
 

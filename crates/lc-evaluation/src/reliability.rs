@@ -15,10 +15,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+
+use crate::verifier::Verifier;
+
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn unique_run_prefix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let sequence = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
+    format!("run-{}-{nanos}-{sequence}", std::process::id())
+}
 
 /// Resource limits attached to a trial/group, recorded for traceability.
 ///
@@ -150,6 +165,9 @@ pub struct TrialResult {
     /// Effective resource limits applied to this trial, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_limits: Option<TrialResourceLimits>,
+    /// Optional model-judge rationale/evidence text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_rationale: Option<String>,
 }
 
 impl TrialResult {
@@ -174,6 +192,7 @@ impl TrialResult {
             trace_ref: None,
             config_fingerprint: None,
             resource_limits: None,
+            judge_rationale: None,
         }
     }
 
@@ -228,6 +247,12 @@ impl TrialResult {
     /// Records the effective resource limits applied to this trial.
     pub fn with_resource_limits(mut self, limits: TrialResourceLimits) -> Self {
         self.resource_limits = Some(limits);
+        self
+    }
+
+    /// Records the model judge's rationale/evidence for this trial.
+    pub fn with_judge_rationale(mut self, rationale: impl Into<String>) -> Self {
+        self.judge_rationale = Some(rationale.into());
         self
     }
 
@@ -362,6 +387,39 @@ pub enum ReliabilityError {
     /// Creating or cleaning an isolated trial workspace failed.
     #[error("trial workspace error: {0}")]
     Workspace(String),
+    /// A trial cost is negative or not finite.
+    #[error("trial cost {0} must be a finite non-negative USD amount")]
+    InvalidCost(f64),
+    /// A trial config fingerprint contradicts the plan's expected fingerprint.
+    #[error("config fingerprint mismatch for task '{task_id}' group '{group_id}': expected '{expected}', got '{actual}'")]
+    ConfigFingerprintMismatch {
+        /// Task id.
+        task_id: String,
+        /// Group id.
+        group_id: String,
+        /// Expected fingerprint from the plan.
+        expected: String,
+        /// Actual fingerprint on the trial.
+        actual: String,
+    },
+    /// Plan and group config declare different expected fingerprints for a group.
+    #[error(
+        "conflicting config fingerprint for group '{group_id}': plan '{plan}', config '{config}'"
+    )]
+    ConflictingConfigFingerprint {
+        /// Group id.
+        group_id: String,
+        /// Fingerprint declared by the plan.
+        plan: String,
+        /// Fingerprint declared by the group config.
+        config: String,
+    },
+    /// A resource limit is invalid (for example max_concurrency = 0).
+    #[error("invalid resource limits: {0}")]
+    InvalidResourceLimits(String),
+    /// Calibration input or a model judge call failed.
+    #[error("reliability calibration error: {0}")]
+    Calibration(String),
 }
 
 /// Aggregated result for one `(task, group)`.
@@ -418,8 +476,13 @@ pub struct TrialReliabilityReport {
     pub e2e_pass_at_k: Option<f64>,
     /// End-to-end `pass^k`: missing/infra groups count as failures.
     pub e2e_pass_pow_k: Option<f64>,
-    /// Mean partial score across all trials that reported one.
+    /// Mean partial score over *complete* groups only. Incomplete or
+    /// infrastructure-contaminated groups are excluded from this primary mean.
     pub mean_partial_score: Option<f64>,
+    /// Mean partial score across all observed trials that reported one
+    /// (including incomplete/infra-contaminated groups), for reference only.
+    #[serde(default)]
+    pub mean_partial_score_all: Option<f64>,
     /// Total observed trials.
     pub total_trials: usize,
     /// Total cost when every observed trial reported one.
@@ -504,21 +567,34 @@ impl TrialReliabilityReport {
     }
 }
 
+/// Validates the public fields of a plan (also used for plans constructed via
+/// struct literal syntax, which bypass [`ReliabilityPlan::new`]).
+fn validate_plan(plan: &ReliabilityPlan) -> Result<(), ReliabilityError> {
+    if plan.k == 0 {
+        return Err(ReliabilityError::InvalidK);
+    }
+    if !(0.0..=1.0).contains(&plan.pass_threshold) || !plan.pass_threshold.is_finite() {
+        return Err(ReliabilityError::InvalidThreshold(plan.pass_threshold));
+    }
+    let mut seen = BTreeSet::new();
+    for group in &plan.groups {
+        if !seen.insert((group.task_id.as_str(), group.group_id.as_str())) {
+            return Err(ReliabilityError::DuplicateGroup);
+        }
+    }
+    Ok(())
+}
+
 /// Aggregates trial results according to a pre-declared reliability plan.
 pub fn aggregate_reliability(
     plan: &ReliabilityPlan,
     trials: &[TrialResult],
 ) -> Result<TrialReliabilityReport, ReliabilityError> {
-    if plan.k == 0 {
-        return Err(ReliabilityError::InvalidK);
-    }
-    if !(0.0..=1.0).contains(&plan.pass_threshold) || plan.pass_threshold.is_nan() {
-        return Err(ReliabilityError::InvalidThreshold(plan.pass_threshold));
-    }
-    let planned: BTreeSet<(String, String)> = plan
+    validate_plan(plan)?;
+    let planned: BTreeMap<(String, String), &TaskGroupSpec> = plan
         .groups
         .iter()
-        .map(|group| (group.task_id.clone(), group.group_id.clone()))
+        .map(|group| ((group.task_id.clone(), group.group_id.clone()), group))
         .collect();
     let mut buckets: BTreeMap<(String, String), Vec<&TrialResult>> = BTreeMap::new();
     let mut seen: BTreeSet<(String, String, usize)> = BTreeSet::new();
@@ -530,16 +606,34 @@ pub fn aggregate_reliability(
             });
         }
         if let Some(score) = trial.score {
-            if !(0.0..=1.0).contains(&score) || score.is_nan() {
+            if !(0.0..=1.0).contains(&score) || !score.is_finite() {
                 return Err(ReliabilityError::InvalidScore(score));
             }
         }
+        if let Some(cost) = trial.cost_usd {
+            if !cost.is_finite() || cost < 0.0 {
+                return Err(ReliabilityError::InvalidCost(cost));
+            }
+        }
         let key = (trial.task_id.clone(), trial.group_id.clone());
-        if !planned.contains(&key) {
+        let Some(spec) = planned.get(&key) else {
             return Err(ReliabilityError::UndeclaredGroup {
                 task_id: trial.task_id.clone(),
                 group_id: trial.group_id.clone(),
             });
+        };
+        if let Some(expected) = &spec.config_fingerprint {
+            if trial.config_fingerprint.as_deref() != Some(expected.as_str()) {
+                return Err(ReliabilityError::ConfigFingerprintMismatch {
+                    task_id: trial.task_id.clone(),
+                    group_id: trial.group_id.clone(),
+                    expected: expected.clone(),
+                    actual: trial
+                        .config_fingerprint
+                        .clone()
+                        .unwrap_or_else(|| "<missing>".to_string()),
+                });
+            }
         }
         if !seen.insert((key.0.clone(), key.1.clone(), trial.trial_index)) {
             return Err(ReliabilityError::DuplicateTrial {
@@ -559,8 +653,10 @@ pub fn aggregate_reliability(
     let mut e2e_pass_pow_k_hits = 0usize;
     let mut missing_groups = Vec::new();
     let mut infra_groups = Vec::new();
-    let mut score_sum = 0.0f64;
-    let mut score_count = 0usize;
+    let mut complete_score_sum = 0.0f64;
+    let mut complete_score_count = 0usize;
+    let mut all_score_sum = 0.0f64;
+    let mut all_score_count = 0usize;
     let mut latency_sum = 0u128;
     let mut latency_count = 0usize;
     let mut total_cost = 0.0f64;
@@ -596,8 +692,11 @@ pub fn aggregate_reliability(
             None
         } else {
             Some(
-                (latencies.iter().map(|value| *value as u128).sum::<u128>()
-                    / latencies.len() as u128) as u64,
+                u64::try_from(
+                    latencies.iter().map(|value| *value as u128).sum::<u128>()
+                        / latencies.len() as u128,
+                )
+                .unwrap_or(u64::MAX),
             )
         };
         let mut group_cost = 0.0f64;
@@ -605,8 +704,14 @@ pub fn aggregate_reliability(
         for trial in &observed {
             match trial.cost_usd {
                 Some(cost) => {
+                    if !cost.is_finite() || cost < 0.0 {
+                        return Err(ReliabilityError::InvalidCost(cost));
+                    }
                     group_cost += cost;
                     total_cost += cost;
+                    if !group_cost.is_finite() || !total_cost.is_finite() {
+                        return Err(ReliabilityError::InvalidCost(cost));
+                    }
                 }
                 None => {
                     group_unknown_cost += 1;
@@ -643,8 +748,12 @@ pub fn aggregate_reliability(
         }
         for trial in &observed {
             if let Some(score) = trial.score {
-                score_sum += score;
-                score_count += 1;
+                all_score_sum += score;
+                all_score_count += 1;
+                if complete {
+                    complete_score_sum += score;
+                    complete_score_count += 1;
+                }
             }
             if let Some(latency) = trial.latency_ms {
                 latency_sum += latency as u128;
@@ -718,6 +827,12 @@ pub fn aggregate_reliability(
             "in-trial retries are recorded but never counted as independent trials".to_string(),
         );
     }
+    if all_score_count > complete_score_count {
+        caveats.push(
+            "mean_partial_score uses complete groups only; mean_partial_score_all includes trials from incomplete or infrastructure-contaminated groups"
+                .to_string(),
+        );
+    }
 
     Ok(TrialReliabilityReport {
         k: plan.k,
@@ -729,10 +844,15 @@ pub fn aggregate_reliability(
         pass_pow_k,
         e2e_pass_at_k,
         e2e_pass_pow_k,
-        mean_partial_score: if score_count == 0 {
+        mean_partial_score: if complete_score_count == 0 {
             None
         } else {
-            Some(score_sum / score_count as f64)
+            Some(complete_score_sum / complete_score_count as f64)
+        },
+        mean_partial_score_all: if all_score_count == 0 {
+            None
+        } else {
+            Some(all_score_sum / all_score_count as f64)
         },
         total_trials,
         total_cost_usd: if total_cost_known && total_trials > 0 {
@@ -744,7 +864,7 @@ pub fn aggregate_reliability(
         mean_latency_ms: if latency_count == 0 {
             None
         } else {
-            Some((latency_sum / latency_count as u128) as u64)
+            Some(u64::try_from(latency_sum / latency_count as u128).unwrap_or(u64::MAX))
         },
         caveats,
         trials: trials.to_vec(),
@@ -853,6 +973,8 @@ pub struct TrialRunOutput {
     pub trace_ref: Option<String>,
     /// Judgement source.
     pub source: JudgementSource,
+    /// Candidate output text passed to an optional model judge.
+    pub candidate: String,
 }
 
 impl TrialRunOutput {
@@ -865,6 +987,7 @@ impl TrialRunOutput {
             latency_ms: None,
             trace_ref: None,
             source: JudgementSource::Code,
+            candidate: String::new(),
         }
     }
 
@@ -897,6 +1020,12 @@ impl TrialRunOutput {
         self.source = source;
         self
     }
+
+    /// Sets the candidate output text passed to an optional model judge.
+    pub fn with_candidate(mut self, candidate: impl Into<String>) -> Self {
+        self.candidate = candidate.into();
+        self
+    }
 }
 
 /// Executes one trial in a caller-owned isolated environment. An `Err` is an
@@ -926,37 +1055,159 @@ fn sanitize_component(value: &str) -> String {
     }
 }
 
+/// Output of a model judge over one trial candidate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelJudgeOutput {
+    /// Normalized score in `0.0..=1.0`.
+    pub score: f64,
+    /// Optional rationale/evidence text recorded on the trial.
+    pub rationale: Option<String>,
+}
+
+/// Model judge callable by [`ReliabilityRunner`].
+#[async_trait]
+pub trait ReliabilityModelJudge: Send + Sync {
+    /// `(judge identifier, judge version)` recorded as the trial's
+    /// [`JudgementSource::ModelJudge`].
+    fn identity(&self) -> (String, String);
+    /// Scores the candidate output for a task on a normalized `0.0..=1.0` scale.
+    async fn judge(
+        &self,
+        task: &ReliabilityTask,
+        candidate: &str,
+    ) -> Result<ModelJudgeOutput, String>;
+}
+
+/// Adapts an existing fine-grained [`Verifier`] (for example
+/// [`crate::JudgeVerifier`] backed by a chat model) into a
+/// [`ReliabilityModelJudge`].
+pub struct VerifierModelJudge {
+    verifier: Arc<dyn Verifier>,
+    judge: String,
+    version: String,
+}
+
+impl VerifierModelJudge {
+    /// Creates an adapter with an explicit judge identifier and version.
+    pub fn new(
+        judge: impl Into<String>,
+        version: impl Into<String>,
+        verifier: Arc<dyn Verifier>,
+    ) -> Self {
+        Self {
+            verifier,
+            judge: judge.into(),
+            version: version.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl ReliabilityModelJudge for VerifierModelJudge {
+    fn identity(&self) -> (String, String) {
+        (self.judge.clone(), self.version.clone())
+    }
+
+    async fn judge(
+        &self,
+        task: &ReliabilityTask,
+        candidate: &str,
+    ) -> Result<ModelJudgeOutput, String> {
+        let score = self
+            .verifier
+            .verify(&task.input, candidate)
+            .await
+            .map_err(|error| error.to_string())?;
+        let normalized = score.normalized();
+        if !normalized.is_finite() {
+            return Err("model judge returned a non-finite score".to_string());
+        }
+        Ok(ModelJudgeOutput {
+            score: normalized.clamp(0.0, 1.0),
+            rationale: Some(format!(
+                "verifier raw={} max={} confidence={}",
+                score.score, score.max_score, score.confidence
+            )),
+        })
+    }
+}
+
+fn cleanup_workspaces(workspaces: &[PathBuf], keep: bool) {
+    if keep {
+        return;
+    }
+    for workspace in workspaces {
+        let _ = std::fs::remove_dir_all(workspace);
+    }
+    // Best-effort removal of now-empty run/parent directories is skipped; the
+    // caller's workspace_root remains as configured.
+}
+
+fn validate_group_limits(config: &ReliabilityGroupConfig) -> Result<(), ReliabilityError> {
+    if config.resource_limits.max_concurrency == Some(0) {
+        return Err(ReliabilityError::InvalidResourceLimits(format!(
+            "group '{}' declares max_concurrency = 0",
+            config.group_id
+        )));
+    }
+    if config
+        .resource_limits
+        .max_cost_usd
+        .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
+    {
+        return Err(ReliabilityError::InvalidCost(
+            config.resource_limits.max_cost_usd.unwrap_or_default(),
+        ));
+    }
+    Ok(())
+}
+
 /// Runs a [`ReliabilityPlan`] in isolated workspaces and aggregates the results.
-/// It is the executable counterpart to [`aggregate_reliability`]: every trial
-/// attempt runs in a fresh workspace, in-trial retries are recorded without
-/// changing the independent trial count, infrastructure failures are captured
-/// as `infra_error`, and each trial keeps its trace reference, configuration
-/// fingerprint and resource limits.
+///
+/// Every trial attempt runs in a fresh workspace under a per-run unique prefix
+/// (`run-<pid>-<nanos>-<sequence>`), so concurrent runners sharing the same
+/// `workspace_root` never delete or reuse each other's directories. By default
+/// trial workspaces are removed when the run finishes (including workspaces
+/// left by retries/timeouts); call [`ReliabilityRunner::with_keep_workspaces`]
+/// to retain them for inspection.
 ///
 /// Resource-limit enforcement: `max_duration_ms` is enforced per trial attempt
-/// by wrapping [`ReliabilityAgent::run_trial`] in `tokio::time::timeout`; a
-/// timeout counts as a failed attempt (retried up to `max_retries`, then
-/// recorded as an infrastructure failure). `max_tokens`, `max_cost_usd`,
-/// `max_memory_mb` and `max_concurrency` are passed to the agent as advisory
-/// declarations; the runner executes trials sequentially.
+/// by wrapping [`ReliabilityAgent::run_trial`] in `tokio::time::timeout`. A
+/// timeout drops the trial future (agents with background tasks must cancel
+/// them internally), counts as a failed attempt (retried up to `max_retries`,
+/// then recorded as an infrastructure failure) and records the wall-clock
+/// latency of the attempt. `max_tokens`, `max_cost_usd`, `max_memory_mb` and
+/// `max_concurrency` are advisory declarations passed to the agent; the runner
+/// executes trials sequentially (concurrency 1), so `max_concurrency` must not
+/// be declared as 0.
+///
+/// An optional [`ReliabilityModelJudge`] can score each successful attempt's
+/// candidate; its normalized score becomes the trial score, pass/fail is
+/// derived from the plan's `pass_threshold`, and the trial records
+/// [`JudgementSource::ModelJudge`] plus the judge's rationale.
 pub struct ReliabilityRunner {
     plan: ReliabilityPlan,
     groups: Vec<ReliabilityGroupConfig>,
     agent: Arc<dyn ReliabilityAgent>,
     workspace_root: PathBuf,
+    keep_workspaces: bool,
+    model_judge: Option<Arc<dyn ReliabilityModelJudge>>,
 }
 
 impl ReliabilityRunner {
     /// Builds a runner. Every group referenced by the plan must have a
-    /// [`ReliabilityGroupConfig`].
+    /// [`ReliabilityGroupConfig`]; plan fields are validated even when built
+    /// via struct literal syntax.
     pub fn new(
         plan: ReliabilityPlan,
         groups: Vec<ReliabilityGroupConfig>,
         agent: Arc<dyn ReliabilityAgent>,
         workspace_root: impl Into<PathBuf>,
     ) -> Result<Self, ReliabilityError> {
+        validate_plan(&plan)?;
         let mut configured = BTreeSet::new();
         for group in &groups {
+            validate_group_limits(group)?;
             if !configured.insert(group.group_id.clone()) {
                 return Err(ReliabilityError::DuplicateGroupConfig(
                     group.group_id.clone(),
@@ -964,8 +1215,19 @@ impl ReliabilityRunner {
             }
         }
         for spec in &plan.groups {
-            if !configured.contains(&spec.group_id) {
+            let Some(group) = groups.iter().find(|group| group.group_id == spec.group_id) else {
                 return Err(ReliabilityError::MissingGroupConfig(spec.group_id.clone()));
+            };
+            if let (Some(plan_fp), Some(config_fp)) =
+                (&spec.config_fingerprint, &group.config_fingerprint)
+            {
+                if plan_fp != config_fp {
+                    return Err(ReliabilityError::ConflictingConfigFingerprint {
+                        group_id: spec.group_id.clone(),
+                        plan: plan_fp.clone(),
+                        config: config_fp.clone(),
+                    });
+                }
             }
         }
         Ok(Self {
@@ -973,7 +1235,21 @@ impl ReliabilityRunner {
             groups,
             agent,
             workspace_root: workspace_root.into(),
+            keep_workspaces: false,
+            model_judge: None,
         })
+    }
+
+    /// Keeps trial workspaces after the run instead of removing them.
+    pub fn with_keep_workspaces(mut self, keep: bool) -> Self {
+        self.keep_workspaces = keep;
+        self
+    }
+
+    /// Attaches a model judge used to score each successful attempt.
+    pub fn with_model_judge(mut self, judge: Arc<dyn ReliabilityModelJudge>) -> Self {
+        self.model_judge = Some(judge);
+        self
     }
 
     /// Executes all planned `(task, group) × k` independent trials.
@@ -981,6 +1257,7 @@ impl ReliabilityRunner {
         &self,
         tasks: &[ReliabilityTask],
     ) -> Result<TrialReliabilityReport, ReliabilityError> {
+        validate_plan(&self.plan)?;
         let mut by_task: BTreeMap<&str, &ReliabilityTask> = BTreeMap::new();
         for task in tasks {
             if by_task.insert(task.task_id.as_str(), task).is_some() {
@@ -989,19 +1266,27 @@ impl ReliabilityRunner {
         }
         let mut configs: BTreeMap<&str, &ReliabilityGroupConfig> = BTreeMap::new();
         for group in &self.groups {
+            validate_group_limits(group)?;
             configs.insert(group.group_id.as_str(), group);
         }
         std::fs::create_dir_all(&self.workspace_root).map_err(|error| {
             ReliabilityError::Workspace(format!("{}: {error}", self.workspace_root.display()))
         })?;
+        let run_dir = self.workspace_root.join(unique_run_prefix());
+        std::fs::create_dir_all(&run_dir).map_err(|error| {
+            ReliabilityError::Workspace(format!("{}: {error}", run_dir.display()))
+        })?;
+        let mut created_workspaces: Vec<PathBuf> = Vec::new();
         let mut trials = Vec::new();
         for (group_index, spec) in self.plan.groups.iter().enumerate() {
-            let task = by_task
-                .get(spec.task_id.as_str())
-                .ok_or_else(|| ReliabilityError::MissingTask(spec.task_id.clone()))?;
-            let config = configs
-                .get(spec.group_id.as_str())
-                .ok_or_else(|| ReliabilityError::MissingGroupConfig(spec.group_id.clone()))?;
+            let Some(task) = by_task.get(spec.task_id.as_str()) else {
+                cleanup_workspaces(&created_workspaces, self.keep_workspaces);
+                return Err(ReliabilityError::MissingTask(spec.task_id.clone()));
+            };
+            let Some(config) = configs.get(spec.group_id.as_str()) else {
+                cleanup_workspaces(&created_workspaces, self.keep_workspaces);
+                return Err(ReliabilityError::MissingGroupConfig(spec.group_id.clone()));
+            };
             let fingerprint = config
                 .config_fingerprint
                 .clone()
@@ -1015,10 +1300,9 @@ impl ReliabilityRunner {
                 let mut attempt = 0u32;
                 let result = loop {
                     let workspace = if attempt == 0 {
-                        self.workspace_root.join(&workspace_prefix)
+                        run_dir.join(&workspace_prefix)
                     } else {
-                        self.workspace_root
-                            .join(format!("{workspace_prefix}-attempt-{attempt}"))
+                        run_dir.join(format!("{workspace_prefix}-attempt-{attempt}"))
                     };
                     if workspace.exists() {
                         std::fs::remove_dir_all(&workspace).map_err(|error| {
@@ -1028,6 +1312,7 @@ impl ReliabilityRunner {
                     std::fs::create_dir_all(&workspace).map_err(|error| {
                         ReliabilityError::Workspace(format!("{}: {error}", workspace.display()))
                     })?;
+                    created_workspaces.push(workspace.clone());
                     let trial_spec = TrialSpec {
                         task_id: task.task_id.clone(),
                         input: task.input.clone(),
@@ -1035,12 +1320,13 @@ impl ReliabilityRunner {
                         config_fingerprint: fingerprint.clone(),
                         trial_index,
                         attempt,
-                        workspace,
+                        workspace: workspace.clone(),
                         resource_limits: config.resource_limits.clone(),
                     };
-                    let trial_result = match config.resource_limits.max_duration_ms {
+                    let started = Instant::now();
+                    let agent_result = match config.resource_limits.max_duration_ms {
                         Some(limit_ms) => match tokio::time::timeout(
-                            std::time::Duration::from_millis(limit_ms),
+                            Duration::from_millis(limit_ms),
                             self.agent.run_trial(&trial_spec),
                         )
                         .await
@@ -1050,48 +1336,116 @@ impl ReliabilityRunner {
                         },
                         None => self.agent.run_trial(&trial_spec).await,
                     };
-                    match trial_result {
+                    let attempt_result: Result<TrialResult, String> = match agent_result {
                         Ok(output) => {
                             let score = match output.score {
-                                Some(score) if !(0.0..=1.0).contains(&score) || score.is_nan() => {
+                                Some(score)
+                                    if !(0.0..=1.0).contains(&score) || !score.is_finite() =>
+                                {
+                                    cleanup_workspaces(&created_workspaces, self.keep_workspaces);
                                     return Err(ReliabilityError::InvalidScore(score));
                                 }
                                 other => other,
                             };
-                            let mut result = TrialResult::new(
-                                &task.task_id,
-                                &spec.group_id,
-                                trial_index,
-                                output.passed,
-                            )
-                            .with_retries(attempt)
-                            .with_source(output.source)
-                            .with_resource_limits(config.resource_limits.clone());
-                            if let Some(score) = score {
-                                result = result.with_score(score);
-                            }
                             if let Some(cost) = output.cost_usd {
-                                result = result.with_cost_usd(cost);
+                                if !cost.is_finite() || cost < 0.0 {
+                                    cleanup_workspaces(&created_workspaces, self.keep_workspaces);
+                                    return Err(ReliabilityError::InvalidCost(cost));
+                                }
                             }
-                            if let Some(latency) = output.latency_ms {
-                                result = result.with_latency_ms(latency);
+                            let elapsed_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let latency_ms = output.latency_ms.unwrap_or(elapsed_ms);
+                            match &self.model_judge {
+                                Some(judge) => match judge.judge(task, &output.candidate).await {
+                                    Ok(verdict) => {
+                                        if !verdict.score.is_finite()
+                                            || !(0.0..=1.0).contains(&verdict.score)
+                                        {
+                                            cleanup_workspaces(
+                                                &created_workspaces,
+                                                self.keep_workspaces,
+                                            );
+                                            return Err(ReliabilityError::InvalidScore(
+                                                verdict.score,
+                                            ));
+                                        }
+                                        let (judge_name, version) = judge.identity();
+                                        let mut result = TrialResult::new(
+                                            &task.task_id,
+                                            &spec.group_id,
+                                            trial_index,
+                                            verdict.score >= self.plan.pass_threshold,
+                                        )
+                                        .with_score(verdict.score)
+                                        .with_source(JudgementSource::ModelJudge {
+                                            judge: judge_name,
+                                            version,
+                                        })
+                                        .with_retries(attempt)
+                                        .with_latency_ms(latency_ms)
+                                        .with_resource_limits(config.resource_limits.clone());
+                                        if let Some(rationale) = verdict.rationale {
+                                            result = result.with_judge_rationale(rationale);
+                                        }
+                                        if let Some(cost) = output.cost_usd {
+                                            result = result.with_cost_usd(cost);
+                                        }
+                                        if let Some(trace_ref) = output.trace_ref {
+                                            result = result.with_trace_ref(trace_ref);
+                                        }
+                                        if let Some(fp) = &fingerprint {
+                                            result = result.with_config_fingerprint(fp.clone());
+                                        }
+                                        Ok(result)
+                                    }
+                                    Err(error) => Err(error),
+                                },
+                                None => {
+                                    let mut result = TrialResult::new(
+                                        &task.task_id,
+                                        &spec.group_id,
+                                        trial_index,
+                                        output.passed,
+                                    )
+                                    .with_retries(attempt)
+                                    .with_latency_ms(latency_ms)
+                                    .with_resource_limits(config.resource_limits.clone())
+                                    .with_source(output.source);
+                                    if let Some(score) = score {
+                                        result = result.with_score(score);
+                                    }
+                                    if let Some(cost) = output.cost_usd {
+                                        result = result.with_cost_usd(cost);
+                                    }
+                                    if let Some(trace_ref) = output.trace_ref {
+                                        result = result.with_trace_ref(trace_ref);
+                                    }
+                                    if let Some(fp) = &fingerprint {
+                                        result = result.with_config_fingerprint(fp.clone());
+                                    }
+                                    Ok(result)
+                                }
                             }
-                            if let Some(trace_ref) = output.trace_ref {
-                                result = result.with_trace_ref(trace_ref);
-                            }
-                            if let Some(fingerprint) = &fingerprint {
-                                result = result.with_config_fingerprint(fingerprint.clone());
-                            }
-                            break result;
                         }
+                        Err(error) => Err(error),
+                    };
+                    match attempt_result {
+                        Ok(result) => break result,
                         Err(error) => {
                             if attempt < config.max_retries {
+                                if !self.keep_workspaces {
+                                    let _ = std::fs::remove_dir_all(&workspace);
+                                }
                                 attempt += 1;
                                 continue;
                             }
+                            let elapsed_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                             let mut result =
                                 TrialResult::new(&task.task_id, &spec.group_id, trial_index, false)
                                     .with_retries(attempt)
+                                    .with_latency_ms(elapsed_ms)
                                     .with_resource_limits(config.resource_limits.clone())
                                     .with_infra_error(if attempt == 0 {
                                         error
@@ -1108,6 +1462,7 @@ impl ReliabilityRunner {
                 trials.push(result);
             }
         }
+        cleanup_workspaces(&created_workspaces, self.keep_workspaces);
         aggregate_reliability(&self.plan, &trials)
     }
 }
@@ -1365,7 +1720,9 @@ mod tests {
             transient_failure: Some(("baseline", 0)),
         });
         let dir = tempfile::tempdir().unwrap();
-        let runner = ReliabilityRunner::new(plan, groups, agent.clone(), dir.path()).unwrap();
+        let runner = ReliabilityRunner::new(plan, groups, agent.clone(), dir.path())
+            .unwrap()
+            .with_keep_workspaces(true);
         let tasks = vec![ReliabilityTask::new("t1", "solve the task")];
         let report = runner.run(&tasks).await.unwrap();
 
@@ -1409,13 +1766,14 @@ mod tests {
         assert_eq!(seen.len(), 5);
         let unique: BTreeSet<&PathBuf> = seen.iter().collect();
         assert_eq!(unique.len(), 5);
-        for workspace in unique {
+        for workspace in &unique {
             let marker = std::fs::read_to_string(workspace.join("marker.txt")).unwrap();
             assert!(!marker.is_empty());
             assert_eq!(std::fs::read_dir(workspace).unwrap().count(), 1);
         }
-        assert!(cleanup_trial_workspace(&dir.path().join("0-t1-baseline-trial-0")).is_ok());
-        assert!(!dir.path().join("0-t1-baseline-trial-0").exists());
+        let first = (*unique.iter().next().unwrap()).clone();
+        assert!(cleanup_trial_workspace(&first).is_ok());
+        assert!(!first.exists());
     }
 
     struct AlwaysFailingAgent;
@@ -1611,5 +1969,326 @@ mod tests {
             .unwrap();
         assert_eq!(report.pass_at_k, Some(1.0));
         assert!(report.trials[0].infra_error.is_none());
+    }
+    #[tokio::test]
+    async fn runner_cleans_up_trial_workspaces_by_default() {
+        let plan = ReliabilityPlan::new(2, vec![TaskGroupSpec::new("t1", "baseline")]).unwrap();
+        let groups = vec![ReliabilityGroupConfig::new("baseline").with_max_retries(1)];
+        let agent = Arc::new(IsolatedAgent {
+            workspaces: std::sync::Mutex::new(Vec::new()),
+            transient_failure: Some(("baseline", 0)),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(plan, groups, agent.clone(), dir.path()).unwrap();
+        runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        let seen = agent.workspaces.lock().unwrap();
+        assert!(!seen.is_empty());
+        for workspace in seen.iter() {
+            assert!(
+                !workspace.exists(),
+                "workspace should be cleaned: {workspace:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_runners_share_root_without_colliding_workspaces() {
+        let make_runner = |agent: Arc<IsolatedAgent>, root: &Path| {
+            let plan = ReliabilityPlan::new(
+                2,
+                vec![
+                    TaskGroupSpec::new("t1", "baseline"),
+                    TaskGroupSpec::new("t1", "candidate"),
+                ],
+            )
+            .unwrap();
+            let groups = vec![
+                ReliabilityGroupConfig::new("baseline"),
+                ReliabilityGroupConfig::new("candidate"),
+            ];
+            ReliabilityRunner::new(plan, groups, agent, root)
+                .unwrap()
+                .with_keep_workspaces(true)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let agent_a = Arc::new(IsolatedAgent {
+            workspaces: std::sync::Mutex::new(Vec::new()),
+            transient_failure: None,
+        });
+        let agent_b = Arc::new(IsolatedAgent {
+            workspaces: std::sync::Mutex::new(Vec::new()),
+            transient_failure: None,
+        });
+        let runner_a = make_runner(agent_a.clone(), dir.path());
+        let runner_b = make_runner(agent_b.clone(), dir.path());
+        let tasks = vec![ReliabilityTask::new("t1", "task")];
+        let (report_a, report_b) = tokio::join!(runner_a.run(&tasks), runner_b.run(&tasks));
+        assert!(report_a.is_ok());
+        assert!(report_b.is_ok());
+        let seen_a = agent_a.workspaces.lock().unwrap().clone();
+        let seen_b = agent_b.workspaces.lock().unwrap().clone();
+        let set_a: BTreeSet<&PathBuf> = seen_a.iter().collect();
+        let set_b: BTreeSet<&PathBuf> = seen_b.iter().collect();
+        assert!(
+            set_a.is_disjoint(&set_b),
+            "runners must not share trial workspaces"
+        );
+        for workspace in seen_a.iter().chain(seen_b.iter()) {
+            assert!(workspace.join("marker.txt").is_file());
+        }
+    }
+
+    #[test]
+    fn struct_literal_invalid_plans_are_rejected_by_aggregate_and_runner() {
+        let duplicate = ReliabilityPlan {
+            k: 1,
+            pass_threshold: 1.0,
+            groups: vec![TaskGroupSpec::new("t1", "g"), TaskGroupSpec::new("t1", "g")],
+        };
+        assert!(matches!(
+            aggregate_reliability(&duplicate, &[]),
+            Err(ReliabilityError::DuplicateGroup)
+        ));
+        let bad_threshold = ReliabilityPlan {
+            k: 1,
+            pass_threshold: f64::NAN,
+            groups: vec![TaskGroupSpec::new("t1", "g")],
+        };
+        assert!(matches!(
+            aggregate_reliability(&bad_threshold, &[]),
+            Err(ReliabilityError::InvalidThreshold(_))
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let error = ReliabilityRunner::new(
+            duplicate,
+            vec![ReliabilityGroupConfig::new("g")],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(error, ReliabilityError::DuplicateGroup));
+        let error = ReliabilityRunner::new(
+            bad_threshold,
+            vec![ReliabilityGroupConfig::new("g")],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(error, ReliabilityError::InvalidThreshold(_)));
+    }
+
+    #[test]
+    fn aggregate_rejects_invalid_cost_and_handles_extreme_latency() {
+        let plan = plan(2, &["task"]);
+        let bad_cost = vec![
+            TrialResult::new("task", "baseline", 0, true).with_cost_usd(f64::NAN),
+            TrialResult::new("task", "baseline", 1, true),
+        ];
+        assert!(matches!(
+            aggregate_reliability(&plan, &bad_cost),
+            Err(ReliabilityError::InvalidCost(_))
+        ));
+        let negative = vec![
+            TrialResult::new("task", "baseline", 0, true).with_cost_usd(-0.1),
+            TrialResult::new("task", "baseline", 1, true),
+        ];
+        assert!(matches!(
+            aggregate_reliability(&plan, &negative),
+            Err(ReliabilityError::InvalidCost(_))
+        ));
+        let extreme = vec![
+            TrialResult::new("task", "baseline", 0, true).with_latency_ms(u64::MAX),
+            TrialResult::new("task", "baseline", 1, true).with_latency_ms(u64::MAX),
+        ];
+        let report = aggregate_reliability(&plan, &extreme).unwrap();
+        assert_eq!(report.mean_latency_ms, Some(u64::MAX));
+    }
+
+    #[test]
+    fn partial_score_primary_mean_uses_complete_groups_only() {
+        let plan = ReliabilityPlan::new(
+            2,
+            vec![
+                TaskGroupSpec::new("complete", "baseline"),
+                TaskGroupSpec::new("incomplete", "baseline"),
+            ],
+        )
+        .unwrap();
+        let trials = vec![
+            TrialResult::new("complete", "baseline", 0, true).with_score(0.5),
+            TrialResult::new("complete", "baseline", 1, false).with_score(0.7),
+            TrialResult::new("incomplete", "baseline", 0, true).with_score(0.9),
+        ];
+        let report = aggregate_reliability(&plan, &trials).unwrap();
+        assert!((report.mean_partial_score.unwrap() - 0.6).abs() < 1e-9);
+        assert!((report.mean_partial_score_all.unwrap() - 0.7).abs() < 1e-9);
+        assert!(report
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("mean_partial_score uses complete groups only")));
+    }
+
+    #[test]
+    fn config_fingerprint_mismatch_is_reported() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let mut plan_with_fp = plan.clone();
+        plan_with_fp.groups[0].config_fingerprint = Some("cfg-a".to_string());
+        let wrong = vec![TrialResult::new("t1", "g", 0, true).with_config_fingerprint("cfg-b")];
+        assert!(matches!(
+            aggregate_reliability(&plan_with_fp, &wrong),
+            Err(ReliabilityError::ConfigFingerprintMismatch { .. })
+        ));
+        let missing = vec![TrialResult::new("t1", "g", 0, true)];
+        assert!(matches!(
+            aggregate_reliability(&plan_with_fp, &missing),
+            Err(ReliabilityError::ConfigFingerprintMismatch { .. })
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan_fp = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        plan_fp.groups[0].config_fingerprint = Some("plan-fp".to_string());
+        let error = ReliabilityRunner::new(
+            plan_fp,
+            vec![ReliabilityGroupConfig::new("g").with_config_fingerprint("config-fp")],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error,
+            ReliabilityError::ConflictingConfigFingerprint { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn runner_rejects_zero_concurrency_and_cleans_timeout_workspaces() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let error = ReliabilityRunner::new(
+            plan.clone(),
+            vec![ReliabilityGroupConfig::new("g")
+                .with_resource_limits(TrialResourceLimits::new().with_max_concurrency(0))],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(error, ReliabilityError::InvalidResourceLimits(_)));
+
+        struct TimeoutAgent {
+            workspaces: std::sync::Mutex<Vec<PathBuf>>,
+        }
+        #[async_trait]
+        impl ReliabilityAgent for TimeoutAgent {
+            async fn run_trial(&self, spec: &TrialSpec) -> Result<TrialRunOutput, String> {
+                self.workspaces.lock().unwrap().push(spec.workspace.clone());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(TrialRunOutput::new(true))
+            }
+        }
+        let agent = Arc::new(TimeoutAgent {
+            workspaces: std::sync::Mutex::new(Vec::new()),
+        });
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")
+                .with_resource_limits(TrialResourceLimits::new().with_max_duration_ms(10))
+                .with_max_retries(1)],
+            agent.clone(),
+            dir.path(),
+        )
+        .unwrap();
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        let trial = &report.trials[0];
+        assert!(trial
+            .infra_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"));
+        assert_eq!(trial.retries, 1);
+        assert!(trial.latency_ms.is_some());
+        for workspace in agent.workspaces.lock().unwrap().iter() {
+            assert!(!workspace.exists(), "timeout workspace should be cleaned");
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_can_use_model_judge_and_records_judge_source_and_rationale() {
+        use crate::verifier::{ScoreSource, VerificationScore, Verifier};
+        use crate::EvalError;
+
+        struct FixedVerifier;
+        #[async_trait]
+        impl Verifier for FixedVerifier {
+            async fn verify(
+                &self,
+                _task: &str,
+                candidate: &str,
+            ) -> Result<VerificationScore, EvalError> {
+                let normalized = if candidate.contains("good") { 0.9 } else { 0.2 };
+                Ok(VerificationScore {
+                    score: normalized * 10.0,
+                    max_score: 10.0,
+                    confidence: 0.5,
+                    source: ScoreSource::Judge,
+                })
+            }
+        }
+        struct GoodAgent;
+        #[async_trait]
+        impl ReliabilityAgent for GoodAgent {
+            async fn run_trial(&self, _spec: &TrialSpec) -> Result<TrialRunOutput, String> {
+                Ok(TrialRunOutput::new(false)
+                    .with_candidate("good answer")
+                    .with_latency_ms(5))
+            }
+        }
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")])
+            .unwrap()
+            .with_pass_threshold(0.8)
+            .unwrap();
+        let judge = Arc::new(VerifierModelJudge::new(
+            "fixed-judge",
+            "v1",
+            Arc::new(FixedVerifier),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")],
+            Arc::new(GoodAgent),
+            dir.path(),
+        )
+        .unwrap()
+        .with_model_judge(judge);
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "solve")])
+            .await
+            .unwrap();
+        let trial = &report.trials[0];
+        assert!(
+            trial.passed,
+            "model judge score 0.9 must pass threshold 0.8"
+        );
+        assert_eq!(trial.score, Some(0.9));
+        assert!(matches!(
+            &trial.source,
+            JudgementSource::ModelJudge { judge, version }
+                if judge == "fixed-judge" && version == "v1"
+        ));
+        assert!(trial
+            .judge_rationale
+            .as_deref()
+            .unwrap_or("")
+            .contains("verifier raw=9"));
+        assert_eq!(report.pass_at_k, Some(1.0));
     }
 }

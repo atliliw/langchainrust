@@ -12,6 +12,7 @@ use super::{
 };
 use crate::approval::{ApprovalDecision, ApprovalHandler};
 use crate::cache::ResponseCache;
+use crate::governance::ToolGovernor;
 use crate::hooks::{AgentHook, HookError};
 use crate::metrics::AgentMetrics;
 use crate::policy::ToolPolicy;
@@ -19,6 +20,7 @@ use crate::resume::{scoped_journal_key, JournalObservation, PendingApproval, Res
 use crate::types::{AgentAction, AgentOutput, AgentStep, ToolInput};
 use lc_callbacks::{semconv::GEN_AI_OPERATION_NAME, CallbackManager, RunTree, RunType};
 use lc_core::cost::{CostTracker, CostType};
+use lc_core::identity::Principal;
 use lc_core::observability::{MetricsSink, ObsEvent, RunEvent};
 use lc_core::runnables::{
     RunnableConfig, RUN_META_COST_SCOPE, RUN_META_PARENT_RUN_ID, RUN_META_TRACE_ID,
@@ -297,6 +299,12 @@ pub struct AgentExecutor {
     /// Approval gate (§4.2): async approval before each tool execution. `None` = no
     /// interception (default off).
     pub(crate) approval: Option<Arc<dyn ApprovalHandler>>,
+    /// Optional tool-dispatch governance check (0.37.0 F04). `None` = disabled
+    /// (legacy behavior). When set, every actual tool dispatch is authorized
+    /// after hooks/approval and before execution.
+    pub(crate) tool_governor: Option<Arc<dyn ToolGovernor>>,
+    /// Authenticated principal forwarded to [`ToolGovernor`] requests.
+    pub(crate) governance_principal: Option<Principal>,
     /// Maximum time to wait for an approval decision. `None` = wait forever
     /// (pre-existing behavior). A timeout surfaces as a hard
     /// [`AgentError::Other`] instead of parking the run indefinitely.
@@ -566,6 +574,8 @@ impl AgentExecutor {
             cache_namespace: format!("exec-{}", CACHE_NS.fetch_add(1, Ordering::SeqCst)),
             tool_policy: None,
             approval: None,
+            tool_governor: None,
+            governance_principal: None,
             approval_timeout: None,
             cancellation_token: None,
             budget: None,
@@ -631,6 +641,8 @@ impl AgentExecutor {
             cache_namespace: self.cache_namespace.clone(),
             tool_policy: self.tool_policy.clone(),
             approval: self.approval.clone(),
+            tool_governor: self.tool_governor.clone(),
+            governance_principal: self.governance_principal.clone(),
             approval_timeout: self.approval_timeout,
             cancellation_token: self.cancellation_token.clone(),
             budget: self.budget.clone(),
@@ -844,6 +856,24 @@ impl AgentExecutor {
     /// ```
     pub fn with_approval(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
         self.approval = Some(handler);
+        self
+    }
+
+    /// Enables host tool-dispatch governance (0.37.0 F04).
+    ///
+    /// The existing [`ApprovalHandler`] still collects human decisions; the
+    /// governor additionally validates the final tool name/arguments (dynamic
+    /// approval, policy, resource version and credentials) immediately before
+    /// execution on invoke, stream, recovery, parallel and child paths.
+    /// `None` (default) keeps legacy behavior unchanged.
+    pub fn with_tool_governor(mut self, governor: Arc<dyn ToolGovernor>) -> Self {
+        self.tool_governor = Some(governor);
+        self
+    }
+
+    /// Sets the authenticated principal forwarded to the tool governor.
+    pub fn with_governance_principal(mut self, principal: Principal) -> Self {
+        self.governance_principal = Some(principal);
         self
     }
 
@@ -3636,6 +3666,8 @@ impl AgentExecutor {
             cache_namespace: self.cache_namespace.clone(),
             tool_policy: self.tool_policy.clone(),
             approval: self.approval.clone(),
+            tool_governor: self.tool_governor.clone(),
+            governance_principal: self.governance_principal.clone(),
             approval_timeout: self.approval_timeout,
             cancellation_token: self.cancellation_token.clone(),
             budget: self.budget.clone(),

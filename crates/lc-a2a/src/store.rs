@@ -47,6 +47,11 @@ pub struct StoredTask {
     /// silently falling back to the default chain. The protocol-visible task
     /// does not expose it.
     pub skill_id: Option<String>,
+    /// Client-chosen subscription id from `tasks/sendSubscribe` (`params.id`).
+    ///
+    /// Kept so reconnect/resubscribe and notification routing can retain the
+    /// original subscription handle even when a separate `contextId` is set.
+    pub subscription_id: Option<String>,
     /// When the task was created.
     pub created_at: Instant,
     /// When the task was last modified.
@@ -63,9 +68,16 @@ impl StoredTask {
             error: None,
             trace_id: None,
             skill_id: None,
+            subscription_id: None,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    /// Attach the client subscription id from `tasks/sendSubscribe`.
+    pub fn with_subscription_id(mut self, subscription_id: Option<impl Into<String>>) -> Self {
+        self.subscription_id = subscription_id.map(Into::into);
+        self
     }
 
     /// Attach the trace id that created this task (P1-5).
@@ -131,10 +143,19 @@ pub trait TaskStore: Send + Sync {
         match self.get(task_id).await? {
             Some(current) => {
                 let claimable = match &current.task.owner {
-                    // Owned: the re-run caller must be the same owner.
-                    Some(actual) => update.task.owner.as_deref() == Some(actual.as_str()),
+                    // Owned: the re-run caller must be the same owner (and
+                    // tenant when the existing task is tenant-scoped).
+                    Some(actual) => {
+                        update.task.owner.as_deref() == Some(actual.as_str())
+                            && match &current.task.tenant_id {
+                                Some(tenant) => {
+                                    update.task.tenant_id.as_deref() == Some(tenant.as_str())
+                                }
+                                None => true,
+                            }
+                    }
                     // Open task: any caller may re-run.
-                    None => true,
+                    None => current.task.tenant_id.is_none(),
                 };
                 if claimable {
                     self.upsert(update).await?;
@@ -291,11 +312,19 @@ impl TaskStore for InMemoryTaskStore {
         // our `get` and our `upsert` (F4 TOCTOU close — mirrors `caller_owns`).
         let mut guard = self.inner.write().await;
         let claimable = match guard.get(task_id) {
-            // Owned task: the re-run caller must be the same owner.
+            // Owned task: the re-run caller must be the same owner (and tenant).
             Some(current) => match &current.task.owner {
-                Some(actual) => update.task.owner.as_deref() == Some(actual.as_str()),
-                // Open task: any caller may re-run.
-                None => true,
+                Some(actual) => {
+                    update.task.owner.as_deref() == Some(actual.as_str())
+                        && match &current.task.tenant_id {
+                            Some(tenant) => {
+                                update.task.tenant_id.as_deref() == Some(tenant.as_str())
+                            }
+                            None => true,
+                        }
+                }
+                // Open task: only a tenant-less legacy task is claimable.
+                None => current.task.tenant_id.is_none(),
             },
             // Absent: freely create.
             None => true,
@@ -548,6 +577,8 @@ struct PersistedTask {
     trace_id: Option<String>,
     #[serde(default)]
     skill_id: Option<String>,
+    #[serde(default)]
+    subscription_id: Option<String>,
     created_at_unix_ms: u64,
     updated_at_unix_ms: u64,
 }
@@ -560,6 +591,7 @@ impl PersistedTask {
             error: stored.error.clone(),
             trace_id: stored.trace_id.clone(),
             skill_id: stored.skill_id.clone(),
+            subscription_id: stored.subscription_id.clone(),
             created_at_unix_ms: instant_to_unix_ms(stored.created_at),
             updated_at_unix_ms: instant_to_unix_ms(stored.updated_at),
         }
@@ -572,6 +604,7 @@ impl PersistedTask {
             error: self.error,
             trace_id: self.trace_id,
             skill_id: self.skill_id,
+            subscription_id: self.subscription_id,
             created_at: instant_from_unix_ms(self.created_at_unix_ms),
             updated_at: instant_from_unix_ms(self.updated_at_unix_ms),
         }
@@ -632,8 +665,16 @@ impl TaskStore for FileTaskStore {
         self.run_locked(task_id.to_string(), move |root| {
             let claimable = match read_snapshot(root, &id)? {
                 Some(current) => match &current.task.owner {
-                    Some(actual) => update.task.owner.as_deref() == Some(actual.as_str()),
-                    None => true,
+                    Some(actual) => {
+                        update.task.owner.as_deref() == Some(actual.as_str())
+                            && match &current.task.tenant_id {
+                                Some(tenant) => {
+                                    update.task.tenant_id.as_deref() == Some(tenant.as_str())
+                                }
+                                None => true,
+                            }
+                    }
+                    None => current.task.tenant_id.is_none(),
                 },
                 None => true,
             };

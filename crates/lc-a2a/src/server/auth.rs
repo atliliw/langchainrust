@@ -18,26 +18,82 @@ use crate::client::signing::constant_time_eq;
 /// A security identity the server assigns to an authenticated caller.
 ///
 /// Backs owner-based task authorization (P1-4) and per-principal SSE
-/// notification filtering.
+/// notification filtering. New multi-tenant integrations should map bearer
+/// tokens to [`lc_core::Principal`] and register them with
+/// [`super::A2AServer::with_auth_principal`]; the legacy owner-only constructors
+/// keep `tenant_id = None`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Principal(pub String);
+pub struct Principal {
+    owner: String,
+    tenant_id: Option<String>,
+}
 
 impl Principal {
-    /// The principal as a string.
+    /// Creates a legacy owner-only principal (single-tenant).
+    pub fn from_owner(owner: impl Into<String>) -> Self {
+        Self {
+            owner: owner.into(),
+            tenant_id: None,
+        }
+    }
+
+    /// Attaches a tenant id.
+    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant_id.into());
+        self
+    }
+
+    /// The owner/subject as a string.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.owner
+    }
+
+    /// The tenant id, when this principal came from a multi-tenant identity.
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
+
+    /// Converts from the shared `lc_core` principal model.
+    pub fn from_core(principal: &lc_core::Principal) -> Self {
+        Self {
+            owner: principal.subject.clone(),
+            tenant_id: Some(principal.tenant_id.clone()),
+        }
+    }
+
+    /// Converts into the shared `lc_core` principal model (legacy principals
+    /// without a tenant use `"default"` as the tenant).
+    pub fn to_core(&self) -> lc_core::Principal {
+        lc_core::Principal::new(
+            self.tenant_id
+                .clone()
+                .unwrap_or_else(|| "default".to_string()),
+            self.owner.clone(),
+        )
     }
 }
 
 impl From<String> for Principal {
     fn from(s: String) -> Self {
-        Principal(s)
+        Self::from_owner(s)
     }
 }
 
 impl From<&str> for Principal {
     fn from(s: &str) -> Self {
-        Principal(s.to_string())
+        Self::from_owner(s)
+    }
+}
+
+impl From<lc_core::Principal> for Principal {
+    fn from(principal: lc_core::Principal) -> Self {
+        Self::from_core(&principal)
+    }
+}
+
+impl From<Principal> for lc_core::Principal {
+    fn from(principal: Principal) -> Self {
+        principal.to_core()
     }
 }
 
@@ -81,7 +137,7 @@ pub trait Authenticator: Send + Sync {
 #[derive(Debug, Default)]
 pub struct StaticBearer {
     expected: Option<String>,
-    identities: HashMap<String, String>,
+    identities: HashMap<String, Principal>,
 }
 
 impl StaticBearer {
@@ -96,9 +152,16 @@ impl StaticBearer {
         self
     }
 
-    /// Bind a token to a principal it names.
+    /// Bind a token to a legacy owner-only principal.
     pub fn with_identity(mut self, token: impl Into<String>, principal: impl Into<String>) -> Self {
-        self.identities.insert(token.into(), principal.into());
+        self.identities
+            .insert(token.into(), Principal::from_owner(principal.into()));
+        self
+    }
+
+    /// Bind a token to a tenant-aware principal.
+    pub fn with_principal(mut self, token: impl Into<String>, principal: Principal) -> Self {
+        self.identities.insert(token.into(), principal);
         self
     }
 
@@ -113,7 +176,7 @@ impl Authenticator for StaticBearer {
         // Identity-bound tokens name the principal directly.
         if let Some(token) = bearer {
             if let Some(principal) = self.identities.get(token) {
-                return Ok(Some(Principal(principal.clone())));
+                return Ok(Some(principal.clone()));
             }
         }
         if let Some(expected) = &self.expected {

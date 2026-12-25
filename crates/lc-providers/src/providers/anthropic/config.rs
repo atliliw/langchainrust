@@ -130,6 +130,10 @@ pub struct AnthropicConfig {
     /// has no `name`/`strict` fields, so those are dropped. `None` (default)
     /// sends no constraint.
     pub json_schema: Option<JsonSchemaOutput>,
+    /// Optional request-time credential resolver (0.37.0 F04). When set, the
+    /// auth layer resolves a short-lived credential for `"anthropic"` instead
+    /// of using `api_key`.
+    pub credential_resolver: Option<Arc<dyn crate::credential_auth::CredentialResolver>>,
     /// Declared model capabilities.
     pub capabilities: Option<ModelCapabilities>,
     /// Fallback policy for unsupported declared capabilities.
@@ -164,6 +168,10 @@ impl std::fmt::Debug for AnthropicConfig {
                 "capability_observer",
                 &self.capability_observer.as_ref().map(|_| "<observer>"),
             )
+            .field(
+                "credential_resolver",
+                &self.credential_resolver.as_ref().map(|_| "<resolver>"),
+            )
             .finish()
     }
 }
@@ -188,6 +196,7 @@ impl Default for AnthropicConfig {
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
             capability_observer: None,
+            credential_resolver: None,
         }
     }
 }
@@ -341,6 +350,15 @@ impl AnthropicConfig {
     /// Attaches an observer for capability decisions.
     pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
         self.capability_observer = Some(observer);
+        self
+    }
+
+    /// Attaches a request-time credential resolver (0.37.0 F04).
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: Arc<dyn crate::credential_auth::CredentialResolver>,
+    ) -> Self {
+        self.credential_resolver = Some(resolver);
         self
     }
 

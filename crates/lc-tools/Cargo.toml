@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 lc-core = { path = "../lc-core", version = "0.36.0" }
+lc-mcp = { path = "../lc-mcp", version = "0.36.0", default-features = false }
 lc-tools-derive = { path = "../lc-tools-derive", version = "0.36.0" }
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
@@ -22,6 +23,7 @@ chrono = { version = "0.4", features = ["serde"] }
 hmac = "0.12"
 sha2 = "0.10"
 thiserror = "2.0"
+fs4 = "1.1"
 serde_yaml = "0.9"
 url = "2"
 urlencoding = "2"

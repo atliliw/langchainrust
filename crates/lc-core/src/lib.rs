@@ -15,6 +15,8 @@ pub mod cache;
 pub mod cost;
 pub mod crypto;
 pub mod http;
+/// Shared authenticated principal and run ownership (0.37.0).
+pub mod identity;
 pub mod json_parse;
 pub mod judge;
 pub mod language_models;
@@ -61,6 +63,7 @@ pub use http::{
     normalize_base_url, ApiError, BoundedResponse, HttpClient, HttpClientBuilder, HttpError,
     Profile, RequestOptions, RetryPolicy, SseStream, TransportRetryMode,
 };
+pub use identity::{Principal, RunOwnership};
 
 pub use language_models::{
     predict_tools, BaseChatModel, BaseLanguageModel, MultimodalError, MultimodalModel,

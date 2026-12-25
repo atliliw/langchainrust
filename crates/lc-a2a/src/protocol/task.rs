@@ -77,6 +77,7 @@ impl TaskStatus {
                 | (Working, Completed)
                 | (Working, Failed)
                 | (Working, InputRequired)
+                | (Working, AuthRequired)
                 | (Working, Cancelled)
                 | (Working, Expired)
                 | (InputRequired, Working)
@@ -160,6 +161,11 @@ pub struct A2ATask {
     /// Used for ownership authorization: `tasks/get`/`tasks/cancel` from a
     /// different caller are rejected with a `403`-style error.
     pub owner: Option<String>,
+    /// Tenant id bound to the task when multi-tenant principals are used.
+    ///
+    /// Legacy tasks created in single-tenant mode have `None`; a validated
+    /// `lc_core::Principal` stamps both `owner` (subject) and `tenant_id`.
+    pub tenant_id: Option<String>,
     /// Full message history for multi-turn dialogue (P2-2).
     ///
     /// The first element is the initiating message (equal to [`message`](Self::message));
@@ -188,6 +194,7 @@ impl A2ATask {
             message,
             status: TaskStatus::Submitted,
             owner: None,
+            tenant_id: None,
             context_id: None,
             status_message: None,
             status_timestamp: None,
@@ -204,6 +211,19 @@ impl A2ATask {
     /// Set the task owner (P1-4).
     pub fn with_owner(mut self, owner: impl Into<String>) -> Self {
         self.owner = Some(owner.into());
+        self
+    }
+
+    /// Set the task tenant id (multi-tenant principals).
+    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant_id.into());
+        self
+    }
+
+    /// Bind task ownership from the shared `lc_core` principal model.
+    pub fn with_principal(mut self, principal: &lc_core::Principal) -> Self {
+        self.owner = Some(principal.subject.clone());
+        self.tenant_id = Some(principal.tenant_id.clone());
         self
     }
 
@@ -306,6 +326,9 @@ impl Serialize for A2ATask {
         if let Some(owner) = &self.owner {
             map.serialize_entry("owner", owner)?;
         }
+        if let Some(tenant_id) = &self.tenant_id {
+            map.serialize_entry("tenantId", tenant_id)?;
+        }
         map.end()
     }
 }
@@ -339,6 +362,8 @@ struct A2ATaskWire {
     artifacts: Vec<A2AArtifact>,
     #[serde(default)]
     owner: Option<String>,
+    #[serde(default, rename = "tenantId")]
+    tenant_id: Option<String>,
     // Legacy fields (pre-parts, single-message shape).
     #[serde(default)]
     message: Option<A2AMessage>,
@@ -383,6 +408,7 @@ impl<'de> Deserialize<'de> for A2ATask {
             message,
             status,
             owner: wire.owner,
+            tenant_id: wire.tenant_id,
             messages: history,
             context_id: wire.context_id,
             status_message,

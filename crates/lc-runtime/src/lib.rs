@@ -33,10 +33,14 @@
 
 pub mod auth;
 pub mod backend;
+pub mod claims;
 pub mod config;
 pub mod evidence;
 mod file_lock;
 pub mod governance;
+/// 0.37.0: host tool-dispatch governance adapter (F04).
+pub mod governance_dispatch;
+pub mod identity;
 pub mod mcp_tasks;
 pub mod metrics;
 pub mod operations;
@@ -47,6 +51,10 @@ pub mod session;
 pub mod trace;
 
 pub use backend::ModelBackend;
+pub use claims::{
+    ClaimError, ClaimOutcome, ClaimRecord, ClaimStatus, ClaimStore, FileClaimStore,
+    MemoryClaimStore, DEFAULT_CLAIM_TTL_MS,
+};
 pub use config::RuntimeConfig;
 pub use evidence::{
     CheckStatus, EvidenceCheck, EvidenceConclusion, EvidenceReport, EvidenceReportStore,
@@ -57,9 +65,16 @@ pub use governance::{
     ApprovalVerdict, CredentialBroker, CredentialError, CredentialReference, CredentialResolver,
     DynamicApprovals, ExecutionPolicy, FileApprovalStore, MemoryApprovalStore, ResolvedCredential,
 };
+pub use governance_dispatch::{
+    GovernedExecutorConfig, GovernedToolClass, RuntimeToolGovernor, ToolCredentialProvider,
+    ToolGovernanceRule,
+};
+pub use identity::{IdentityConfig, RUN_OWNERSHIP_EVENT};
+pub use lc_core::{Principal, RunOwnership};
 pub use mcp_tasks::{
-    FileMcpTaskStore, McpInputRequest, McpRemoteTask, McpTaskBinding, McpTaskClient,
-    McpTaskCoordinator, McpTaskError, McpTaskState, McpTaskStore, MemoryMcpTaskStore,
+    FileMcpTaskStore, HttpMcpTaskClient, McpInFlightClaim, McpInputRequest, McpRemoteTask,
+    McpTaskBinding, McpTaskClient, McpTaskCoordinator, McpTaskError, McpTaskState, McpTaskStore,
+    MemoryMcpTaskStore,
 };
 pub use operations::{
     resolve_host_decision, FileRemoteOperationStore, MemoryRemoteOperationStore, OperationOwner,

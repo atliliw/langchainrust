@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use lc_core::model_registry::{Capability, ModelCapabilities, ModelRegistry};
 use serde::{Deserialize, Serialize};
 
-use crate::capabilities::apply_provider_defaults;
+use crate::capabilities::{apply_provider_defaults, normalize_provider};
 
 /// Reasoning effort requested for a role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +90,10 @@ pub struct RolePolicy {
     pub required_options: Vec<RequestOption>,
     /// Capabilities the model must declare (tools, vision, structured output).
     pub required_capabilities: Vec<Capability>,
+    /// Whether unsupported *optional* requested options may degrade to an
+    /// explicit recorded fallback. `false` makes every unsupported requested
+    /// option an error.
+    pub allow_option_fallback: bool,
 }
 
 impl RolePolicy {
@@ -110,6 +114,7 @@ impl RolePolicy {
             max_output_tokens: None,
             required_options: Vec::new(),
             required_capabilities: Vec::new(),
+            allow_option_fallback: true,
         }
     }
 
@@ -144,8 +149,19 @@ impl RolePolicy {
     }
 
     /// Marks request options as required.
+    ///
+    /// A required option must also be requested by the policy (for example
+    /// `RequestOption::PromptCache` requires `with_prompt_cache(true)`);
+    /// otherwise selection fails instead of silently leaving the option off.
     pub fn require_options(mut self, options: &[RequestOption]) -> Self {
         self.required_options = options.to_vec();
+        self
+    }
+
+    /// Allows or forbids optional fallback for unsupported requested options.
+    /// With `false`, an unsupported requested option is an error.
+    pub fn with_option_fallback(mut self, allow: bool) -> Self {
+        self.allow_option_fallback = allow;
         self
     }
 
@@ -275,7 +291,8 @@ impl BillingBasis {
         let cached_tokens = cached_input_tokens.min(input_tokens);
         let cached = cached_tokens as f64 * self.cached_input_per_million.unwrap_or(input);
         let regular_input = (input_tokens - cached_tokens) as f64 * input;
-        Some((regular_input + cached + output_tokens as f64 * output) / 1_000_000.0)
+        let total = (regular_input + cached + output_tokens as f64 * output) / 1_000_000.0;
+        total.is_finite().then_some(total)
     }
 }
 
@@ -372,22 +389,32 @@ pub enum RoleSelectionError {
         /// Requested value.
         requested: String,
     },
-}
-
-fn normalized_provider(provider: &str) -> String {
-    provider.trim().to_ascii_lowercase().replace('_', "-")
+    /// A required option was not actually requested by the policy.
+    #[error("required option '{0}' was not requested by the role policy")]
+    RequiredOptionNotRequested(String),
+    /// An apply helper was called with a selection resolved for another provider.
+    #[error("selection provider '{selection_provider}' does not match target provider '{target_provider}'")]
+    ProviderMismatch {
+        /// Provider in the selection.
+        selection_provider: String,
+        /// Provider of the config being modified.
+        target_provider: String,
+    },
 }
 
 /// Providers whose request builder actually sends a reasoning-effort value.
+///
+/// Only providers with an explicit request contract and message-level tests
+/// are listed. Fast mode has no provider mapping yet.
 fn provider_supports_reasoning_effort(provider: &str) -> bool {
-    matches!(normalized_provider(provider).as_str(), "openai")
+    matches!(normalize_provider(provider).as_str(), "openai")
 }
 
 /// Providers whose request builder actually maps provider-side prompt caching.
 fn provider_supports_prompt_cache(provider: &str) -> bool {
     matches!(
-        normalized_provider(provider).as_str(),
-        "openai" | "anthropic"
+        normalize_provider(provider).as_str(),
+        "openai" | "anthropic" | "bedrock"
     )
 }
 
@@ -398,11 +425,22 @@ fn provider_supports_fast_mode(_provider: &str) -> bool {
     false
 }
 
-/// Resolves a role's model and request options against declared provider
-/// capabilities and records the billing basis.
+/// Resolves a role's model and request options against the built-in provider
+/// capability defaults and records the billing basis.
 pub fn select_role_model(
     policy: &RolePolicy,
     billing: &BillingBasis,
+) -> Result<RoleSelection, RoleSelectionError> {
+    let registry = apply_provider_defaults(ModelRegistry::new());
+    select_role_model_with_registry(policy, billing, &registry)
+}
+
+/// Resolves a role's model and request options against a caller-supplied
+/// capability registry (for example a catalog with per-model overrides).
+pub fn select_role_model_with_registry(
+    policy: &RolePolicy,
+    billing: &BillingBasis,
+    registry: &ModelRegistry,
 ) -> Result<RoleSelection, RoleSelectionError> {
     if policy.role.trim().is_empty()
         || policy.provider.trim().is_empty()
@@ -418,12 +456,8 @@ pub fn select_role_model(
             policy.budget_usd.unwrap_or_default(),
         ));
     }
-    let registry = apply_provider_defaults(ModelRegistry::new());
-    let check = registry.check(
-        &policy.provider,
-        &policy.model,
-        &policy.required_capabilities,
-    );
+    let normalized = normalize_provider(&policy.provider);
+    let check = registry.check(&normalized, &policy.model, &policy.required_capabilities);
     if let Some(missing) = check.missing.first() {
         return Err(RoleSelectionError::UnsupportedCapability {
             provider: policy.provider.clone(),
@@ -434,9 +468,22 @@ pub fn select_role_model(
     let declared = check.declared;
     let capabilities: ModelCapabilities = check.capabilities;
 
-    // Unknown providers declare nothing except streaming, so requested options
-    // are treated as unsupported rather than assumed. Support also requires a
-    // request builder that actually maps the option.
+    let requested_flags = |option: RequestOption| -> bool {
+        match option {
+            RequestOption::ReasoningEffort => policy.reasoning_effort.is_some(),
+            RequestOption::FastMode => policy.fast_mode,
+            RequestOption::PromptCache => policy.prompt_cache,
+            RequestOption::MaxOutputTokens => policy.max_output_tokens.is_some(),
+        }
+    };
+    for option in &policy.required_options {
+        if !requested_flags(*option) {
+            return Err(RoleSelectionError::RequiredOptionNotRequested(
+                option.label().to_string(),
+            ));
+        }
+    }
+
     let supports_reasoning =
         declared && capabilities.reasoning && provider_supports_reasoning_effort(&policy.provider);
     let supports_prompt_cache =
@@ -455,7 +502,8 @@ pub fn select_role_model(
                       requested: bool,
                       supported: bool,
                       requested_label: String,
-                      applied_label: String|
+                      applied_label: String,
+                      reason: String|
      -> Result<(), RoleSelectionError> {
         if !requested {
             return Ok(());
@@ -463,7 +511,7 @@ pub fn select_role_model(
         if supported {
             return Ok(());
         }
-        if policy.required_options.contains(&option) {
+        if policy.required_options.contains(&option) || !policy.allow_option_fallback {
             return Err(RoleSelectionError::UnsupportedRequiredOption {
                 provider: policy.provider.clone(),
                 option: option.label().to_string(),
@@ -474,16 +522,28 @@ pub fn select_role_model(
             option,
             requested: requested_label,
             applied: applied_label,
-            reason: format!(
-                "provider '{}' does not declare support for '{}'",
-                policy.provider,
-                option.label()
-            ),
+            reason,
         });
         Ok(())
     };
 
     let reasoning_requested = policy.reasoning_effort.is_some();
+    let reasoning_reason = if !declared {
+        format!(
+            "provider '{}' has no declared capability contract; reasoning_effort is not supported",
+            policy.provider
+        )
+    } else if !capabilities.reasoning {
+        format!(
+            "provider '{}' does not declare the reasoning capability; reasoning_effort is not supported",
+            policy.provider
+        )
+    } else {
+        format!(
+            "provider '{}' has no request mapping implemented for reasoning_effort",
+            policy.provider
+        )
+    };
     handle(
         RequestOption::ReasoningEffort,
         reasoning_requested,
@@ -492,34 +552,68 @@ pub fn select_role_model(
             .reasoning_effort
             .map_or_else(String::new, |effort| effort.label().to_string()),
         "unset".to_string(),
+        reasoning_reason,
     )?;
     if reasoning_requested && supports_reasoning {
         applied.reasoning_effort = policy.reasoning_effort;
     }
 
+    let fast_reason = if !declared {
+        format!(
+            "provider '{}' has no declared capability contract; fast mode is not supported",
+            policy.provider
+        )
+    } else {
+        format!(
+            "provider '{}' has no request mapping implemented for fast_mode",
+            policy.provider
+        )
+    };
     handle(
         RequestOption::FastMode,
         policy.fast_mode,
         supports_fast_mode,
         "on".to_string(),
         "off".to_string(),
+        fast_reason,
     )?;
     if policy.fast_mode && supports_fast_mode {
         applied.fast_mode = true;
     }
 
+    let prompt_cache_reason = if !declared {
+        format!(
+            "provider '{}' has no declared capability contract; prompt_cache is not supported",
+            policy.provider
+        )
+    } else if !capabilities.prompt_cache {
+        format!(
+            "provider '{}' does not declare the prompt_cache capability; prompt_cache is not supported",
+            policy.provider
+        )
+    } else {
+        format!(
+            "provider '{}' has no request mapping implemented for prompt_cache",
+            policy.provider
+        )
+    };
     handle(
         RequestOption::PromptCache,
         policy.prompt_cache,
         supports_prompt_cache,
         "on".to_string(),
         "off".to_string(),
+        prompt_cache_reason,
     )?;
     if policy.prompt_cache && supports_prompt_cache {
         applied.prompt_cache = true;
     }
 
     let max_requested = policy.max_output_tokens.is_some();
+    let max_reason = format!(
+        "provider '{}' has no declared capability contract; max_output_tokens is not supported",
+        policy.provider
+    );
     handle(
         RequestOption::MaxOutputTokens,
         max_requested,
@@ -528,6 +622,7 @@ pub fn select_role_model(
             .max_output_tokens
             .map_or_else(String::new, |max| max.to_string()),
         "unset".to_string(),
+        max_reason,
     )?;
     if max_requested && supports_max_output {
         applied.max_output_tokens = policy.max_output_tokens;
@@ -546,27 +641,56 @@ pub fn select_role_model(
 
 /// Applies the options actually accepted by the provider to an OpenAI config.
 ///
-/// Only `applied` values are applied; fallbacks are not injected. Fast mode has
-/// no mapping on `OpenAIConfig` and is therefore never applied.
-pub fn apply_to_openai_config(selection: &RoleSelection, config: &mut crate::openai::OpenAIConfig) {
+/// Only `applied` values are applied; fallbacks are not injected. The
+/// selection's provider must normalize to `openai`. Existing, stricter host
+/// configuration is preserved: an existing `reasoning_effort`/`prompt_cache`
+/// is kept, and `max_tokens` takes the smaller cap.
+pub fn apply_to_openai_config(
+    selection: &RoleSelection,
+    config: &mut crate::openai::OpenAIConfig,
+) -> Result<(), RoleSelectionError> {
+    if normalize_provider(&selection.provider) != "openai" {
+        return Err(RoleSelectionError::ProviderMismatch {
+            selection_provider: selection.provider.clone(),
+            target_provider: "openai".to_string(),
+        });
+    }
     if let Some(effort) = selection.applied.reasoning_effort {
-        config.reasoning_effort = Some(effort.label().to_string());
+        if config.reasoning_effort.is_none() {
+            config.reasoning_effort = Some(effort.label().to_string());
+        }
     }
     if let Some(max) = selection.applied.max_output_tokens {
-        config.max_tokens = Some(max as usize);
+        let requested = max as usize;
+        config.max_tokens = Some(
+            config
+                .max_tokens
+                .map_or(requested, |existing| existing.min(requested)),
+        );
     }
     if selection.applied.prompt_cache && config.prompt_cache.is_none() {
         config.prompt_cache = Some(lc_core::PromptCache::new());
     }
+    Ok(())
 }
 
 /// Applies the options actually accepted by the provider to an Anthropic config.
+///
+/// The selection's provider must normalize to `anthropic`; existing stricter
+/// `max_tokens`/prompt-cache configuration is preserved.
 pub fn apply_to_anthropic_config(
     selection: &RoleSelection,
     config: &mut crate::providers::AnthropicConfig,
-) {
+) -> Result<(), RoleSelectionError> {
+    if normalize_provider(&selection.provider) != "anthropic" {
+        return Err(RoleSelectionError::ProviderMismatch {
+            selection_provider: selection.provider.clone(),
+            target_provider: "anthropic".to_string(),
+        });
+    }
     if let Some(max) = selection.applied.max_output_tokens {
-        config.max_tokens = max as usize;
+        let requested = max as usize;
+        config.max_tokens = config.max_tokens.min(requested).max(1);
     }
     if selection.applied.prompt_cache {
         config.prompt_caching = true;
@@ -574,6 +698,7 @@ pub fn apply_to_anthropic_config(
             config.prompt_cache = Some(lc_core::PromptCache::new());
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -640,7 +765,7 @@ mod tests {
             .with_max_output_tokens(1024);
         let selection = select_role_model(&openai_policy, &known_billing()).unwrap();
         let mut openai = crate::openai::OpenAIConfig::new("k");
-        apply_to_openai_config(&selection, &mut openai);
+        apply_to_openai_config(&selection, &mut openai).unwrap();
         assert_eq!(openai.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(openai.max_tokens, Some(1024));
         assert!(openai.prompt_cache.is_some());
@@ -655,7 +780,7 @@ mod tests {
             fallback.option == RequestOption::ReasoningEffort && fallback.applied == "unset"
         }));
         let mut anthropic = crate::providers::AnthropicConfig::new("k");
-        apply_to_anthropic_config(&selection, &mut anthropic);
+        apply_to_anthropic_config(&selection, &mut anthropic).unwrap();
         assert_eq!(anthropic.max_tokens, 512);
         assert!(anthropic.prompt_caching);
         assert!(anthropic.prompt_cache.is_some());
@@ -748,5 +873,160 @@ mod tests {
         let invalid = BillingBasis::catalog("USD", "v1", f64::NAN, 8.0, None);
         assert!(!invalid.is_known());
         assert_eq!(invalid.estimate_cost(1_000_000, 1_000_000, 0), None);
+    }
+
+    #[test]
+    fn provider_aliases_and_case_are_normalized_for_capabilities_and_options() {
+        for alias in ["OpenAI", " openai ", "OPENAI"] {
+            let policy = RolePolicy::new("executor", alias, "gpt-5")
+                .with_reasoning_effort(ReasoningEffort::High)
+                .with_prompt_cache(true)
+                .require_capabilities(&[Capability::Tools]);
+            let selection = select_role_model(&policy, &known_billing()).unwrap();
+            assert_eq!(
+                selection.applied.reasoning_effort,
+                Some(ReasoningEffort::High)
+            );
+            assert!(selection.applied.prompt_cache);
+            assert!(selection.fallbacks.is_empty());
+        }
+        for alias in [
+            "azure-openai",
+            "llama.cpp",
+            "openai_compatible",
+            "openai-compatible",
+        ] {
+            let policy = RolePolicy::new("executor", alias, "m").with_max_output_tokens(128);
+            let selection = select_role_model(&policy, &known_billing()).unwrap();
+            assert_eq!(selection.applied.max_output_tokens, Some(128));
+        }
+        let llama = RolePolicy::new("executor", "llama.cpp", "local")
+            .with_reasoning_effort(ReasoningEffort::Low);
+        let selection = select_role_model(&llama, &known_billing()).unwrap();
+        assert!(selection
+            .fallbacks
+            .iter()
+            .any(|f| f.option == RequestOption::ReasoningEffort
+                && f.reason
+                    .contains("does not declare the reasoning capability")));
+    }
+
+    #[test]
+    fn custom_registry_model_overrides_provider_defaults() {
+        use lc_core::model_registry::ModelInfo;
+        let mut registry = apply_provider_defaults(ModelRegistry::new());
+        registry.register(
+            ModelInfo::new("custom", "no-tools", 128_000, lc_core::ModelPrice::free())
+                .with_capabilities(ModelCapabilities::default()),
+        );
+        // Provider defaults would allow tools for "custom"? Not declared, so
+        // unknown; an exact model entry with tools=false must be honored.
+        let policy = RolePolicy::new("executor", "openai", "gpt-4o")
+            .require_capabilities(&[Capability::Tools]);
+        assert!(select_role_model_with_registry(&policy, &known_billing(), &registry).is_ok());
+        registry.register(
+            ModelInfo::new("openai", "gpt-4o", 128_000, lc_core::ModelPrice::free())
+                .with_capabilities(ModelCapabilities::default()),
+        );
+        let error =
+            select_role_model_with_registry(&policy, &known_billing(), &registry).unwrap_err();
+        assert!(matches!(
+            error,
+            RoleSelectionError::UnsupportedCapability { .. }
+        ));
+    }
+
+    #[test]
+    fn apply_helpers_reject_wrong_provider_and_preserve_stricter_config() {
+        let selection = select_role_model(
+            &RolePolicy::new("judge", "anthropic", "claude-sonnet").with_prompt_cache(true),
+            &known_billing(),
+        )
+        .unwrap();
+        let mut openai = crate::openai::OpenAIConfig::new("k");
+        assert!(matches!(
+            apply_to_openai_config(&selection, &mut openai),
+            Err(RoleSelectionError::ProviderMismatch { .. })
+        ));
+        let mut anthropic = crate::providers::AnthropicConfig::new("k");
+        anthropic.max_tokens = 100;
+        apply_to_anthropic_config(&selection, &mut anthropic).unwrap();
+        assert_eq!(
+            anthropic.max_tokens, 100,
+            "must not loosen a smaller host cap"
+        );
+
+        let selection = select_role_model(
+            &RolePolicy::new("executor", "openai", "gpt-5")
+                .with_max_output_tokens(4096)
+                .with_reasoning_effort(ReasoningEffort::Low),
+            &known_billing(),
+        )
+        .unwrap();
+        let mut openai = crate::openai::OpenAIConfig::new("k")
+            .with_max_tokens(512)
+            .with_reasoning_effort("high");
+        apply_to_openai_config(&selection, &mut openai).unwrap();
+        assert_eq!(openai.max_tokens, Some(512));
+        assert_eq!(openai.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn required_unrequested_option_and_strict_fallback_are_rejected() {
+        let required_not_requested = RolePolicy::new("executor", "openai", "gpt-5")
+            .require_options(&[RequestOption::PromptCache]);
+        let error = select_role_model(&required_not_requested, &known_billing()).unwrap_err();
+        assert!(matches!(
+            error,
+            RoleSelectionError::RequiredOptionNotRequested(_)
+        ));
+
+        let strict = RolePolicy::new("executor", "openai", "gpt-5")
+            .with_fast_mode(true)
+            .with_option_fallback(false);
+        let error = select_role_model(&strict, &known_billing()).unwrap_err();
+        assert!(matches!(
+            error,
+            RoleSelectionError::UnsupportedRequiredOption { .. }
+        ));
+    }
+
+    #[test]
+    fn fallback_reason_distinguishes_missing_capability_from_missing_mapping() {
+        let anthropic = RolePolicy::new("judge", "anthropic", "claude-sonnet")
+            .with_reasoning_effort(ReasoningEffort::High);
+        let selection = select_role_model(&anthropic, &known_billing()).unwrap();
+        let reasoning = selection
+            .fallbacks
+            .iter()
+            .find(|fallback| fallback.option == RequestOption::ReasoningEffort)
+            .unwrap();
+        assert!(
+            reasoning.reason.contains("no request mapping implemented"),
+            "unexpected reason: {}",
+            reasoning.reason
+        );
+
+        let llama = RolePolicy::new("executor", "llama-cpp", "local").with_prompt_cache(true);
+        let selection = select_role_model(&llama, &known_billing()).unwrap();
+        let cache = selection
+            .fallbacks
+            .iter()
+            .find(|fallback| fallback.option == RequestOption::PromptCache)
+            .unwrap();
+        assert!(
+            cache
+                .reason
+                .contains("does not declare the prompt_cache capability"),
+            "unexpected reason: {}",
+            cache.reason
+        );
+    }
+
+    #[test]
+    fn billing_estimate_stays_finite_for_extreme_token_counts() {
+        let billing = BillingBasis::catalog("USD", "v1", f64::MAX, f64::MAX, None);
+        assert!(billing.is_known());
+        assert_eq!(billing.estimate_cost(u64::MAX, u64::MAX, u64::MAX), None);
     }
 }

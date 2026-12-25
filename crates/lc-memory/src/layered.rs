@@ -303,18 +303,26 @@ impl LayeredMemory {
     /// they must be re-consolidated and re-verified before they can be injected
     /// again. Stale entries never silently survive a newer source version.
     pub fn put_run(&mut self, record: RunRecord) {
-        let previous = self.runs.insert(record.run_id.clone(), record.clone());
-        if previous.as_ref() != Some(&record) {
-            for entry in self.entries.values_mut() {
-                if entry.state == EntryState::Active
-                    && entry
-                        .citations
-                        .iter()
-                        .any(|citation| citation.source_id == record.run_id)
-                {
-                    entry.state = EntryState::NeedsReverification;
-                    entry.version += 1;
-                }
+        if let Some(existing) = self.runs.get(&record.run_id) {
+            // Never let an older version downgrade the stored source.
+            if existing.version > record.version {
+                return;
+            }
+            if existing == &record {
+                self.invalidate_cache();
+                return;
+            }
+        }
+        self.runs.insert(record.run_id.clone(), record.clone());
+        for entry in self.entries.values_mut() {
+            if entry.state == EntryState::Active
+                && entry
+                    .citations
+                    .iter()
+                    .any(|citation| citation.source_id == record.run_id)
+            {
+                entry.state = EntryState::NeedsReverification;
+                entry.version += 1;
             }
         }
         self.invalidate_cache();
@@ -330,39 +338,46 @@ impl LayeredMemory {
     ) -> Result<String, LayeredMemoryError> {
         let text = text.into();
         let normalized = normalize(&text);
-        if let Some(existing) = self.notes.values_mut().find(|note| {
+        let (id, changed_existing) = if let Some(existing) = self.notes.values_mut().find(|note| {
             !note.revoked && note.scope == scope && normalize(&note.text) == normalized
         }) {
             existing.citations = merge_citations(existing.citations.clone(), citations);
             existing.version += 1;
-            let id = existing.id.clone();
+            (existing.id.clone(), true)
+        } else {
+            let id = self.next_id("note");
+            let note = MemoryNote {
+                id: id.clone(),
+                scope,
+                text,
+                citations,
+                version: 1,
+                revoked: false,
+            };
+            self.notes.insert(id.clone(), note);
+            self.record_audit(AuditKind::NoteAdded {
+                note_id: id.clone(),
+            });
+            (id, false)
+        };
+        if changed_existing {
+            let note_version = self.notes.get(&id).map(|note| note.version).unwrap_or(0);
             for entry in self.entries.values_mut() {
-                if entry.state == EntryState::Active
-                    && entry
-                        .citations
-                        .iter()
-                        .any(|citation| citation.source_id == id)
-                {
-                    entry.state = EntryState::NeedsReverification;
+                let mut cited = false;
+                for citation in &mut entry.citations {
+                    if citation.source_id == id {
+                        citation.source_version = note_version;
+                        cited = true;
+                    }
+                }
+                if cited {
+                    if matches!(entry.state, EntryState::Active | EntryState::Candidate) {
+                        entry.state = EntryState::NeedsReverification;
+                    }
                     entry.version += 1;
                 }
             }
-            self.invalidate_cache();
-            return Ok(id);
         }
-        let id = self.next_id("note");
-        let note = MemoryNote {
-            id: id.clone(),
-            scope,
-            text,
-            citations,
-            version: 1,
-            revoked: false,
-        };
-        self.notes.insert(id.clone(), note);
-        self.record_audit(AuditKind::NoteAdded {
-            note_id: id.clone(),
-        });
         self.invalidate_cache();
         Ok(id)
     }
@@ -373,7 +388,11 @@ impl LayeredMemory {
         let mut hits: Vec<(&RunRecord, usize)> = self
             .runs
             .values()
-            .filter(|record| record.authorized && record.scope.visible_to(scope))
+            .filter(|record| {
+                record.authorized
+                    && !self.revoked_sources.contains(&record.run_id)
+                    && record.scope.visible_to(scope)
+            })
             .filter_map(|record| {
                 let score = lexical_score(&record.content, &tokens);
                 (score > 0).then_some((record, score))
@@ -496,21 +515,54 @@ impl LayeredMemory {
             let title = topic.clone().unwrap_or_else(|| sorted[0].run_id.clone());
 
             // Merge into an existing entry with the same scope/topic/title.
+            // Never drop prior evidence or silently clear an existing conflict.
             if let Some(existing) = this.entries.values_mut().find(|entry| {
                 entry.scope == scope && entry.topic == topic && entry.state != EntryState::Revoked
             }) {
+                let existing_id = existing.id.clone();
+                let existing_sources: BTreeSet<&str> = existing
+                    .citations
+                    .iter()
+                    .map(|citation| citation.source_id.as_str())
+                    .collect();
+                let incoming_sources: BTreeSet<&str> = citations
+                    .iter()
+                    .map(|citation| citation.source_id.as_str())
+                    .collect();
+                let same_source_update = existing_sources == incoming_sources
+                    && existing.conflict.is_none()
+                    && conflict.is_none();
                 existing.citations = merge_citations(existing.citations.clone(), citations);
                 existing.version += 1;
-                if !normalized_equal(&existing.body, &body) {
-                    existing.conflict = conflict.clone();
+                if normalized_equal(&existing.body, &body) {
+                    if conflict.is_some() && existing.conflict.is_none() {
+                        existing.conflict = conflict.clone();
+                        summary.conflicts_marked += 1;
+                    }
+                } else if same_source_update {
+                    // A newer version of the same source supersedes its body.
                     existing.body = body;
-                }
-                if conflict.is_some() {
-                    summary.conflicts_marked += 1;
+                    existing.conflict = None;
+                } else {
+                    let merged_body = merge_body_lines(&existing.body, &body);
+                    let conflict_message = existing
+                        .conflict
+                        .clone()
+                        .or_else(|| conflict.clone())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "sources disagree on existing entry '{existing_id}'; both variants are kept in the body"
+                            )
+                        });
+                    if existing.conflict.is_none() {
+                        summary.conflicts_marked += 1;
+                    }
+                    existing.conflict = Some(conflict_message);
+                    existing.body = merged_body;
                 }
                 existing.state = EntryState::Candidate;
                 summary.merged += 1;
-                return Some(existing.id.clone());
+                return Some(existing_id);
             }
 
             if conflict.is_some() {
@@ -546,19 +598,49 @@ impl LayeredMemory {
                 candidates,
             );
         }
-        // Records without a topic: identical normalized content in the same
-        // scope merges into one entry; otherwise each run gets its own entry.
+        // Records without a topic: refresh an existing same-run entry to the
+        // newer version; identical normalized content in the same scope merges
+        // into one entry; otherwise each run gets its own entry.
         for record in &without_topic {
-            let already_cited = self.entries.values().any(|entry| {
-                entry.scope == record.scope
-                    && entry.topic.is_none()
-                    && entry
+            let existing_id = self
+                .entries
+                .iter()
+                .find(|(_, entry)| {
+                    entry.scope == record.scope
+                        && entry.topic.is_none()
+                        && entry.state != EntryState::Revoked
+                        && entry
+                            .citations
+                            .iter()
+                            .any(|citation| citation.source_id == record.run_id)
+                })
+                .map(|(id, _)| id.clone());
+            if let Some(id) = existing_id {
+                let content = record.content.trim();
+                if let Some(entry) = self.entries.get_mut(&id) {
+                    let citation_version = entry
                         .citations
                         .iter()
-                        .any(|citation| citation.source_id == record.run_id)
-            });
-            if already_cited {
-                summary.skipped += 1;
+                        .find(|citation| citation.source_id == record.run_id)
+                        .map(|citation| citation.source_version)
+                        .unwrap_or(0);
+                    if citation_version >= record.version {
+                        summary.skipped += 1;
+                        continue;
+                    }
+                    for citation in &mut entry.citations {
+                        if citation.source_id == record.run_id {
+                            citation.source_version = record.version;
+                        }
+                    }
+                    let content_equal = normalized_equal(&entry.body, content);
+                    if !content_equal {
+                        entry.body = content.to_string();
+                        entry.state = EntryState::Candidate;
+                    }
+                    entry.version += 1;
+                    summary.merged += 1;
+                }
                 continue;
             }
             let merge_id = self
@@ -568,6 +650,7 @@ impl LayeredMemory {
                     entry.scope == record.scope
                         && entry.topic.is_none()
                         && entry.state != EntryState::Revoked
+                        && entry.conflict.is_none()
                         && normalized_equal(&entry.body, record.content.trim())
                 })
                 .map(|(id, _)| id.clone());
@@ -613,7 +696,7 @@ impl LayeredMemory {
         }
 
         for record in records {
-            if !record.authorized {
+            if !record.authorized || self.revoked_sources.contains(&record.run_id) {
                 continue;
             }
             self.processed_versions
@@ -683,40 +766,59 @@ impl LayeredMemory {
         Ok(())
     }
 
-    /// Re-verifies an entry in `NeedsReverification` after a partial revocation.
-    ///
-    /// Only citations whose sources are not revoked remain on the entry.
+    /// Re-verifies an entry in `NeedsReverification` after a partial revocation
+    /// or a compatible source update. Only citations whose sources are still
+    /// valid and current remain; note citations are refreshed to the note's
+    /// current version when the note itself is still valid.
     pub fn reverify(
         &mut self,
         entry_id: &str,
         verifier: impl Into<String>,
     ) -> Result<(), LayeredMemoryError> {
+        let snapshot = self
+            .entries
+            .get(entry_id)
+            .cloned()
+            .ok_or_else(|| LayeredMemoryError::EntryNotFound(entry_id.to_string()))?;
+        if snapshot.state != EntryState::NeedsReverification {
+            return Err(LayeredMemoryError::InvalidTransition {
+                id: entry_id.to_string(),
+                action: "reverify",
+                state: snapshot.state,
+            });
+        }
         let revoked = &self.revoked_sources;
         let runs = &self.runs;
         let notes = &self.notes;
+        let mut remaining = Vec::new();
+        for citation in &snapshot.citations {
+            if revoked.contains(&citation.source_id) {
+                continue;
+            }
+            let mut refreshed = citation.clone();
+            if let Some(run) = runs.get(&citation.source_id) {
+                if run.authorized && run.version == citation.source_version {
+                    remaining.push(refreshed);
+                }
+            } else if let Some(note) = notes.get(&citation.source_id) {
+                if note.revoked || note.citations.is_empty() {
+                    continue;
+                }
+                if !note_citations_valid(runs, notes, revoked, note, 1) {
+                    continue;
+                }
+                refreshed.source_version = note.version;
+                remaining.push(refreshed);
+            }
+        }
+        let remaining = merge_citations(Vec::new(), remaining);
+        if remaining.is_empty() {
+            return Err(LayeredMemoryError::NoValidEvidence(entry_id.to_string()));
+        }
         let entry = self
             .entries
             .get_mut(entry_id)
             .ok_or_else(|| LayeredMemoryError::EntryNotFound(entry_id.to_string()))?;
-        if entry.state != EntryState::NeedsReverification {
-            return Err(LayeredMemoryError::InvalidTransition {
-                id: entry_id.to_string(),
-                action: "reverify",
-                state: entry.state,
-            });
-        }
-        let remaining: Vec<MemoryCitation> = entry
-            .citations
-            .iter()
-            .filter(|citation| {
-                !revoked.contains(&citation.source_id)
-                    && citation_source_current(runs, notes, citation)
-            })
-            .cloned()
-            .collect();
-        if remaining.is_empty() {
-            return Err(LayeredMemoryError::NoValidEvidence(entry_id.to_string()));
-        }
         entry.citations = remaining;
         entry.state = EntryState::Active;
         entry.version += 1;
@@ -735,44 +837,59 @@ impl LayeredMemory {
         if !self.revoked_sources.insert(source_id.to_string()) {
             return;
         }
+        let mut note_versions: BTreeMap<String, u64> = BTreeMap::new();
         let mut newly_revoked_notes = Vec::new();
         for (note_id, note) in self.notes.iter_mut() {
-            if note
-                .citations
-                .iter()
-                .any(|citation| citation.source_id == source_id)
-            {
-                let remaining = note
-                    .citations
-                    .iter()
-                    .any(|citation| !self.revoked_sources.contains(&citation.source_id));
-                if !remaining {
-                    note.revoked = true;
-                    newly_revoked_notes.push(note_id.clone());
-                }
-            }
-        }
-        for note_id in newly_revoked_notes {
-            self.revoked_sources.insert(note_id);
-        }
-        for entry in self.entries.values_mut() {
-            if !entry
+            if !note
                 .citations
                 .iter()
                 .any(|citation| citation.source_id == source_id)
             {
                 continue;
             }
-            let remaining: Vec<MemoryCitation> = entry
+            note.citations = note
                 .citations
                 .iter()
                 .filter(|citation| !self.revoked_sources.contains(&citation.source_id))
                 .cloned()
                 .collect();
-            entry.citations = remaining.clone();
-            if remaining.is_empty() {
+            note.version += 1;
+            if note.citations.is_empty() {
+                note.revoked = true;
+                newly_revoked_notes.push(note_id.clone());
+            }
+            note_versions.insert(note_id.clone(), note.version);
+        }
+        for note_id in newly_revoked_notes {
+            self.revoked_sources.insert(note_id);
+        }
+        for entry in self.entries.values_mut() {
+            let affected = entry.citations.iter().any(|citation| {
+                citation.source_id == source_id
+                    || note_versions.contains_key(&citation.source_id)
+                    || self.revoked_sources.contains(&citation.source_id)
+            });
+            if !affected {
+                continue;
+            }
+            let mut remaining = Vec::new();
+            for citation in &entry.citations {
+                if self.revoked_sources.contains(&citation.source_id) {
+                    continue;
+                }
+                let mut refreshed = citation.clone();
+                if let Some(version) = note_versions.get(&citation.source_id) {
+                    refreshed.source_version = *version;
+                }
+                remaining.push(refreshed);
+            }
+            entry.citations = merge_citations(Vec::new(), remaining);
+            if entry.citations.is_empty() {
                 entry.state = EntryState::Revoked;
-            } else if entry.state == EntryState::Active || entry.state == EntryState::Candidate {
+            } else if matches!(
+                entry.state,
+                EntryState::Active | EntryState::Candidate | EntryState::NeedsReverification
+            ) {
                 entry.state = EntryState::NeedsReverification;
             }
             entry.version += 1;
@@ -886,7 +1003,13 @@ impl LayeredMemory {
         !entry.citations.is_empty()
             && entry.citations.iter().all(|citation| {
                 !self.revoked_sources.contains(&citation.source_id)
-                    && citation_source_current(&self.runs, &self.notes, citation)
+                    && citation_source_current(
+                        &self.runs,
+                        &self.notes,
+                        &self.revoked_sources,
+                        citation,
+                        0,
+                    )
             })
     }
 
@@ -899,30 +1022,119 @@ impl LayeredMemory {
         })
     }
 
+    /// Promotes a note into a candidate knowledge entry that cites the note.
+    ///
+    /// The note must exist and not be revoked. If an entry already cites the
+    /// current note version the existing entry id is returned. The entry stays
+    /// `Candidate` and must be explicitly activated after verification.
+    pub fn promote_note(
+        &mut self,
+        note_id: &str,
+        title: impl Into<String>,
+    ) -> Result<String, LayeredMemoryError> {
+        let note = self
+            .notes
+            .get(note_id)
+            .cloned()
+            .ok_or_else(|| LayeredMemoryError::NoteNotFound(note_id.to_string()))?;
+        if note.revoked || note.citations.is_empty() {
+            return Err(LayeredMemoryError::InvalidTransition {
+                id: note_id.to_string(),
+                action: "promote a revoked or uncited note",
+                state: EntryState::Revoked,
+            });
+        }
+        if let Some(existing) = self.entries.values().find(|entry| {
+            entry.scope == note.scope
+                && entry.citations.iter().any(|citation| {
+                    citation.source_id == note_id && citation.source_version == note.version
+                })
+        }) {
+            return Ok(existing.id.clone());
+        }
+        let id = self.next_id("entry");
+        self.entries.insert(
+            id.clone(),
+            KnowledgeEntry {
+                id: id.clone(),
+                scope: note.scope.clone(),
+                topic: None,
+                title: title.into(),
+                body: note.text.clone(),
+                citations: vec![MemoryCitation {
+                    source_id: note_id.to_string(),
+                    source_version: note.version,
+                    quote: None,
+                }],
+                conflict: None,
+                state: EntryState::Candidate,
+                version: 1,
+                verified_evidence_version: None,
+                verifier: None,
+            },
+        );
+        self.invalidate_cache();
+        Ok(id)
+    }
+
+    fn collect_trace_runs<'a>(
+        &'a self,
+        citations: &[MemoryCitation],
+        scope_filter: Option<&MemoryScope>,
+        depth: usize,
+        visited: &mut BTreeSet<String>,
+        out: &mut Vec<&'a RunRecord>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        for citation in citations {
+            if !visited.insert(citation.source_id.clone()) {
+                continue;
+            }
+            if let Some(run) = self.runs.get(&citation.source_id) {
+                if scope_filter.is_none_or(|scope| run.scope == *scope) {
+                    out.push(run);
+                }
+            } else if let Some(note) = self.notes.get(&citation.source_id) {
+                self.collect_trace_runs(&note.citations, scope_filter, depth + 1, visited, out);
+            }
+        }
+    }
+
     /// Traces an entry back to the original run records it cites, in citation
-    /// order. Sources that are not in this store (for example notes) are
-    /// omitted; callers can still inspect the citation ids on the entry.
+    /// order and recursively through cited notes. Sources this store cannot
+    /// resolve are omitted; callers can still inspect the citation ids.
     pub fn trace_entry(&self, entry_id: &str) -> Vec<&RunRecord> {
         let Some(entry) = self.entries.get(entry_id) else {
             return Vec::new();
         };
-        entry
-            .citations
-            .iter()
-            .filter_map(|citation| self.runs.get(&citation.source_id))
-            .filter(|record| record.scope == entry.scope)
-            .collect()
+        let mut visited = BTreeSet::new();
+        let mut out = Vec::new();
+        self.collect_trace_runs(
+            &entry.citations,
+            Some(&entry.scope),
+            0,
+            &mut visited,
+            &mut out,
+        );
+        out
     }
 
-    /// Traces an injected item back to its original run records.
+    /// Traces an injected item back to its original run records, recursively
+    /// expanding cited notes.
     pub fn trace_injected(&self, item: &InjectedEntry) -> Vec<&RunRecord> {
-        item.citations
-            .iter()
-            .filter_map(|citation| self.runs.get(&citation.source_id))
-            .collect()
+        let mut visited = BTreeSet::new();
+        let mut out = Vec::new();
+        self.collect_trace_runs(&item.citations, None, 0, &mut visited, &mut out);
+        out
     }
 
     /// Serializes the whole store to JSON for restart recovery.
+    ///
+    /// Schema version 1: all fields added after the initial format must carry
+    /// `#[serde(default)]` so older snapshots remain readable; cache contents
+    /// are never persisted and are rebuilt lazily after restore.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
@@ -952,20 +1164,63 @@ fn merge_citations(
     by_source.into_values().collect()
 }
 
+fn note_citations_valid(
+    runs: &BTreeMap<String, RunRecord>,
+    notes: &BTreeMap<String, MemoryNote>,
+    revoked: &BTreeSet<String>,
+    note: &MemoryNote,
+    depth: usize,
+) -> bool {
+    !note.revoked
+        && !note.citations.is_empty()
+        && depth <= 8
+        && note
+            .citations
+            .iter()
+            .all(|citation| citation_source_current(runs, notes, revoked, citation, depth))
+}
+
 fn citation_source_current(
     runs: &BTreeMap<String, RunRecord>,
     notes: &BTreeMap<String, MemoryNote>,
+    revoked: &BTreeSet<String>,
     citation: &MemoryCitation,
+    depth: usize,
 ) -> bool {
+    if depth > 8 || revoked.contains(&citation.source_id) {
+        return false;
+    }
     if let Some(run) = runs.get(&citation.source_id) {
-        return run.version == citation.source_version;
+        return run.authorized && run.version == citation.source_version;
     }
     if let Some(note) = notes.get(&citation.source_id) {
-        return !note.revoked && note.version == citation.source_version;
+        if note.revoked || note.version != citation.source_version {
+            return false;
+        }
+        return note_citations_valid(runs, notes, revoked, note, depth + 1);
     }
     // Unknown/missing sources are not current: an entry citing a source this
     // store cannot verify must not be activated or injected.
     false
+}
+
+/// Merges two bodies while preserving every distinct line from the old and
+/// new evidence (normalized duplicate lines are collapsed).
+fn merge_body_lines(existing: &str, incoming: &str) -> String {
+    let mut seen = BTreeSet::new();
+    let mut lines = Vec::new();
+    for line in existing
+        .lines()
+        .chain(incoming.lines())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let key = normalize(line);
+        if seen.insert(key) {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n")
 }
 
 fn normalize(text: &str) -> String {
@@ -1424,5 +1679,194 @@ mod tests {
         assert_eq!(second.merged, 0);
         assert_eq!(second.skipped, 2);
         assert_eq!(memory.entries().count(), 1);
+    }
+
+    fn citation(source_id: &str, version: u64) -> MemoryCitation {
+        MemoryCitation {
+            source_id: source_id.to_string(),
+            source_version: version,
+            quote: None,
+        }
+    }
+
+    fn topic_record(run_id: &str, content: &str, version: u64) -> RunRecord {
+        let mut record = record(run_id, content);
+        record.version = version;
+        record
+    }
+
+    #[test]
+    fn note_partial_revocation_propagates_and_reverify_restores_remaining_evidence() {
+        let mut memory = LayeredMemory::new();
+        let first = record("run-1", "alpha");
+        let second = record("run-2", "beta");
+        memory.put_run(first);
+        memory.put_run(second);
+        let note_id = memory
+            .add_note(
+                scope(),
+                "summary of alpha and beta",
+                vec![citation("run-1", 1), citation("run-2", 1)],
+            )
+            .unwrap();
+        let entry_id = memory.promote_note(&note_id, "Summary").unwrap();
+        memory.activate(&entry_id, "human-review").unwrap();
+        assert_eq!(memory.inject(&scope(), "summary", 4096).items.len(), 1);
+
+        // Revoking one source keeps the note (with the surviving citation) but
+        // forces the derived entry through re-verification.
+        memory.revoke_source("run-1");
+        let note = memory.note(&note_id).unwrap();
+        assert!(!note.revoked);
+        assert_eq!(note.citations.len(), 1);
+        assert_eq!(note.citations[0].source_id, "run-2");
+        assert_eq!(
+            memory.entry(&entry_id).unwrap().state,
+            EntryState::NeedsReverification
+        );
+        assert!(memory.inject(&scope(), "summary", 4096).items.is_empty());
+
+        memory.reverify(&entry_id, "human-review").unwrap();
+        assert_eq!(memory.inject(&scope(), "summary", 4096).items.len(), 1);
+
+        // Revoking the last source revokes the note and the derived entry
+        // instead of leaving it stuck in Active.
+        memory.revoke_source("run-2");
+        assert!(memory.note(&note_id).unwrap().revoked);
+        assert_eq!(memory.entry(&entry_id).unwrap().state, EntryState::Revoked);
+        assert!(memory.reverify(&entry_id, "human-review").is_err());
+        assert!(memory.inject(&scope(), "summary", 4096).items.is_empty());
+    }
+
+    #[test]
+    fn put_run_updates_no_topic_entry_and_ignores_older_versions() {
+        let mut memory = LayeredMemory::new();
+        let mut initial = record("run-1", "version one");
+        initial.topic = None;
+        memory.put_run(initial.clone());
+        memory.consolidate("batch-1", std::slice::from_ref(&initial));
+        let entry_id = memory.entries().next().unwrap().id.clone();
+        memory.activate(&entry_id, "human-review").unwrap();
+
+        let mut updated = initial.clone();
+        updated.version = 2;
+        updated.content = "version two".to_string();
+        memory.put_run(updated.clone());
+        assert_eq!(
+            memory.entry(&entry_id).unwrap().state,
+            EntryState::NeedsReverification
+        );
+        // An older version must not downgrade or re-invalidate the store.
+        memory.put_run(initial.clone());
+        assert_eq!(
+            memory.trace_entry(&entry_id)[0].version,
+            2,
+            "older put_run must be ignored"
+        );
+
+        let summary = memory.consolidate("batch-2", std::slice::from_ref(&updated));
+        assert_eq!(summary.merged, 1);
+        let entry = memory.entry(&entry_id).unwrap();
+        assert_eq!(entry.citations[0].source_version, 2);
+        assert_eq!(entry.state, EntryState::Candidate);
+        memory.activate(&entry_id, "human-review").unwrap();
+        let injected = memory.inject(&scope(), "version two", 4096);
+        assert_eq!(injected.items.len(), 1);
+        assert!(injected.items[0].text.contains("version two"));
+        let repeat = memory.consolidate("batch-3", std::slice::from_ref(&updated));
+        assert_eq!(repeat.skipped, 1);
+    }
+
+    #[test]
+    fn same_content_new_run_version_can_be_reverified_without_reconsolidation() {
+        let mut memory = LayeredMemory::new();
+        let mut initial = record("run-1", "stable content");
+        initial.topic = None;
+        memory.put_run(initial.clone());
+        memory.consolidate("batch-1", std::slice::from_ref(&initial));
+        let entry_id = memory.entries().next().unwrap().id.clone();
+        memory.activate(&entry_id, "human-review").unwrap();
+
+        let mut updated = initial.clone();
+        updated.version = 2;
+        memory.put_run(updated.clone());
+        let summary = memory.consolidate("batch-2", std::slice::from_ref(&updated));
+        assert_eq!(summary.merged, 1);
+        assert_eq!(
+            memory.entry(&entry_id).unwrap().state,
+            EntryState::NeedsReverification
+        );
+        memory.reverify(&entry_id, "human-review").unwrap();
+        assert_eq!(memory.inject(&scope(), "stable", 4096).items.len(), 1);
+    }
+
+    #[test]
+    fn note_promotion_traces_recursively_to_original_runs() {
+        let mut memory = LayeredMemory::new();
+        memory.put_run(record("run-1", "alpha evidence"));
+        memory.put_run(record("run-2", "beta evidence"));
+        let note_id = memory
+            .add_note(
+                scope(),
+                "combined guidance",
+                vec![citation("run-1", 1), citation("run-2", 1)],
+            )
+            .unwrap();
+        let entry_id = memory.promote_note(&note_id, "Guidance").unwrap();
+        // Promotion is idempotent for the same note version.
+        assert_eq!(
+            memory.promote_note(&note_id, "Guidance again").unwrap(),
+            entry_id
+        );
+        memory.activate(&entry_id, "human-review").unwrap();
+        let injected = memory.inject(&scope(), "guidance", 4096);
+        assert_eq!(injected.items.len(), 1);
+        let traced = memory.trace_injected(&injected.items[0]);
+        let ids: Vec<&str> = traced.iter().map(|record| record.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["run-1", "run-2"]);
+        assert_eq!(memory.trace_entry(&entry_id).len(), 2);
+    }
+
+    #[test]
+    fn conflicting_entries_keep_old_evidence_and_conflict_flag_on_new_batches() {
+        let mut memory = LayeredMemory::new();
+        let first = topic_record("run-a", "use Rust 1.85", 1);
+        let second = topic_record("run-b", "use Rust 1.93", 2);
+        let summary = memory.consolidate("batch-1", &[first, second]);
+        assert_eq!(summary.conflicts_marked, 1);
+        let entry_id = memory.entries().next().unwrap().id.clone();
+        let third = topic_record("run-c", "use Rust 1.85", 3);
+        let summary = memory.consolidate("batch-2", &[third]);
+        assert_eq!(summary.merged, 1);
+        let entry = memory.entry(&entry_id).unwrap();
+        assert!(entry.conflict.is_some(), "conflict must not be cleared");
+        assert_eq!(entry.citations.len(), 3);
+        assert!(entry.body.contains("use Rust 1.85"));
+        assert!(entry.body.contains("use Rust 1.93"));
+        assert!(memory.activate(&entry_id, "human-review").is_err());
+        assert!(memory.inject(&scope(), "Rust", 4096).items.is_empty());
+    }
+
+    #[test]
+    fn revoked_and_unauthorized_runs_are_excluded_from_search_and_consolidation() {
+        let mut memory = LayeredMemory::new();
+        memory.put_run(record("run-visible", "visible alpha"));
+        let mut unauthorized = record("run-private", "private alpha");
+        unauthorized.authorized = false;
+        memory.put_run(unauthorized);
+        memory.put_run(record("run-revoked", "revoked alpha"));
+        memory.revoke_source("run-revoked");
+
+        let hits = memory.search_runs(&scope(), "alpha", 10);
+        let ids: Vec<&str> = hits.iter().map(|record| record.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["run-visible"]);
+
+        let mut fresh = LayeredMemory::new();
+        fresh.revoke_source("run-revoked");
+        let revoked = record("run-revoked", "revoked alpha");
+        let summary = fresh.consolidate("batch-1", &[revoked]);
+        assert_eq!(summary.skipped, 1);
+        let json = fresh.to_json().unwrap();
+        assert!(!json.contains("revoked alpha"));
     }
 }

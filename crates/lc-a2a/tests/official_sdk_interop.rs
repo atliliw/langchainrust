@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use a2a_rs::domain::{Message, SendCompletion};
+use a2a_rs::domain::{Message, SendCompletion, TaskStateExt};
 use a2a_rs::{JsonRpcClient, Transport};
 use lc_a2a::A2AServer;
 use lc_chains::base::{BaseChain, ChainError, ChainResult};
@@ -46,9 +46,36 @@ impl BaseChain for EchoChain {
     }
 }
 
+/// A slow chain that stays in flight so the official SDK can cancel it.
+struct SlowChain;
+
+#[async_trait::async_trait]
+impl BaseChain for SlowChain {
+    fn input_keys(&self) -> Vec<&str> {
+        vec!["input"]
+    }
+    fn output_keys(&self) -> Vec<&str> {
+        vec!["output"]
+    }
+    async fn invoke(&self, _inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        Ok(HashMap::from([(
+            "output".to_string(),
+            Value::String("late".to_string()),
+        )]))
+    }
+    fn name(&self) -> &str {
+        "slow-chain"
+    }
+}
+
 /// Start our `A2AServer` on an ephemeral port and return its base URL.
 async fn start_server() -> String {
-    let server = A2AServer::new(Arc::new(EchoChain));
+    start_server_with(Arc::new(EchoChain)).await
+}
+
+async fn start_server_with(chain: Arc<dyn BaseChain>) -> String {
+    let server = A2AServer::new(chain);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
@@ -78,11 +105,60 @@ async fn official_sdk_client_drives_our_server() {
         .expect("a2a-rs client must reach our server and get a task back");
 
     assert!(!task.id.is_empty(), "task must carry an id");
-    // EchoChain echoes the input; the task should settle to a completed state
-    // (or at minimum be a task we can read back — proving the wire round-trip).
-    let fetched = client
-        .get_task(&task.id, None)
+    // Poll until the background EchoChain settles, so this asserts the real
+    // result/artifact contract rather than only the acknowledgement.
+    let mut fetched = task;
+    for _ in 0..200 {
+        if fetched.status.state.is_terminal() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        fetched = client
+            .get_task(&fetched.id, None)
+            .await
+            .expect("a2a-rs client must be able to get_task from our server");
+    }
+    assert!(
+        fetched.status.state.is_terminal(),
+        "task must settle to a terminal state"
+    );
+    assert_eq!(
+        fetched.status.state.as_known(),
+        Some(a2a_rs::domain::TaskState::TASK_STATE_COMPLETED)
+    );
+    assert_eq!(
+        fetched.artifacts.len(),
+        1,
+        "completed task persists its artifact"
+    );
+    let artifact_json = serde_json::to_string(&fetched.artifacts).unwrap();
+    assert!(
+        artifact_json.contains("hello"),
+        "artifact must contain the echoed output: {artifact_json}"
+    );
+}
+
+#[tokio::test]
+async fn official_sdk_client_cancels_an_in_flight_task() {
+    let url = start_server_with(Arc::new(SlowChain)).await;
+    let client = JsonRpcClient::new(url);
+    let task = client
+        .send_task_message(
+            None,
+            &Message::user_text("slow".to_string(), "m-cancel".to_string()),
+            None,
+            None,
+            SendCompletion::WhenCreated,
+        )
         .await
-        .expect("a2a-rs client must be able to get_task from our server");
-    assert_eq!(fetched.id, task.id);
+        .expect("a2a-rs send must return a task handle");
+    let cancelled = client
+        .cancel_task(&task.id)
+        .await
+        .expect("a2a-rs cancel_task must be accepted");
+    assert!(cancelled.status.state.is_terminal());
+    assert_eq!(
+        cancelled.status.state.as_known(),
+        Some(a2a_rs::domain::TaskState::TASK_STATE_CANCELED)
+    );
 }

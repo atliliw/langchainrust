@@ -1947,7 +1947,7 @@ async fn custom_authenticator_issues_principal_and_owner_is_server_side() {
     impl Authenticator for AlwaysAlice {
         fn authenticate(&self, bearer: Option<&str>) -> Result<Option<Principal>, AuthError> {
             match bearer {
-                Some("tok-alice") => Ok(Some(Principal("alice".to_string()))),
+                Some("tok-alice") => Ok(Some(Principal::from_owner("alice"))),
                 _ => Err(AuthError::Required),
             }
         }
@@ -2324,4 +2324,167 @@ async fn official_method_aliases_route() {
             assert_ne!(err.code, -32601, "{method} must not be method_not_found");
         }
     }
+}
+
+#[tokio::test]
+async fn send_subscribe_persists_and_echoes_context_id_and_subscription() {
+    let server = echo_server().with_streaming(16);
+    let mut rx = server.subscribe().expect("subscribed");
+    let msg = A2AMessage::user("hello");
+    let req = A2ARequest::send_subscribe_with_context(
+        1,
+        &msg,
+        Some("sub-1".to_string()),
+        Some("ctx-1".to_string()),
+    );
+    let resp = server.handle_a2a_request(req).await;
+    assert!(!resp.is_error(), "sendSubscribe failed: {:?}", resp.error);
+    let task_id = resp.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fetched = server
+        .handle_a2a_request(A2ARequest::get_task(2, &task_id))
+        .await;
+    assert_eq!(
+        fetched.result.unwrap()["task"]["contextId"].as_str(),
+        Some("ctx-1")
+    );
+    let stored = server.store.get(&task_id).await.unwrap().expect("stored");
+    assert_eq!(stored.subscription_id.as_deref(), Some("sub-1"));
+
+    let mut saw_context = false;
+    let mut saw_completed = false;
+    for _ in 0..8 {
+        match rx.recv().await {
+            Ok(event) => {
+                assert_eq!(event.id(), task_id);
+                if event.context_id() == Some("ctx-1") {
+                    saw_context = true;
+                }
+                if event.status_value() == Some(TaskStatus::Completed) {
+                    saw_completed = true;
+                }
+                if saw_context && saw_completed {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(saw_context, "notifications must echo contextId");
+    assert!(saw_completed);
+}
+
+struct AuthThenEchoChain {
+    failed_once: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl BaseChain for AuthThenEchoChain {
+    fn input_keys(&self) -> Vec<&str> {
+        vec!["input"]
+    }
+    fn output_keys(&self) -> Vec<&str> {
+        vec!["output"]
+    }
+    async fn invoke(&self, inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
+        if !self
+            .failed_once
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ChainError::ExecutionError(
+                "authentication required: missing bearer token".to_string(),
+            ));
+        }
+        let input = inputs.get("input").and_then(|v| v.as_str()).unwrap_or("");
+        Ok(HashMap::from([(
+            "output".to_string(),
+            Value::String(input.to_string()),
+        )]))
+    }
+    fn name(&self) -> &str {
+        "auth-then-echo"
+    }
+}
+
+#[tokio::test]
+async fn auth_required_error_maps_to_auth_required_and_resumes() {
+    let server = A2AServer::new(Arc::new(AuthThenEchoChain {
+        failed_once: std::sync::atomic::AtomicBool::new(false),
+    }));
+    let resp = server
+        .handle_a2a_request(A2ARequest::send_task(1, &A2AMessage::user("hello")))
+        .await;
+    let task_id = resp.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut state = String::new();
+    for _ in 0..100 {
+        let fetched = server
+            .handle_a2a_request(A2ARequest::get_task(2, &task_id))
+            .await;
+        state = fetched.result.unwrap()["task"]["status"]["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if state == "TASK_STATE_AUTH_REQUIRED" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(state, "TASK_STATE_AUTH_REQUIRED");
+    let continued = server
+        .handle_a2a_request(A2ARequest::continue_task(
+            3,
+            &task_id,
+            &A2AMessage::user("hello with token"),
+        ))
+        .await;
+    assert!(!continued.is_error());
+    let mut final_state = String::new();
+    for _ in 0..100 {
+        let fetched = server
+            .handle_a2a_request(A2ARequest::get_task(4, &task_id))
+            .await;
+        final_state = fetched.result.unwrap()["task"]["status"]["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if final_state == "TASK_STATE_COMPLETED" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(final_state, "TASK_STATE_COMPLETED");
+}
+
+#[tokio::test]
+async fn multi_tenant_blocks_legacy_ownerless_task_until_admin_migration() {
+    let store = crate::store::in_memory_store();
+    let legacy =
+        A2ATask::new("legacy-1", A2AMessage::user("old")).with_status(TaskStatus::Completed);
+    store
+        .upsert(StoredTask::new(legacy))
+        .await
+        .expect("seed legacy task");
+    let server = A2AServer::new(Arc::new(EchoChain))
+        .with_store(store)
+        .with_auth_principal("tok", lc_core::Principal::new("tenant-a", "alice"))
+        .with_multi_tenant(true);
+    let denied = server
+        .handle_a2a_request_authenticated(A2ARequest::get_task(1, "legacy-1"), Some("tok"))
+        .await;
+    assert!(denied.is_error(), "legacy ownerless task must be denied");
+    let migrated = server
+        .migrate_task_owner("legacy-1", &lc_core::Principal::new("tenant-a", "alice"))
+        .await
+        .expect("admin migration");
+    assert_eq!(migrated.owner.as_deref(), Some("alice"));
+    assert_eq!(migrated.tenant_id.as_deref(), Some("tenant-a"));
+    let allowed = server
+        .handle_a2a_request_authenticated(A2ARequest::get_task(2, "legacy-1"), Some("tok"))
+        .await;
+    assert!(!allowed.is_error(), "migrated task should be readable");
 }

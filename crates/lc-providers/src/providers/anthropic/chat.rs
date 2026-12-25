@@ -57,14 +57,21 @@ impl AnthropicChat {
 
     /// Per-request headers for the Messages API: `x-api-key` auth plus the
     /// required `anthropic-version`.
-    fn request_options(&self) -> Result<RequestOptions, AnthropicError> {
+    async fn request_options(&self) -> Result<RequestOptions, AnthropicError> {
+        let resolved_key = crate::provider_http::resolve_provider_api_key(
+            self.config.credential_resolver.as_ref(),
+            "anthropic",
+            &self.config.api_key,
+        )
+        .await
+        .map_err(AnthropicError::from)?;
         crate::provider_http::ensure_provider_api_key(
-            self.config.api_key.expose_secret(),
+            resolved_key.expose_secret(),
             "ANTHROPIC_API_KEY",
         )
         .map_err(AnthropicError::from)?;
-        let key = reqwest::header::HeaderValue::from_str(self.config.api_key.expose_secret())
-            .map_err(|e| {
+        let key =
+            reqwest::header::HeaderValue::from_str(resolved_key.expose_secret()).map_err(|e| {
                 AnthropicError::Api(format!("invalid ANTHROPIC_API_KEY header value: {e}"))
             })?;
         Ok(RequestOptions::new()
@@ -754,7 +761,7 @@ impl AnthropicChat {
         // to the caller instead of being replayed.
         let response = self
             .http_api
-            .post_json_with(&url, &body, self.request_options()?)
+            .post_json_with(&url, &body, self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 
@@ -858,7 +865,7 @@ impl AnthropicChat {
         AnthropicError,
     > {
         // §4: fail fast on an empty key, mirroring the non-streaming path.
-        let opts = self.request_options()?;
+        let opts = self.request_options().await?;
         let url = format!("{}/messages", self.config.base_url);
         let prepared = self.prepare_request(messages, true)?;
 
@@ -1645,5 +1652,34 @@ mod tests {
         assert!(prepared.messages[0].images.is_empty());
         assert!(prepared.messages[0].content_parts.is_empty());
         assert!(prepared.decision.is_some());
+    }
+}
+
+#[cfg(test)]
+mod credential_auth_tests {
+    use super::*;
+    use crate::credential_auth::CredentialResolver;
+    use lc_core::SensitiveString;
+    use std::sync::Arc;
+
+    struct Fixed(&'static str);
+
+    #[async_trait::async_trait]
+    impl CredentialResolver for Fixed {
+        async fn resolve(&self, service: &str) -> Result<SensitiveString, String> {
+            assert_eq!(service, "anthropic");
+            Ok(SensitiveString::new(self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_resolves_short_lived_credential_at_request_time() {
+        let config = AnthropicConfig::new("static-anthropic-key")
+            .with_credential_resolver(Arc::new(Fixed("resolved-anthropic-secret")));
+        let chat = AnthropicChat::new(config);
+        let options = chat.request_options().await.unwrap();
+        let debug = format!("{options:?}");
+        assert!(debug.contains("resolved-anthropic-secret"), "got {debug}");
+        assert!(!debug.contains("static-anthropic-key"), "got {debug}");
     }
 }

@@ -131,7 +131,7 @@ pub fn all_provider_capabilities() -> Vec<ProviderCapabilities> {
     ]
 }
 
-fn normalize_provider(provider: &str) -> String {
+pub(crate) fn normalize_provider(provider: &str) -> String {
     let normalized = provider.trim().to_ascii_lowercase().replace('_', "-");
     match normalized.as_str() {
         "openai-compatible" | "openaicompatible" | "compatible" => "openai-compatible".to_string(),

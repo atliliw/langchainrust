@@ -14,7 +14,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Error while loading or parsing a skill bundle.
 #[derive(Debug, thiserror::Error)]
@@ -39,8 +39,26 @@ pub enum SkillError {
     ResourcePath(String),
 }
 
+/// Maximum size of a `SKILL.md` file in bytes.
+pub const MAX_SKILL_MD_BYTES: u64 = 1024 * 1024;
+/// Maximum size of a single auxiliary resource in bytes.
+pub const MAX_RESOURCE_BYTES: u64 = 1024 * 1024;
+/// Maximum number of files in one skill bundle manifest.
+pub const MAX_BUNDLE_ENTRIES: usize = 512;
+
+/// One file in a skill bundle manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillBundleEntry {
+    /// Relative path inside the bundle (forward-slash separated).
+    pub path: String,
+    /// SHA-256 digest of the file content (`sha256:<hex>`).
+    pub digest: String,
+    /// File size in bytes.
+    pub size: u64,
+}
+
 /// Capabilities declared by a skill bundle.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillPermissions {
     /// The skill may access the network when executed.
     pub network: bool,
@@ -52,7 +70,7 @@ pub struct SkillPermissions {
 ///
 /// The digest must match the current `SKILL.md`; any content change requires a
 /// new authorization decision.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillExecutionApproval {
     /// Approved `SKILL.md` content digest.
     pub digest: String,
@@ -60,6 +78,11 @@ pub struct SkillExecutionApproval {
     pub scripts_allowed: bool,
     /// Whether the host allows network access.
     pub network_allowed: bool,
+    /// Approved bundle manifest digest, when the host approved the whole
+    /// bundle. When `None`, changes to files other than `SKILL.md` after load
+    /// are still rejected by comparing against the loaded bundle digest.
+    #[serde(default)]
+    pub bundle_digest: Option<String>,
     /// Whether the execution environment is isolated (not a bare process).
     pub sandboxed: bool,
 }
@@ -95,6 +118,10 @@ pub struct Skill {
     dir: PathBuf,
     /// Stable digest of the loaded SKILL.md bytes.
     digest: String,
+    /// Digest over the sorted bundle manifest.
+    bundle_digest: String,
+    /// Files present in the bundle when it was loaded.
+    bundle: Vec<SkillBundleEntry>,
 }
 
 impl Skill {
@@ -107,14 +134,22 @@ impl Skill {
                 skill_path.display().to_string(),
             ));
         }
-        let raw = fs::read_to_string(&skill_path)?;
+        let bytes = read_limited(&skill_path, MAX_SKILL_MD_BYTES, "SKILL.md")?;
+        let raw = String::from_utf8(bytes).map_err(|error| {
+            SkillError::Frontmatter(format!("{}: {error}", skill_path.display()))
+        })?;
         let (frontmatter, body) = parse_frontmatter(&raw, &skill_path)?;
+        let _ = permissions_from_frontmatter(&frontmatter)?;
         let digest = sha256_hex(raw.as_bytes());
+        let bundle = bundle_manifest(&dir)?;
+        let bundle_digest = bundle_manifest_digest(&bundle);
         Ok(Self {
             frontmatter,
             body,
             dir,
             digest,
+            bundle_digest,
+            bundle,
         })
     }
 
@@ -123,8 +158,13 @@ impl Skill {
         let mut skills = Vec::new();
         for entry in fs::read_dir(root)? {
             let entry = entry?;
+            let file_type = entry.file_type()?;
+            // Never follow directory symlinks out of the scan root.
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() && path.join("SKILL.md").is_file() {
+            if path.join("SKILL.md").is_file() {
                 skills.push(Self::load(&path)?);
             }
         }
@@ -173,33 +213,58 @@ impl Skill {
         &self.digest
     }
 
+    /// Digest over the sorted bundle manifest (SKILL.md + auxiliary files).
+    pub fn bundle_digest(&self) -> &str {
+        &self.bundle_digest
+    }
+
+    /// Files present in the bundle when it was loaded.
+    pub fn bundle_manifest(&self) -> &[SkillBundleEntry] {
+        &self.bundle
+    }
+
     /// Capabilities declared in the frontmatter `permissions` object.
+    ///
+    /// Unknown permission keys or non-boolean values are rejected at load time.
     pub fn permissions(&self) -> SkillPermissions {
-        let permissions = self
-            .frontmatter
-            .extra
-            .get("permissions")
-            .and_then(serde_json::Value::as_object);
-        SkillPermissions {
-            network: permissions
-                .and_then(|map| map.get("network"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-            scripts: permissions
-                .and_then(|map| map.get("scripts"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-        }
+        permissions_from_frontmatter(&self.frontmatter).unwrap_or_default()
     }
 
     /// Checks whether the active parts of this skill may execute.
+    ///
+    /// Re-reads the current `SKILL.md` and bundle manifest from disk so content
+    /// or script/resource changes after approval/load are rejected.
     pub fn authorize_execution(&self, approval: &SkillExecutionApproval) -> Result<(), SkillError> {
-        if approval.digest != self.digest {
+        let skill_path = self.dir.join("SKILL.md");
+        let bytes = read_limited(&skill_path, MAX_SKILL_MD_BYTES, "SKILL.md")?;
+        let current_digest = sha256_hex(&bytes);
+        if approval.digest != current_digest {
             return Err(SkillError::PermissionDenied(
                 "skill content changed after approval; re-evaluate authorization".to_string(),
             ));
         }
-        let permissions = self.permissions();
+        let manifest = bundle_manifest(&self.dir)?;
+        let current_bundle_digest = bundle_manifest_digest(&manifest);
+        match &approval.bundle_digest {
+            Some(expected) if *expected != current_bundle_digest => {
+                return Err(SkillError::PermissionDenied(
+                    "skill bundle changed after approval; re-evaluate authorization".to_string(),
+                ));
+            }
+            None if current_bundle_digest != self.bundle_digest => {
+                return Err(SkillError::PermissionDenied(
+                    "skill bundle changed after load; re-evaluate authorization".to_string(),
+                ));
+            }
+            _ => {}
+        }
+        // Re-parse the currently approved content so permission changes cannot
+        // be smuggled in with an unchanged cached struct.
+        let raw = String::from_utf8(bytes).map_err(|error| {
+            SkillError::Frontmatter(format!("{}: {error}", skill_path.display()))
+        })?;
+        let (frontmatter, _) = parse_frontmatter(&raw, &skill_path)?;
+        let permissions = permissions_from_frontmatter(&frontmatter)?;
         if permissions.scripts && (!approval.scripts_allowed || !approval.sandboxed) {
             return Err(SkillError::PermissionDenied(
                 "skill scripts require explicit approval and an isolated execution environment"
@@ -216,45 +281,188 @@ impl Skill {
 
     /// Reads one auxiliary resource confined to the skill directory.
     ///
-    /// Rejects `..`, absolute paths, symlink escapes and files over 1 MiB.
+    /// Rejects `..`, absolute paths, symlinks, files over 1 MiB and any content
+    /// that no longer matches the bundle manifest recorded at load time.
     pub fn read_resource(&self, relative: &str) -> Result<Vec<u8>, SkillError> {
-        const MAX_RESOURCE_BYTES: u64 = 1024 * 1024;
-        let relative_path = Path::new(relative);
-        if relative_path.is_absolute()
-            || relative
-                .split(['/', '\\'])
-                .any(|component| component == "..")
-        {
-            return Err(SkillError::ResourcePath(format!(
-                "resource '{relative}' is not a safe relative path"
-            )));
-        }
+        let normalized = safe_relative_path(relative)?;
         let root = self.dir.canonicalize()?;
-        let target = self.dir.join(relative_path);
+        let target = self.dir.join(&normalized);
+        reject_symlink_components(&self.dir, &normalized)?;
         let canonical = target
             .canonicalize()
             .map_err(|error| SkillError::ResourcePath(format!("resource '{relative}': {error}")))?;
-        if !canonical.starts_with(&root) {
+        if !canonical.starts_with(&root) || canonical == root {
             return Err(SkillError::ResourcePath(format!(
                 "resource '{relative}' resolves outside the skill directory"
             )));
         }
-        let metadata = fs::metadata(&canonical)?;
-        if !metadata.is_file() {
+        let bytes = read_limited(&canonical, MAX_RESOURCE_BYTES, relative)?;
+        let digest = sha256_hex(&bytes);
+        let entry = self
+            .bundle
+            .iter()
+            .find(|entry| entry.path == normalized)
+            .ok_or_else(|| {
+                SkillError::ResourcePath(format!(
+                    "resource '{relative}' is not part of the loaded skill bundle"
+                ))
+            })?;
+        if entry.digest != digest {
             return Err(SkillError::ResourcePath(format!(
-                "resource '{relative}' is not a file"
+                "resource '{relative}' changed after the bundle was loaded"
             )));
         }
-        if metadata.len() > MAX_RESOURCE_BYTES {
-            return Err(SkillError::ResourcePath(format!(
-                "resource '{relative}' is larger than {MAX_RESOURCE_BYTES} bytes"
-            )));
-        }
-        fs::read(canonical).map_err(SkillError::Io)
+        Ok(bytes)
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+fn read_limited(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, SkillError> {
+    use std::io::Read as _;
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(SkillError::ResourcePath(format!(
+            "{label} is not a regular file"
+        )));
+    }
+    if metadata.len() > max_bytes {
+        return Err(SkillError::ResourcePath(format!(
+            "{label} is larger than {max_bytes} bytes"
+        )));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(SkillError::ResourcePath(format!(
+            "{label} is larger than {max_bytes} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn safe_relative_path(relative: &str) -> Result<String, SkillError> {
+    let relative_path = Path::new(relative);
+    if relative.trim().is_empty()
+        || relative_path.is_absolute()
+        || relative
+            .split(['/', '\\'])
+            .any(|component| component.is_empty() || component == ".." || component == ".")
+    {
+        return Err(SkillError::ResourcePath(format!(
+            "resource '{relative}' is not a safe relative path"
+        )));
+    }
+    Ok(relative.replace('\\', "/"))
+}
+
+fn reject_symlink_components(root: &Path, relative: &str) -> Result<(), SkillError> {
+    let mut current = root.to_path_buf();
+    for component in relative.split('/') {
+        current.push(component);
+        let metadata = fs::symlink_metadata(&current)
+            .map_err(|error| SkillError::ResourcePath(format!("resource '{relative}': {error}")))?;
+        if metadata.file_type().is_symlink() {
+            return Err(SkillError::ResourcePath(format!(
+                "resource '{relative}' contains a symlink"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn permissions_from_frontmatter(
+    frontmatter: &SkillFrontmatter,
+) -> Result<SkillPermissions, SkillError> {
+    let Some(value) = frontmatter.extra.get("permissions") else {
+        return Ok(SkillPermissions::default());
+    };
+    let Some(map) = value.as_object() else {
+        return Err(SkillError::Frontmatter(
+            "permissions must be a mapping of booleans".to_string(),
+        ));
+    };
+    let mut permissions = SkillPermissions::default();
+    for (key, value) in map {
+        let Some(enabled) = value.as_bool() else {
+            return Err(SkillError::Frontmatter(format!(
+                "permission '{key}' must be a boolean"
+            )));
+        };
+        match key.as_str() {
+            "network" => permissions.network = enabled,
+            "scripts" => permissions.scripts = enabled,
+            other => {
+                return Err(SkillError::Frontmatter(format!(
+                    "unknown skill permission '{other}'"
+                )))
+            }
+        }
+    }
+    Ok(permissions)
+}
+
+fn bundle_manifest(root: &Path) -> Result<Vec<SkillBundleEntry>, SkillError> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        entries: &mut Vec<SkillBundleEntry>,
+    ) -> Result<(), SkillError> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let path = entry.path();
+            if file_type.is_symlink() {
+                return Err(SkillError::ResourcePath(format!(
+                    "skill bundle contains a symlink: {}",
+                    path.strip_prefix(root).unwrap_or(&path).display()
+                )));
+            }
+            if file_type.is_dir() {
+                visit(root, &path, entries)?;
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if entries.len() >= MAX_BUNDLE_ENTRIES {
+                return Err(SkillError::ResourcePath(format!(
+                    "skill bundle exceeds {MAX_BUNDLE_ENTRIES} files"
+                )));
+            }
+            let bytes = read_limited(&path, MAX_RESOURCE_BYTES, "skill bundle file")?;
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            entries.push(SkillBundleEntry {
+                path: relative,
+                digest: sha256_hex(&bytes),
+                size: bytes.len() as u64,
+            });
+        }
+        Ok(())
+    }
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries)?;
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(entries)
+}
+
+fn bundle_manifest_digest(entries: &[SkillBundleEntry]) -> String {
+    let mut input = String::new();
+    for entry in entries {
+        input.push_str(&entry.path);
+        input.push('\0');
+        input.push_str(&entry.digest);
+        input.push('\0');
+        input.push_str(&entry.size.to_string());
+        input.push('\n');
+    }
+    sha256_hex(input.as_bytes())
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(bytes);
     use std::fmt::Write as _;
@@ -397,6 +605,7 @@ mod tests {
             digest: skill.content_digest().to_string(),
             scripts_allowed: true,
             network_allowed: true,
+            bundle_digest: Some(skill.bundle_digest().to_string()),
             sandboxed: true,
         };
         assert!(skill.authorize_execution(&approval).is_ok());
@@ -467,6 +676,134 @@ mod tests {
         let skill = Skill::load(dir.path()).unwrap();
         assert!(matches!(
             skill.read_resource("link.txt"),
+            Err(SkillError::ResourcePath(_))
+        ));
+    }
+
+    #[test]
+    fn skill_authorization_rejects_content_and_bundle_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("SKILL.md"),
+            "---\nname: risky\ndescription: runs scripts\npermissions:\n  scripts: true\n---\n\nbody",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::write(dir.path().join("scripts/run.sh"), "echo v1").unwrap();
+        let skill = Skill::load(dir.path()).unwrap();
+        assert!(skill
+            .bundle_manifest()
+            .iter()
+            .any(|e| e.path == "scripts/run.sh"));
+        let approval = SkillExecutionApproval {
+            digest: skill.content_digest().to_string(),
+            scripts_allowed: true,
+            network_allowed: false,
+            bundle_digest: Some(skill.bundle_digest().to_string()),
+            sandboxed: true,
+        };
+        assert!(skill.authorize_execution(&approval).is_ok());
+        assert_eq!(skill.read_resource("scripts/run.sh").unwrap(), b"echo v1");
+
+        // Changing SKILL.md after approval/load invalidates authorization.
+        std::fs::write(
+            dir.path().join("SKILL.md"),
+            "---\nname: risky\ndescription: runs scripts\npermissions:\n  scripts: true\n---\n\nchanged",
+        )
+        .unwrap();
+        assert!(matches!(
+            skill.authorize_execution(&approval),
+            Err(SkillError::PermissionDenied(_))
+        ));
+
+        // Restore SKILL.md, then change a script: bundle digest and resource
+        // digest checks both reject the stale approval/content.
+        std::fs::write(
+            dir.path().join("SKILL.md"),
+            "---\nname: risky\ndescription: runs scripts\npermissions:\n  scripts: true\n---\n\nbody",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("scripts/run.sh"), "echo v2").unwrap();
+        assert!(matches!(
+            skill.authorize_execution(&approval),
+            Err(SkillError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            skill.read_resource("scripts/run.sh"),
+            Err(SkillError::ResourcePath(_))
+        ));
+        // A newly added resource is not in the loaded manifest.
+        std::fs::write(dir.path().join("scripts/new.sh"), "echo new").unwrap();
+        assert!(matches!(
+            skill.read_resource("scripts/new.sh"),
+            Err(SkillError::ResourcePath(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_or_invalid_permissions_are_rejected_at_load() {
+        let unknown = tempfile::tempdir().unwrap();
+        std::fs::write(
+            unknown.path().join("SKILL.md"),
+            "---\nname: x\ndescription: y\npermissions:\n  scripts: true\n  shell: true\n---\n\nbody",
+        )
+        .unwrap();
+        assert!(matches!(
+            Skill::load(unknown.path()),
+            Err(SkillError::Frontmatter(_))
+        ));
+
+        let non_bool = tempfile::tempdir().unwrap();
+        std::fs::write(
+            non_bool.path().join("SKILL.md"),
+            "---\nname: x\ndescription: y\npermissions:\n  network: yes-please\n---\n\nbody",
+        )
+        .unwrap();
+        assert!(matches!(
+            Skill::load(non_bool.path()),
+            Err(SkillError::Frontmatter(_))
+        ));
+    }
+
+    #[test]
+    fn oversized_skill_md_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut content = String::from("---\nname: big\ndescription: big\n---\n\n");
+        content.push_str(&"a".repeat(MAX_SKILL_MD_BYTES as usize));
+        std::fs::write(dir.path().join("SKILL.md"), content).unwrap();
+        assert!(matches!(
+            Skill::load(dir.path()),
+            Err(SkillError::ResourcePath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_ignores_symlinked_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_skill(&root.path().join("a"), "a", "skill A", "body a");
+        write_skill(&outside.path().join("escaped"), "escaped", "outside", "bad");
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+        let skills = Skill::scan(root.path()).unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name(), "a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundles_with_symlinks_are_rejected_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "nope").unwrap();
+        write_skill(dir.path(), "res", "resources", "body");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("link.txt"),
+        )
+        .unwrap();
+        assert!(matches!(
+            Skill::load(dir.path()),
             Err(SkillError::ResourcePath(_))
         ));
     }

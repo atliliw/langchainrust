@@ -85,6 +85,51 @@ mod routes;
 pub use auth::{AuthError, Authenticator, Principal, StaticBearer};
 pub use push::PushNotificationConfig;
 
+/// Reserved owner used for tasks created by a shared/system bearer token on an
+/// auth-configured server. Keeping such tasks owned by the shared principal
+/// prevents identity-bound tenants from reading or mutating them (and vice
+/// versa).
+pub(crate) const SHARED_OWNER: &str = "__shared__";
+
+/// Boundary-resolved caller identity passed to request handlers.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Caller {
+    pub(crate) owner: Option<String>,
+    pub(crate) tenant_id: Option<String>,
+    /// True when authenticated by the shared/system token (no identity).
+    pub(crate) shared: bool,
+}
+
+impl Caller {
+    fn anonymous() -> Self {
+        Self::default()
+    }
+
+    fn shared() -> Self {
+        Self {
+            owner: Some(SHARED_OWNER.to_string()),
+            tenant_id: None,
+            shared: true,
+        }
+    }
+
+    fn from_principal(principal: &Principal) -> Self {
+        Self {
+            owner: Some(principal.as_str().to_string()),
+            tenant_id: principal.tenant_id().map(str::to_string),
+            shared: false,
+        }
+    }
+
+    fn legacy_owner(owner: &str) -> Self {
+        Self {
+            owner: Some(owner.to_string()),
+            tenant_id: None,
+            shared: false,
+        }
+    }
+}
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -328,7 +373,12 @@ pub struct A2AServer {
     /// matched principal overrides any client-supplied owner and drives SSE
     /// notification filtering (0.25.0 authz fix: self-reported `owner` used to
     /// be a privilege-escalation hole).
-    auth_principals: HashMap<String, String>,
+    auth_principals: HashMap<String, Principal>,
+    /// Explicit multi-tenant mode. Single-tenant remains the default: legacy
+    /// ownerless tasks stay accessible. When enabled, access requires both
+    /// matching tenant id and owner, and legacy ownerless tasks must be
+    /// migrated by the administrator.
+    multi_tenant: bool,
     /// Optional rate limiter applied to every request.
     rate_limiter: Option<Arc<RateLimiter>>,
     /// Time-to-live for tasks before they expire.
@@ -397,6 +447,7 @@ impl A2AServer {
             event_bus: None,
             expected_token: None,
             auth_principals: HashMap::new(),
+            multi_tenant: false,
             rate_limiter: None,
             task_ttl: Some(DEFAULT_TASK_TTL),
             sandbox: None,
@@ -563,8 +614,74 @@ impl A2AServer {
                 .clone()
                 .with_authentication(vec!["bearer".to_string()]);
         }
-        self.auth_principals.insert(token.into(), owner.into());
+        self.auth_principals
+            .insert(token.into(), Principal::from_owner(owner.into()));
         self
+    }
+
+    /// Register a bearer token bound to a shared `lc_core::Principal`
+    /// (tenant id + subject).
+    ///
+    /// This is the multi-tenant entry: tasks created with the token persist
+    /// both `tenant_id` and `owner`, and every task operation checks both. Use
+    /// [`Self::with_multi_tenant`] to enable strict multi-tenant authorization
+    /// (legacy ownerless tasks are then rejected until migrated).
+    pub fn with_auth_principal(
+        mut self,
+        token: impl Into<String>,
+        principal: lc_core::Principal,
+    ) -> Self {
+        if self.auth_principals.is_empty() && self.expected_token.is_none() {
+            self.card = self
+                .card
+                .clone()
+                .with_authentication(vec!["bearer".to_string()]);
+        }
+        self.auth_principals
+            .insert(token.into(), Principal::from_core(&principal));
+        self
+    }
+
+    /// Enables explicit multi-tenant authorization.
+    ///
+    /// Default (`false`) keeps the legacy single-tenant compatibility where
+    /// ownerless tasks are open. When enabled, callers must present an
+    /// identity-bound principal with matching tenant id and owner; shared
+    /// tokens only access shared-owned tasks, and legacy ownerless tasks are
+    /// denied until an administrator migrates them.
+    pub fn with_multi_tenant(mut self, enabled: bool) -> Self {
+        self.multi_tenant = enabled;
+        self
+    }
+
+    /// Administrator migration: bind an existing legacy (ownerless or
+    /// single-tenant) task to a tenant-aware principal.
+    ///
+    /// Multi-tenant mode denies legacy ownerless tasks until an administrator
+    /// migrates them explicitly. This method is intentionally not exposed over
+    /// the A2A wire; hosts call it from an authenticated administrative path.
+    pub async fn migrate_task_owner(
+        &self,
+        task_id: &str,
+        principal: &lc_core::Principal,
+    ) -> Result<A2ATask, String> {
+        let mut stored = self
+            .store
+            .get(task_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("task '{task_id}' not found"))?;
+        stored.task = stored
+            .task
+            .clone()
+            .with_owner(principal.subject.clone())
+            .with_tenant_id(principal.tenant_id.clone());
+        stored.touch();
+        self.store
+            .upsert(stored.clone())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(stored.task)
     }
 
     /// Install a custom [`Authenticator`] as the sole authority for resolving
@@ -700,12 +817,26 @@ impl A2AServer {
         self.handle_a2a_request_authenticated(req, None).await
     }
 
-    /// Shared dispatch funnel: apply the JSON-RPC / protocol-version / sandbox /
-    /// rate-limit checks, then dispatch with the boundary-resolved `owner`.
+    /// Legacy compatibility funnel: dispatch with a boundary-resolved owner
+    /// only (tenant-less single-tenant caller).
+    #[allow(dead_code)]
     pub(crate) async fn handle_a2a_request_with_owner(
         &self,
         req: A2ARequest,
         owner: Option<&str>,
+    ) -> A2AResponse {
+        let caller = owner
+            .map(Caller::legacy_owner)
+            .unwrap_or_else(Caller::anonymous);
+        self.handle_a2a_request_with_caller(req, caller).await
+    }
+
+    /// Shared dispatch funnel: apply the JSON-RPC / protocol-version / sandbox /
+    /// rate-limit checks, then dispatch with the boundary-resolved caller.
+    pub(crate) async fn handle_a2a_request_with_caller(
+        &self,
+        req: A2ARequest,
+        caller: Caller,
     ) -> A2AResponse {
         // 0.25.0 contract enforcement: the JSON-RPC envelope must be 2.0 and
         // an explicitly advertised A2A protocolVersion must be one this
@@ -749,7 +880,7 @@ impl A2AServer {
             },
             None => None,
         };
-        self.dispatch(req, owner).await
+        self.dispatch(req, caller).await
     }
 
     /// Handle an incoming request with an optional bearer token.
@@ -770,9 +901,8 @@ impl A2AServer {
         // flag; a client self-reported owner can never impersonate another
         // tenant. When a shared/system token resolves no principal, ownership
         // falls back to the unauthenticated rules in [`Self::resolve_owner`].
-        let resolved = self.resolve_owner(&req, principal.as_deref());
-        self.handle_a2a_request_with_owner(req, resolved.as_deref())
-            .await
+        let caller = self.resolve_caller(&req, principal.as_ref());
+        self.handle_a2a_request_with_caller(req, caller).await
     }
 
     /// Validate the bearer token if the server requires one.
@@ -794,7 +924,7 @@ impl A2AServer {
         &self,
         req_id: u64,
         bearer: Option<&str>,
-    ) -> Result<Option<String>, Box<A2AResponse>> {
+    ) -> Result<Option<Principal>, Box<A2AResponse>> {
         // A custom authenticator is the sole authority when installed (B7).
         // Otherwise materialize the legacy fields into the default StaticBearer
         // so there is exactly one authentication path (constant-time compare).
@@ -803,7 +933,7 @@ impl A2AServer {
             None => Arc::new(self.static_bearer()),
         };
         match authenticator.authenticate(bearer) {
-            Ok(Some(principal)) => Ok(Some(principal.0)),
+            Ok(Some(principal)) => Ok(Some(principal)),
             Ok(None) => Ok(None),
             // 0.27.x: echo the request id so a JSON-RPC caller gets a 401 whose id
             // matches its request (JSON-RPC requires the response id to mirror it).
@@ -821,7 +951,7 @@ impl A2AServer {
             bearer = bearer.with_shared_token(token.clone());
         }
         for (token, principal) in &self.auth_principals {
-            bearer = bearer.with_identity(token.clone(), principal.clone());
+            bearer = bearer.with_principal(token.clone(), principal.clone());
         }
         bearer
     }
@@ -835,35 +965,44 @@ impl A2AServer {
     //
     // The only production call site lives in the axum SSE handler; with the
     // default feature set (no axum) the method is exercised only by tests.
-    #[cfg_attr(not(feature = "axum"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) async fn notification_visible(
         &self,
         principal: Option<&str>,
         task_id: &str,
     ) -> bool {
         match principal {
-            Some(principal) => match self.store.get(task_id).await {
-                Ok(Some(stored)) => stored.task.owner.as_deref() == Some(principal),
-                _ => false,
-            },
-            // No identity principal. On an auth-configured server this is a
-            // shared/top-level token (or a credential that failed to map to an
-            // identity) — it must NOT receive other tenants' notifications;
-            // only owner-less tasks are visible to it, matching the pull side
-            // (`tasks/get`/`tasks/list`). A genuinely open server (no auth at
-            // all) keeps the prior "deliver everything" behavior. B7
-            // cross-tenant fix: previously a shared-token connection streamed
-            // every tenant's ArtifactUpdate while the pull API refused them.
-            None => {
-                if self.has_auth() {
-                    match self.store.get(task_id).await {
-                        Ok(Some(stored)) => stored.task.owner.is_none(),
-                        _ => false,
-                    }
-                } else {
-                    true
-                }
+            Some(owner) => {
+                self.task_visible_to_caller(&Caller::legacy_owner(owner), task_id)
+                    .await
             }
+            // Open server keeps the legacy "deliver everything" behavior.
+            None if !self.has_auth() => true,
+            // Shared/system token connection on an auth-configured server: only
+            // tasks owned by the shared principal are visible.
+            None => {
+                self.task_visible_to_caller(&Caller::shared(), task_id)
+                    .await
+            }
+        }
+    }
+
+    /// Resolves the boundary caller for an authenticated principal (or shared /
+    /// anonymous when `principal` is `None`).
+    #[allow(dead_code)]
+    pub(crate) fn caller_for_principal(&self, principal: Option<&Principal>) -> Caller {
+        match principal {
+            Some(principal) => Caller::from_principal(principal),
+            None if self.has_auth() => Caller::shared(),
+            None => Caller::anonymous(),
+        }
+    }
+
+    /// Whether `caller` may see notifications for `task_id`.
+    pub(crate) async fn task_visible_to_caller(&self, caller: &Caller, task_id: &str) -> bool {
+        match self.store.get(task_id).await {
+            Ok(Some(stored)) => self.caller_owns(caller, &stored.task),
+            _ => false,
         }
     }
 
@@ -871,7 +1010,7 @@ impl A2AServer {
     ///
     /// Requests carrying a W3C-style `trace_id` in metadata are logged so a
     /// distributed trace can be followed across agents (P1-5).
-    async fn dispatch(&self, req: A2ARequest, owner: Option<&str>) -> A2AResponse {
+    async fn dispatch(&self, req: A2ARequest, caller: Caller) -> A2AResponse {
         if let Some(trace_id) = req.trace_id() {
             log::debug!(
                 "a2a request method={} id={} trace_id={}",
@@ -882,71 +1021,88 @@ impl A2AServer {
         }
         match req.method.as_str() {
             "tasks/send" | "message/send" | "SendMessage" => {
-                self.handle_tasks_send(req, owner).await
+                self.handle_tasks_send(req, caller).await
             }
             // P2-9: streaming subscribe — acknowledged like `tasks/send`, then
             // increments are pushed over the SSE/broadcast bus.
             "tasks/sendSubscribe" | "message/stream" | "SendStreamingMessage" => {
-                self.handle_tasks_send_subscribe(req, owner).await
+                self.handle_tasks_send_subscribe(req, caller).await
             }
-            "tasks/get" | "task/get" | "GetTask" => self.handle_tasks_get(req, owner).await,
+            "tasks/get" | "task/get" | "GetTask" => self.handle_tasks_get(req, caller).await,
             "tasks/cancel" | "task/cancel" | "CancelTask" => {
-                self.handle_tasks_cancel(req, owner).await
+                self.handle_tasks_cancel(req, caller).await
             }
-            "tasks/list" => self.handle_tasks_list(req, owner).await,
+            "tasks/list" => self.handle_tasks_list(req, caller).await,
             // PROTO-02: per-task webhook configuration (stored, not delivered).
-            "tasks/pushNotificationConfig/set" => self.handle_push_config_set(req, owner).await,
-            "tasks/pushNotificationConfig/get" => self.handle_push_config_get(req, owner).await,
-            "tasks/pushNotificationConfig/list" => self.handle_push_config_list(req, owner).await,
+            "tasks/pushNotificationConfig/set" => self.handle_push_config_set(req, caller).await,
+            "tasks/pushNotificationConfig/get" => self.handle_push_config_get(req, caller).await,
+            "tasks/pushNotificationConfig/list" => self.handle_push_config_list(req, caller).await,
             "tasks/pushNotificationConfig/delete" => {
-                self.handle_push_config_delete(req, owner).await
+                self.handle_push_config_delete(req, caller).await
             }
             // PROTO-02: re-attach to a task's stream without re-sending it.
-            "tasks/resubscribe" => self.handle_tasks_resubscribe(req, owner).await,
-            "tasks/runWorkflow" => self.handle_workflow_run(req, owner).await,
+            "tasks/resubscribe" => self.handle_tasks_resubscribe(req, caller).await,
+            "tasks/runWorkflow" => self.handle_workflow_run(req, caller).await,
             _ => A2AResponse::from_error_data(req.id, A2AErrorData::method_not_found()),
         }
     }
 
-    /// Resolve the trusted owner for a request (C-A2A-1).
+    /// Resolve the trusted caller for a request (C-A2A-1 + multi-tenant).
     ///
-    /// The authenticated principal — resolved by an `Authenticator` at the
-    /// HTTP boundary — is always authoritative and wins unconditionally. In the
-    /// absence of a principal, a self-reported metadata `owner` is only honored
-    /// when the operator explicitly opted into legacy trust via
-    /// [`A2AServer::with_trust_metadata_owner`]; otherwise the caller is
-    /// treated as un-owned. Authorization never consults the raw metadata
-    /// `owner` directly.
-    fn resolve_owner(&self, req: &A2ARequest, principal: Option<&str>) -> Option<String> {
-        principal.map(String::from).or_else(|| {
-            // C-A2A-1: the legacy self-reported-owner trust applies only on a
-            // genuinely open server. On an auth-configured server a
-            // `principal = None` means a shared/system token was presented —
-            // that caller must NOT be able to self-declare an owner and thereby
-            // access another tenant's tasks, so the metadata-owner fallback is
-            // suppressed here (closes the shared-token + trust_metadata_owner
-            // impersonation path).
-            if self.has_auth() {
-                return None;
+    /// The authenticated principal is authoritative. A shared/system token on
+    /// an auth-configured server maps to the reserved shared owner so it cannot
+    /// access identity-bound tenant tasks (and vice versa). On an open server
+    /// the legacy metadata-owner trust only applies when explicitly enabled.
+    fn resolve_caller(&self, req: &A2ARequest, principal: Option<&Principal>) -> Caller {
+        if let Some(principal) = principal {
+            return Caller::from_principal(principal);
+        }
+        if self.has_auth() {
+            return Caller::shared();
+        }
+        if self.trust_metadata_owner {
+            if let Some(owner) = req.owner() {
+                if !owner.trim().is_empty() {
+                    return Caller::legacy_owner(owner);
+                }
             }
-            self.trust_metadata_owner
-                .then(|| req.owner())
-                .flatten()
-                .map(String::from)
-        })
+        }
+        Caller::anonymous()
     }
 
-    /// Whether a caller with the resolved `owner` may access a task with
-    /// `owner`-based protection (P1-4).
+    /// Whether `caller` may access a task.
     ///
-    /// Tasks without an `owner` are open to any caller; tasks with an `owner`
-    /// are only accessible to a caller whose resolved owner matches exactly.
-    /// The raw metadata `owner` is never compared against here — an
-    /// unauthenticated caller cannot self-declare ownership (C-A2A-1).
-    fn caller_owns(&self, owner: Option<&str>, task: &A2ATask) -> bool {
+    /// Single-tenant default: legacy ownerless tasks stay accessible, owned
+    /// tasks require the same resolved owner. Multi-tenant mode: both tenant id
+    /// and owner must match an identity-bound principal; shared tokens only
+    /// access shared-owned tasks; ownerless legacy tasks are denied until
+    /// migrated.
+    fn caller_owns(&self, caller: &Caller, task: &A2ATask) -> bool {
+        if self.multi_tenant {
+            if caller.shared {
+                return task.owner.as_deref() == Some(SHARED_OWNER) && task.tenant_id.is_none();
+            }
+            return match (
+                task.owner.as_deref(),
+                task.tenant_id.as_deref(),
+                caller.owner.as_deref(),
+                caller.tenant_id.as_deref(),
+            ) {
+                (Some(task_owner), Some(task_tenant), Some(owner), Some(tenant)) => {
+                    task_owner == owner && task_tenant == tenant
+                }
+                _ => false,
+            };
+        }
+        // Single-tenant compatibility: ownerless tasks remain open; when both
+        // sides carry a tenant id it must still match.
         match &task.owner {
-            Some(task_owner) => owner == Some(task_owner.as_str()),
-            None => true,
+            Some(task_owner) => caller.owner.as_deref() == Some(task_owner.as_str()),
+            None => match (&task.tenant_id, &caller.tenant_id) {
+                (Some(task_tenant), Some(caller_tenant)) => task_tenant == caller_tenant,
+                (Some(_), None) => false,
+                _ => true,
+            },
         }
     }
 

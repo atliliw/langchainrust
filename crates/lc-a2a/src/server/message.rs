@@ -159,3 +159,26 @@ pub(crate) fn extract_output(result: &ChainResult, output_keys: &[&str]) -> Stri
 pub(crate) fn is_input_required(e: &ChainError) -> bool {
     matches!(e, ChainError::MissingInput(_) | ChainError::InputError(_))
 }
+
+/// Whether a chain error indicates missing/expired authentication credentials
+/// so the task should move to `auth-required` instead of `failed`.
+pub(crate) fn is_auth_required(e: &ChainError) -> bool {
+    if is_input_required(e) {
+        return false;
+    }
+    let text = e.to_string().to_ascii_lowercase();
+    [
+        "authentication",
+        "auth required",
+        "auth-required",
+        "unauthorized",
+        "invalid token",
+        "missing token",
+        "missing credential",
+        "credentials required",
+        "bearer token",
+        "401",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}

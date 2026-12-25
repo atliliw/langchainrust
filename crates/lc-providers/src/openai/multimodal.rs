@@ -145,6 +145,7 @@ impl OpenAIChat {
                 &url,
                 form,
                 self.request_options()
+                    .await
                     .map_err(|e| MultimodalError::HttpError(e.to_string()))?,
             )
             .await
@@ -178,6 +179,7 @@ impl OpenAIChat {
                 &url,
                 &body,
                 self.request_options()
+                    .await
                     .map_err(|e| MultimodalError::HttpError(e.to_string()))?,
             )
             .await
@@ -210,6 +212,7 @@ impl OpenAIChat {
                 &url,
                 &body,
                 self.request_options()
+                    .await
                     .map_err(|e| MultimodalError::HttpError(e.to_string()))?,
             )
             .await

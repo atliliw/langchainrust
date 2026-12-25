@@ -203,6 +203,7 @@ impl DeepSeekConfig {
             capability_policy: self.capability_policy,
             capability_enforcement: self.capability_enforcement,
             capability_observer: self.capability_observer.clone(),
+            credential_resolver: None,
             provider_slug: "deepseek".to_string(),
         }
     }

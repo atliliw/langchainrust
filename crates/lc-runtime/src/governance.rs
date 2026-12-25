@@ -246,8 +246,21 @@ impl FileApprovalStore {
     }
 
     fn read_path(path: &Path) -> Result<ApprovalSnapshot, ApprovalError> {
-        let bytes = std::fs::read(path).map_err(|error| ApprovalError::Store(error.to_string()))?;
-        serde_json::from_slice(&bytes).map_err(|error| ApprovalError::Store(error.to_string()))
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ApprovalError::NotFound(path.display().to_string()));
+            }
+            Err(error) => {
+                return Err(ApprovalError::Store(format!(
+                    "read approval {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        serde_json::from_slice(&bytes).map_err(|error| {
+            ApprovalError::Store(format!("invalid approval file {}: {error}", path.display()))
+        })
     }
 
     fn write_path(path: &Path, snapshot: &ApprovalSnapshot) -> Result<(), ApprovalError> {
@@ -280,7 +293,11 @@ impl ApprovalStore for FileApprovalStore {
         if !path.exists() {
             return Ok(None);
         }
-        Self::read_path(&path).map(Some)
+        match Self::read_path(&path) {
+            Ok(record) => Ok(Some(record)),
+            Err(ApprovalError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn create(&self, snapshot: ApprovalSnapshot) -> Result<(), ApprovalError> {
@@ -308,6 +325,9 @@ impl ApprovalStore for FileApprovalStore {
         let _file_guard = crate::file_lock::acquire(&path)
             .await
             .map_err(ApprovalError::Store)?;
+        if !path.exists() {
+            return Err(ApprovalError::NotFound(snapshot.approval_id));
+        }
         let existing = Self::read_path(&path)?;
         if existing.revision != expected_revision {
             return Err(ApprovalError::Conflict(format!(
@@ -330,7 +350,13 @@ impl ApprovalStore for FileApprovalStore {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-                records.push(Self::read_path(&path)?);
+                match Self::read_path(&path) {
+                    Ok(record) => records.push(record),
+                    // A file removed between read_dir and read is skipped; a
+                    // corrupt file reports its path instead of failing blindly.
+                    Err(ApprovalError::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(records)
@@ -367,6 +393,9 @@ impl<S: ApprovalStore + ?Sized> DynamicApprovals<S> {
 
     /// Records a human decision. Only a pending, unexpired approval can be
     /// decided; a duplicate decision returns a conflict instead of changing it.
+    ///
+    /// This compatibility entry point does not filter by tenant; multi-tenant
+    /// hosts should use [`Self::decide_for_tenant`].
     pub async fn decide(
         &self,
         approval_id: &str,
@@ -374,11 +403,49 @@ impl<S: ApprovalStore + ?Sized> DynamicApprovals<S> {
         actor: &str,
         now_ms: u64,
     ) -> Result<ApprovalSnapshot, ApprovalError> {
+        self.decide_scoped(None, approval_id, verdict, actor, now_ms)
+            .await
+    }
+
+    /// Records a decision for an approval that must belong to `tenant`.
+    ///
+    /// A missing approval and an approval owned by another tenant both return
+    /// `NotFound`, so cross-tenant probes do not learn whether the id exists.
+    pub async fn decide_for_tenant(
+        &self,
+        tenant: &str,
+        approval_id: &str,
+        verdict: ApprovalVerdict,
+        actor: &str,
+        now_ms: u64,
+    ) -> Result<ApprovalSnapshot, ApprovalError> {
+        self.decide_scoped(Some(tenant), approval_id, verdict, actor, now_ms)
+            .await
+    }
+
+    async fn decide_scoped(
+        &self,
+        tenant: Option<&str>,
+        approval_id: &str,
+        verdict: ApprovalVerdict,
+        actor: &str,
+        now_ms: u64,
+    ) -> Result<ApprovalSnapshot, ApprovalError> {
+        if actor.trim().is_empty() {
+            return Err(ApprovalError::Invalid(
+                "approver actor must not be empty".to_string(),
+            ));
+        }
         let mut record = self
             .store
             .load(approval_id)
             .await?
             .ok_or_else(|| ApprovalError::NotFound(approval_id.to_string()))?;
+        if let Some(tenant) = tenant {
+            if record.tenant != tenant {
+                return Err(ApprovalError::NotFound(approval_id.to_string()));
+            }
+        }
         if record.state == ApprovalState::Pending && record.expires_at_ms <= now_ms {
             record.state = ApprovalState::Expired;
             record.updated_at_ms = now_ms;
@@ -408,93 +475,120 @@ impl<S: ApprovalStore + ?Sized> DynamicApprovals<S> {
     /// Consumes an approval for one operation after re-checking every binding.
     ///
     /// Re-using the same operation id is idempotent and returns the consumed
-    /// record; another operation id is rejected.
+    /// record; another operation id is rejected. Concurrent consumption of the
+    /// same operation id retries after a CAS conflict and still returns the
+    /// consumed record idempotently.
     pub async fn authorize_operation(
         &self,
         approval_id: &str,
         operation_id: &str,
         context: &ApprovalContext,
     ) -> Result<ApprovalSnapshot, ApprovalError> {
-        let mut record = self
-            .store
-            .load(approval_id)
-            .await?
-            .ok_or_else(|| ApprovalError::NotFound(approval_id.to_string()))?;
+        const MAX_CAS_ATTEMPTS: usize = 5;
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let mut record = self
+                .store
+                .load(approval_id)
+                .await?
+                .ok_or_else(|| ApprovalError::NotFound(approval_id.to_string()))?;
 
-        let identity_matches = record.tenant == context.tenant
-            && record.subject == context.subject
-            && record.action == context.action
-            && record.params_hash == context.params_hash
-            && record.resource_id == context.resource_id
-            && record.operation_id == operation_id;
-        let versions_match = record.resource_version == context.resource_version
-            && record.policy_version == context.policy_version;
+            let identity_matches = record.tenant == context.tenant
+                && record.subject == context.subject
+                && record.action == context.action
+                && record.params_hash == context.params_hash
+                && record.resource_id == context.resource_id
+                && record.operation_id == operation_id;
+            let versions_match = record.resource_version == context.resource_version
+                && record.policy_version == context.policy_version;
 
-        if record.state == ApprovalState::Consumed {
-            return match record.consumed_by_operation_id.as_deref() {
-                Some(same) if same == operation_id => {
-                    // Replays are idempotent only for the exact binding that
-                    // consumed the approval. A different tenant, subject,
-                    // argument digest, resource or version must never receive
-                    // the old success.
-                    if !identity_matches || !versions_match {
-                        Err(ApprovalError::Invalid(
-                            "consumed approval does not match tenant/subject/action/parameters/resource/version/policy/operation"
-                                .to_string(),
-                        ))
-                    } else {
-                        Ok(record)
+            if record.state == ApprovalState::Consumed {
+                return match record.consumed_by_operation_id.as_deref() {
+                    Some(same) if same == operation_id => {
+                        // Replays are idempotent only for the exact binding that
+                        // consumed the approval. A different tenant, subject,
+                        // argument digest, resource or version must never receive
+                        // the old success.
+                        if !identity_matches || !versions_match {
+                            Err(ApprovalError::Invalid(
+                                "consumed approval does not match tenant/subject/action/parameters/resource/version/policy/operation"
+                                    .to_string(),
+                            ))
+                        } else {
+                            Ok(record)
+                        }
                     }
+                    Some(other) => Err(ApprovalError::AlreadyConsumed {
+                        approval_id: approval_id.to_string(),
+                        operation_id: other.to_string(),
+                    }),
+                    None => Err(ApprovalError::Invalid(
+                        "consumed approval has no operation id".to_string(),
+                    )),
+                };
+            }
+            if record.state != ApprovalState::Approved {
+                return Err(if record.state == ApprovalState::Pending {
+                    ApprovalError::NotApproved(approval_id.to_string())
+                } else {
+                    ApprovalError::Invalid(format!(
+                        "approval '{approval_id}' is {:?}",
+                        record.state
+                    ))
+                });
+            }
+            if record.expires_at_ms <= context.now_ms {
+                record.state = ApprovalState::Expired;
+                record.updated_at_ms = context.now_ms;
+                let revision = record.revision;
+                match self.store.replace(revision, record).await {
+                    Ok(()) => return Err(ApprovalError::Expired(approval_id.to_string())),
+                    Err(ApprovalError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => continue,
+                    Err(error) => return Err(error),
                 }
-                Some(other) => Err(ApprovalError::AlreadyConsumed {
-                    approval_id: approval_id.to_string(),
-                    operation_id: other.to_string(),
-                }),
-                None => Err(ApprovalError::Invalid(
-                    "consumed approval has no operation id".to_string(),
-                )),
-            };
-        }
-        if record.state != ApprovalState::Approved {
-            return Err(if record.state == ApprovalState::Pending {
-                ApprovalError::NotApproved(approval_id.to_string())
-            } else {
-                ApprovalError::Invalid(format!("approval '{approval_id}' is {:?}", record.state))
-            });
-        }
-        if record.expires_at_ms <= context.now_ms {
-            record.state = ApprovalState::Expired;
+            }
+            if !identity_matches {
+                return Err(ApprovalError::Invalid(
+                    "approval does not match tenant/subject/action/parameters/resource/operation"
+                        .to_string(),
+                ));
+            }
+            if !versions_match {
+                record.state = ApprovalState::Invalidated;
+                record.updated_at_ms = context.now_ms;
+                let revision = record.revision;
+                match self.store.replace(revision, record).await {
+                    Ok(()) => {
+                        return Err(ApprovalError::Invalid(
+                            "resource or policy version changed after approval".to_string(),
+                        ))
+                    }
+                    Err(ApprovalError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            record.state = ApprovalState::Consumed;
+            record.consumed_by_operation_id = Some(operation_id.to_string());
             record.updated_at_ms = context.now_ms;
             let revision = record.revision;
-            self.store.replace(revision, record).await?;
-            return Err(ApprovalError::Expired(approval_id.to_string()));
+            match self.store.replace(revision, record.clone()).await {
+                Ok(()) => {
+                    record.revision += 1;
+                    return Ok(record);
+                }
+                Err(ApprovalError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => continue,
+                Err(error) => return Err(error),
+            }
         }
-        if !identity_matches {
-            return Err(ApprovalError::Invalid(
-                "approval does not match tenant/subject/action/parameters/resource/operation"
-                    .to_string(),
-            ));
-        }
-        if !versions_match {
-            record.state = ApprovalState::Invalidated;
-            record.updated_at_ms = context.now_ms;
-            let revision = record.revision;
-            self.store.replace(revision, record).await?;
-            return Err(ApprovalError::Invalid(
-                "resource or policy version changed after approval".to_string(),
-            ));
-        }
-        record.state = ApprovalState::Consumed;
-        record.consumed_by_operation_id = Some(operation_id.to_string());
-        record.updated_at_ms = context.now_ms;
-        let revision = record.revision;
-        self.store.replace(revision, record.clone()).await?;
-        record.revision += 1;
-        Ok(record)
+        Err(ApprovalError::Conflict(format!(
+            "approval '{approval_id}' changed concurrently; retry authorization"
+        )))
     }
 
     /// Invalidates all pending/approved snapshots whose resource version no
     /// longer matches the current one.
+    ///
+    /// Each record is updated with a bounded CAS retry loop so one concurrent
+    /// writer does not abort invalidation of the remaining approvals.
     pub async fn invalidate_resource(
         &self,
         tenant: &str,
@@ -502,25 +596,67 @@ impl<S: ApprovalStore + ?Sized> DynamicApprovals<S> {
         current_version: &str,
         now_ms: u64,
     ) -> Result<usize, ApprovalError> {
-        let mut count = 0;
-        for mut record in self.store.list().await? {
-            if record.tenant != tenant
-                || record.resource_id != resource_id
+        const MAX_CAS_ATTEMPTS: usize = 4;
+        let mut count = 0usize;
+        let candidates = self.store.list().await?;
+        for candidate in candidates {
+            if candidate.tenant != tenant
+                || candidate.resource_id != resource_id
                 || !matches!(
-                    record.state,
+                    candidate.state,
                     ApprovalState::Pending | ApprovalState::Approved
                 )
-                || record.resource_version == current_version
+                || candidate.resource_version == current_version
             {
                 continue;
             }
-            record.state = ApprovalState::Invalidated;
-            record.updated_at_ms = now_ms;
-            let revision = record.revision;
-            self.store.replace(revision, record).await?;
-            count += 1;
+            for attempt in 0..MAX_CAS_ATTEMPTS {
+                let Some(mut current) = self.store.load(&candidate.approval_id).await? else {
+                    break;
+                };
+                if current.tenant != tenant
+                    || current.resource_id != resource_id
+                    || !matches!(
+                        current.state,
+                        ApprovalState::Pending | ApprovalState::Approved
+                    )
+                    || current.resource_version == current_version
+                {
+                    break;
+                }
+                current.state = ApprovalState::Invalidated;
+                current.updated_at_ms = now_ms;
+                let revision = current.revision;
+                match self.store.replace(revision, current).await {
+                    Ok(()) => {
+                        count += 1;
+                        break;
+                    }
+                    Err(ApprovalError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => continue,
+                    Err(ApprovalError::Conflict(detail)) => {
+                        return Err(ApprovalError::Conflict(format!(
+                            "invalidated {count} approval(s) before concurrent conflict: {detail}"
+                        )))
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(count)
+    }
+
+    /// Loads a snapshot visible to `tenant`; other tenants are reported as
+    /// missing so cross-tenant probes do not reveal record existence.
+    pub async fn get_for_tenant(
+        &self,
+        tenant: &str,
+        approval_id: &str,
+    ) -> Result<Option<ApprovalSnapshot>, ApprovalError> {
+        Ok(self
+            .store
+            .load(approval_id)
+            .await?
+            .filter(|record| record.tenant == tenant))
     }
 
     /// Loads a snapshot.
@@ -589,8 +725,10 @@ impl ExecutionPolicy {
 
     /// Checks whether a path stays inside an allowed root.
     ///
-    /// Symlinks are resolved when the path exists; `..` components are rejected
-    /// before any filesystem access.
+    /// Allowed roots and the target (or its nearest existing ancestor) are
+    /// canonicalized before comparison, so a symlink inside an allowed root
+    /// cannot be used to escape it. `..` components are rejected before any
+    /// filesystem access. A policy with no resolvable root fails closed.
     pub fn authorize_path(&self, path: &Path) -> Result<(), String> {
         if path
             .components()
@@ -601,58 +739,31 @@ impl ExecutionPolicy {
                 path.display()
             ));
         }
-        let normalized = normalize_path(path);
-        let matching_roots: Vec<&PathBuf> = self
-            .allowed_roots
-            .iter()
-            .filter(|root| normalized.starts_with(normalize_path(root)))
-            .collect();
-        if matching_roots.is_empty() {
+        let candidate = resolve_canonical(path)
+            .map_err(|error| format!("cannot resolve path '{}': {error}", path.display()))?;
+        let mut canonical_roots = Vec::new();
+        for root in &self.allowed_roots {
+            if let Ok(canonical) = resolve_canonical(root) {
+                canonical_roots.push(canonical);
+            }
+        }
+        if canonical_roots.is_empty() {
             return Err(format!(
-                "path '{}' is outside the allowed roots",
+                "path '{}' cannot be authorized: no resolvable allowed root is configured",
                 path.display()
             ));
         }
-
-        // Resolve the nearest existing ancestor, not only an existing target:
-        // `/allowed/link/new.txt` must be rejected when `link` points outside
-        // the allowed root even though `new.txt` does not exist yet.
-        let mut canonical_roots = Vec::new();
-        for root in &matching_roots {
-            let anchor = if path_entry_exists(root) {
-                Some(root.as_path())
-            } else {
-                nearest_existing_ancestor(root)
-            };
-            let Some(anchor) = anchor else {
-                continue;
-            };
-            let canonical = anchor.canonicalize().map_err(|error| {
-                format!("cannot resolve allowed root '{}': {error}", root.display())
-            })?;
-            canonical_roots.push(canonical);
+        if canonical_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "path '{}' resolves outside the allowed roots",
+                path.display()
+            ))
         }
-        if !canonical_roots.is_empty() {
-            let Some(ancestor) = nearest_existing_ancestor(path) else {
-                return Err(format!(
-                    "cannot resolve an existing ancestor of '{}'",
-                    path.display()
-                ));
-            };
-            let canonical = ancestor
-                .canonicalize()
-                .map_err(|error| format!("cannot resolve '{}': {error}", ancestor.display()))?;
-            if !canonical_roots
-                .iter()
-                .any(|root| canonical.starts_with(root))
-            {
-                return Err(format!(
-                    "path '{}' resolves outside the allowed roots",
-                    path.display()
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Checks network permission.
@@ -698,16 +809,33 @@ impl ExecutionPolicy {
             .intersection(&delegated.allowed_tools)
             .cloned()
             .collect();
-        let allowed_roots = self
+        // Canonicalize both sides before intersecting roots so a delegated
+        // root that is a symlink to a directory outside the parent root is
+        // rejected instead of enlarging the parent policy. Unresolvable roots
+        // are dropped (fail-closed).
+        let parent_canonical: Vec<PathBuf> = self
             .allowed_roots
             .iter()
-            .flat_map(|root| {
-                delegated
-                    .allowed_roots
-                    .iter()
-                    .filter(move |other| normalize_path(other).starts_with(normalize_path(root)))
-                    .cloned()
+            .filter_map(|root| resolve_canonical(root).ok())
+            .collect();
+        let allowed_roots = delegated
+            .allowed_roots
+            .iter()
+            .filter(|other| {
+                if other
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir))
+                {
+                    return false;
+                }
+                match resolve_canonical(other) {
+                    Ok(canonical) => parent_canonical
+                        .iter()
+                        .any(|parent| canonical.starts_with(parent)),
+                    Err(_) => false,
+                }
             })
+            .cloned()
             .collect();
         ExecutionPolicy {
             allowed_tools,
@@ -737,18 +865,65 @@ fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
     None
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+/// Resolves a path to a canonical absolute path, including nonexistent tails.
+///
+/// Existing paths are canonicalized directly (following symlinks). For paths
+/// that do not exist yet, the nearest existing ancestor is canonicalized and
+/// the remaining normal components are appended, so a symlinked ancestor
+/// inside an allowed root still resolves to its real location. Broken symlinks
+/// and `..` components are rejected.
+fn resolve_canonical(path: &Path) -> Result<PathBuf, String> {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!("path '{}' contains '..'", path.display()));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("cannot read current directory: {error}"))?
+            .join(path)
+    };
     let mut normalized = PathBuf::new();
-    for component in path.components() {
+    for component in absolute.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                return Err(format!("path '{}' contains '..'", path.display()));
             }
             other => normalized.push(other.as_os_str()),
         }
     }
-    normalized
+    if path_entry_exists(&normalized) {
+        return normalized
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve '{}': {error}", normalized.display()));
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = normalized.as_path();
+    loop {
+        if path_entry_exists(current) {
+            let mut resolved = current
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve '{}': {error}", current.display()))?;
+            for part in tail.iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+        let Some(parent) = current.parent() else {
+            return Err(format!(
+                "cannot resolve an existing ancestor of '{}'",
+                normalized.display()
+            ));
+        };
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+        }
+        current = parent;
+    }
 }
 
 /// Opaque credential reference persisted in records/logs.
@@ -756,6 +931,12 @@ fn normalize_path(path: &Path) -> PathBuf {
 pub struct CredentialReference {
     /// Opaque reference id.
     pub id: String,
+    /// Optional tenant that owns this reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Optional owner/subject that owns this reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Target service this reference is scoped to.
     pub service: String,
     /// Allowed scopes.
@@ -852,9 +1033,57 @@ impl<R: CredentialResolver> CredentialBroker<R> {
     /// Resolves a secret for one operation after checking service, scope and
     /// expiry. The reference is re-read from the broker; callers should
     /// re-authorize after resume before calling this.
+    ///
+    /// Compatibility entry point for unscoped (legacy) references. Scoped
+    /// references (with `tenant_id`/`owner`) require
+    /// [`Self::resolve_for_operation_for_tenant`].
     pub async fn resolve_for_operation(
         &self,
         reference_id: &str,
+        target_service: &str,
+        operation_id: &str,
+        required_scope: &str,
+        now_ms: u64,
+    ) -> Result<ResolvedCredential, CredentialError> {
+        self.resolve_scoped(
+            reference_id,
+            None,
+            target_service,
+            operation_id,
+            required_scope,
+            now_ms,
+        )
+        .await
+    }
+
+    /// Resolves a secret for one operation after verifying that the reference
+    /// (when scoped) belongs to `tenant_id`/`subject`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_for_operation_for_tenant(
+        &self,
+        reference_id: &str,
+        tenant_id: &str,
+        subject: &str,
+        target_service: &str,
+        operation_id: &str,
+        required_scope: &str,
+        now_ms: u64,
+    ) -> Result<ResolvedCredential, CredentialError> {
+        self.resolve_scoped(
+            reference_id,
+            Some((tenant_id, subject)),
+            target_service,
+            operation_id,
+            required_scope,
+            now_ms,
+        )
+        .await
+    }
+
+    async fn resolve_scoped(
+        &self,
+        reference_id: &str,
+        scope: Option<(&str, &str)>,
         target_service: &str,
         operation_id: &str,
         required_scope: &str,
@@ -869,6 +1098,35 @@ impl<R: CredentialResolver> CredentialBroker<R> {
             .ok_or_else(|| {
                 CredentialError::Rejected(format!("unknown reference '{reference_id}'"))
             })?;
+        match scope {
+            Some((tenant_id, subject)) => {
+                if reference
+                    .tenant_id
+                    .as_deref()
+                    .is_some_and(|owner_tenant| owner_tenant != tenant_id)
+                {
+                    return Err(CredentialError::Rejected(format!(
+                        "reference '{reference_id}' belongs to another tenant"
+                    )));
+                }
+                if reference
+                    .owner
+                    .as_deref()
+                    .is_some_and(|owner| owner != subject)
+                {
+                    return Err(CredentialError::Rejected(format!(
+                        "reference '{reference_id}' belongs to another owner"
+                    )));
+                }
+            }
+            None => {
+                if reference.tenant_id.is_some() || reference.owner.is_some() {
+                    return Err(CredentialError::Rejected(format!(
+                        "reference '{reference_id}' requires tenant/owner scoped resolution"
+                    )));
+                }
+            }
+        }
         if reference.service != target_service {
             return Err(CredentialError::Rejected(format!(
                 "reference '{reference_id}' is scoped to '{}', not '{target_service}'",
@@ -897,6 +1155,17 @@ impl<R: CredentialResolver> CredentialBroker<R> {
             )
             .await
             .map_err(CredentialError::Resolver)?;
+        if resolved.reference_id != reference_id {
+            return Err(CredentialError::Rejected(format!(
+                "resolver returned credential for reference '{}', expected '{reference_id}'",
+                resolved.reference_id
+            )));
+        }
+        if resolved.secret.trim().is_empty() {
+            return Err(CredentialError::Rejected(format!(
+                "resolver returned an empty secret for reference '{reference_id}'"
+            )));
+        }
         if resolved.is_expired(now_ms) {
             return Err(CredentialError::Expired(reference_id.to_string()));
         }
@@ -1151,6 +1420,8 @@ mod tests {
         broker
             .register(CredentialReference {
                 id: "ref-1".to_string(),
+                tenant_id: None,
+                owner: None,
                 service: "checker".to_string(),
                 scopes: vec!["read".to_string()],
                 expires_at_ms: Some(10_000),
@@ -1199,5 +1470,321 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(consumed.state, ApprovalState::Consumed);
+    }
+
+    #[test]
+    fn execution_policy_fails_closed_and_rejects_dotdot_escape() {
+        let empty = ExecutionPolicy::deny_all().allow_tool("read");
+        assert!(empty.authorize_path(Path::new("/workspace/file")).is_err());
+        let policy = ExecutionPolicy::deny_all().allow_root("/workspace");
+        assert!(policy
+            .authorize_path(Path::new("/workspace/../escape"))
+            .is_err());
+        assert!(policy.authorize_path(Path::new("../escape")).is_err());
+        // A nonexistent root still resolves lexically under its existing
+        // ancestor, while paths outside it are rejected.
+        let nonexistent_root = PathBuf::from("/nonexistent-root-for-policy-test");
+        let scoped = ExecutionPolicy::deny_all().allow_root(&nonexistent_root);
+        assert!(scoped
+            .authorize_path(&nonexistent_root.join("a/b.txt"))
+            .is_ok());
+        assert!(scoped
+            .authorize_path(Path::new("/definitely-outside-root/file"))
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execution_policy_intersect_rejects_symlinked_delegated_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let parent_policy = ExecutionPolicy::deny_all().allow_root(parent.path());
+        let delegated = ExecutionPolicy::deny_all()
+            .allow_root(parent.path().join("sub"))
+            .allow_root(link.clone());
+        let effective = parent_policy.intersect(&delegated);
+        assert!(effective
+            .authorize_path(&parent.path().join("sub/file.txt"))
+            .is_ok());
+        assert!(effective.authorize_path(&link.join("secret.txt")).is_err());
+        assert!(effective
+            .authorize_path(&outside.path().join("secret.txt"))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn approval_reads_and_decisions_are_tenant_scoped() {
+        let store = Arc::new(MemoryApprovalStore::new());
+        let approvals = DynamicApprovals::new(store);
+        approvals
+            .request(snapshot("ap-tenant", 10_000))
+            .await
+            .unwrap();
+        assert!(approvals
+            .get_for_tenant("team-a", "ap-tenant")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(approvals
+            .get_for_tenant("team-b", "ap-tenant")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            approvals
+                .decide_for_tenant(
+                    "team-b",
+                    "ap-tenant",
+                    ApprovalVerdict::Allow,
+                    "intruder",
+                    100
+                )
+                .await,
+            Err(ApprovalError::NotFound(_))
+        ));
+        assert!(matches!(
+            approvals
+                .decide_for_tenant("team-a", "ap-tenant", ApprovalVerdict::Allow, "  ", 100)
+                .await,
+            Err(ApprovalError::Invalid(_))
+        ));
+        let decided = approvals
+            .decide_for_tenant(
+                "team-a",
+                "ap-tenant",
+                ApprovalVerdict::Allow,
+                "approver",
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(decided.state, ApprovalState::Approved);
+    }
+
+    struct ConflictOnceStore {
+        inner: MemoryApprovalStore,
+        conflict_next: std::sync::atomic::AtomicBool,
+    }
+
+    impl ConflictOnceStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryApprovalStore::new(),
+                conflict_next: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn arm(&self) {
+            self.conflict_next.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl ApprovalStore for ConflictOnceStore {
+        async fn load(&self, approval_id: &str) -> Result<Option<ApprovalSnapshot>, ApprovalError> {
+            self.inner.load(approval_id).await
+        }
+        async fn create(&self, snapshot: ApprovalSnapshot) -> Result<(), ApprovalError> {
+            self.inner.create(snapshot).await
+        }
+        async fn replace(
+            &self,
+            expected_revision: u64,
+            snapshot: ApprovalSnapshot,
+        ) -> Result<(), ApprovalError> {
+            if self.conflict_next.swap(false, Ordering::SeqCst) {
+                return Err(ApprovalError::Conflict(
+                    "simulated concurrent write".to_string(),
+                ));
+            }
+            self.inner.replace(expected_revision, snapshot).await
+        }
+        async fn list(&self) -> Result<Vec<ApprovalSnapshot>, ApprovalError> {
+            self.inner.list().await
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_operation_authorization_retries_and_is_idempotent() {
+        let store = Arc::new(ConflictOnceStore::new());
+        let approvals = DynamicApprovals::new(Arc::clone(&store));
+        approvals.request(snapshot("ap-cas", 10_000)).await.unwrap();
+        approvals
+            .decide("ap-cas", ApprovalVerdict::Allow, "approver", 100)
+            .await
+            .unwrap();
+        store.arm();
+        let consumed = approvals
+            .authorize_operation("ap-cas", "op-1", &context(200))
+            .await
+            .unwrap();
+        assert_eq!(consumed.state, ApprovalState::Consumed);
+        let again = approvals
+            .authorize_operation("ap-cas", "op-1", &context(201))
+            .await
+            .unwrap();
+        assert_eq!(again.state, ApprovalState::Consumed);
+        let other = approvals
+            .authorize_operation("ap-cas", "op-2", &context(202))
+            .await
+            .unwrap_err();
+        assert!(matches!(other, ApprovalError::AlreadyConsumed { .. }));
+    }
+
+    #[tokio::test]
+    async fn invalidate_resource_retries_cas_conflicts() {
+        let store = Arc::new(ConflictOnceStore::new());
+        let approvals = DynamicApprovals::new(Arc::clone(&store));
+        approvals.request(snapshot("ap-inv", 10_000)).await.unwrap();
+        store.arm();
+        let count = approvals
+            .invalidate_resource("team-a", "report-a", "v2", 300)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            approvals.get("ap-inv").await.unwrap().unwrap().state,
+            ApprovalState::Invalidated
+        );
+    }
+
+    struct WrongOutputResolver {
+        reference_id: String,
+        secret: String,
+    }
+
+    #[async_trait]
+    impl CredentialResolver for WrongOutputResolver {
+        async fn resolve(
+            &self,
+            _reference: &CredentialReference,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: u64,
+        ) -> Result<ResolvedCredential, String> {
+            Ok(ResolvedCredential {
+                reference_id: self.reference_id.clone(),
+                secret: self.secret.clone(),
+                expires_at_ms: Some(10_000),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_broker_enforces_tenant_scope_and_resolver_binding() {
+        let resolver = Arc::new(WrongOutputResolver {
+            reference_id: "ref-1".to_string(),
+            secret: "secret-value".to_string(),
+        });
+        let broker = CredentialBroker::new(Arc::clone(&resolver));
+        broker
+            .register(CredentialReference {
+                id: "ref-1".to_string(),
+                tenant_id: Some("team-a".to_string()),
+                owner: Some("user-1".to_string()),
+                service: "checker".to_string(),
+                scopes: vec!["read".to_string()],
+                expires_at_ms: Some(10_000),
+                description: None,
+            })
+            .await;
+        // Legacy unscoped resolution is refused for a scoped reference.
+        assert!(matches!(
+            broker
+                .resolve_for_operation("ref-1", "checker", "op-1", "read", 100)
+                .await,
+            Err(CredentialError::Rejected(_))
+        ));
+        assert!(matches!(
+            broker
+                .resolve_for_operation_for_tenant(
+                    "ref-1", "team-b", "user-1", "checker", "op-1", "read", 100
+                )
+                .await,
+            Err(CredentialError::Rejected(_))
+        ));
+        assert!(matches!(
+            broker
+                .resolve_for_operation_for_tenant(
+                    "ref-1", "team-a", "user-2", "checker", "op-1", "read", 100
+                )
+                .await,
+            Err(CredentialError::Rejected(_))
+        ));
+        let ok = broker
+            .resolve_for_operation_for_tenant(
+                "ref-1", "team-a", "user-1", "checker", "op-1", "read", 100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.reference_id, "ref-1");
+
+        // Resolver returning a different reference id is rejected.
+        let wrong = CredentialBroker::new(Arc::new(WrongOutputResolver {
+            reference_id: "ref-other".to_string(),
+            secret: "secret-value".to_string(),
+        }));
+        wrong
+            .register(CredentialReference {
+                id: "ref-1".to_string(),
+                tenant_id: None,
+                owner: None,
+                service: "checker".to_string(),
+                scopes: vec!["read".to_string()],
+                expires_at_ms: Some(10_000),
+                description: None,
+            })
+            .await;
+        assert!(matches!(
+            wrong
+                .resolve_for_operation("ref-1", "checker", "op-1", "read", 100)
+                .await,
+            Err(CredentialError::Rejected(_))
+        ));
+
+        // Resolver returning an empty secret is rejected.
+        let empty = CredentialBroker::new(Arc::new(WrongOutputResolver {
+            reference_id: "ref-1".to_string(),
+            secret: "   ".to_string(),
+        }));
+        empty
+            .register(CredentialReference {
+                id: "ref-1".to_string(),
+                tenant_id: None,
+                owner: None,
+                service: "checker".to_string(),
+                scopes: vec!["read".to_string()],
+                expires_at_ms: Some(10_000),
+                description: None,
+            })
+            .await;
+        assert!(matches!(
+            empty
+                .resolve_for_operation("ref-1", "checker", "op-1", "read", 100)
+                .await,
+            Err(CredentialError::Rejected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn file_approval_store_reports_missing_replace_and_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileApprovalStore::new(dir.path()).unwrap();
+        let mut missing = snapshot("ap-missing", 10_000);
+        missing.revision = 0;
+        assert!(matches!(
+            store.replace(0, missing).await,
+            Err(ApprovalError::NotFound(_))
+        ));
+        std::fs::write(dir.path().join("ap-corrupt.json"), b"{not-json").unwrap();
+        let error = store.list().await.unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("ap-corrupt.json"),
+            "unexpected error: {message}"
+        );
     }
 }

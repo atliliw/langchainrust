@@ -183,7 +183,47 @@ impl Budget {
         self.max_rework.unwrap_or(0)
     }
 
+    /// Validates budget limits.
+    ///
+    /// `max_rework = 0` is valid and means no rework. Cost/token/duration
+    /// limits must be finite and greater than zero; a zero or negative limit
+    /// would stop every run before the first attempt, so it is rejected as an
+    /// invalid plan instead of being silently accepted.
+    pub fn validate(&self) -> Result<(), CollaborationError> {
+        if let Some(cost) = self.max_cost_usd {
+            if !cost.is_finite() || cost <= 0.0 {
+                return Err(CollaborationError::InvalidPlan(format!(
+                    "max_cost_usd must be finite and greater than 0, got {cost}"
+                )));
+            }
+        }
+        if let Some(tokens) = self.max_tokens {
+            if tokens == 0 {
+                return Err(CollaborationError::InvalidPlan(
+                    "max_tokens must be greater than 0".to_string(),
+                ));
+            }
+        }
+        if let Some(duration) = self.max_duration_ms {
+            if duration == 0 {
+                return Err(CollaborationError::InvalidPlan(
+                    "max_duration_ms must be greater than 0".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a validated budget, preserving builder-style chaining.
+    pub fn validated(self) -> Result<Self, CollaborationError> {
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Combines two budgets, keeping the stricter limit of each field.
+    ///
+    /// `f64::min` would silently hide a NaN limit; NaN is already rejected by
+    /// [`Self::validate`], so this method can use the plain minimum.
     pub fn tighten(&self, other: &Self) -> Self {
         let min_opt = |a: Option<f64>, b: Option<f64>| match (a, b) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -209,19 +249,24 @@ impl Budget {
 }
 
 /// Accumulated spend across roles.
+///
+/// Accumulated values always contain every *reported* contribution. The
+/// `*_known` flags only record whether every contributing step reported that
+/// dimension; they never disable budget checks on the known accumulated value.
+/// `unknown_fields()` lists dimensions where some step left usage unreported.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Spend {
-    /// Known cost in USD.
+    /// Known accumulated cost in USD.
     pub cost_usd: f64,
-    /// Whether every step reported a cost.
+    /// Whether every contributing step reported a cost.
     pub cost_known: bool,
-    /// Known tokens.
+    /// Known accumulated tokens.
     pub tokens: u64,
-    /// Whether every step reported tokens.
+    /// Whether every contributing step reported tokens.
     pub tokens_known: bool,
-    /// Known duration in milliseconds.
+    /// Known accumulated duration in milliseconds.
     pub duration_ms: u64,
-    /// Whether every step reported a duration.
+    /// Whether every contributing step reported a duration.
     pub duration_known: bool,
 }
 
@@ -239,6 +284,9 @@ impl Default for Spend {
 }
 
 impl Spend {
+    /// Adds one step that must report all three dimensions; a missing value
+    /// marks that dimension unknown (while known values still accumulate and
+    /// remain subject to budget checks).
     fn add(&mut self, cost: Option<f64>, tokens: Option<u64>, duration: Option<u64>) {
         self.cost_known = self.cost_known && cost.is_some();
         if let Some(cost) = cost {
@@ -252,6 +300,36 @@ impl Spend {
         if let Some(duration) = duration {
             self.duration_ms += duration;
         }
+    }
+
+    /// Adds optional usage reported by an evaluator. Only reported values are
+    /// added; an unreported dimension does not turn an already-known
+    /// accumulated value into "unknown".
+    fn add_optional(&mut self, cost: Option<f64>, tokens: Option<u64>, duration: Option<u64>) {
+        if let Some(cost) = cost {
+            self.cost_usd += cost;
+        }
+        if let Some(tokens) = tokens {
+            self.tokens += tokens;
+        }
+        if let Some(duration) = duration {
+            self.duration_ms += duration;
+        }
+    }
+
+    /// Dimensions for which at least one step left usage unreported.
+    pub fn unknown_fields(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if !self.cost_known {
+            fields.push("cost_usd");
+        }
+        if !self.tokens_known {
+            fields.push("tokens");
+        }
+        if !self.duration_known {
+            fields.push("duration_ms");
+        }
+        fields
     }
 }
 
@@ -335,6 +413,13 @@ pub struct ExecutionOutcome {
     /// Produced artifacts.
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
+    /// Tools actually invoked by the executor during this revision.
+    ///
+    /// The runner checks these against `plan.allowed_tools`; using any tool
+    /// outside the allowed list rejects the revision with
+    /// [`CollaborationStop::ToolPolicyViolation`].
+    #[serde(default)]
+    pub tool_calls: Vec<String>,
     /// Executor's own success claim (never trusted on its own).
     pub claimed_success: bool,
     /// Cost in USD, when known.
@@ -354,6 +439,7 @@ impl ExecutionOutcome {
         Self {
             summary: summary.into(),
             artifacts: Vec::new(),
+            tool_calls: Vec::new(),
             claimed_success: false,
             cost_usd: None,
             tokens: None,
@@ -364,6 +450,18 @@ impl ExecutionOutcome {
     /// Appends an artifact.
     pub fn with_artifact(mut self, artifact: ArtifactRef) -> Self {
         self.artifacts.push(artifact);
+        self
+    }
+
+    /// Records one tool actually invoked by the executor.
+    pub fn with_tool_call(mut self, tool: impl Into<String>) -> Self {
+        self.tool_calls.push(tool.into());
+        self
+    }
+
+    /// Records the tools actually invoked by the executor.
+    pub fn with_tool_calls(mut self, tools: Vec<String>) -> Self {
+        self.tool_calls = tools;
         self
     }
 
@@ -507,6 +605,10 @@ pub struct EvaluatorInput {
     /// Artifact errors (missing, unreadable, digest mismatch, or an empty
     /// artifact list despite a success claim).
     pub artifact_errors: Vec<String>,
+    /// Tools actually invoked by the executor during this revision.
+    pub tool_calls: Vec<String>,
+    /// Tool-policy errors (tools used outside `allowed_tools`).
+    pub tool_policy_errors: Vec<String>,
 }
 
 /// Independent evaluator role.
@@ -544,6 +646,15 @@ impl RuleEvaluator {
 impl Evaluator for RuleEvaluator {
     fn evaluate(&self, input: &EvaluatorInput) -> Result<EvaluationReport, String> {
         let mut report = EvaluationReport::new(self.identifier.clone(), true);
+        for error in &input.tool_policy_errors {
+            report.checks.push(CheckResult {
+                criterion_id: "tool_policy".to_string(),
+                passed: false,
+                reason: Some(error.clone()),
+            });
+            report.feedback.push(error.clone());
+            report.accepted = false;
+        }
         for error in &input.artifact_errors {
             report.checks.push(CheckResult {
                 criterion_id: "artifacts".to_string(),
@@ -588,6 +699,16 @@ pub struct HandoffEnvelope {
     /// Free-form notes/feedback.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Structured plan goal for plan handoffs (`None` for non-plan handoffs;
+    /// older files without this field still load).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_goal: Option<String>,
+    /// Structured allowed tools for plan handoffs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    /// Structured budget for plan handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
     /// Creation time (Unix ms).
     pub created_at_ms: u64,
 }
@@ -645,6 +766,56 @@ impl FileHandoffStore {
         artifacts: Vec<ArtifactRef>,
         notes: Vec<String>,
     ) -> Result<u64, CollaborationError> {
+        self.append_envelope(
+            plan_version,
+            from,
+            to,
+            summary,
+            artifacts,
+            notes,
+            None,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// Appends a structured plan handoff carrying goal, allowed tools and
+    /// budget alongside the human-readable summary.
+    pub fn append_plan(
+        &self,
+        plan: &Plan,
+        from: Role,
+        to: Role,
+        summary: impl Into<String>,
+        artifacts: Vec<ArtifactRef>,
+        notes: Vec<String>,
+    ) -> Result<u64, CollaborationError> {
+        self.append_envelope(
+            plan.version,
+            from,
+            to,
+            summary,
+            artifacts,
+            notes,
+            Some(plan.goal.clone()),
+            plan.allowed_tools.clone(),
+            Some(plan.budget.clone()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_envelope(
+        &self,
+        plan_version: u64,
+        from: Role,
+        to: Role,
+        summary: impl Into<String>,
+        artifacts: Vec<ArtifactRef>,
+        notes: Vec<String>,
+        plan_goal: Option<String>,
+        allowed_tools: Vec<String>,
+        budget: Option<Budget>,
+    ) -> Result<u64, CollaborationError> {
         let _guard = self
             .lock
             .lock()
@@ -661,6 +832,9 @@ impl FileHandoffStore {
             summary: summary.into(),
             artifacts,
             notes,
+            plan_goal,
+            allowed_tools,
+            budget,
             created_at_ms: now_ms(),
         };
         loop {
@@ -790,6 +964,9 @@ pub struct RevisionRecord {
     /// Artifact validation errors found before evaluation.
     #[serde(default)]
     pub artifact_errors: Vec<String>,
+    /// Tools used outside `allowed_tools` in this revision.
+    #[serde(default)]
+    pub tool_policy_errors: Vec<String>,
     /// Handoff versions written during this revision.
     #[serde(default)]
     pub handoff_versions: Vec<u64>,
@@ -801,14 +978,15 @@ pub struct RevisionRecord {
 pub enum CollaborationStop {
     /// The evaluator accepted the result.
     Accepted,
-    /// The evaluator rejected the final available revision.
-    Rejected,
     /// The rework limit was reached while still rejected.
     ReworkLimitExceeded,
     /// The budget was exhausted; control returns to the host.
     BudgetExhausted,
     /// The evaluator requested a plan change; only the host may apply it.
     PlanChangeRequiresHost,
+    /// The executor used a tool outside `allowed_tools`; control returns to
+    /// the host without accepting the result.
+    ToolPolicyViolation,
 }
 
 /// Final report of a collaboration run.
@@ -867,6 +1045,13 @@ fn merge_plan(
     host: &HostConstraints,
     draft: PlanDraft,
 ) -> Result<Plan, CollaborationError> {
+    host.budget
+        .validate()
+        .map_err(|error| CollaborationError::InvalidPlan(format!("host budget: {error}")))?;
+    draft
+        .budget
+        .validate()
+        .map_err(|error| CollaborationError::InvalidPlan(format!("planner budget: {error}")))?;
     let goal = if draft.goal.trim().is_empty() {
         task.to_string()
     } else {
@@ -907,6 +1092,7 @@ fn merge_plan(
             .collect()
     };
     let budget = host.budget.tighten(&draft.budget);
+    budget.validate()?;
     Ok(Plan {
         version: 1,
         goal,
@@ -916,27 +1102,54 @@ fn merge_plan(
     })
 }
 
+fn tool_policy_errors(plan: &Plan, outcome: &ExecutionOutcome) -> Vec<String> {
+    outcome
+        .tool_calls
+        .iter()
+        .filter(|tool| !plan.allowed_tools.contains(tool))
+        .map(|tool| format!("tool '{tool}' is not in the plan's allowed tools"))
+        .collect()
+}
+
 fn budget_exhausted(budget: &Budget, spend: &Spend) -> Option<String> {
-    if let (Some(max), true) = (budget.max_cost_usd, spend.cost_known) {
+    // Known accumulated values are always compared against the limits, even
+    // when another step reported unknown usage; an unknown step must not
+    // silently disable enforcement of a known overrun.
+    if let Some(max) = budget.max_cost_usd {
         if spend.cost_usd >= max {
+            let suffix = if spend.cost_known {
+                ""
+            } else {
+                " (some steps had unknown cost; known total already exceeds the limit)"
+            };
             return Some(format!(
-                "cost budget exhausted: {:.4} >= {:.4}",
+                "cost budget exhausted: {:.4} >= {:.4}{suffix}",
                 spend.cost_usd, max
             ));
         }
     }
-    if let (Some(max), true) = (budget.max_tokens, spend.tokens_known) {
+    if let Some(max) = budget.max_tokens {
         if spend.tokens >= max {
+            let suffix = if spend.tokens_known {
+                ""
+            } else {
+                " (some steps had unknown token usage; known total already exceeds the limit)"
+            };
             return Some(format!(
-                "token budget exhausted: {} >= {}",
+                "token budget exhausted: {} >= {}{suffix}",
                 spend.tokens, max
             ));
         }
     }
-    if let (Some(max), true) = (budget.max_duration_ms, spend.duration_known) {
+    if let Some(max) = budget.max_duration_ms {
         if spend.duration_ms >= max {
+            let suffix = if spend.duration_known {
+                ""
+            } else {
+                " (some steps had unknown duration; known total already exceeds the limit)"
+            };
             return Some(format!(
-                "duration budget exhausted: {}ms >= {}ms",
+                "duration budget exhausted: {}ms >= {}ms{suffix}",
                 spend.duration_ms, max
             ));
         }
@@ -973,6 +1186,11 @@ pub struct PathMetrics {
 }
 
 /// Comparison of single-agent and three-role paths on the same task.
+///
+/// Cost/token/duration metrics use the same accounting on both sides: executor
+/// (or single-agent) usage plus any evaluator usage that was reported. Each
+/// dimension is `None` only when at least one contributing step left it
+/// unknown. `allowed_tools` is enforced on both paths.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathComparison {
     /// Metrics of the single-agent path.
@@ -1060,6 +1278,7 @@ impl CollaborationRunner {
         outcome: &ExecutionOutcome,
         contents: &[ArtifactContent],
         artifact_errors: &[String],
+        tool_policy_errors: &[String],
     ) -> Result<EvaluationReport, CollaborationError> {
         let input = EvaluatorInput {
             goal: plan.goal.clone(),
@@ -1069,6 +1288,8 @@ impl CollaborationRunner {
             summary: outcome.summary.clone(),
             claimed_success: outcome.claimed_success,
             artifact_errors: artifact_errors.to_vec(),
+            tool_calls: outcome.tool_calls.clone(),
+            tool_policy_errors: tool_policy_errors.to_vec(),
         };
         self.evaluator
             .evaluate(&input)
@@ -1091,17 +1312,19 @@ impl CollaborationRunner {
             })
             .map_err(CollaborationError::Planner)?;
         let plan = merge_plan(task, &constraints, draft)?;
+        // Placeholder only: every loop exit assigns the final stop reason
+        // before returning (planner/executor/evaluator errors return early).
         let mut report = CollaborationReport {
             plan: plan.clone(),
             revisions: Vec::new(),
-            stop: CollaborationStop::Rejected,
+            stop: CollaborationStop::ReworkLimitExceeded,
             spend: Spend::default(),
             handoff_versions: Vec::new(),
             feedback: Vec::new(),
             plan_change_request: None,
         };
-        let mut handoff = self.handoffs.append(
-            plan.version,
+        let mut handoff = self.handoffs.append_plan(
+            &plan,
             Role::Planner,
             Role::Executor,
             format!("plan: {}", plan.goal),
@@ -1139,26 +1362,33 @@ impl CollaborationRunner {
                 .spend
                 .add(outcome.cost_usd, outcome.tokens, outcome.duration_ms);
             let (contents, artifact_errors) = self.load_artifacts(&outcome);
+            let tool_policy_errors = tool_policy_errors(&plan, &outcome);
+            let mut executor_notes = artifact_errors.clone();
+            executor_notes.extend(tool_policy_errors.clone());
             handoff = self.handoffs.append(
                 plan.version,
                 Role::Executor,
                 Role::Evaluator,
                 outcome.summary.clone(),
                 outcome.artifacts.clone(),
-                artifact_errors.clone(),
+                executor_notes,
             )?;
             report.handoff_versions.push(handoff);
-            let evaluation = self.evaluate(&plan, &outcome, &contents, &artifact_errors)?;
-            if evaluation.cost_usd.is_some()
-                || evaluation.tokens.is_some()
-                || evaluation.duration_ms.is_some()
-            {
-                report.spend.add(
-                    evaluation.cost_usd,
-                    evaluation.tokens,
-                    evaluation.duration_ms,
-                );
-            }
+            let evaluation = self.evaluate(
+                &plan,
+                &outcome,
+                &contents,
+                &artifact_errors,
+                &tool_policy_errors,
+            )?;
+            // Evaluator usage is optional and accounted identically in both
+            // paths: reported values are added; unreported dimensions do not
+            // invalidate known executor totals.
+            report.spend.add_optional(
+                evaluation.cost_usd,
+                evaluation.tokens,
+                evaluation.duration_ms,
+            );
             let mut revision_handoffs = vec![handoff];
 
             if let Some(request) = evaluation.plan_change_request.clone() {
@@ -1177,11 +1407,42 @@ impl CollaborationRunner {
                     outcome,
                     evaluation: Some(evaluation),
                     artifact_errors,
+                    tool_policy_errors,
                     handoff_versions: revision_handoffs,
                 });
                 report.stop = CollaborationStop::PlanChangeRequiresHost;
                 report.plan_change_request = Some(request);
                 report.feedback = vec!["plan change requires host confirmation".to_string()];
+                break;
+            }
+
+            if !tool_policy_errors.is_empty() {
+                handoff = self.handoffs.append(
+                    plan.version,
+                    Role::Evaluator,
+                    Role::Host,
+                    "tool policy violation".to_string(),
+                    outcome.artifacts.clone(),
+                    tool_policy_errors.clone(),
+                )?;
+                revision_handoffs.push(handoff);
+                report.handoff_versions.push(handoff);
+                let mut feedback = evaluation.feedback.clone();
+                for error in &tool_policy_errors {
+                    if !feedback.contains(error) {
+                        feedback.push(error.clone());
+                    }
+                }
+                report.revisions.push(RevisionRecord {
+                    revision,
+                    outcome,
+                    evaluation: Some(evaluation),
+                    artifact_errors,
+                    tool_policy_errors,
+                    handoff_versions: revision_handoffs,
+                });
+                report.stop = CollaborationStop::ToolPolicyViolation;
+                report.feedback = feedback;
                 break;
             }
 
@@ -1211,6 +1472,7 @@ impl CollaborationRunner {
                 outcome: outcome.clone(),
                 evaluation: Some(evaluation),
                 artifact_errors,
+                tool_policy_errors,
                 handoff_versions: revision_handoffs,
             });
             if accepted {
@@ -1235,10 +1497,6 @@ impl CollaborationRunner {
                 .unwrap_or_default();
             feedback = feedback_next;
             revision = next_revision;
-        }
-        if report.stop == CollaborationStop::Rejected {
-            // No revision ran at all (for example a budget of zero).
-            report.stop = CollaborationStop::BudgetExhausted;
         }
         Ok(report)
     }
@@ -1266,7 +1524,14 @@ impl CollaborationRunner {
         // Evaluate the single-agent result against the same frozen plan so
         // quality is comparable.
         let (contents, artifact_errors) = self.load_artifacts(&outcome);
-        let evaluation = self.evaluate(&plan, &outcome, &contents, &artifact_errors)?;
+        let single_policy_errors = tool_policy_errors(&plan, &outcome);
+        let evaluation = self.evaluate(
+            &plan,
+            &outcome,
+            &contents,
+            &artifact_errors,
+            &single_policy_errors,
+        )?;
         let passed_checks = evaluation
             .checks
             .iter()
@@ -1275,15 +1540,38 @@ impl CollaborationRunner {
         let required_checks = evaluation
             .checks
             .iter()
-            .filter(|check| check.criterion_id != "artifacts")
+            .filter(|check| {
+                check.criterion_id != "artifacts" && check.criterion_id != "tool_policy"
+            })
             .count();
+        // Same accounting as the three-role path: executor/single usage plus
+        // optional evaluator usage.
+        let mut single_spend = Spend::default();
+        single_spend.add(outcome.cost_usd, outcome.tokens, outcome.duration_ms);
+        single_spend.add_optional(
+            evaluation.cost_usd,
+            evaluation.tokens,
+            evaluation.duration_ms,
+        );
         let single_metrics = PathMetrics {
-            accepted: evaluation.accepted,
+            accepted: evaluation.accepted && single_policy_errors.is_empty(),
             passed_checks,
             required_checks,
-            cost_usd: outcome.cost_usd,
-            tokens: outcome.tokens,
-            duration_ms: outcome.duration_ms,
+            cost_usd: if single_spend.cost_known {
+                Some(single_spend.cost_usd)
+            } else {
+                None
+            },
+            tokens: if single_spend.tokens_known {
+                Some(single_spend.tokens)
+            } else {
+                None
+            },
+            duration_ms: if single_spend.duration_known {
+                Some(single_spend.duration_ms)
+            } else {
+                None
+            },
             attempts: 1,
         };
         let last_evaluation = collaboration
@@ -1297,7 +1585,9 @@ impl CollaborationRunner {
             report
                 .checks
                 .iter()
-                .filter(|check| check.criterion_id != "artifacts")
+                .filter(|check| {
+                    check.criterion_id != "artifacts" && check.criterion_id != "tool_policy"
+                })
                 .count()
         });
         let three_metrics = PathMetrics {
@@ -1703,6 +1993,569 @@ mod tests {
         assert_eq!(comparison.single.duration_ms, Some(20));
         assert_eq!(comparison.three_role.attempts, 1);
         assert_eq!(comparison.three_role.cost_usd, Some(0.01));
+    }
+
+    struct CustomExecutor {
+        contents: Mutex<Vec<String>>,
+        cost: Option<f64>,
+        tokens: Option<u64>,
+        duration: Option<u64>,
+        tool_calls: Vec<String>,
+    }
+
+    impl CustomExecutor {
+        fn new(contents: Vec<&str>) -> Self {
+            Self {
+                contents: Mutex::new(contents.into_iter().map(String::from).collect()),
+                cost: Some(0.01),
+                tokens: None,
+                duration: None,
+                tool_calls: Vec::new(),
+            }
+        }
+        fn with_usage(
+            mut self,
+            cost: Option<f64>,
+            tokens: Option<u64>,
+            duration: Option<u64>,
+        ) -> Self {
+            self.cost = cost;
+            self.tokens = tokens;
+            self.duration = duration;
+            self
+        }
+        fn with_tools(mut self, tools: &[&str]) -> Self {
+            self.tool_calls = tools.iter().map(|tool| (*tool).to_string()).collect();
+            self
+        }
+    }
+
+    impl Executor for CustomExecutor {
+        fn execute(&self, context: &ExecutionContext) -> Result<ExecutionOutcome, String> {
+            let mut queue = self.contents.lock().unwrap();
+            let content = if queue.is_empty() {
+                "bad".to_string()
+            } else {
+                queue.remove(0)
+            };
+            let path = format!("artifact-{}.txt", context.revision);
+            let mut outcome = ExecutionOutcome::new(format!("revision {}", context.revision))
+                .with_artifact(
+                    ArtifactRef::new(format!("a-{}", context.revision), &path)
+                        .with_digest(artifact_digest(&content)),
+                )
+                .with_claimed_success(true);
+            if let Some(cost) = self.cost {
+                outcome = outcome.with_cost_usd(cost);
+            }
+            if let Some(tokens) = self.tokens {
+                outcome = outcome.with_tokens(tokens);
+            }
+            if let Some(duration) = self.duration {
+                outcome = outcome.with_duration_ms(duration);
+            }
+            for tool in &self.tool_calls {
+                outcome = outcome.with_tool_call(tool.clone());
+            }
+            Ok(outcome)
+        }
+    }
+
+    struct UsageEvaluator {
+        inner: Arc<dyn Evaluator>,
+        cost: Option<f64>,
+        tokens: Option<u64>,
+        duration: Option<u64>,
+    }
+
+    impl Evaluator for UsageEvaluator {
+        fn evaluate(&self, input: &EvaluatorInput) -> Result<EvaluationReport, String> {
+            let mut report = self.inner.evaluate(input)?;
+            report.cost_usd = self.cost;
+            report.tokens = self.tokens;
+            report.duration_ms = self.duration;
+            Ok(report)
+        }
+    }
+
+    #[test]
+    fn budget_validation_rejects_zero_negative_and_nan_limits() {
+        assert!(Budget::new().with_max_rework(0).validated().is_ok());
+        for invalid in [
+            Budget::new().with_max_cost_usd(0.0),
+            Budget::new().with_max_cost_usd(-1.0),
+            Budget::new().with_max_cost_usd(f64::NAN),
+            Budget::new().with_max_tokens(0),
+            Budget::new().with_max_duration_ms(0),
+        ] {
+            assert!(matches!(
+                invalid.validated(),
+                Err(CollaborationError::InvalidPlan(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_budget_on_host_or_planner_fails_the_run() {
+        struct BadBudgetPlanner;
+        impl Planner for BadBudgetPlanner {
+            fn plan(&self, input: &PlannerInput) -> Result<PlanDraft, String> {
+                let mut draft = PlanDraft::new(input.task.clone());
+                draft.budget = Budget::new().with_max_cost_usd(-0.5);
+                Ok(draft)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bad_runner = CollaborationRunner::new(
+            Arc::new(BadBudgetPlanner),
+            Arc::new(ScriptedExecutor::new(vec!["OK"])),
+            rule_evaluator(),
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "OK".to_string())]),
+            }),
+            dir.path().join("handoffs"),
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_runner.run("task", HostConstraints::new()),
+            Err(CollaborationError::InvalidPlan(_))
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let runner = runner(
+            dir.path(),
+            Arc::new(ScriptedExecutor::new(vec!["OK"])),
+            rule_evaluator(),
+            BTreeMap::from([("artifact-0.txt".to_string(), "OK".to_string())]),
+        );
+        let constraints = HostConstraints::new().with_budget(Budget::new().with_max_duration_ms(0));
+        assert!(matches!(
+            runner.run("task", constraints),
+            Err(CollaborationError::InvalidPlan(_))
+        ));
+    }
+
+    #[test]
+    fn budget_exhausted_compares_known_totals_even_with_unknown_steps() {
+        let known_over_cost = Spend {
+            cost_usd: 0.5,
+            cost_known: false,
+            ..Spend::default()
+        };
+        assert!(
+            budget_exhausted(&Budget::new().with_max_cost_usd(0.1), &known_over_cost).is_some()
+        );
+        let known_over_tokens = Spend {
+            tokens: 50,
+            tokens_known: false,
+            ..Spend::default()
+        };
+        assert!(budget_exhausted(&Budget::new().with_max_tokens(10), &known_over_tokens).is_some());
+        let known_over_duration = Spend {
+            duration_ms: 100,
+            duration_known: false,
+            ..Spend::default()
+        };
+        assert!(budget_exhausted(
+            &Budget::new().with_max_duration_ms(50),
+            &known_over_duration
+        )
+        .is_some());
+        let under = Spend {
+            cost_usd: 0.01,
+            cost_known: false,
+            ..Spend::default()
+        };
+        assert!(budget_exhausted(&Budget::new().with_max_cost_usd(0.1), &under).is_none());
+        assert!(known_over_cost.unknown_fields().contains(&"cost_usd"));
+    }
+
+    #[test]
+    fn evaluator_reporting_only_tokens_does_not_disable_cost_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor =
+            Arc::new(CustomExecutor::new(vec!["bad"]).with_usage(Some(0.12), None, Some(10)));
+        let evaluator = Arc::new(UsageEvaluator {
+            inner: rule_evaluator(),
+            cost: None,
+            tokens: Some(100),
+            duration: None,
+        });
+        let runner = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            executor,
+            evaluator,
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "bad".to_string())]),
+            }),
+            dir.path().join("handoffs"),
+        )
+        .unwrap();
+        let constraints = HostConstraints::new()
+            .with_budget(Budget::new().with_max_cost_usd(0.1).with_max_rework(5));
+        let report = runner.run("task", constraints).unwrap();
+        assert_eq!(report.stop, CollaborationStop::BudgetExhausted);
+        assert_eq!(report.revisions.len(), 1);
+        assert_eq!(report.spend.cost_usd, 0.12);
+        assert!(report.spend.cost_known);
+        assert_eq!(report.spend.tokens, 100);
+        assert!(!report.spend.tokens_known);
+        assert_eq!(report.spend.duration_ms, 10);
+        assert!(report.spend.duration_known);
+        assert!(report
+            .feedback
+            .iter()
+            .any(|line| line.contains("cost budget")));
+    }
+
+    #[test]
+    fn executor_missing_duration_still_enforces_evaluator_duration_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor =
+            Arc::new(CustomExecutor::new(vec!["bad"]).with_usage(Some(0.01), None, None));
+        let evaluator = Arc::new(UsageEvaluator {
+            inner: rule_evaluator(),
+            cost: None,
+            tokens: None,
+            duration: Some(50),
+        });
+        let runner = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            executor,
+            evaluator,
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "bad".to_string())]),
+            }),
+            dir.path().join("handoffs"),
+        )
+        .unwrap();
+        let constraints = HostConstraints::new()
+            .with_budget(Budget::new().with_max_duration_ms(5).with_max_rework(5));
+        let report = runner.run("task", constraints).unwrap();
+        assert_eq!(report.stop, CollaborationStop::BudgetExhausted);
+        assert_eq!(report.revisions.len(), 1);
+        assert_eq!(report.spend.duration_ms, 50);
+        assert!(!report.spend.duration_known);
+        assert!(report
+            .feedback
+            .iter()
+            .any(|line| line.contains("duration budget")));
+    }
+
+    #[test]
+    fn evaluator_usage_is_counted_in_both_comparison_paths() {
+        struct SingleWithUsage;
+        impl SingleAgent for SingleWithUsage {
+            fn run(
+                &self,
+                _task: &str,
+                _constraints: &HostConstraints,
+            ) -> Result<ExecutionOutcome, String> {
+                Ok(ExecutionOutcome::new("single")
+                    .with_artifact(
+                        ArtifactRef::new("single", "single.txt").with_digest(artifact_digest("OK")),
+                    )
+                    .with_claimed_success(true)
+                    .with_cost_usd(0.02)
+                    .with_tokens(50)
+                    .with_duration_ms(20))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let evaluator = Arc::new(UsageEvaluator {
+            inner: rule_evaluator(),
+            cost: Some(0.05),
+            tokens: Some(10),
+            duration: Some(5),
+        });
+        let executor =
+            Arc::new(CustomExecutor::new(vec!["OK"]).with_usage(Some(0.01), Some(20), Some(10)));
+        let runner = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            executor,
+            evaluator,
+            Arc::new(MapSource {
+                files: BTreeMap::from([
+                    ("artifact-0.txt".to_string(), "OK".to_string()),
+                    ("single.txt".to_string(), "OK".to_string()),
+                ]),
+            }),
+            dir.path().join("handoffs"),
+        )
+        .unwrap();
+        let comparison = runner
+            .compare_with_single(&SingleWithUsage, "task", HostConstraints::new())
+            .unwrap();
+        assert!(comparison.three_role.accepted);
+        assert!(comparison.single.accepted);
+        assert!(
+            (comparison.three_role.cost_usd.unwrap() - 0.06).abs() < 1e-9,
+            "unexpected three-role cost: {:?}",
+            comparison.three_role.cost_usd
+        );
+        assert!(
+            (comparison.single.cost_usd.unwrap() - 0.07).abs() < 1e-9,
+            "unexpected single cost: {:?}",
+            comparison.single.cost_usd
+        );
+        assert_eq!(comparison.three_role.tokens, Some(30));
+        assert_eq!(comparison.single.tokens, Some(60));
+        assert_eq!(comparison.three_role.duration_ms, Some(15));
+        assert_eq!(comparison.single.duration_ms, Some(25));
+    }
+
+    #[test]
+    fn tool_policy_violation_rejects_and_stops_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = BTreeMap::from([("artifact-0.txt".to_string(), "OK".to_string())]);
+        let violation_runner = runner(
+            dir.path(),
+            Arc::new(CustomExecutor::new(vec!["OK"]).with_tools(&["shell"])),
+            rule_evaluator(),
+            files.clone(),
+        );
+        let report = violation_runner
+            .run("task", HostConstraints::new())
+            .unwrap();
+        assert_eq!(report.stop, CollaborationStop::ToolPolicyViolation);
+        assert!(!report.accepted());
+        assert_eq!(report.revisions.len(), 1);
+        assert_eq!(report.revisions[0].tool_policy_errors.len(), 1);
+        assert!(report.feedback.iter().any(|line| line.contains("shell")));
+        let evaluation = report.revisions[0].evaluation.as_ref().unwrap();
+        assert!(evaluation
+            .checks
+            .iter()
+            .any(|check| check.criterion_id == "tool_policy" && !check.passed));
+        let handoffs = violation_runner.handoffs().all().unwrap();
+        let last = handoffs.last().unwrap();
+        assert_eq!(last.to, Role::Host);
+        assert_eq!(last.summary, "tool policy violation");
+
+        // The allowed tool is accepted.
+        let allowed_runner = runner(
+            dir.path(),
+            Arc::new(CustomExecutor::new(vec!["OK"]).with_tools(&["write_file"])),
+            rule_evaluator(),
+            files,
+        );
+        let accepted = allowed_runner.run("task", HostConstraints::new()).unwrap();
+        assert_eq!(accepted.stop, CollaborationStop::Accepted);
+    }
+
+    #[test]
+    fn optional_criterion_failure_is_accepted_but_required_failure_is_not() {
+        struct OptionalPlanner;
+        impl Planner for OptionalPlanner {
+            fn plan(&self, input: &PlannerInput) -> Result<PlanDraft, String> {
+                let mut draft = PlanDraft::new(input.task.clone());
+                draft
+                    .acceptance
+                    .push(AcceptanceCriterion::new("contains-ok", "must contain OK"));
+                draft
+                    .acceptance
+                    .push(AcceptanceCriterion::new("optional-fail", "optional").optional());
+                draft.allowed_tools = vec!["write_file".to_string()];
+                draft.budget = Budget::new().with_max_rework(1);
+                Ok(draft)
+            }
+        }
+        struct OptionalVerifier;
+        impl CriterionVerifier for OptionalVerifier {
+            fn verify(
+                &self,
+                input: &EvaluatorInput,
+                criterion: &AcceptanceCriterion,
+            ) -> CheckResult {
+                if criterion.id == "optional-fail" {
+                    return CheckResult {
+                        criterion_id: criterion.id.clone(),
+                        passed: false,
+                        reason: Some("optional check failed".to_string()),
+                    };
+                }
+                ContainsOk.verify(input, criterion)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let files = BTreeMap::from([("artifact-0.txt".to_string(), "OK".to_string())]);
+        let evaluator: Arc<dyn Evaluator> =
+            Arc::new(RuleEvaluator::new("rule-v1", Arc::new(OptionalVerifier)));
+        let runner = CollaborationRunner::new(
+            Arc::new(OptionalPlanner),
+            Arc::new(ScriptedExecutor::new(vec!["OK"])),
+            evaluator,
+            Arc::new(MapSource { files }),
+            dir.path().join("handoffs"),
+        )
+        .unwrap();
+        let report = runner.run("task", HostConstraints::new()).unwrap();
+        assert_eq!(report.stop, CollaborationStop::Accepted);
+        assert!(report.revisions[0]
+            .evaluation
+            .as_ref()
+            .unwrap()
+            .checks
+            .iter()
+            .any(|check| check.criterion_id == "optional-fail" && !check.passed));
+    }
+
+    #[test]
+    fn empty_acceptance_is_explicitly_accepted_with_artifact_and_rejected_when_missing() {
+        struct EmptyPlanner;
+        impl Planner for EmptyPlanner {
+            fn plan(&self, input: &PlannerInput) -> Result<PlanDraft, String> {
+                let mut draft = PlanDraft::new(input.task.clone());
+                draft.allowed_tools = vec!["write_file".to_string()];
+                draft.budget = Budget::new().with_max_rework(0);
+                Ok(draft)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let files = BTreeMap::from([("artifact-0.txt".to_string(), "anything".to_string())]);
+        let runner = CollaborationRunner::new(
+            Arc::new(EmptyPlanner),
+            Arc::new(ScriptedExecutor::new(vec!["anything"])),
+            rule_evaluator(),
+            Arc::new(MapSource { files }),
+            dir.path().join("handoffs"),
+        )
+        .unwrap();
+        let report = runner.run("task", HostConstraints::new()).unwrap();
+        assert_eq!(report.stop, CollaborationStop::Accepted);
+
+        // Claimed success without any artifact is rejected even with no criteria.
+        struct EmptyOutcomeExecutor;
+        impl Executor for EmptyOutcomeExecutor {
+            fn execute(&self, _context: &ExecutionContext) -> Result<ExecutionOutcome, String> {
+                Ok(ExecutionOutcome::new("claimed").with_claimed_success(true))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(EmptyPlanner),
+            Arc::new(EmptyOutcomeExecutor),
+            rule_evaluator(),
+            Arc::new(MapSource {
+                files: BTreeMap::new(),
+            }),
+            dir.path().join("handoffs"),
+        )
+        .unwrap();
+        let report = runner.run("task", HostConstraints::new()).unwrap();
+        assert_eq!(report.stop, CollaborationStop::ReworkLimitExceeded);
+        assert!(!report.accepted());
+    }
+
+    #[test]
+    fn role_errors_propagate_with_the_responsible_role() {
+        struct FailPlanner;
+        impl Planner for FailPlanner {
+            fn plan(&self, _input: &PlannerInput) -> Result<PlanDraft, String> {
+                Err("planner boom".to_string())
+            }
+        }
+        struct FailExecutor;
+        impl Executor for FailExecutor {
+            fn execute(&self, _context: &ExecutionContext) -> Result<ExecutionOutcome, String> {
+                Err("executor boom".to_string())
+            }
+        }
+        struct FailEvaluator;
+        impl Evaluator for FailEvaluator {
+            fn evaluate(&self, _input: &EvaluatorInput) -> Result<EvaluationReport, String> {
+                Err("evaluator boom".to_string())
+            }
+        }
+        struct FailSingle;
+        impl SingleAgent for FailSingle {
+            fn run(
+                &self,
+                _task: &str,
+                _constraints: &HostConstraints,
+            ) -> Result<ExecutionOutcome, String> {
+                Err("single boom".to_string())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = || {
+            runner(
+                dir.path(),
+                Arc::new(ScriptedExecutor::new(vec!["OK"])),
+                rule_evaluator(),
+                BTreeMap::from([("artifact-0.txt".to_string(), "OK".to_string())]),
+            )
+        };
+        let planner_fail = CollaborationRunner::new(
+            Arc::new(FailPlanner),
+            Arc::new(ScriptedExecutor::new(vec!["OK"])),
+            rule_evaluator(),
+            Arc::new(MapSource {
+                files: BTreeMap::new(),
+            }),
+            dir.path().join("handoffs-planner"),
+        )
+        .unwrap();
+        assert!(matches!(
+            planner_fail.run("task", HostConstraints::new()),
+            Err(CollaborationError::Planner(_))
+        ));
+        let executor_fail = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            Arc::new(FailExecutor),
+            rule_evaluator(),
+            Arc::new(MapSource {
+                files: BTreeMap::new(),
+            }),
+            dir.path().join("handoffs-executor"),
+        )
+        .unwrap();
+        assert!(matches!(
+            executor_fail.run("task", HostConstraints::new()),
+            Err(CollaborationError::Executor(_))
+        ));
+        let evaluator_fail = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            Arc::new(ScriptedExecutor::new(vec!["OK"])),
+            Arc::new(FailEvaluator),
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "OK".to_string())]),
+            }),
+            dir.path().join("handoffs-evaluator"),
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluator_fail.run("task", HostConstraints::new()),
+            Err(CollaborationError::Evaluator(_))
+        ));
+        assert!(matches!(
+            base().compare_with_single(&FailSingle, "task", HostConstraints::new()),
+            Err(CollaborationError::SingleAgent(_))
+        ));
+    }
+
+    #[test]
+    fn plan_handoff_contains_structured_goal_tools_and_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = BTreeMap::from([("artifact-0.txt".to_string(), "OK".to_string())]);
+        let runner = runner(
+            dir.path(),
+            Arc::new(ScriptedExecutor::new(vec!["OK"])),
+            rule_evaluator(),
+            files,
+        );
+        let report = runner.run("goal text", HostConstraints::new()).unwrap();
+        let handoffs = runner.handoffs().all().unwrap();
+        let plan_handoff = &handoffs[0];
+        assert_eq!(
+            plan_handoff.plan_goal.as_deref(),
+            Some(report.plan.goal.as_str())
+        );
+        assert_eq!(plan_handoff.allowed_tools, vec!["write_file".to_string()]);
+        assert_eq!(plan_handoff.budget.as_ref(), Some(&report.plan.budget));
+        // Non-plan handoffs leave the structured fields empty.
+        assert!(handoffs[1].plan_goal.is_none());
+        assert!(handoffs[1].allowed_tools.is_empty());
+        assert!(handoffs[1].budget.is_none());
     }
 
     #[test]

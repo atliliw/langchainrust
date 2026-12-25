@@ -10,6 +10,12 @@
 //! 5. building a handoff and continuing in a restarted service instance;
 //! 6. reopening the same data directory after the process/store is dropped.
 //!
+//! Step 6 here is an in-process reopen of the file stores. The full
+//! cross-process acceptance (process A submits and exits while waiting for
+//! input; process B takes over the same SQLite-backed task, answers once,
+//! completes it and verifies evidence) is covered by
+//! `cargo test -p lc-runtime --test long_task_dual_process`.
+//!
 //! Run:
 //! ```bash
 //! cargo run -p lc-runtime --example long_running_task

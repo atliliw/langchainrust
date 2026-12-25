@@ -124,9 +124,12 @@ impl<B: ChatBackend + 'static> Clone for RuntimeState<B> {
 /// `/v1/*` is protected by Bearer auth when `config.api_keys` is non-empty;
 /// `/healthz`, `/readyz`, and `/metrics` stay unauthenticated for probes.
 ///
-/// The keys are service-wide administrator credentials: every accepted key can
-/// inspect, stream and cancel any run id. They are not tenant identities; run a
-/// separate service per tenant if keys represent different users.
+/// The keys are service-wide administrator credentials. Single-tenant run
+/// deployments keep the legacy behavior: every accepted key can inspect,
+/// stream and cancel any run id. For multi-tenant deployments enable
+/// `RunService::with_multi_tenant(true)` and map trusted bearer tokens to
+/// `Principal`s with `RunService::with_principal` (or configure trusted proxy
+/// headers); every run route then authorizes by persisted run ownership.
 pub fn router<B: ChatBackend + 'static>(state: RuntimeState<B>) -> Router {
     let mut api = Router::new()
         .route("/v1/models", get(list_models::<B>))

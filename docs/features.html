@@ -3684,7 +3684,15 @@ cargo run -p langchainrust --features collaboration --example collaboration_temp
 cargo run -p lc-runtime --example long_task_real_model</code></pre>
 </div>
 <div class="card"><p><strong>数据位置与清理：</strong> <code>long_running_task</code> 在打印的临时目录下写 <code>journal/</code>、<code>reports/</code>、<code>handoffs/</code>，退出即清理；<code>--dir</code> 可在指定已有目录内创建临时目录。示例结果为模拟结果，不能与真实模型指标直接比较；真实模型需宿主配置 provider、预算与计费依据。</p></div>
-<div class="card"><p><strong>已知边界：</strong>F03/F04 尚未自动接入 <code>AgentExecutor</code> 全路径；F02 依赖远端幂等契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行，不在默认 MSRV 构建中编译；F08 远程 Skills over MCP 未实现；F11 fast mode 无 provider 映射（显式回退/必需报错）；F13 示例为 MCP Apps 风格 HTTP 页面。</p></div>
+<div class="card"><p><strong>0.37 决策落地（多租户、治理、互操作与跨实例）：</strong>
+① 身份/归属：认证上下文映射 <code>lc_core::Principal</code>，创建 run 持久化 <code>RunOwnership</code>；<code>with_multi_tenant</code> 对全部 run/trace/报告/输入/控制/事件接口按归属授权，旧无归属任务需管理员 <code>migrate_run_owner</code>，单租户默认兼容。
+② F04：宿主通过 <code>GovernedExecutorConfig</code>/<code>RuntimeToolGovernor</code> 显式挂到 <code>AgentExecutor</code>，在普通/流式/恢复/子 Agent 派发前统一校验审批/策略，恢复缺策略或凭据解析器则暂停；<code>ApprovalHandler</code> 保留；provider <code>CredentialResolver</code> 在 HTTP 发送时解析 OpenAI/Anthropic 密钥。
+③ F02：可选 <code>remote_task_id</code>、持久化 in-flight 输入/取消认领、响应丢失先核实、真实 <code>HttpMcpTaskClient</code>（2026-07-28）与租户隔离。
+④ F08：远程 Skills over MCP 草案 <code>sep-2640-2026-07-28-beta</code> 清单/正文/资源/摘要/权限与脚本隔离授权；本地 bundle 摘要授权重读校验。
+⑤ F13：协议级 MCP Apps stdio 示例 <code>mcp_apps_host</code>（保留 HTTP/文本入口）；F06：真实双进程 <code>long_task_dual_process</code> 与真实模型强制调用/输出/超时预算。
+⑥ F07：A2A 产物持久化、Principal 租户隔离与迁移、contextId 回显、AuthRequired；F09/F10 重建/撤销/追溯修复；F11 探索/回归集分离、模型判定与人工校准、别名规范化；F12 预算/费用口径与工具越权校验。
+⑦ 跨实例：<code>ClaimStore</code>（内存/文件）对 trace action 与输入原子认领，远程操作存储端 fence CAS，旧执行者写入被拒。</p></div>
+<div class="card"><p><strong>已知边界/范围：</strong>F03 仍通过公开 API/宿主适配器接入；F04 需宿主显式安装治理配置（默认关闭）且 provider 凭据解析覆盖 OpenAI/Anthropic；F02 外部副作用仍依赖远端幂等/核实契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行；F09 远程环境提供 HTTP 适配器契约；F11 fast mode 及无明确报文契约的 provider 返回不支持或显式降级；F13 为限定范围的 stdio 协议示例（不含宿主专属 JS bridge/CSP）。</p></div>
 <hr class="divider">
 </section>
 

@@ -103,6 +103,10 @@ pub struct OpenAIConfig {
     /// equivalent and are silently ignored. `None` (default) omits the field
     /// and keeps OpenAI's prefix-keyed default.
     pub prompt_cache: Option<PromptCache>,
+    /// Optional request-time credential resolver (0.37.0 F04). When set and
+    /// `send_auth` is true, the auth layer resolves a short-lived credential
+    /// for `"openai"` instead of using `api_key`.
+    pub credential_resolver: Option<Arc<dyn crate::credential_auth::CredentialResolver>>,
     /// Declared model capabilities. `None` keeps the legacy behavior under
     /// [`CapabilityEnforcement::WhenDeclared`].
     pub capabilities: Option<ModelCapabilities>,
@@ -176,6 +180,7 @@ impl Default for OpenAIConfig {
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
             capability_observer: None,
+            credential_resolver: None,
             provider_slug: "openai".to_string(),
         }
     }
@@ -362,6 +367,15 @@ impl OpenAIConfig {
     /// request.
     pub fn with_capability_observer(mut self, observer: Arc<dyn CapabilityObserver>) -> Self {
         self.capability_observer = Some(observer);
+        self
+    }
+
+    /// Attaches a request-time credential resolver (0.37.0 F04).
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: Arc<dyn crate::credential_auth::CredentialResolver>,
+    ) -> Self {
+        self.credential_resolver = Some(resolver);
         self
     }
 

@@ -30,6 +30,7 @@ mod agent_task;
 mod bleu;
 mod compare;
 mod criteria;
+pub mod eval_sets;
 mod export;
 mod faithfulness;
 #[cfg(feature = "hallucination-spans")]
@@ -46,15 +47,20 @@ mod runner;
 mod trajectory;
 pub mod verifier;
 
+pub use eval_sets::{
+    calibrate_judge, calibrate_judge_from_file, parse_human_annotations_jsonl,
+    read_human_annotations, EvaluationSplit, HumanAnnotation, JudgeCalibrationReport,
+    SplitReliabilityPlan, SplitReliabilityReport, SplitReliabilityRunner, SplitTask,
+};
 pub use judge_reliability::{
     cohen_kappa, order_swap_consistent, reliability_report, same_family, ReliabilityReport,
 };
 pub use price::{OverallCost, Price, PriceBook, TokenUsage};
 pub use reliability::{
-    aggregate_reliability, cleanup_trial_workspace, GroupReport, JudgementSource, ReliabilityAgent,
-    ReliabilityError, ReliabilityGroupConfig, ReliabilityPlan, ReliabilityRunner, ReliabilityTask,
-    TaskGroupSpec, TrialReliabilityReport, TrialResourceLimits, TrialResult, TrialRunOutput,
-    TrialSpec,
+    aggregate_reliability, cleanup_trial_workspace, GroupReport, JudgementSource, ModelJudgeOutput,
+    ReliabilityAgent, ReliabilityError, ReliabilityGroupConfig, ReliabilityModelJudge,
+    ReliabilityPlan, ReliabilityRunner, ReliabilityTask, TaskGroupSpec, TrialReliabilityReport,
+    TrialResourceLimits, TrialResult, TrialRunOutput, TrialSpec, VerifierModelJudge,
 };
 pub use verifier::{
     best_of_n, score_from_logprobs, BestOfNResult, JudgeVerifier, LogprobVerifier, ScoreSource,

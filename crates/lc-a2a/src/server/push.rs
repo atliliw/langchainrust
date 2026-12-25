@@ -96,7 +96,7 @@ impl A2AServer {
         &self,
         req_id: u64,
         params: &Value,
-        owner: Option<&str>,
+        caller: Caller,
     ) -> Result<String, A2AResponse> {
         let task_id = params
             .get("taskId")
@@ -111,7 +111,7 @@ impl A2AServer {
         }
         match self.store.get(&task_id).await {
             Ok(Some(stored)) => {
-                if !self.caller_owns(owner, &stored.task) {
+                if !self.caller_owns(&caller, &stored.task) {
                     return Err(forbidden(req_id, "caller does not own this task"));
                 }
                 Ok(task_id)
@@ -128,7 +128,7 @@ impl A2AServer {
     pub(crate) async fn handle_push_config_set(
         &self,
         req: A2ARequest,
-        owner: Option<&str>,
+        caller: Caller,
     ) -> A2AResponse {
         let params = match req.params.clone() {
             Some(p) => p,
@@ -139,7 +139,7 @@ impl A2AServer {
                 )
             }
         };
-        let task_id = match self.push_task_guard(req.id, &params, owner).await {
+        let task_id = match self.push_task_guard(req.id, &params, caller).await {
             Ok(id) => id,
             Err(resp) => return resp,
         };
@@ -173,7 +173,7 @@ impl A2AServer {
     pub(crate) async fn handle_push_config_get(
         &self,
         req: A2ARequest,
-        owner: Option<&str>,
+        caller: Caller,
     ) -> A2AResponse {
         let params = match req.params.clone() {
             Some(p) => p,
@@ -184,7 +184,7 @@ impl A2AServer {
                 )
             }
         };
-        let task_id = match self.push_task_guard(req.id, &params, owner).await {
+        let task_id = match self.push_task_guard(req.id, &params, caller).await {
             Ok(id) => id,
             Err(resp) => return resp,
         };
@@ -210,12 +210,12 @@ impl A2AServer {
     pub(crate) async fn handle_push_config_list(
         &self,
         req: A2ARequest,
-        owner: Option<&str>,
+        caller: Caller,
     ) -> A2AResponse {
         let params = req.params.clone().unwrap_or(Value::Null);
         let mut configs = Vec::new();
         if params.get("taskId").and_then(Value::as_str).is_some() {
-            match self.push_task_guard(req.id, &params, owner).await {
+            match self.push_task_guard(req.id, &params, caller).await {
                 Ok(id) => {
                     if let Some(config) = self.get_push_notification_config(&id) {
                         configs.push(json!({ "taskId": id, "pushNotificationConfig": config }));
@@ -228,7 +228,7 @@ impl A2AServer {
                 // Per-task ownership, as with `tasks/list`: an evicted task is
                 // hidden rather than leaked.
                 match self.store.get(&task_id).await {
-                    Ok(Some(stored)) if self.caller_owns(owner, &stored.task) => {
+                    Ok(Some(stored)) if self.caller_owns(&caller, &stored.task) => {
                         configs
                             .push(json!({ "taskId": task_id, "pushNotificationConfig": config }));
                     }
@@ -243,7 +243,7 @@ impl A2AServer {
     pub(crate) async fn handle_push_config_delete(
         &self,
         req: A2ARequest,
-        owner: Option<&str>,
+        caller: Caller,
     ) -> A2AResponse {
         let params = match req.params.clone() {
             Some(p) => p,
@@ -254,7 +254,7 @@ impl A2AServer {
                 )
             }
         };
-        let task_id = match self.push_task_guard(req.id, &params, owner).await {
+        let task_id = match self.push_task_guard(req.id, &params, caller).await {
             Ok(id) => id,
             Err(resp) => return resp,
         };

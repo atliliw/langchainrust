@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -37,7 +38,9 @@ pub struct EnvironmentCapabilities {
     pub network_control: bool,
     /// The environment enforces resource limits.
     pub resource_limits: bool,
-    /// The environment can snapshot/export its workspace.
+    /// The environment can identify/describe a workspace snapshot (a content
+    /// manifest). Declaring this does not imply the environment can export,
+    /// move or restore the workspace bytes; see [`ExecutionEnvironment::manifest`].
     pub snapshots: bool,
 }
 
@@ -200,7 +203,9 @@ pub struct WorkspaceManifest {
     /// Relative path -> content digest.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
-    /// Tool-state version, when known.
+    /// Optional environment-reported tool-state version. When omitted, the
+    /// host/manager recorded `EnvironmentSession::tool_state_version` remains
+    /// authoritative for rebuild/reconnect verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_state_version: Option<String>,
 }
@@ -211,6 +216,12 @@ impl WorkspaceManifest {
         self.workspace_version == other.workspace_version
             && self.files == other.files
             && self.tool_state_version == other.tool_state_version
+    }
+
+    /// Whether two manifests describe the same workspace files. The
+    /// host-recorded tool-state version is compared separately by the manager.
+    pub fn workspace_matches(&self, other: &Self) -> bool {
+        self.workspace_version == other.workspace_version && self.files == other.files
     }
 }
 
@@ -291,12 +302,22 @@ pub enum EnvironmentError {
     /// Invalid session id.
     #[error("invalid environment session id: {0}")]
     InvalidSessionId(String),
+    /// The session record changed concurrently (revision CAS conflict).
+    #[error("environment session conflict: {0}")]
+    Conflict(String),
 }
 
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn now_ns() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
         .unwrap_or(0)
 }
 
@@ -320,8 +341,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// This is not an OS sandbox: commands run as the current user with the
 /// current network. Its declared capabilities reflect that
 /// (`file_isolation = false`, `network_control = false`,
-/// `resource_limits = false`). Only the workspace manifest (`snapshots`) is
-/// supported.
+/// `resource_limits = false`). `snapshots = true` only means a workspace
+/// content manifest can be computed for verification; this backend does not
+/// export, move or restore workspace bytes. Tool state is host/manager owned
+/// (`EnvironmentManager::record_tool_state`).
 #[derive(Debug, Clone)]
 pub struct LocalExecutionEnvironment {
     root: PathBuf,
@@ -346,39 +369,19 @@ impl LocalExecutionEnvironment {
             .as_ref()
             .map(PathBuf::from)
             .ok_or_else(|| EnvironmentError::Io("local handle has no workspace".to_string()))?;
-        let root = match self.root.canonicalize() {
-            Ok(root) => root,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if std::fs::symlink_metadata(&workspace).is_ok() {
-                    return Err(EnvironmentError::Io(format!(
-                        "environment root '{}' is missing while workspace '{}' still exists",
-                        self.root.display(),
-                        workspace.display()
-                    )));
-                }
-                return Ok(workspace);
-            }
-            Err(error) => {
-                return Err(EnvironmentError::Io(format!(
-                    "{}: {error}",
-                    self.root.display()
-                )))
-            }
-        };
-        let existing = if workspace.exists() {
-            workspace.clone()
-        } else {
-            nearest_existing_ancestor_path(&workspace).ok_or_else(|| {
-                EnvironmentError::Io(format!(
-                    "cannot resolve an existing ancestor of '{}'",
-                    workspace.display()
-                ))
-            })?
-        };
-        let canonical = existing
-            .canonicalize()
-            .map_err(|error| EnvironmentError::Io(format!("{}: {error}", existing.display())))?;
-        if !canonical.starts_with(&root) {
+        if workspace == self.root || !workspace.starts_with(&self.root) {
+            return Err(EnvironmentError::Io(format!(
+                "workspace '{}' is not a dedicated directory inside environment root '{}'",
+                workspace.display(),
+                self.root.display()
+            )));
+        }
+        let root = resolve_canonical_path(&self.root)?;
+        // Resolve the workspace itself (or its nearest existing ancestor when
+        // the workspace directory no longer exists) without following a
+        // symlink out of the root.
+        let target = resolve_canonical_path(&workspace)?;
+        if target == root || !target.starts_with(&root) {
             return Err(EnvironmentError::Io(format!(
                 "workspace '{}' resolves outside the environment root '{}'",
                 workspace.display(),
@@ -389,15 +392,44 @@ impl LocalExecutionEnvironment {
     }
 }
 
-fn nearest_existing_ancestor_path(path: &Path) -> Option<PathBuf> {
-    let mut current = Some(path);
-    while let Some(candidate) = current {
-        if std::fs::symlink_metadata(candidate).is_ok() {
-            return Some(candidate.to_path_buf());
+/// Canonicalize the nearest existing ancestor of `path` and re-append the
+/// remaining components. This works for paths that do not exist yet and never
+/// follows a symlink for the components being appended.
+fn resolve_canonical_path(path: &Path) -> Result<PathBuf, EnvironmentError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| EnvironmentError::Io(error.to_string()))?
+            .join(path)
+    };
+    let mut suffix = Vec::new();
+    let mut current = absolute.as_path();
+    loop {
+        if std::fs::symlink_metadata(current).is_ok() {
+            let mut base = current
+                .canonicalize()
+                .map_err(|error| EnvironmentError::Io(format!("{}: {error}", current.display())))?;
+            for component in suffix.into_iter().rev() {
+                base.push(component);
+            }
+            return Ok(base);
         }
-        current = candidate.parent();
+        match current.parent() {
+            Some(parent) => {
+                if let Some(name) = current.file_name() {
+                    suffix.push(name.to_os_string());
+                }
+                current = parent;
+            }
+            None => {
+                return Err(EnvironmentError::Io(format!(
+                    "cannot resolve an existing ancestor of '{}'",
+                    path.display()
+                )))
+            }
+        }
     }
-    None
 }
 
 fn collect_manifest(workspace: &Path) -> Result<WorkspaceManifest, EnvironmentError> {
@@ -501,7 +533,7 @@ impl ExecutionEnvironment for LocalExecutionEnvironment {
             }
         };
         Ok(EnvironmentHandle {
-            env_id: format!("local-{sequence}"),
+            env_id: format!("local-{}-{sequence}-{}", std::process::id(), now_ns()),
             kind: self.kind().to_string(),
             workspace_path: Some(dir.to_string_lossy().into_owned()),
             capabilities: self.capabilities(),
@@ -541,11 +573,9 @@ impl ExecutionEnvironment for LocalExecutionEnvironment {
         &self,
         handle: &EnvironmentHandle,
     ) -> Result<EnvironmentStatus, EnvironmentError> {
-        let exists = self
-            .checked_workspace_dir(handle)
-            .is_ok_and(|dir| dir.exists());
+        let dir = self.checked_workspace_dir(handle)?;
         Ok(EnvironmentStatus {
-            state: if exists {
+            state: if dir.exists() {
                 EnvironmentState::Ready
             } else {
                 EnvironmentState::Released
@@ -660,6 +690,16 @@ impl<T: RemoteEnvironmentTransport> ExecutionEnvironment for RemoteExecutionEnvi
             .prepare(spec)
             .await
             .map_err(EnvironmentError::Remote)?;
+        let missing = spec.requirements.missing(&remote.capabilities);
+        if !missing.is_empty() {
+            // The remote response may declare weaker capabilities than the
+            // transport's static declaration; never keep a mismatched env.
+            let _ = self.transport.release(&remote.remote_id).await;
+            return Err(EnvironmentError::UnsupportedCapability {
+                kind: self.kind_label.clone(),
+                missing: missing.join(", "),
+            });
+        }
         Ok(EnvironmentHandle {
             env_id: remote.remote_id,
             kind: self.kind_label.clone(),
@@ -732,22 +772,48 @@ pub struct HttpRemoteEnvironmentTransport {
     bearer_token: Option<String>,
     client: reqwest::Client,
     capabilities: EnvironmentCapabilities,
+    max_response_bytes: usize,
 }
 
 impl HttpRemoteEnvironmentTransport {
-    /// Creates a transport for `base_url`.
+    /// Default request timeout for the HTTP remote adapter.
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Default maximum response body size for the HTTP remote adapter.
+    pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Creates a transport for `base_url` with a bounded timeout.
     pub fn new(base_url: impl Into<String>, capabilities: EnvironmentCapabilities) -> Self {
+        let timeout = Self::DEFAULT_TIMEOUT;
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             bearer_token: None,
-            client: reqwest::Client::new(),
+            client,
             capabilities,
+            max_response_bytes: Self::DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 
     /// Adds a bearer token sent with every request.
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
         self.bearer_token = Some(token.into());
+        self
+    }
+
+    /// Overrides the per-request timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
+            self.client = client;
+        }
+        self
+    }
+
+    /// Overrides the maximum accepted response body size in bytes.
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
         self
     }
 
@@ -763,16 +829,31 @@ impl HttpRemoteEnvironmentTransport {
 
     async fn decode<T: serde::de::DeserializeOwned>(
         response: reqwest::Response,
+        max_bytes: usize,
     ) -> Result<T, String> {
         let status = response.status();
-        let body = response
-            .text()
+        if let Some(length) = response.content_length() {
+            if length > max_bytes as u64 {
+                return Err(format!(
+                    "remote response of {length} bytes exceeds limit {max_bytes}"
+                ));
+            }
+        }
+        let bytes = response
+            .bytes()
             .await
             .map_err(|error| format!("read response: {error}"))?;
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "remote response of {} bytes exceeds limit {max_bytes}",
+                bytes.len()
+            ));
+        }
+        let body = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
             return Err(format!("remote returned {status}: {body}"));
         }
-        serde_json::from_str(&body).map_err(|error| format!("decode response: {error}"))
+        serde_json::from_slice(&bytes).map_err(|error| format!("decode response: {error}"))
     }
 }
 
@@ -789,7 +870,7 @@ impl RemoteEnvironmentTransport for HttpRemoteEnvironmentTransport {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        Self::decode(response).await
+        Self::decode(response, self.max_response_bytes).await
     }
 
     async fn execute(
@@ -807,7 +888,7 @@ impl RemoteEnvironmentTransport for HttpRemoteEnvironmentTransport {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        Self::decode(response).await
+        Self::decode(response, self.max_response_bytes).await
     }
 
     async fn status(&self, remote_id: &str) -> Result<EnvironmentStatus, String> {
@@ -817,7 +898,7 @@ impl RemoteEnvironmentTransport for HttpRemoteEnvironmentTransport {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        Self::decode(response).await
+        Self::decode(response, self.max_response_bytes).await
     }
 
     async fn reconnect(&self, remote_id: &str) -> Result<EnvironmentStatus, String> {
@@ -830,7 +911,7 @@ impl RemoteEnvironmentTransport for HttpRemoteEnvironmentTransport {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        Self::decode(response).await
+        Self::decode(response, self.max_response_bytes).await
     }
 
     async fn release(&self, remote_id: &str) -> Result<(), String> {
@@ -861,7 +942,7 @@ impl RemoteEnvironmentTransport for HttpRemoteEnvironmentTransport {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        Self::decode(response).await
+        Self::decode(response, self.max_response_bytes).await
     }
 }
 
@@ -961,6 +1042,9 @@ pub struct EnvironmentSession {
     pub created_at_ms: u64,
     /// Last update time (Unix ms).
     pub updated_at_ms: u64,
+    /// Optimistic-concurrency revision incremented on every replace.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl EnvironmentSession {
@@ -976,8 +1060,25 @@ impl EnvironmentSession {
 /// Storage for environment session records outside the environment.
 #[async_trait]
 pub trait EnvironmentSessionStore: Send + Sync {
-    /// Saves a session record.
+    /// Saves (upserts) a session record.
     async fn save(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError>;
+    /// Creates a new session record, rejecting an existing id.
+    async fn create(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError> {
+        if self.get(&session.session_id).await?.is_some() {
+            return Err(EnvironmentError::Conflict(format!(
+                "session '{}' already exists",
+                session.session_id
+            )));
+        }
+        self.save(session).await
+    }
+    /// Replaces a session record only when its revision matches
+    /// `expected_revision`. The stored session carries `expected_revision + 1`.
+    async fn replace(
+        &self,
+        expected_revision: u64,
+        session: &EnvironmentSession,
+    ) -> Result<(), EnvironmentError>;
     /// Loads a session record.
     async fn get(&self, session_id: &str) -> Result<Option<EnvironmentSession>, EnvironmentError>;
     /// Lists all session records.
@@ -1004,6 +1105,39 @@ impl EnvironmentSessionStore for MemoryEnvironmentSessionStore {
             .lock()
             .await
             .insert(session.session_id.clone(), session.clone());
+        Ok(())
+    }
+
+    async fn create(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError> {
+        let mut sessions = self.sessions.lock().await;
+        if sessions.contains_key(&session.session_id) {
+            return Err(EnvironmentError::Conflict(format!(
+                "session '{}' already exists",
+                session.session_id
+            )));
+        }
+        sessions.insert(session.session_id.clone(), session.clone());
+        Ok(())
+    }
+
+    async fn replace(
+        &self,
+        expected_revision: u64,
+        session: &EnvironmentSession,
+    ) -> Result<(), EnvironmentError> {
+        let mut sessions = self.sessions.lock().await;
+        let existing = sessions
+            .get(&session.session_id)
+            .ok_or_else(|| EnvironmentError::SessionNotFound(session.session_id.clone()))?;
+        if existing.revision != expected_revision {
+            return Err(EnvironmentError::Conflict(format!(
+                "session '{}' expected revision {expected_revision}, found {}",
+                session.session_id, existing.revision
+            )));
+        }
+        let mut next = session.clone();
+        next.revision = expected_revision + 1;
+        sessions.insert(session.session_id.clone(), next);
         Ok(())
     }
 
@@ -1045,39 +1179,46 @@ impl FileEnvironmentSessionStore {
         }
         Ok(self.dir.join(format!("{session_id}.json")))
     }
-}
 
-#[async_trait]
-impl EnvironmentSessionStore for FileEnvironmentSessionStore {
-    async fn save(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError> {
-        let _guard = self.lock.lock().await;
-        let path = self.path_for(&session.session_id)?;
-        let json = serde_json::to_vec_pretty(session)
-            .map_err(|error| EnvironmentError::Store(error.to_string()))?;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let temp = self.dir.join(format!(
-            ".{}.{}.{}.tmp",
-            std::process::id(),
-            session.session_id,
-            stamp
-        ));
-        std::fs::write(&temp, json)
-            .map_err(|error| EnvironmentError::Store(format!("{}: {error}", temp.display())))?;
-        std::fs::rename(&temp, &path)
-            .map_err(|error| EnvironmentError::Store(format!("{}: {error}", path.display())))?;
-        Ok(())
+    async fn file_lock(&self) -> Result<std::fs::File, EnvironmentError> {
+        let lock_path = self.dir.join(".session-store.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|error| {
+                EnvironmentError::Store(format!("open lock {}: {error}", lock_path.display()))
+            })?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            match FileExt::try_lock(&file) {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(EnvironmentError::Store(format!(
+                            "timed out waiting for session store lock {}",
+                            lock_path.display()
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(TryLockError::Error(error)) => {
+                    return Err(EnvironmentError::Store(format!(
+                        "lock {}: {error}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
     }
 
-    async fn get(&self, session_id: &str) -> Result<Option<EnvironmentSession>, EnvironmentError> {
-        let _guard = self.lock.lock().await;
-        let path = self.path_for(session_id)?;
-        match std::fs::read(&path) {
+    fn read_path(path: &Path) -> Result<Option<EnvironmentSession>, EnvironmentError> {
+        match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
-                .map_err(|error| EnvironmentError::Store(error.to_string())),
+                .map_err(|error| EnvironmentError::Store(format!("{}: {error}", path.display()))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(EnvironmentError::Store(format!(
                 "{}: {error}",
@@ -1086,8 +1227,88 @@ impl EnvironmentSessionStore for FileEnvironmentSessionStore {
         }
     }
 
+    fn write_path(
+        &self,
+        path: &Path,
+        session: &EnvironmentSession,
+    ) -> Result<(), EnvironmentError> {
+        let json = serde_json::to_vec_pretty(session)
+            .map_err(|error| EnvironmentError::Store(error.to_string()))?;
+        let stamp = now_ns();
+        let temp = self.dir.join(format!(
+            ".{}.{}.{}.tmp",
+            std::process::id(),
+            session.session_id,
+            stamp
+        ));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&temp)
+                .map_err(|error| EnvironmentError::Store(format!("{}: {error}", temp.display())))?;
+            file.write_all(&json)
+                .map_err(|error| EnvironmentError::Store(format!("{}: {error}", temp.display())))?;
+            file.sync_all()
+                .map_err(|error| EnvironmentError::Store(format!("{}: {error}", temp.display())))?;
+        }
+        std::fs::rename(&temp, path)
+            .map_err(|error| EnvironmentError::Store(format!("{}: {error}", path.display())))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl EnvironmentSessionStore for FileEnvironmentSessionStore {
+    async fn save(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError> {
+        let _guard = self.lock.lock().await;
+        let _file_guard = self.file_lock().await?;
+        let path = self.path_for(&session.session_id)?;
+        self.write_path(&path, session)
+    }
+
+    async fn create(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError> {
+        let _guard = self.lock.lock().await;
+        let _file_guard = self.file_lock().await?;
+        let path = self.path_for(&session.session_id)?;
+        if path.exists() {
+            return Err(EnvironmentError::Conflict(format!(
+                "session '{}' already exists",
+                session.session_id
+            )));
+        }
+        self.write_path(&path, session)
+    }
+
+    async fn replace(
+        &self,
+        expected_revision: u64,
+        session: &EnvironmentSession,
+    ) -> Result<(), EnvironmentError> {
+        let _guard = self.lock.lock().await;
+        let _file_guard = self.file_lock().await?;
+        let path = self.path_for(&session.session_id)?;
+        let existing = Self::read_path(&path)?
+            .ok_or_else(|| EnvironmentError::SessionNotFound(session.session_id.clone()))?;
+        if existing.revision != expected_revision {
+            return Err(EnvironmentError::Conflict(format!(
+                "session '{}' expected revision {expected_revision}, found {}",
+                session.session_id, existing.revision
+            )));
+        }
+        let mut next = session.clone();
+        next.revision = expected_revision + 1;
+        self.write_path(&path, &next)
+    }
+
+    async fn get(&self, session_id: &str) -> Result<Option<EnvironmentSession>, EnvironmentError> {
+        let _guard = self.lock.lock().await;
+        let _file_guard = self.file_lock().await?;
+        let path = self.path_for(session_id)?;
+        Self::read_path(&path)
+    }
+
     async fn list(&self) -> Result<Vec<EnvironmentSession>, EnvironmentError> {
         let _guard = self.lock.lock().await;
+        let _file_guard = self.file_lock().await?;
         let mut sessions = Vec::new();
         let entries = std::fs::read_dir(&self.dir)
             .map_err(|error| EnvironmentError::Store(error.to_string()))?;
@@ -1097,11 +1318,9 @@ impl EnvironmentSessionStore for FileEnvironmentSessionStore {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let bytes =
-                std::fs::read(&path).map_err(|error| EnvironmentError::Store(error.to_string()))?;
-            let session: EnvironmentSession = serde_json::from_slice(&bytes)
-                .map_err(|error| EnvironmentError::Store(error.to_string()))?;
-            sessions.push(session);
+            if let Some(session) = Self::read_path(&path)? {
+                sessions.push(session);
+            }
         }
         sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         Ok(sessions)
@@ -1125,6 +1344,8 @@ pub struct EnvironmentManager {
     counter: AtomicU64,
 }
 
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
 impl EnvironmentManager {
     /// Creates a manager over a session store.
     pub fn new(store: Arc<dyn EnvironmentSessionStore>) -> Self {
@@ -1141,7 +1362,12 @@ impl EnvironmentManager {
 
     fn next_session_id(&self) -> String {
         let sequence = self.counter.fetch_add(1, Ordering::SeqCst);
-        format!("envsess-{sequence}-{}", now_ms())
+        let global = NEXT_SESSION.fetch_add(1, Ordering::SeqCst);
+        format!(
+            "envsess-{}-{}-{sequence}-{global}",
+            std::process::id(),
+            now_ns()
+        )
     }
 
     async fn load(&self, session_id: &str) -> Result<EnvironmentSession, EnvironmentError> {
@@ -1149,6 +1375,51 @@ impl EnvironmentManager {
             .get(session_id)
             .await?
             .ok_or_else(|| EnvironmentError::SessionNotFound(session_id.to_string()))
+    }
+
+    /// Applies `f` to the latest session record with optimistic-concurrency CAS
+    /// retries. Each retry reloads the latest record before applying `f` again,
+    /// so concurrent execute/release/record_tool_state updates cannot be lost.
+    async fn update_session<F>(
+        &self,
+        session_id: &str,
+        mut f: F,
+    ) -> Result<EnvironmentSession, EnvironmentError>
+    where
+        F: FnMut(&mut EnvironmentSession) -> Result<(), EnvironmentError>,
+    {
+        const MAX_ATTEMPTS: usize = 6;
+        for attempt in 0..MAX_ATTEMPTS {
+            let mut session = self.load(session_id).await?;
+            let expected = session.revision;
+            f(&mut session)?;
+            session.revision = expected + 1;
+            match self.store.replace(expected, &session).await {
+                Ok(()) => return Ok(session),
+                Err(EnvironmentError::Conflict(_)) if attempt + 1 < MAX_ATTEMPTS => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(EnvironmentError::Conflict(format!(
+            "session '{session_id}' update did not converge"
+        )))
+    }
+
+    async fn check_handle_capabilities(
+        &self,
+        env: &dyn ExecutionEnvironment,
+        handle: &EnvironmentHandle,
+        requirements: &EnvironmentRequirements,
+    ) -> Result<(), EnvironmentError> {
+        let missing = requirements.missing(&handle.capabilities);
+        if !missing.is_empty() {
+            let _ = env.release(handle).await;
+            return Err(EnvironmentError::UnsupportedCapability {
+                kind: env.kind().to_string(),
+                missing: missing.join(", "),
+            });
+        }
+        Ok(())
     }
 
     /// Prepares an environment and records the session outside it.
@@ -1167,7 +1438,17 @@ impl EnvironmentManager {
             });
         }
         let handle = env.prepare(&spec).await?;
-        let manifest = env.manifest(&handle).await.ok();
+        // The remote/handle response is authoritative; never accept an
+        // environment whose actual capabilities are weaker than requirements.
+        self.check_handle_capabilities(env, &handle, &spec.requirements)
+            .await?;
+        let manifest = match env.manifest(&handle).await {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                let _ = env.release(&handle).await;
+                return Err(error);
+            }
+        };
         let mut session = EnvironmentSession {
             session_id: self.next_session_id(),
             run_id: run_id.into(),
@@ -1175,15 +1456,16 @@ impl EnvironmentManager {
             requirements: spec.requirements,
             handle,
             state: SessionState::Active,
-            workspace_manifest: manifest,
+            workspace_manifest: Some(manifest),
             tool_state_version: None,
             cleanup_error: None,
             events: Vec::new(),
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
+            revision: 0,
         };
         session.push_event(SessionEventKind::Prepared);
-        if let Err(error) = self.store.save(&session).await {
+        if let Err(error) = self.store.create(&session).await {
             let _ = env.release(&session.handle).await;
             return Err(error);
         }
@@ -1196,11 +1478,16 @@ impl EnvironmentManager {
         session_id: &str,
         tool_state_version: impl Into<String>,
     ) -> Result<(), EnvironmentError> {
-        let mut session = self.load(session_id).await?;
         let version = tool_state_version.into();
-        session.tool_state_version = Some(version.clone());
-        session.push_event(SessionEventKind::ToolStateRecorded { version });
-        self.store.save(&session).await
+        self.update_session(session_id, |session| {
+            session.tool_state_version = Some(version.clone());
+            session.push_event(SessionEventKind::ToolStateRecorded {
+                version: version.clone(),
+            });
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     /// Executes a command in the session's environment and refreshes its
@@ -1211,7 +1498,7 @@ impl EnvironmentManager {
         session_id: &str,
         command: &EnvironmentCommand,
     ) -> Result<CommandOutput, EnvironmentError> {
-        let mut session = self.load(session_id).await?;
+        let session = self.load(session_id).await?;
         if session.state != SessionState::Active {
             return Err(EnvironmentError::SessionNotActive {
                 session_id: session_id.to_string(),
@@ -1219,14 +1506,22 @@ impl EnvironmentManager {
             });
         }
         let output = env.execute(&session.handle, command).await?;
-        session.push_event(SessionEventKind::Executed {
-            program: command.program.clone(),
-            exit_code: output.exit_code,
-        });
-        if let Ok(manifest) = env.manifest(&session.handle).await {
-            session.workspace_manifest = Some(manifest);
-        }
-        self.store.save(&session).await?;
+        let manifest = env.manifest(&session.handle).await?;
+        self.update_session(session_id, |latest| {
+            if latest.state != SessionState::Active {
+                return Err(EnvironmentError::SessionNotActive {
+                    session_id: session_id.to_string(),
+                    state: latest.state,
+                });
+            }
+            latest.push_event(SessionEventKind::Executed {
+                program: command.program.clone(),
+                exit_code: output.exit_code,
+            });
+            latest.workspace_manifest = Some(manifest.clone());
+            Ok(())
+        })
+        .await?;
         Ok(output)
     }
 
@@ -1236,7 +1531,7 @@ impl EnvironmentManager {
         env: &dyn ExecutionEnvironment,
         session_id: &str,
     ) -> Result<EnvironmentStatus, EnvironmentError> {
-        let mut session = self.load(session_id).await?;
+        let session = self.load(session_id).await?;
         if matches!(
             session.state,
             SessionState::Released | SessionState::CleanupPending
@@ -1248,9 +1543,16 @@ impl EnvironmentManager {
         }
         let status = env.reconnect(&session.handle).await?;
         if status.state == EnvironmentState::Destroyed {
-            session.state = SessionState::Destroyed;
-            session.push_event(SessionEventKind::Destroyed);
-            self.store.save(&session).await?;
+            self.update_session(session_id, |latest| {
+                if latest.state != SessionState::Released
+                    && latest.state != SessionState::CleanupPending
+                {
+                    latest.state = SessionState::Destroyed;
+                    latest.push_event(SessionEventKind::Destroyed);
+                }
+                Ok(())
+            })
+            .await?;
             return Ok(status);
         }
         if status.state != EnvironmentState::Ready {
@@ -1259,53 +1561,75 @@ impl EnvironmentManager {
                 status.state
             )));
         }
-        if let Some(expected) = &session.workspace_manifest {
-            let live = env.manifest(&session.handle).await?;
-            if expected.files != live.files || expected.workspace_version != live.workspace_version
-            {
-                return Err(EnvironmentError::StateMismatch(
-                    "workspace manifest does not match the confirmed snapshot".to_string(),
-                ));
+        let live = env.manifest(&session.handle).await?;
+        self.update_session(session_id, |latest| {
+            if matches!(
+                latest.state,
+                SessionState::Released | SessionState::CleanupPending
+            ) {
+                return Err(EnvironmentError::SessionNotActive {
+                    session_id: session_id.to_string(),
+                    state: latest.state,
+                });
             }
-        }
-        if let Some(recorded) = &session.tool_state_version {
-            match status.tool_state_version.as_deref() {
-                Some(current) if current == recorded => {}
-                Some(current) => {
+            if let Some(expected) = &latest.workspace_manifest {
+                if !expected.workspace_matches(&live) {
+                    return Err(EnvironmentError::StateMismatch(
+                        "workspace manifest does not match the confirmed snapshot".to_string(),
+                    ));
+                }
+            }
+            if let (Some(recorded), Some(current)) = (
+                latest.tool_state_version.as_deref(),
+                status.tool_state_version.as_deref(),
+            ) {
+                if recorded != current {
                     return Err(EnvironmentError::StateMismatch(format!(
                         "tool state version mismatch: recorded '{recorded}', environment '{current}'"
                     )));
                 }
-                None => {
-                    return Err(EnvironmentError::StateMismatch(format!(
-                        "tool state version is missing; recorded '{recorded}'"
-                    )));
-                }
             }
-        }
-        session.state = SessionState::Active;
-        session.push_event(SessionEventKind::Reconnected);
-        self.store.save(&session).await?;
+            latest.state = SessionState::Active;
+            latest.push_event(SessionEventKind::Reconnected);
+            Ok(())
+        })
+        .await?;
         Ok(status)
     }
 
     /// Marks a session's environment as destroyed (for example after a
-    /// timeout or external teardown). History stays readable.
+    /// timeout or external teardown). History stays readable. A released (or
+    /// cleanup-pending) session is never moved back to `Destroyed`.
     pub async fn mark_destroyed(&self, session_id: &str) -> Result<(), EnvironmentError> {
-        let mut session = self.load(session_id).await?;
-        session.state = SessionState::Destroyed;
-        session.push_event(SessionEventKind::Destroyed);
-        self.store.save(&session).await
+        self.update_session(session_id, |session| {
+            if matches!(
+                session.state,
+                SessionState::Released | SessionState::CleanupPending | SessionState::Destroyed
+            ) {
+                return Ok(());
+            }
+            session.state = SessionState::Destroyed;
+            session.push_event(SessionEventKind::Destroyed);
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     /// Rebuilds a destroyed environment and resumes only if the new workspace
-    /// manifest and the recorded tool-state version match.
+    /// manifest matches and, when the environment reports a tool-state version,
+    /// it matches the host-recorded version.
+    ///
+    /// The workspace manifest covers workspace files only. Tool state is owned
+    /// by the host/manager (`record_tool_state`); a local environment that does
+    /// not report tool state therefore resumes successfully once its workspace
+    /// manifest matches.
     pub async fn rebuild_and_resume(
         &self,
         env: &dyn ExecutionEnvironment,
         session_id: &str,
     ) -> Result<EnvironmentSession, EnvironmentError> {
-        let mut session = self.load(session_id).await?;
+        let session = self.load(session_id).await?;
         if session.state != SessionState::Destroyed {
             return Err(EnvironmentError::StateMismatch(format!(
                 "session is {:?}, not destroyed",
@@ -1325,33 +1649,55 @@ impl EnvironmentManager {
         let spec =
             EnvironmentSpec::new(session.spec_name.clone()).with_requirements(session.requirements);
         let new_handle = env.prepare(&spec).await?;
-        let live_manifest = env.manifest(&new_handle).await?;
-        if !expected_manifest.matches(&live_manifest) {
+        if let Err(error) = self
+            .check_handle_capabilities(env, &new_handle, &session.requirements)
+            .await
+        {
+            return Err(error);
+        }
+        let live_manifest = match env.manifest(&new_handle).await {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                let _ = env.release(&new_handle).await;
+                return Err(error);
+            }
+        };
+        if !expected_manifest.workspace_matches(&live_manifest) {
             let _ = env.release(&new_handle).await;
             return Err(EnvironmentError::StateMismatch(
                 "rebuilt workspace manifest does not match the recorded manifest".to_string(),
             ));
         }
-        match live_manifest.tool_state_version.as_deref() {
-            Some(current) if current == recorded_tool_state => {}
-            Some(current) => {
+        if let Some(current) = live_manifest.tool_state_version.as_deref() {
+            if current != recorded_tool_state {
                 let _ = env.release(&new_handle).await;
                 return Err(EnvironmentError::StateMismatch(format!(
                     "rebuilt tool state version '{current}' does not match '{recorded_tool_state}'"
                 )));
             }
-            None => {
+        }
+        let handle_for_update = new_handle.clone();
+        match self
+            .update_session(session_id, |latest| {
+                if latest.state != SessionState::Destroyed {
+                    return Err(EnvironmentError::SessionNotActive {
+                        session_id: session_id.to_string(),
+                        state: latest.state,
+                    });
+                }
+                latest.handle = handle_for_update.clone();
+                latest.state = SessionState::Active;
+                latest.push_event(SessionEventKind::Rebuilt);
+                Ok(())
+            })
+            .await
+        {
+            Ok(updated) => Ok(updated),
+            Err(error) => {
                 let _ = env.release(&new_handle).await;
-                return Err(EnvironmentError::StateMismatch(format!(
-                    "rebuilt tool state version is missing; recorded '{recorded_tool_state}'"
-                )));
+                Err(error)
             }
         }
-        session.handle = new_handle;
-        session.state = SessionState::Active;
-        session.push_event(SessionEventKind::Rebuilt);
-        self.store.save(&session).await?;
-        Ok(session)
     }
 
     /// Releases the session's environment. Idempotent: releasing an already
@@ -1362,28 +1708,38 @@ impl EnvironmentManager {
         env: &dyn ExecutionEnvironment,
         session_id: &str,
     ) -> Result<(), EnvironmentError> {
-        let mut session = self.load(session_id).await?;
+        let session = self.load(session_id).await?;
         if session.state == SessionState::Released {
             return Ok(());
         }
-        match env.release(&session.handle).await {
-            Ok(()) => {
-                session.state = SessionState::Released;
-                session.cleanup_error = None;
-                session.push_event(SessionEventKind::Released);
-                self.store.save(&session).await?;
-                Ok(())
+        let release_result = env.release(&session.handle).await;
+        let detail = release_result.as_ref().err().map(|error| error.to_string());
+        self.update_session(session_id, |latest| {
+            if latest.state == SessionState::Released {
+                return Ok(());
             }
-            Err(error) => {
-                let detail = error.to_string();
-                session.state = SessionState::CleanupPending;
-                session.cleanup_error = Some(detail.clone());
-                session.push_event(SessionEventKind::ReleaseFailed {
-                    detail: detail.clone(),
-                });
-                self.store.save(&session).await?;
-                Err(EnvironmentError::CleanupPending(detail))
+            match &detail {
+                None => {
+                    latest.state = SessionState::Released;
+                    latest.cleanup_error = None;
+                    latest.push_event(SessionEventKind::Released);
+                }
+                Some(detail) => {
+                    latest.state = SessionState::CleanupPending;
+                    latest.cleanup_error = Some(detail.clone());
+                    latest.push_event(SessionEventKind::ReleaseFailed {
+                        detail: detail.clone(),
+                    });
+                }
             }
+            Ok(())
+        })
+        .await?;
+        match release_result {
+            Ok(()) => Ok(()),
+            Err(_) => Err(EnvironmentError::CleanupPending(
+                detail.unwrap_or_else(|| "release failed".to_string()),
+            )),
         }
     }
 
@@ -1403,14 +1759,19 @@ impl EnvironmentManager {
         self.load(session_id).await
     }
 
-    /// Checks whether a session can migrate to an environment with
+    /// Checks metadata readiness for migrating a session to an environment with
     /// `target_capabilities`.
+    ///
+    /// This checks recorded metadata only (requirements, cleanup state,
+    /// manifest/tool-state presence). It does not transfer workspace contents
+    /// or verify the target environment; callers must perform the returned
+    /// `required_checks` after migration.
     pub async fn check_migration(
         &self,
         session_id: &str,
         target_capabilities: &EnvironmentCapabilities,
     ) -> Result<MigrationCheck, EnvironmentError> {
-        let mut session = self.load(session_id).await?;
+        let session = self.load(session_id).await?;
         let mut blockers = Vec::new();
         for missing in session.requirements.missing(target_capabilities) {
             blockers.push(format!(
@@ -1441,8 +1802,11 @@ impl EnvironmentManager {
                 .push("source environment cannot export a snapshot after destruction".to_string());
         }
         let migratable = blockers.is_empty();
-        session.push_event(SessionEventKind::MigrationChecked { migratable });
-        self.store.save(&session).await?;
+        self.update_session(session_id, |latest| {
+            latest.push_event(SessionEventKind::MigrationChecked { migratable });
+            Ok(())
+        })
+        .await?;
         Ok(MigrationCheck {
             migratable,
             blockers,
@@ -1963,7 +2327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_rejects_missing_recorded_tool_state() {
+    async fn reconnect_accepts_host_owned_tool_state_when_environment_omits_it() {
         let dir = tempfile::tempdir().unwrap();
         let env = RebuildableEnv {
             root: dir.path().join("workspace"),
@@ -1977,13 +2341,11 @@ mod tests {
             .record_tool_state(&session.session_id, "tools-v1")
             .await
             .unwrap();
-        let error = manager
-            .reconnect(&env, &session.session_id)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, EnvironmentError::StateMismatch(_)),
-            "missing tool state must block reconnect: {error}"
+        let status = manager.reconnect(&env, &session.session_id).await.unwrap();
+        assert_eq!(status.state, EnvironmentState::Ready);
+        assert_eq!(
+            manager.history(&session.session_id).await.unwrap().state,
+            SessionState::Active
         );
     }
 
@@ -2072,5 +2434,184 @@ mod tests {
         );
         // The rejected new environment was released.
         assert!(!changed.root.exists());
+    }
+
+    #[tokio::test]
+    async fn local_environment_rebuild_succeeds_after_destroy_when_workspace_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = local_env(dir.path());
+        let manager = EnvironmentManager::new(Arc::new(MemoryEnvironmentSessionStore::new()));
+        let session = manager
+            .prepare(&env, "run-1", EnvironmentSpec::new("local-demo"))
+            .await
+            .unwrap();
+        manager
+            .record_tool_state(&session.session_id, "tools-v1")
+            .await
+            .unwrap();
+        let workspace = session.handle.workspace_path.clone().unwrap();
+        std::fs::remove_dir_all(&workspace).unwrap();
+        manager.mark_destroyed(&session.session_id).await.unwrap();
+        let resumed = manager
+            .rebuild_and_resume(&env, &session.session_id)
+            .await
+            .unwrap();
+        assert_eq!(resumed.state, SessionState::Active);
+        assert!(resumed
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, SessionEventKind::Rebuilt)));
+        let output = manager
+            .execute(&env, &session.session_id, &echo_command("rebuilt"))
+            .await
+            .unwrap();
+        assert_eq!(output.exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn remote_environment_weaker_actual_capabilities_are_rejected_and_released() {
+        struct DowngradeTransport {
+            released: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl RemoteEnvironmentTransport for DowngradeTransport {
+            fn declared_capabilities(&self) -> EnvironmentCapabilities {
+                EnvironmentCapabilities {
+                    file_isolation: true,
+                    network_control: true,
+                    resource_limits: true,
+                    snapshots: true,
+                }
+            }
+            async fn prepare(&self, _spec: &EnvironmentSpec) -> Result<RemoteEnvironment, String> {
+                Ok(RemoteEnvironment {
+                    remote_id: "weak-1".to_string(),
+                    workspace_path: None,
+                    capabilities: EnvironmentCapabilities {
+                        file_isolation: true,
+                        network_control: false,
+                        resource_limits: true,
+                        snapshots: true,
+                    },
+                })
+            }
+            async fn execute(
+                &self,
+                _id: &str,
+                _command: &EnvironmentCommand,
+            ) -> Result<CommandOutput, String> {
+                Err("unused".to_string())
+            }
+            async fn status(&self, _id: &str) -> Result<EnvironmentStatus, String> {
+                Err("unused".to_string())
+            }
+            async fn reconnect(&self, _id: &str) -> Result<EnvironmentStatus, String> {
+                Err("unused".to_string())
+            }
+            async fn release(&self, _id: &str) -> Result<(), String> {
+                self.released
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn manifest(&self, _id: &str) -> Result<WorkspaceManifest, String> {
+                Err("unused".to_string())
+            }
+        }
+        let env = RemoteExecutionEnvironment::new(
+            DowngradeTransport {
+                released: std::sync::atomic::AtomicBool::new(false),
+            },
+            "remote",
+        );
+        let spec = EnvironmentSpec::new("strict").with_requirements(EnvironmentRequirements {
+            network_control: true,
+            ..EnvironmentRequirements::default()
+        });
+        let error = env.prepare(&spec).await.unwrap_err();
+        assert!(matches!(
+            error,
+            EnvironmentError::UnsupportedCapability { .. }
+        ));
+        assert!(env
+            .transport()
+            .released
+            .load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn release_refuses_to_remove_the_environment_root_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let env = LocalExecutionEnvironment::new(root.path());
+        let handle = EnvironmentHandle {
+            env_id: "local-root".to_string(),
+            kind: "local".to_string(),
+            workspace_path: Some(root.path().to_string_lossy().into_owned()),
+            capabilities: env.capabilities(),
+        };
+        assert!(env.release(&handle).await.is_err());
+        assert!(root.path().exists());
+    }
+
+    #[tokio::test]
+    async fn mark_destroyed_does_not_revive_released_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = local_env(dir.path());
+        let manager = EnvironmentManager::new(Arc::new(MemoryEnvironmentSessionStore::new()));
+        let session = manager
+            .prepare(&env, "run-1", EnvironmentSpec::new("demo"))
+            .await
+            .unwrap();
+        manager.release(&env, &session.session_id).await.unwrap();
+        manager.mark_destroyed(&session.session_id).await.unwrap();
+        assert_eq!(
+            manager.history(&session.session_id).await.unwrap().state,
+            SessionState::Released
+        );
+    }
+
+    #[tokio::test]
+    async fn session_ids_are_unique_across_managers_and_revisions_reject_stale_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a: Arc<dyn EnvironmentSessionStore> =
+            Arc::new(FileEnvironmentSessionStore::new(dir.path()).unwrap());
+        let store_b: Arc<dyn EnvironmentSessionStore> =
+            Arc::new(FileEnvironmentSessionStore::new(dir.path()).unwrap());
+        let env = local_env(dir.path());
+        let manager_a = Arc::new(EnvironmentManager::new(Arc::clone(&store_a)));
+        let manager_b = Arc::new(EnvironmentManager::new(Arc::clone(&store_b)));
+        let (a, b) = tokio::join!(
+            manager_a.prepare(&env, "run-a", EnvironmentSpec::new("a")),
+            manager_b.prepare(&env, "run-b", EnvironmentSpec::new("b")),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_ne!(a.session_id, b.session_id);
+        assert_eq!(a.revision, 0);
+        assert_eq!(b.revision, 0);
+
+        // A stale revision write must be rejected rather than overwriting.
+        manager_a
+            .record_tool_state(&a.session_id, "tools-initial")
+            .await
+            .unwrap();
+        let stale = a.clone();
+        let error = store_a.replace(0, &stale).await.unwrap_err();
+        assert!(matches!(error, EnvironmentError::Conflict(_)));
+
+        // Concurrent updates on the same session both survive via CAS retry.
+        let (first, second) = tokio::join!(
+            manager_a.record_tool_state(&a.session_id, "tools-a"),
+            manager_a.record_tool_state(&a.session_id, "tools-b"),
+        );
+        first.unwrap();
+        second.unwrap();
+        let history = manager_a.history(&a.session_id).await.unwrap();
+        let recorded = history
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, SessionEventKind::ToolStateRecorded { .. }))
+            .count();
+        assert_eq!(recorded, 3);
+        assert_eq!(history.revision, 3);
     }
 }

@@ -7452,10 +7452,11 @@ langchainrust = { version = "0.36", features = ["catalog-pricing"] }
   `GET /v1/runs/{id}/trace|trace.txt|trace.html`（脱敏只读时间线；HTML 不含脚本与凭据）与 `POST /v1/runs/{id}/actions`（将回答、审批和操作核实分发到已配置存储）。
   `TraceActionLog` 拒绝过期页面、重复提交和未授权调用；UI 与文本通道返回一致的结果和版本；trace version 为下一个 journal 序号，trace 会加载已配置的审批、操作和证据存储；action request id 记录到 journal，服务重启后重复提交仍保持幂等。
   HTTP trace action 按 run 串行并在锁内重新读取最新 trace 校验版本；配置 `with_trace_owner(owner)` 时调用方必须通过 `with_trusted_actor_header` 指定的受信代理头提供匹配 owner 的身份（默认不信任客户端自带的 `x-run-actor`）。文件审批/操作/MCP 任务存储使用操作系统建议锁做跨进程 CAS，不再按时间抢锁。
-- **MCP Tasks（F02）**：`McpTaskCoordinator` 持久化任务绑定，将任务绑定到 tenant/service/run/step，并按请求 id 去重 `input_required` 响应；`lc-mcp` 增加 `tasks/update` 并兼容旧结果格式。远端更新失败会返回错误。
+- **身份归属与跨实例认领（决策 #1/#7）**：认证上下文映射为 `lc_core::Principal`，创建 run 时持久化 `RunOwnership`；`with_multi_tenant` 开启后所有 run/trace/报告/输入/控制/事件接口按归属授权（403/404），旧无归属 run 需管理员 `migrate_run_owner`，单租户默认兼容；提供 `submit_as`/`*_as` API 与受信身份头配置。`ClaimStore`（内存/`FileClaimStore`）对 trace action 与输入做跨实例原子认领，绑定 request id/版本/值指纹，两个服务实例共享 journal 时同一请求最多执行一次。`submit_input` 与证据报告保存均应用 `DurablePolicy` 脱敏，handoff prompt 对动态字段转义并保证闭合标签。
+- **MCP Tasks（F02）**：`McpTaskCoordinator` 持久化绑定（tenant/service/run/step、可选 `remote_task_id`、in-flight 输入/取消认领）；提交输入前在 store CAS 原子认领，响应丢失先 `get_task` 核实再决定重发，只对曾尝试发送的 request id 对账；`HttpMcpTaskClient` 是 2026-07-28 Tasks 版本的生产 JSON-RPC/HTTP 适配器并兼容 legacy 解析；`lc-mcp` 服务端把认证 Claims 映射为 `Principal`，tasks/get|cancel|update 校验租户归属并校验 `tasks/update` 参数。
 - **远程操作（F03）**：发送前持久化意图和稳定操作 id；恢复重发前先持久化 `InFlight`，取消请求前先持久化取消意图；按句柄或业务 id 核实；仅在远端声明幂等时重发；
-  无法确认保持 `Unknown` / `NeedsReview`；所有权代次拒绝旧执行者写入。
-- **动态审批与凭据（F04）**：审批绑定租户、主体、动作、参数摘要、资源/策略版本与有效期；可选 `run_id` 关联 trace，消费后的幂等重放仍校验完整绑定和版本；文件型审批/操作/任务 CAS 存储的 create/replace 使用跨进程锁；执行策略取父子权限交集；凭据只存不透明引用、按需换取短期值，不落盘不序列化。
+  无法确认保持 `Unknown` / `NeedsReview`；所有权代次在存储 CAS 中校验（`replace_if_owner`），旧执行者迟到写入被拒，终态不可改，取消幂等，提供 tenant 感知读取。
+- **动态审批与凭据（F04）**：审批绑定租户、主体、动作、参数摘要、资源/策略版本与有效期；可选 `run_id` 关联 trace，消费后的幂等重放仍校验完整绑定和版本；文件型审批/操作/任务 CAS 存储的 create/replace 使用跨进程锁；执行策略取父子权限交集；凭据只存不透明引用、按需换取短期值，不落盘不序列化。宿主通过 `GovernedExecutorConfig`/`RuntimeToolGovernor` 显式挂到 `AgentExecutor`，在普通/流式/恢复/子 Agent 的实际工具派发前统一校验；`ApprovalHandler` 继续收集决定，恢复缺策略/凭据解析器则暂停；provider 层 `CredentialResolver` 在 HTTP 发送时解析 OpenAI/Anthropic 凭据。
 - **业务验证与证据报告（F05）**：执行状态、工具结果、业务检查分开呈现
   （`ExecutionState`、`CheckStatus`、`EvidenceConclusion`）；工具错误、旧版本、验证器异常、
   缺失必选检查都不会被汇总为“已验证”；反序列化和 HTTP 报告会重新分类，`Unknown`/`Running` 执行保持不可验证，可选失败不会覆盖已验证的必选检查。
@@ -7464,17 +7465,17 @@ langchainrust = { version = "0.36", features = ["catalog-pricing"] }
   （`TaskStatus::progress_view`）使用同一共享进度行。v1.0.1 发现、委派、resubscribe 与跨租户检查见
   `cargo test -p lc-a2a --features axum --test v1_conformance`；官方 `a2a-rs` SDK 互测已用
   1.100.0 工具链执行：`cargo +1.100.0-x86_64-pc-windows-gnu test -p lc-a2a --features official-sdk --test official_sdk_interop`。
-- **Skills（F08，本地）**：`SKILL.md` SHA-256 内容 digest、权限声明与显式执行授权
-  （脚本需隔离环境；路径越界拒绝）。远程 Skills over MCP 尚未实现。
+  完成态产物持久化到任务（断线后 tasks/get/resubscribe 仍可取结果）；认证身份映射为 `Principal` 并按 tenant/owner 隔离，支持管理员迁移无归属旧任务；`negotiate_for_tenant`/sendSubscribe contextId 回显/AuthRequired 映射已补齐。
+- **Skills（F08）**：本地 `SKILL.md` 完整 bundle 清单 SHA-256、严格权限解析、授权时重读当前 bundle/资源校验、路径/符号链接限制。远程 Skills over MCP 按草案 `sep-2640-2026-07-28-beta` 实现 `skills/list`/`skills/get`/受控 `resources/read`、来源/版本/摘要/权限记录、旧文本兼容；脚本仅允许在具备隔离能力的执行环境中运行。
 - **可替换执行环境（F09）**：`lc_tools::execution_env::{ExecutionEnvironment,
   LocalExecutionEnvironment, RemoteExecutionEnvironment, EnvironmentManager}`；
   会话记录保存在环境之外，释放幂等且失败进入待清理，重连/重建校验 manifest 与工具状态，迁移检查列出阻塞项；本地 handle 必须解析到环境根目录内，命令超时会终止子进程，prepare 校验 requirements，SHA-256 manifest 记录 symlink 目标而不跟随。
-  本地后端是普通子进程，不声明 OS 沙箱能力。
+  本地后端是普通子进程，不声明 OS 沙箱能力。远端 prepare/rebuild 以实际 handle 能力复验 requirements；本地可经 host tool-state 契约完成销毁重建；session store 使用 revision CAS/跨进程锁，release 不会删除环境根。
 - **分层记忆与离线整理（F10）**：`lc_memory::{LayeredMemory, RunRecord, MemoryNote,
   KnowledgeEntry}` 分离运行记录、笔记、带引用知识条目和预算注入；`consolidate` 幂等并标记冲突；
-  撤销来源立即阻断缓存/注入，重新验证后才恢复；审计日志与精确 scope 隔离禁止跨租户召回。
+  撤销来源立即阻断缓存/注入并递归传播 note→entry，重新验证后才恢复；`promote_note` 把笔记转为知识条目并递归追溯原始 run；run 新版本无 topic 条目可 reconsolidate 恢复；审计日志与精确 scope 隔离禁止跨租户召回。
 - **可靠性评测与模型适配（F11）**：`lc_evaluation::aggregate_reliability` 对完整组报告
-  `pass@k` 与 `pass^k`（缺失/基础设施失败组单列并另给端到端比例）；`ReliabilityRunner`
+  `pass@k` 与 `pass^k`（缺失/基础设施失败组单列并另给端到端比例）；`EvaluationSplit`/`SplitReliabilityRunner` 分离探索集与回归集；`ReliabilityModelJudge` 接入模型判定，`calibrate_judge`/`calibrate_judge_from_file` 生成人工校准报告；`ReliabilityRunner`
   为每次 trial attempt 在全新隔离工作目录中执行 `(task, group) × k` 次独立试验并比较两个及以上配置，`report.trials`
   保留每条 trial 的轨迹引用、配置指纹、资源限制、trial 内重试与基础设施失败；
   `lc_providers::select_role_model` 解析按角色的选项，必需选项不支持则报错，可选回退记录
@@ -7482,7 +7483,7 @@ langchainrust = { version = "0.36", features = ["catalog-pricing"] }
   `apply_to_openai_config` / `apply_to_anthropic_config` 只把已接受选项写入 provider 配置。
 - **协作模板（F12，feature `collaboration`）**：可选的规划者/执行者/独立评估者循环，
   原子化并发发布版本化文件交接（`FileHandoffStore`），宿主只能收紧计划，SHA-256 摘要与独立评估者检查产物，
-  超预算/超返工次数停止，`compare_with_single` 对比单 Agent 与三角色的质量/耗时/费用。
+  超预算/超返工次数/工具越权停止，已知累计值始终参与预算检查，`compare_with_single` 单/三角色采用一致费用口径。
   可运行示例：`cargo run -p langchainrust --features collaboration --example collaboration_template`。
 
 无密钥可运行示例（模拟结果，不依赖 provider key）：
@@ -7512,10 +7513,7 @@ cargo run -p lc-runtime --example long_task_real_model
 真实模型演示为可选且分开报告：由宿主自行配置 provider 与预算，以供应商实际计费依据为准；
 模拟示例的指标不能与真实模型运行直接比较。
 
-- **已知边界**：F03/F04 目前通过公开 API 与宿主适配器使用，尚未自动接入 `AgentExecutor`
-  全路径；F02 依赖远端幂等契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行，不在默认 MSRV 构建中编译；
-  F08 远程 Skills over MCP 未实现；F11 fast mode 无 provider 请求映射，模型/人工校准沿用
-  `judge_reliability` 未与 runner 自动串联；F13 示例为 MCP Apps 风格 HTTP 页面，未接入协议资源封装。
+- **已知边界/范围**：F03 远程操作仍以公开 API/宿主适配器接入，未自动挂到所有 AgentExecutor 路径；F04 需宿主显式安装 `GovernedExecutorConfig`（默认关闭保持兼容），provider 凭据解析覆盖 OpenAI/Anthropic；F02 外部副作用仍依赖远端幂等/核实契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行；F09 远程环境只提供 HTTP 适配器契约；F11 fast mode 及无明确报文契约的供应商选项返回不支持或显式降级，其他 provider 选项映射按需扩展；F13 是限定范围的协议级 MCP Apps stdio 示例（不含宿主专属 JS bridge/CSP）。
 
 ---
 

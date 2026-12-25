@@ -140,6 +140,23 @@ async fn v1_discovery_and_async_delegation() {
         details.result.as_ref().map(|result| result.output.as_str()),
         Some("delegated task")
     );
+    // The completed task persists its output artifact for late readers.
+    assert_eq!(details.task.artifacts.len(), 1);
+    assert_eq!(
+        details.task.artifacts[0].text_content().as_deref(),
+        Some("delegated task")
+    );
+    let get_task_v1 = client
+        .post_request(A2ARequest::new(
+            2,
+            "GetTask",
+            Some(json!({ "taskId": task_id })),
+        ))
+        .await
+        .expect("GetTask transport ok");
+    let v1_task = get_task_v1.result.expect("v1 task");
+    assert_eq!(v1_task["id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(v1_task["artifacts"].as_array().map(Vec::len), Some(1));
 }
 
 #[tokio::test]
@@ -161,6 +178,14 @@ async fn resubscribe_and_poll_do_not_duplicate_artifacts() {
     }
     assert_eq!(task.status, TaskStatus::Completed);
     let baseline = task.artifacts.len();
+    assert_eq!(
+        baseline, 1,
+        "completed task must persist one output artifact"
+    );
+    assert_eq!(
+        task.artifacts[0].text_content().as_deref(),
+        Some("stream me")
+    );
 
     // Reconnecting to the event stream returns the existing task; it never
     // creates a new task or appends duplicate artifacts.
@@ -184,9 +209,100 @@ async fn resubscribe_and_poll_do_not_duplicate_artifacts() {
             current["task"]["artifacts"].as_array().map(Vec::len),
             Some(baseline)
         );
+        assert_eq!(
+            current["result"]["output"].as_str(),
+            Some("stream me"),
+            "resubscribe must include the persisted task result"
+        );
     }
     let after = client.get_task(&task_id).await.expect("get");
     assert_eq!(after.artifacts.len(), baseline);
+    let details = client.get_task_details(&task_id).await.expect("details");
+    assert_eq!(details.task.artifacts.len(), 1);
+    assert_eq!(
+        details.result.as_ref().map(|result| result.output.as_str()),
+        Some("stream me")
+    );
+}
+
+#[tokio::test]
+async fn multi_tenant_principals_isolate_tenant_and_owner() {
+    use lc_core::Principal;
+    let server = A2AServer::new(Arc::new(EchoChain))
+        .with_auth_principal("tok-a-alice", Principal::new("tenant-a", "alice"))
+        .with_auth_principal("tok-a-carol", Principal::new("tenant-a", "carol"))
+        .with_auth_principal("tok-b-bob", Principal::new("tenant-b", "alice"))
+        .with_multi_tenant(true);
+    let base = spawn(server).await;
+    let alice_a = A2AClient::builder(base.clone())
+        .bearer_token("tok-a-alice")
+        .build()
+        .unwrap();
+    let carol_a = A2AClient::builder(base.clone())
+        .bearer_token("tok-a-carol")
+        .build()
+        .unwrap();
+    let bob_b = A2AClient::builder(base)
+        .bearer_token("tok-b-bob")
+        .build()
+        .unwrap();
+
+    let task = alice_a
+        .send_task(A2AMessage::user("tenant scoped"))
+        .await
+        .expect("alice@a sends");
+    let task_id = task.id.clone();
+    // Same tenant, different owner is denied.
+    assert!(carol_a.get_task(&task_id).await.is_err());
+    assert!(carol_a.cancel_task(&task_id).await.is_err());
+    // Different tenant with the same owner subject is denied.
+    assert!(bob_b.get_task(&task_id).await.is_err());
+    assert!(bob_b.cancel_task(&task_id).await.is_err());
+    let error = bob_b
+        .post_request(A2ARequest::continue_task(
+            99,
+            &task_id,
+            &A2AMessage::user("hijack"),
+        ))
+        .await
+        .expect("transport ok")
+        .error
+        .expect("cross-tenant continue rejected");
+    assert_eq!(error.code, -32003);
+    // Owner still sees its task.
+    let seen = alice_a.get_task(&task_id).await.expect("alice reads");
+    assert_eq!(seen.owner.as_deref(), Some("alice"));
+    assert_eq!(seen.tenant_id.as_deref(), Some("tenant-a"));
+}
+
+#[tokio::test]
+async fn shared_token_cannot_access_identity_bound_tasks() {
+    let server = A2AServer::new(Arc::new(EchoChain))
+        .with_auth_token("shared-token")
+        .with_auth_identity("tok-alice", "alice");
+    let base = spawn(server).await;
+    let shared = A2AClient::builder(base.clone())
+        .bearer_token("shared-token")
+        .build()
+        .unwrap();
+    let alice = A2AClient::builder(base)
+        .bearer_token("tok-alice")
+        .build()
+        .unwrap();
+    let shared_task = shared
+        .send_task(A2AMessage::user("shared task"))
+        .await
+        .expect("shared sends");
+    let alice_task = alice
+        .send_task(A2AMessage::user("alice task"))
+        .await
+        .expect("alice sends");
+    // Shared token owns its own task but cannot touch an identity-bound task.
+    assert!(shared.get_task(&alice_task.id).await.is_err());
+    assert!(shared.cancel_task(&alice_task.id).await.is_err());
+    assert!(shared.get_task(&shared_task.id).await.is_ok());
+    // Identity token cannot touch a shared-owned task.
+    assert!(alice.get_task(&shared_task.id).await.is_err());
 }
 
 #[tokio::test]

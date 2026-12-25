@@ -392,6 +392,10 @@ impl AgentExecutor {
             self.durable_run_id.clone(),
             self.durable_policy.clone(),
             self.durable_fence,
+        )
+        .with_governance(
+            self.tool_governor.clone(),
+            self.governance_principal.clone(),
         );
 
         // 0.34.0: the detached task owns a lightweight clone so it can reuse the

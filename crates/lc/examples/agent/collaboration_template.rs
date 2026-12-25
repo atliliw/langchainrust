@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 
 use langchainrust::collaboration::{
     artifact_digest, AcceptanceCriterion, ArtifactRef, ArtifactSource, Budget, CheckResult,
-    CollaborationReport, CollaborationRunner, CollaborationStop, CriterionVerifier, Evaluator,
-    EvaluatorInput, ExecutionContext, ExecutionOutcome, Executor, HostConstraints, PlanDraft,
-    Planner, PlannerInput, RuleEvaluator, SingleAgent,
+    CollaborationReport, CollaborationRunner, CollaborationStop, CriterionVerifier,
+    EvaluationReport, Evaluator, EvaluatorInput, ExecutionContext, ExecutionOutcome, Executor,
+    HostConstraints, PlanChangeRequest, PlanDraft, Planner, PlannerInput, RuleEvaluator,
+    SingleAgent,
 };
 
 struct DemoPlanner;
@@ -40,7 +41,9 @@ impl Planner for DemoPlanner {
 struct ScriptedExecutor {
     contents: Mutex<Vec<String>>,
     cost_usd: f64,
+    tokens: Option<u64>,
     duration_ms: u64,
+    tool_calls: Vec<String>,
 }
 
 impl ScriptedExecutor {
@@ -48,8 +51,20 @@ impl ScriptedExecutor {
         Self {
             contents: Mutex::new(contents.into_iter().map(str::to_string).collect()),
             cost_usd,
+            tokens: None,
             duration_ms,
+            tool_calls: vec!["write_file".to_string()],
         }
+    }
+
+    fn with_tokens(mut self, tokens: u64) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    fn with_tools(mut self, tools: &[&str]) -> Self {
+        self.tool_calls = tools.iter().map(|tool| (*tool).to_string()).collect();
+        self
     }
 }
 
@@ -65,7 +80,7 @@ impl Executor for ScriptedExecutor {
             queue.remove(0)
         };
         let path = format!("artifact-{}.txt", context.revision);
-        Ok(
+        let mut outcome =
             ExecutionOutcome::new(format!("revision {} produced artifact", context.revision))
                 .with_artifact(
                     ArtifactRef::new(format!("a-{}", context.revision), &path)
@@ -73,8 +88,14 @@ impl Executor for ScriptedExecutor {
                 )
                 .with_claimed_success(true)
                 .with_cost_usd(self.cost_usd)
-                .with_duration_ms(self.duration_ms),
-        )
+                .with_duration_ms(self.duration_ms);
+        if let Some(tokens) = self.tokens {
+            outcome = outcome.with_tokens(tokens);
+        }
+        for tool in &self.tool_calls {
+            outcome = outcome.with_tool_call(tool.clone());
+        }
+        Ok(outcome)
     }
 }
 
@@ -188,7 +209,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         )),
         rule_evaluator(),
         Arc::new(StaticArtifacts {
-            files: BTreeMap::from([("artifact-0.txt".to_string(), "not good".to_string())]),
+            files: BTreeMap::from([
+                ("artifact-0.txt".to_string(), "not good".to_string()),
+                ("artifact-1.txt".to_string(), "still bad".to_string()),
+            ]),
         }),
         dir.path().join("handoffs-forged"),
     )?;
@@ -259,6 +283,149 @@ fn main() -> Result<(), Box<dyn Error>> {
         "4. budget exhausted",
         &budget_report,
         budget_runner.handoffs().all()?.len(),
+    );
+
+    // 5. Optional criterion failure does not reject; required success accepts.
+    struct OptionalPlanner;
+    impl Planner for OptionalPlanner {
+        fn plan(&self, input: &PlannerInput) -> Result<PlanDraft, String> {
+            let mut draft = PlanDraft::new(input.task.clone());
+            draft.acceptance.push(AcceptanceCriterion::new(
+                "contains-ok",
+                "artifact must contain OK",
+            ));
+            draft
+                .acceptance
+                .push(AcceptanceCriterion::new("optional-note", "optional check").optional());
+            draft.allowed_tools = vec!["write_file".to_string()];
+            draft.budget = Budget::new().with_max_rework(1);
+            Ok(draft)
+        }
+    }
+    struct OptionalVerifier;
+    impl CriterionVerifier for OptionalVerifier {
+        fn verify(&self, input: &EvaluatorInput, criterion: &AcceptanceCriterion) -> CheckResult {
+            if criterion.id == "optional-note" {
+                return CheckResult {
+                    criterion_id: criterion.id.clone(),
+                    passed: false,
+                    reason: Some("optional check did not pass".to_string()),
+                };
+            }
+            ContainsOk.verify(input, criterion)
+        }
+    }
+    let optional_runner = CollaborationRunner::new(
+        Arc::new(OptionalPlanner),
+        Arc::new(ScriptedExecutor::new(vec!["status OK"], 0.01, 10)),
+        Arc::new(RuleEvaluator::new("rule-v1", Arc::new(OptionalVerifier))),
+        Arc::new(StaticArtifacts {
+            files: BTreeMap::from([("artifact-0.txt".to_string(), "status OK".to_string())]),
+        }),
+        dir.path().join("handoffs-optional"),
+    )?;
+    let optional_report = optional_runner.run("inspect project vA", HostConstraints::new())?;
+    assert_eq!(optional_report.stop, CollaborationStop::Accepted);
+    print_report(
+        "5. optional criterion failed but accepted",
+        &optional_report,
+        optional_runner.handoffs().all()?.len(),
+    );
+
+    // 6. Evaluator requests a plan change: the runner returns control to host.
+    struct ChangeAskingEvaluator;
+    impl Evaluator for ChangeAskingEvaluator {
+        fn evaluate(&self, _input: &EvaluatorInput) -> Result<EvaluationReport, String> {
+            let mut report = EvaluationReport::new("change-asker", false);
+            report.plan_change_request = Some(PlanChangeRequest {
+                requested_by: "change-asker".to_string(),
+                detail: "extend allowed tools".to_string(),
+            });
+            Ok(report)
+        }
+    }
+    let change_runner = CollaborationRunner::new(
+        Arc::new(DemoPlanner),
+        Arc::new(ScriptedExecutor::new(vec!["status OK"], 0.01, 10)),
+        Arc::new(ChangeAskingEvaluator),
+        Arc::new(StaticArtifacts {
+            files: BTreeMap::from([("artifact-0.txt".to_string(), "status OK".to_string())]),
+        }),
+        dir.path().join("handoffs-plan-change"),
+    )?;
+    let change_report = change_runner.run("inspect project vA", HostConstraints::new())?;
+    assert_eq!(
+        change_report.stop,
+        CollaborationStop::PlanChangeRequiresHost
+    );
+    print_report(
+        "6. plan change requires host",
+        &change_report,
+        change_runner.handoffs().all()?.len(),
+    );
+
+    // 7. Token budget exhaustion.
+    let token_runner = CollaborationRunner::new(
+        Arc::new(DemoPlanner),
+        Arc::new(ScriptedExecutor::new(vec!["bad", "bad"], 0.01, 10).with_tokens(100)),
+        rule_evaluator(),
+        Arc::new(StaticArtifacts {
+            files: BTreeMap::from([
+                ("artifact-0.txt".to_string(), "bad".to_string()),
+                ("artifact-1.txt".to_string(), "bad".to_string()),
+            ]),
+        }),
+        dir.path().join("handoffs-token-budget"),
+    )?;
+    let token_constraints =
+        HostConstraints::new().with_budget(Budget::new().with_max_tokens(50).with_max_rework(5));
+    let token_report = token_runner.run("inspect project vA", token_constraints)?;
+    assert_eq!(token_report.stop, CollaborationStop::BudgetExhausted);
+    print_report(
+        "7. token budget exhausted",
+        &token_report,
+        token_runner.handoffs().all()?.len(),
+    );
+
+    // 8. Duration budget exhaustion.
+    let duration_runner = CollaborationRunner::new(
+        Arc::new(DemoPlanner),
+        Arc::new(ScriptedExecutor::new(vec!["bad", "bad"], 0.01, 100)),
+        rule_evaluator(),
+        Arc::new(StaticArtifacts {
+            files: BTreeMap::from([
+                ("artifact-0.txt".to_string(), "bad".to_string()),
+                ("artifact-1.txt".to_string(), "bad".to_string()),
+            ]),
+        }),
+        dir.path().join("handoffs-duration-budget"),
+    )?;
+    let duration_constraints = HostConstraints::new()
+        .with_budget(Budget::new().with_max_duration_ms(50).with_max_rework(5));
+    let duration_report = duration_runner.run("inspect project vA", duration_constraints)?;
+    assert_eq!(duration_report.stop, CollaborationStop::BudgetExhausted);
+    print_report(
+        "8. duration budget exhausted",
+        &duration_report,
+        duration_runner.handoffs().all()?.len(),
+    );
+
+    // 9. Tool outside allowed_tools is rejected.
+    let tool_runner = CollaborationRunner::new(
+        Arc::new(DemoPlanner),
+        Arc::new(ScriptedExecutor::new(vec!["status OK"], 0.01, 10).with_tools(&["shell"])),
+        rule_evaluator(),
+        Arc::new(StaticArtifacts {
+            files: BTreeMap::from([("artifact-0.txt".to_string(), "status OK".to_string())]),
+        }),
+        dir.path().join("handoffs-tool-policy"),
+    )?;
+    let tool_report = tool_runner.run("inspect project vA", HostConstraints::new())?;
+    assert_eq!(tool_report.stop, CollaborationStop::ToolPolicyViolation);
+    print_report(
+        "9. tool policy violation",
+        &tool_report,
+        tool_runner.handoffs().all()?.len(),
     );
 
     println!("Collaboration template demo complete (simulated metrics).");

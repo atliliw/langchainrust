@@ -54,6 +54,31 @@ pub(crate) fn provider_sse_client() -> HttpClient {
 /// they originate from user configuration, not wire data.
 ///
 /// # Errors
+/// Resolves the request-time credential for a provider (0.37.0 F04).
+///
+/// When a resolver is attached it is called at request time and its secret is
+/// used instead of the static key; an empty secret or resolver error fails
+/// closed with a message that names only the service, never the secret.
+pub(crate) async fn resolve_provider_api_key(
+    resolver: Option<&std::sync::Arc<dyn crate::credential_auth::CredentialResolver>>,
+    service: &str,
+    static_key: &lc_core::SensitiveString,
+) -> Result<lc_core::SensitiveString, String> {
+    if let Some(resolver) = resolver {
+        let secret = resolver
+            .resolve(service)
+            .await
+            .map_err(|error| format!("credential resolver for {service}: {error}"))?;
+        if secret.is_empty() {
+            return Err(format!(
+                "credential resolver returned an empty secret for {service}"
+            ));
+        }
+        return Ok(secret);
+    }
+    Ok(static_key.clone())
+}
+
 /// Returns an `Err(message)` when `send_auth` is true but `api_key` is empty.
 pub(crate) fn provider_request_options(
     send_auth: bool,

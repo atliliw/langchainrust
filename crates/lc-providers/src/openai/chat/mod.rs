@@ -82,10 +82,29 @@ impl OpenAIChat {
     /// # Errors
     /// Returns an error when `send_auth` is required but the configured API key
     /// is empty (fail-fast before the wire instead of a silent 401).
-    pub(crate) fn request_options(&self) -> Result<lc_core::http::RequestOptions, OpenAIError> {
+    pub(crate) async fn request_options(
+        &self,
+    ) -> Result<lc_core::http::RequestOptions, OpenAIError> {
+        let resolved_key = if self.config.send_auth {
+            Some(
+                crate::provider_http::resolve_provider_api_key(
+                    self.config.credential_resolver.as_ref(),
+                    "openai",
+                    &self.config.api_key,
+                )
+                .await
+                .map_err(OpenAIError::from)?,
+            )
+        } else {
+            None
+        };
+        let key_for_request = resolved_key
+            .as_ref()
+            .map(|key| key.expose_secret())
+            .unwrap_or_else(|| self.config.api_key.expose_secret());
         let mut options = crate::provider_http::provider_request_options(
             self.config.send_auth,
-            self.config.api_key.expose_secret(),
+            key_for_request,
             &self.config.extra_headers,
         )
         .map_err(OpenAIError::from)?;
@@ -888,7 +907,7 @@ impl lc_core::language_models::LogprobChatModel for OpenAIChat {
 
         let response = self
             .http_api
-            .post_json_with(&url, &body, self.request_options()?)
+            .post_json_with(&url, &body, self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 
@@ -978,7 +997,7 @@ impl OpenAIChat {
         // pre-dispatch (connect) failures unless explicitly opted in.
         let response = self
             .http_api
-            .post_json_with(&url, &body, self.request_options()?)
+            .post_json_with(&url, &body, self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 
@@ -1101,7 +1120,7 @@ impl OpenAIChat {
         // stream runs without mid-flight reconnect.
         let byte_stream = self
             .http_sse
-            .open_sse(&url, Some(&body), self.request_options()?)
+            .open_sse(&url, Some(&body), self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 

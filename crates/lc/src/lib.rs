@@ -403,16 +403,19 @@ pub use core::{
     ToolRegistry,
 };
 pub use evaluation::{
-    aggregate_reliability, cleanup_trial_workspace, compare_reports, compare_reports_with,
-    paired_significance, percentile, AnswerRelevancy, Bleu, CompareOptions, ContainsKeyword,
+    aggregate_reliability, calibrate_judge, calibrate_judge_from_file, cleanup_trial_workspace,
+    compare_reports, compare_reports_with, paired_significance, parse_human_annotations_jsonl,
+    percentile, read_human_annotations, AnswerRelevancy, Bleu, CompareOptions, ContainsKeyword,
     ContextPrecision, ContextRecall, Dataset, EmbeddingSimilarity, EvalError, EvalRunner,
-    Evaluator, ExactMatch, Example, Faithfulness, GroupReport, JudgementSource, LLMAsJudge,
-    LengthCheck, MetricDelta, OverallCost, PairedSignificance, PairwiseEvaluator, PairwiseJudge,
-    Predictor, Price, PriceBook, RagEvaluator, RegexMatch, Regression, ReliabilityAgent,
-    ReliabilityError, ReliabilityGroupConfig, ReliabilityPlan, ReliabilityRunner, ReliabilityTask,
-    Report, ReportComparison, Score, StringDistance, TaskGroupSpec, ToolExpectation, Trajectory,
+    EvaluationSplit, Evaluator, ExactMatch, Example, Faithfulness, GroupReport, HumanAnnotation,
+    JudgeCalibrationReport, JudgementSource, LLMAsJudge, LengthCheck, MetricDelta,
+    ModelJudgeOutput, OverallCost, PairedSignificance, PairwiseEvaluator, PairwiseJudge, Predictor,
+    Price, PriceBook, RagEvaluator, RegexMatch, Regression, ReliabilityAgent, ReliabilityError,
+    ReliabilityGroupConfig, ReliabilityModelJudge, ReliabilityPlan, ReliabilityRunner,
+    ReliabilityTask, Report, ReportComparison, Score, SplitReliabilityPlan, SplitReliabilityReport,
+    SplitReliabilityRunner, SplitTask, StringDistance, TaskGroupSpec, ToolExpectation, Trajectory,
     TrajectoryEvaluator, TrajectoryScore, TrajectoryStep, TrialReliabilityReport,
-    TrialResourceLimits, TrialResult, TrialRunOutput, TrialSpec, Verdict,
+    TrialResourceLimits, TrialResult, TrialRunOutput, TrialSpec, Verdict, VerifierModelJudge,
 };
 #[cfg(feature = "guardrails")]
 pub use guardrails::{
@@ -431,11 +434,11 @@ pub use language_models::{
 };
 #[cfg(feature = "bedrock")]
 pub use language_models::{BedrockChat, BedrockConfig, BedrockError};
-pub use lc_core::{AgentProgressPhase, ProgressSource, TaskProgressView};
+pub use lc_core::{AgentProgressPhase, ProgressSource, RunOwnership, TaskProgressView};
 pub use lc_providers::{
-    apply_to_anthropic_config, apply_to_openai_config, select_role_model, AppliedOptions,
-    BillingBasis, OptionFallback, PriceSource, ReasoningEffort, RequestOption, RolePolicy,
-    RoleSelection, RoleSelectionError,
+    apply_to_anthropic_config, apply_to_openai_config, select_role_model,
+    select_role_model_with_registry, AppliedOptions, BillingBasis, OptionFallback, PriceSource,
+    ReasoningEffort, RequestOption, RolePolicy, RoleSelection, RoleSelectionError,
 };
 pub use memory::{
     BaseMemory, ChatMessageHistory, ContextWindow, ConversationBufferMemory,

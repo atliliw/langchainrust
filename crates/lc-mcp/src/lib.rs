@@ -136,15 +136,18 @@ pub use sandbox::{
 };
 pub use server::MCPServer;
 pub use skills::McpSkill;
-pub use skills::{SkillBody, SkillDescriptor};
+pub use skills::{
+    SkillBody, SkillDescriptor, SkillResourceDescriptor, SKILLS_OVER_MCP_DRAFT_VERSION,
+};
 pub use subscriptions::{
     ResourcePushSink, ResourceSubscribeParams, ResourceSubscriptions,
     NOTIFICATIONS_RESOURCES_LIST_CHANGED, NOTIFICATIONS_RESOURCES_UPDATED, RESOURCES_SUBSCRIBE,
     RESOURCES_UNSUBSCRIBE,
 };
 pub use tasks::{
-    CancelTaskParams, GetTaskParams, ShippingLabel, TaskProvider, TaskResponse, TaskState,
-    TaskStatus,
+    CancelTaskParams, GetTaskParams, ShippingLabel, TaskCallContext, TaskCallHandle,
+    TaskCallResult, TaskInputRequest, TaskInputResponse, TaskProvider, TaskResponse, TaskState,
+    TaskStatus, UpdateTaskParams,
 };
 pub use tenant::TenantGateway;
 pub use tool_adapter::MCPToolAdapter;

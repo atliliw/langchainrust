@@ -71,6 +71,7 @@ impl TaskState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskInputRequest {
     /// Stable request id used to match the later response.
+    #[serde(alias = "requestId")]
     pub request_id: String,
     /// Human-readable prompt.
     pub prompt: String,
@@ -83,6 +84,7 @@ pub struct TaskInputRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskInputResponse {
     /// Request id being answered.
+    #[serde(alias = "requestId")]
     pub request_id: String,
     /// Answer value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +102,52 @@ pub struct UpdateTaskParams {
     /// Answers keyed by request id.
     #[serde(rename = "inputResponses", default)]
     pub input_responses: Vec<TaskInputResponse>,
+}
+
+impl UpdateTaskParams {
+    /// Validates the basic wire shape before handing responses to a provider.
+    ///
+    /// Rejects an empty response list, an empty task/request id, a response
+    /// that carries neither `value` nor `error` (or an empty error text), and
+    /// duplicate request ids within the same batch.
+    pub fn validate(&self) -> Result<(), MCPError> {
+        if self.id.trim().is_empty() {
+            return Err(MCPError::invalid_params(
+                "tasks/update requires a non-empty `id`",
+            ));
+        }
+        if self.input_responses.is_empty() {
+            return Err(MCPError::invalid_params(
+                "tasks/update requires a non-empty `inputResponses` array",
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for response in &self.input_responses {
+            if response.request_id.trim().is_empty() {
+                return Err(MCPError::invalid_params(
+                    "inputResponses entry has an empty request id",
+                ));
+            }
+            let has_value = response.value.is_some();
+            let has_error = response
+                .error
+                .as_deref()
+                .is_some_and(|error| !error.trim().is_empty());
+            if !has_value && !has_error {
+                return Err(MCPError::invalid_params(format!(
+                    "input response '{}' must carry either a value or a non-empty error",
+                    response.request_id
+                )));
+            }
+            if !seen.insert(response.request_id.as_str()) {
+                return Err(MCPError::invalid_params(format!(
+                    "duplicate input response for request id '{}'",
+                    response.request_id
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A `tools/call` result that returns a task handle instead of an inline result.
@@ -139,20 +187,29 @@ impl TaskCallResult {
                 task: TaskCallHandle { task_id, status },
             });
         }
+        // Legacy shape: an object with an id AND an explicit nested
+        // `status.state` (or `task.status.state`). A plain synchronous result
+        // that merely happens to contain an `id` field is not a task handle.
+        let legacy_task = value.get("task");
         let task_id = value
             .get("id")
             .and_then(Value::as_str)
             .or_else(|| {
-                value
-                    .get("task")
+                legacy_task
                     .and_then(|task| task.get("id"))
                     .and_then(Value::as_str)
             })?
             .to_string();
         let status = value
             .get("status")
-            .and_then(|status| status.get("state").and_then(Value::as_str))
-            .unwrap_or("unknown")
+            .and_then(|status| status.get("state"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                legacy_task
+                    .and_then(|task| task.get("status"))
+                    .and_then(|status| status.get("state"))
+                    .and_then(Value::as_str)
+            })?
             .to_string();
         Some(Self {
             result_type: "task".to_string(),
@@ -257,22 +314,49 @@ pub struct CancelTaskParams {
     pub id: String,
 }
 
+/// Authenticated caller context passed to [`TaskProvider`] operations.
+///
+/// The server maps verified authentication claims to `principal` (issuer as
+/// tenant id, subject as principal id) and passes the transport session id.
+/// Providers must reject unknown or cross-tenant task ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskCallContext {
+    /// Verified caller principal, when authentication is enabled.
+    pub principal: Option<lc_core::Principal>,
+    /// Transport session id, when present.
+    pub session: Option<String>,
+}
+
+impl TaskCallContext {
+    /// Builds a caller context.
+    pub fn new(principal: Option<lc_core::Principal>, session: Option<String>) -> Self {
+        Self { principal, session }
+    }
+
+    /// Tenant id of the verified principal, when present.
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.principal
+            .as_ref()
+            .map(|principal| principal.tenant_id.as_str())
+    }
+}
+
 /// Task provider: once a server registers, `tasks/get` / `tasks/cancel` have a
 /// data source. An unregistered server still answers `tasks/*` with
 /// `method_not_found` (an honest boundary).
 #[async_trait]
 pub trait TaskProvider: Send + Sync {
     /// Polls a task by id, returning its current status and shipping label.
-    /// Returns an error when the id is unknown.
-    async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError>;
+    /// Returns an error when the id is unknown or not owned by the caller.
+    async fn get_task(&self, id: &str, caller: &TaskCallContext) -> Result<TaskResponse, MCPError>;
 
     /// Cancels a task by id. Returns `true` when the task was running/queued
     /// and is now cancelled; `false` when it is already finished.
     ///
     /// Providers that do not support cancellation can leave this default (an
     /// explicit unsupported error) rather than pretending to cancel.
-    async fn cancel_task(&self, id: &str) -> Result<bool, MCPError> {
-        let _ = id;
+    async fn cancel_task(&self, id: &str, caller: &TaskCallContext) -> Result<bool, MCPError> {
+        let _ = (id, caller);
         Err(MCPError::method_not_found())
     }
 
@@ -285,6 +369,7 @@ pub trait TaskProvider: Send + Sync {
         &self,
         _id: &str,
         _responses: &[TaskInputResponse],
+        _caller: &TaskCallContext,
     ) -> Result<TaskResponse, MCPError> {
         Err(MCPError::method_not_found())
     }
@@ -421,5 +506,70 @@ mod tests {
             assert_eq!(view.source, lc_core::ProgressSource::McpTask);
             assert_eq!(view.task_id, "task-1");
         }
+    }
+    #[test]
+    fn plain_result_with_id_is_not_parsed_as_a_task() {
+        assert!(TaskCallResult::parse(&json!({"id": "row-1"})).is_none());
+        assert!(TaskCallResult::parse(&json!({"id": "row-1", "status": "running"})).is_none());
+        assert!(
+            TaskCallResult::parse(&json!({"content": [{"type": "text", "text": "ok"}]})).is_none()
+        );
+        let legacy =
+            TaskCallResult::parse(&json!({"id": "t-1", "status": {"state": "input_required"}}))
+                .expect("legacy task handle");
+        assert_eq!(legacy.task.task_id, "t-1");
+        assert_eq!(legacy.task.status, "input_required");
+    }
+
+    #[test]
+    fn update_task_params_validate_rejects_bad_shapes() {
+        let empty = UpdateTaskParams {
+            id: "t-1".to_string(),
+            input_responses: Vec::new(),
+        };
+        assert!(empty.validate().is_err());
+        let missing_value = UpdateTaskParams {
+            id: "t-1".to_string(),
+            input_responses: vec![TaskInputResponse {
+                request_id: "q1".to_string(),
+                value: None,
+                error: None,
+            }],
+        };
+        assert!(missing_value.validate().is_err());
+        let duplicate = UpdateTaskParams {
+            id: "t-1".to_string(),
+            input_responses: vec![
+                TaskInputResponse {
+                    request_id: "q1".to_string(),
+                    value: Some(Value::String("a".into())),
+                    error: None,
+                },
+                TaskInputResponse {
+                    request_id: "q1".to_string(),
+                    value: Some(Value::String("b".into())),
+                    error: None,
+                },
+            ],
+        };
+        assert!(duplicate.validate().is_err());
+        let empty_id = UpdateTaskParams {
+            id: "t-1".to_string(),
+            input_responses: vec![TaskInputResponse {
+                request_id: " ".to_string(),
+                value: Some(Value::String("a".into())),
+                error: None,
+            }],
+        };
+        assert!(empty_id.validate().is_err());
+        let ok = UpdateTaskParams {
+            id: "t-1".to_string(),
+            input_responses: vec![TaskInputResponse {
+                request_id: "q1".to_string(),
+                value: Some(Value::String("a".into())),
+                error: None,
+            }],
+        };
+        assert!(ok.validate().is_ok());
     }
 }
