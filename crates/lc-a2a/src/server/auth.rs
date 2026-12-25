@@ -106,6 +106,8 @@ pub enum AuthError {
     InvalidToken,
 }
 
+impl std::error::Error for AuthError {}
+
 impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -173,10 +175,18 @@ impl StaticBearer {
 
 impl Authenticator for StaticBearer {
     fn authenticate(&self, bearer: Option<&str>) -> Result<Option<Principal>, AuthError> {
-        // Identity-bound tokens name the principal directly.
+        // Identity-bound tokens name the principal directly. Compare against
+        // every registered token with constant-time equality instead of using
+        // HashMap's non-constant-time lookup.
         if let Some(token) = bearer {
-            if let Some(principal) = self.identities.get(token) {
-                return Ok(Some(principal.clone()));
+            let mut matched = None;
+            for (registered, principal) in &self.identities {
+                if constant_time_eq(token, registered) {
+                    matched = Some(principal.clone());
+                }
+            }
+            if let Some(principal) = matched {
+                return Ok(Some(principal));
             }
         }
         if let Some(expected) = &self.expected {

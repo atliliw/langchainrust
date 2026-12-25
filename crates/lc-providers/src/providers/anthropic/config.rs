@@ -89,6 +89,32 @@ pub struct AnthropicConfig {
     pub model: String,
     /// Maximum number of tokens to generate.
     pub max_tokens: usize,
+    /// Whether `max_tokens` was explicitly set by the host (via
+    /// `with_max_tokens`, environment configuration, or a role application)
+    /// rather than being the 4096 placeholder default. Role option
+    /// application uses this to distinguish an explicit strict host cap from
+    /// the default value.
+    ///
+    /// A struct literal that writes `max_tokens: 4096` directly cannot be
+    /// distinguished from the placeholder default and may be raised by a
+    /// role; use [`Self::with_max_tokens`] to make an explicit 4096 host cap
+    /// binding:
+    ///
+    /// ```
+    /// use lc_providers::providers::AnthropicConfig;
+    ///
+    /// let mut config = AnthropicConfig::new("test-key").with_max_tokens(4096);
+    /// config.apply_role_max_tokens(8192);
+    /// assert_eq!(config.max_tokens, 4096);
+    /// ```
+    pub max_tokens_explicit: bool,
+    /// Whether the current `max_tokens` value was written by
+    /// [`Self::apply_role_max_tokens`] (so a later role application may still
+    /// change it) rather than by the host.
+    pub max_tokens_role_applied: bool,
+    /// Host-configured upper bound recorded before any role application, so a
+    /// later role can replace an earlier role's tighter cap up to the host cap.
+    pub max_tokens_host_limit: Option<usize>,
     /// Sampling temperature.
     pub temperature: Option<f32>,
     /// Optional system prompt.
@@ -103,6 +129,10 @@ pub struct AnthropicConfig {
     /// prompt and the last tool definition, marking the stable prefix for prompt caching
     /// (B1 transparent passthrough). Defaults to off so behavior is unchanged unless opted in.
     pub prompt_caching: bool,
+    /// Whether `prompt_caching` was explicitly configured by the host (even
+    /// when set to `false`). Role option application will not override an
+    /// explicit host choice.
+    pub prompt_caching_explicit: bool,
     /// T5 (v0.23.0): an explicit cache TTL for the per-breakpoint `cache_control`
     /// markers. When set (e.g. `"1h"`), every caching breakpoint emits
     /// `{"type":"ttl","ttl":<ttl>}` instead of the ephemeral marker — Anthropic's
@@ -183,12 +213,16 @@ impl Default for AnthropicConfig {
             base_url: ANTHROPIC_BASE_URL.to_string(),
             model: "claude-3-5-sonnet-20241022".to_string(),
             max_tokens: 4096,
+            max_tokens_explicit: false,
+            max_tokens_role_applied: false,
+            max_tokens_host_limit: None,
             temperature: None,
             system_prompt: None,
             thinking: ThinkingConfig::default(),
             tools: None,
             tool_choice: None,
             prompt_caching: false,
+            prompt_caching_explicit: false,
             prompt_cache_ttl: None,
             prompt_cache: None,
             json_schema: None,
@@ -228,16 +262,19 @@ impl AnthropicConfig {
         let model = env::var("ANTHROPIC_MODEL")
             .unwrap_or_else(|_| "claude-3-5-sonnet-20241022".to_string());
 
-        let max_tokens = env::var("ANTHROPIC_MAX_TOKENS")
+        let parsed_max_tokens = env::var("ANTHROPIC_MAX_TOKENS")
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4096);
+            .and_then(|v| v.parse::<usize>().ok());
+        let max_tokens_explicit = parsed_max_tokens.is_some();
+        let max_tokens = parsed_max_tokens.unwrap_or(4096);
 
         Ok(Self {
             api_key: SensitiveString::new(api_key),
             base_url,
             model,
             max_tokens,
+            max_tokens_explicit,
+            max_tokens_host_limit: max_tokens_explicit.then_some(max_tokens),
             ..Default::default()
         })
     }
@@ -257,7 +294,35 @@ impl AnthropicConfig {
     /// Sets the max tokens limit.
     pub fn with_max_tokens(mut self, max: usize) -> Self {
         self.max_tokens = max;
+        self.max_tokens_explicit = true;
+        self.max_tokens_role_applied = false;
+        self.max_tokens_host_limit = Some(max);
         self
+    }
+
+    /// Applies a role-requested output limit while preserving a host cap.
+    ///
+    /// The 4096 default placeholder is not treated as a host limit, so a role
+    /// may raise it. Any other pre-existing `max_tokens` value — including one
+    /// written directly through the public struct field rather than through
+    /// [`Self::with_max_tokens`] — is preserved as the host cap. A struct
+    /// literal that explicitly sets `max_tokens: 4096` is indistinguishable
+    /// from the default placeholder and is treated as the placeholder; use
+    /// [`Self::with_max_tokens`] (or the environment variable) when an explicit
+    /// 4096 host cap must be preserved.
+    ///
+    /// A later role application can replace an earlier role's tighter cap, but
+    /// never exceed the host cap.
+    pub fn apply_role_max_tokens(&mut self, requested: usize) {
+        if !self.max_tokens_role_applied && (self.max_tokens_explicit || self.max_tokens != 4096) {
+            self.max_tokens_host_limit = Some(self.max_tokens);
+        }
+        let effective = match self.max_tokens_host_limit {
+            Some(host_cap) => requested.min(host_cap),
+            None => requested,
+        };
+        self.max_tokens = effective;
+        self.max_tokens_role_applied = true;
     }
 
     /// Sets the temperature parameter.
@@ -283,6 +348,7 @@ impl AnthropicConfig {
     /// cached across turns.
     pub fn with_prompt_caching(mut self, on: bool) -> Self {
         self.prompt_caching = on;
+        self.prompt_caching_explicit = true;
         self.prompt_cache_ttl = None;
         self
     }
@@ -299,6 +365,7 @@ impl AnthropicConfig {
     /// to clear the TTL and stay un-cached.
     pub fn with_prompt_cache_ttl(mut self, ttl: impl Into<String>) -> Self {
         self.prompt_caching = true;
+        self.prompt_caching_explicit = true;
         self.prompt_cache_ttl = Some(ttl.into());
         self
     }
@@ -373,5 +440,66 @@ impl AnthropicConfig {
     pub fn with_json_schema(mut self, output: JsonSchemaOutput) -> Self {
         self.json_schema = Some(output);
         self
+    }
+}
+
+#[cfg(test)]
+mod role_apply_tests {
+    use super::*;
+
+    #[test]
+    fn struct_literal_max_tokens_is_preserved_as_host_cap() {
+        let mut literal = AnthropicConfig {
+            max_tokens: 500,
+            ..Default::default()
+        };
+        assert!(!literal.max_tokens_explicit);
+        literal.apply_role_max_tokens(100_000);
+        assert_eq!(
+            literal.max_tokens, 500,
+            "a directly assigned host max_tokens must not be replaced by a role cap"
+        );
+        literal.apply_role_max_tokens(256);
+        assert_eq!(literal.max_tokens, 256);
+
+        // A struct literal value equal to the 4096 placeholder is
+        // indistinguishable from the default and may be raised by a role.
+        let mut placeholder_literal = AnthropicConfig {
+            max_tokens: 4096,
+            ..Default::default()
+        };
+        placeholder_literal.apply_role_max_tokens(8192);
+        assert_eq!(placeholder_literal.max_tokens, 8192);
+    }
+
+    #[test]
+    fn role_max_tokens_replaces_placeholder_but_preserves_explicit_host_cap() {
+        let mut config = AnthropicConfig::new("k");
+        assert_eq!(config.max_tokens, 4096);
+        assert!(!config.max_tokens_explicit);
+        config.apply_role_max_tokens(2048);
+        assert_eq!(config.max_tokens, 2048);
+        assert!(!config.max_tokens_explicit);
+        config.apply_role_max_tokens(8192);
+        assert_eq!(config.max_tokens, 8192);
+
+        let mut explicit = AnthropicConfig::new("k").with_max_tokens(4096);
+        assert!(explicit.max_tokens_explicit);
+        explicit.apply_role_max_tokens(8192);
+        assert_eq!(
+            explicit.max_tokens, 4096,
+            "explicit 4096 host cap must be preserved"
+        );
+        explicit.apply_role_max_tokens(1024);
+        assert_eq!(explicit.max_tokens, 1024, "a stricter role cap is allowed");
+    }
+
+    #[test]
+    fn explicit_prompt_caching_opt_out_is_tracked() {
+        let default = AnthropicConfig::new("k");
+        assert!(!default.prompt_caching_explicit);
+        let off = AnthropicConfig::new("k").with_prompt_caching(false);
+        assert!(off.prompt_caching_explicit);
+        assert!(!off.prompt_caching);
     }
 }

@@ -162,6 +162,8 @@ pub struct OpenAICompatibleConfig {
     pub(crate) capability_enforcement: CapabilityEnforcement,
     /// Optional capability observer, forwarded to the underlying [`OpenAIConfig`].
     pub(crate) capability_observer: Option<Arc<dyn CapabilityObserver>>,
+    /// Optional request-time credential resolver (0.37.0 F04).
+    pub(crate) credential_resolver: Option<Arc<dyn crate::credential_auth::CredentialResolver>>,
 }
 
 impl std::fmt::Debug for OpenAICompatibleConfig {
@@ -183,6 +185,10 @@ impl std::fmt::Debug for OpenAICompatibleConfig {
             .field(
                 "capability_observer",
                 &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
+            .field(
+                "credential_resolver",
+                &self.credential_resolver.as_ref().map(|_| "<resolver>"),
             )
             .finish()
     }
@@ -209,6 +215,7 @@ impl OpenAICompatibleConfig {
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
             capability_observer: None,
+            credential_resolver: None,
         }
     }
 
@@ -503,9 +510,19 @@ impl OpenAICompatibleConfig {
         self
     }
 
+    /// Attaches a request-time credential resolver for this endpoint.
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: Arc<dyn crate::credential_auth::CredentialResolver>,
+    ) -> Self {
+        self.credential_resolver = Some(resolver);
+        self
+    }
+
     pub(crate) fn into_openai_config(self) -> OpenAIConfig {
-        // Keyless endpoints must not receive a bare `Bearer ` header.
-        let send_auth = self.api_key.is_some();
+        // Keyless endpoints must not receive a bare `Bearer ` header, but a
+        // resolver-backed endpoint authenticates at request time.
+        let send_auth = self.api_key.is_some() || self.credential_resolver.is_some();
         OpenAIConfig {
             api_key: self.api_key.unwrap_or_default(),
             base_url: self.base_url,
@@ -529,7 +546,7 @@ impl OpenAICompatibleConfig {
             capability_policy: self.capability_policy,
             capability_enforcement: self.capability_enforcement,
             capability_observer: self.capability_observer,
-            credential_resolver: None,
+            credential_resolver: self.credential_resolver,
             provider_slug: self.provider.to_string(),
         }
     }

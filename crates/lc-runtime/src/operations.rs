@@ -217,6 +217,9 @@ pub enum RemoteOperationError {
     /// Remote backend failure.
     #[error("remote operation backend: {0}")]
     Backend(String),
+    /// The store does not implement the requested operation.
+    #[error("remote operation store does not support {0}")]
+    Unsupported(String),
 }
 
 /// Persistence contract for remote operations.
@@ -237,17 +240,20 @@ pub trait RemoteOperationStore: Send + Sync {
     ) -> Result<(), RemoteOperationError>;
     /// Replaces a record only when its revision, current owner and ownership
     /// fence all match. This is the fenced write used by the manager so a stale
-    /// executor cannot overwrite a takeover. Custom stores that do not override
-    /// this fall back to the revision-only CAS of [`Self::replace`].
+    /// executor cannot overwrite a takeover. Implementations must check
+    /// `expected_owner` and `expected_fence` atomically with `expected_revision`;
+    /// the default fails closed instead of silently falling back to a
+    /// revision-only write.
     async fn replace_if_owner(
         &self,
-        expected_revision: u64,
-        expected_owner: Option<&str>,
-        expected_fence: u64,
-        record: RemoteOperationRecord,
+        _expected_revision: u64,
+        _expected_owner: Option<&str>,
+        _expected_fence: u64,
+        _record: RemoteOperationRecord,
     ) -> Result<(), RemoteOperationError> {
-        let _ = (expected_owner, expected_fence);
-        self.replace(expected_revision, record).await
+        Err(RemoteOperationError::Unsupported(
+            "replace_if_owner (fenced store writes)".to_string(),
+        ))
     }
     /// Lists every record.
     async fn list(&self) -> Result<Vec<RemoteOperationRecord>, RemoteOperationError>;
@@ -578,35 +584,12 @@ impl<S: RemoteOperationStore, B: RemoteOperationBackend> RemoteOperations<S, B> 
         self.store.create(record.clone()).await?;
         record.state = RemoteOperationState::InFlight;
         record.updated_at_ms = now_ms();
-        self.store.replace(record.revision, record.clone()).await?;
-        record.revision += 1;
+        // Persist `InFlight` with the fenced write *before* any remote call.
+        // A custom store that does not implement fenced writes fails here
+        // (Unsupported) without sending anything; the record stays `Prepared`.
+        let record = self.save_owned(record, owner).await?;
 
-        match self.backend.send(&record).await {
-            Ok(RemoteSendOutcome::Accepted { handle }) => {
-                record.handle = handle;
-                record.state = if record.handle.is_some() {
-                    RemoteOperationState::HandleRecorded
-                } else {
-                    RemoteOperationState::InFlight
-                };
-                record.updated_at_ms = now_ms();
-                self.save_owned(record, owner).await
-            }
-            Ok(RemoteSendOutcome::Rejected(message)) => {
-                record.state = RemoteOperationState::Failed;
-                record.error = Some(message);
-                record.updated_at_ms = now_ms();
-                self.save_owned(record, owner).await
-            }
-            Err(message) => {
-                // The request may have reached the service. Do not mark it
-                // failed; recovery must query the service.
-                record.state = RemoteOperationState::Unknown;
-                record.error = Some(message);
-                record.updated_at_ms = now_ms();
-                self.save_owned(record, owner).await
-            }
-        }
+        self.send_record(record, owner).await
     }
 
     /// Reconciles an unfinished operation after a crash or disconnect.
@@ -638,16 +621,29 @@ impl<S: RemoteOperationStore, B: RemoteOperationBackend> RemoteOperations<S, B> 
         let ownership_changed = record.owner_id.as_deref() != Some(owner.id.as_str())
             || record.owner_fence != owner.fence;
         if ownership_changed {
-            // Persist the takeover before any remote query/send. Old owners
-            // that still hold the previous revision/fence will fail their
-            // fenced save instead of overwriting this takeover.
+            // Persist the takeover before any remote query/send using a fenced
+            // write keyed on the previous owner/fence + revision. A custom
+            // store that does not implement fenced writes fails closed here,
+            // before this executor issues any external call.
+            let previous_owner = record.owner_id.clone();
+            let previous_fence = record.owner_fence;
+            let expected = record.revision;
             record.owner_id = Some(owner.id.clone());
             record.owner_fence = owner.fence;
             record.updated_at_ms = now_ms();
-            let expected = record.revision;
-            match self.store.replace(expected, record.clone()).await {
+            match self
+                .store
+                .replace_if_owner(
+                    expected,
+                    previous_owner.as_deref(),
+                    previous_fence,
+                    record.clone(),
+                )
+                .await
+            {
                 Ok(()) => record.revision = expected + 1,
-                Err(RemoteOperationError::Conflict(_)) => {
+                Err(RemoteOperationError::Conflict(_))
+                | Err(RemoteOperationError::StaleOwner(_)) => {
                     return Err(RemoteOperationError::StaleOwner(format!(
                         "operation '{operation_id}' was taken over concurrently"
                     )));
@@ -933,16 +929,20 @@ impl<S: RemoteOperationStore, B: RemoteOperationBackend> RemoteOperations<S, B> 
                 None => true,
                 Some(window) => now_ms().saturating_sub(record.first_attempt_at_ms) <= window,
             };
-        // Never resend directly from `InFlight`: another executor may still be
-        // waiting on that request, so a concurrent resend could duplicate the
-        // external side effect. Only Prepared (handled before this helper) or
-        // an explicitly unknown outcome may transition into a fresh send.
-        let can_resend = resend_safe && record.state != RemoteOperationState::InFlight;
+        // Only a Prepared intent (handled before this helper) or an explicitly
+        // Unknown outcome may transition into a fresh send. InFlight,
+        // HandleRecorded, CancelPending and NeedsReview must never be resent
+        // automatically: repeating recover must stay in NeedsReview until a
+        // host explicitly decides how to proceed.
+        let can_resend = resend_safe && record.state == RemoteOperationState::Unknown;
         if can_resend {
             self.mark_in_flight_and_send(record, owner).await
         } else {
+            let was_review = record.state == RemoteOperationState::NeedsReview;
             record.state = RemoteOperationState::NeedsReview;
-            record.error = Some(if resend_safe {
+            record.error = Some(if was_review {
+                "operation already needs host review; automatic resend is not allowed".to_string()
+            } else if resend_safe {
                 "operation is still in flight; query it again instead of resending".to_string()
             } else {
                 "remote outcome cannot be queried and the operation cannot be safely resent"
@@ -1259,6 +1259,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn needs_review_is_not_resent_on_repeat_or_after_host_resolution() {
+        let store = Arc::new(MemoryRemoteOperationStore::new());
+        let backend = Arc::new(MockRemote::default());
+        let manager = RemoteOperations::new(Arc::clone(&store), Arc::clone(&backend));
+        let capability = VerificationCapability {
+            query_by_handle: false,
+            query_by_operation_id: false,
+            idempotent_resend: true,
+            idempotency_window_ms: None,
+        };
+        let now = now_ms();
+        store
+            .create(RemoteOperationRecord {
+                operation_id: "op-review".to_string(),
+                tenant: "team-a".to_string(),
+                service: "checker".to_string(),
+                run_id: "run-1".to_string(),
+                params_hash: "hash-1".to_string(),
+                verification: capability,
+                handle: None,
+                state: RemoteOperationState::InFlight,
+                owner_id: Some("old".to_string()),
+                owner_fence: 1,
+                revision: 0,
+                observation: None,
+                error: None,
+                first_attempt_at_ms: now.saturating_sub(1_000),
+                cancel_requested_at_ms: None,
+                related_operation_id: None,
+                updated_at_ms: now,
+            })
+            .await
+            .unwrap();
+        let first = manager
+            .recover("op-review", &owner("new", 2))
+            .await
+            .unwrap();
+        assert_eq!(first.state, RemoteOperationState::NeedsReview);
+        assert_eq!(backend.sends.load(Ordering::SeqCst), 0);
+        // A second recover must not interpret NeedsReview as safe to resend.
+        let second = manager
+            .recover("op-review", &owner("new", 2))
+            .await
+            .unwrap();
+        assert_eq!(second.state, RemoteOperationState::NeedsReview);
+        assert_eq!(backend.sends.load(Ordering::SeqCst), 0);
+        // A host resolution to NeedsReview must keep it blocked as well.
+        let resolved = crate::operations::resolve_host_decision(
+            store.as_ref(),
+            "op-review",
+            RemoteResolution::NeedsReview("operator review".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.state, RemoteOperationState::NeedsReview);
+        let third = manager
+            .recover("op-review", &owner("new", 2))
+            .await
+            .unwrap();
+        assert_eq!(third.state, RemoteOperationState::NeedsReview);
+        assert_eq!(backend.sends.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn crash_after_intent_before_send_is_sent_once_on_recovery() {
         let store = Arc::new(MemoryRemoteOperationStore::new());
         let backend = Arc::new(MockRemote::default());
@@ -1557,6 +1621,17 @@ mod tests {
             }
             self.inner.replace(expected_revision, record).await
         }
+        async fn replace_if_owner(
+            &self,
+            expected_revision: u64,
+            expected_owner: Option<&str>,
+            expected_fence: u64,
+            record: RemoteOperationRecord,
+        ) -> Result<(), RemoteOperationError> {
+            self.inner
+                .replace_if_owner(expected_revision, expected_owner, expected_fence, record)
+                .await
+        }
         async fn list(&self) -> Result<Vec<RemoteOperationRecord>, RemoteOperationError> {
             self.inner.list().await
         }
@@ -1658,6 +1733,151 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, RemoteOperationError::StaleOwner(_)));
+    }
+
+    #[tokio::test]
+    async fn recover_takeover_uses_fenced_store_write_before_remote_calls() {
+        struct RevisionOnlyDelegatingStore(Arc<MemoryRemoteOperationStore>);
+        #[async_trait]
+        impl RemoteOperationStore for RevisionOnlyDelegatingStore {
+            async fn load(
+                &self,
+                operation_id: &str,
+            ) -> Result<Option<RemoteOperationRecord>, RemoteOperationError> {
+                self.0.load(operation_id).await
+            }
+            async fn create(
+                &self,
+                record: RemoteOperationRecord,
+            ) -> Result<(), RemoteOperationError> {
+                self.0.create(record).await
+            }
+            async fn replace(
+                &self,
+                expected_revision: u64,
+                record: RemoteOperationRecord,
+            ) -> Result<(), RemoteOperationError> {
+                self.0.replace(expected_revision, record).await
+            }
+            async fn list(&self) -> Result<Vec<RemoteOperationRecord>, RemoteOperationError> {
+                self.0.list().await
+            }
+        }
+        let inner = Arc::new(MemoryRemoteOperationStore::new());
+        inner
+            .create(RemoteOperationRecord {
+                operation_id: "op-unfenced-takeover".to_string(),
+                tenant: "team-a".to_string(),
+                service: "checker".to_string(),
+                run_id: "run-1".to_string(),
+                params_hash: "hash".to_string(),
+                verification: VerificationCapability {
+                    query_by_handle: true,
+                    ..Default::default()
+                },
+                handle: Some("handle-1".to_string()),
+                state: RemoteOperationState::HandleRecorded,
+                owner_id: Some("old".to_string()),
+                owner_fence: 1,
+                revision: 0,
+                observation: None,
+                error: None,
+                first_attempt_at_ms: 0,
+                cancel_requested_at_ms: None,
+                related_operation_id: None,
+                updated_at_ms: 0,
+            })
+            .await
+            .unwrap();
+        let store = Arc::new(RevisionOnlyDelegatingStore(Arc::clone(&inner)));
+        let backend = Arc::new(MockRemote::default());
+        let manager = RemoteOperations::new(store, Arc::clone(&backend));
+        let error = manager
+            .recover("op-unfenced-takeover", &owner("new", 2))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RemoteOperationError::Unsupported(_)));
+        // No remote query or send happened before the fenced takeover failed.
+        assert_eq!(backend.queries.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.sends.load(Ordering::SeqCst), 0);
+        let unchanged = inner.load("op-unfenced-takeover").await.unwrap().unwrap();
+        assert_eq!(unchanged.owner_id.as_deref(), Some("old"));
+        assert_eq!(unchanged.owner_fence, 1);
+    }
+
+    #[tokio::test]
+    async fn recover_takeover_conflict_does_not_issue_remote_calls() {
+        struct FencedConflictStore {
+            inner: Arc<MemoryRemoteOperationStore>,
+            fail_next: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl RemoteOperationStore for FencedConflictStore {
+            async fn load(
+                &self,
+                operation_id: &str,
+            ) -> Result<Option<RemoteOperationRecord>, RemoteOperationError> {
+                self.inner.load(operation_id).await
+            }
+            async fn create(
+                &self,
+                record: RemoteOperationRecord,
+            ) -> Result<(), RemoteOperationError> {
+                self.inner.create(record).await
+            }
+            async fn replace(
+                &self,
+                expected_revision: u64,
+                record: RemoteOperationRecord,
+            ) -> Result<(), RemoteOperationError> {
+                self.inner.replace(expected_revision, record).await
+            }
+            async fn replace_if_owner(
+                &self,
+                expected_revision: u64,
+                expected_owner: Option<&str>,
+                expected_fence: u64,
+                record: RemoteOperationRecord,
+            ) -> Result<(), RemoteOperationError> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(RemoteOperationError::StaleOwner(
+                        "simulated concurrent takeover".to_string(),
+                    ));
+                }
+                self.inner
+                    .replace_if_owner(expected_revision, expected_owner, expected_fence, record)
+                    .await
+            }
+            async fn list(&self) -> Result<Vec<RemoteOperationRecord>, RemoteOperationError> {
+                self.inner.list().await
+            }
+        }
+        let inner = Arc::new(MemoryRemoteOperationStore::new());
+        let backend = Arc::new(MockRemote::default());
+        let capability = VerificationCapability {
+            query_by_handle: true,
+            ..Default::default()
+        };
+        let manager = RemoteOperations::new(Arc::clone(&inner), Arc::clone(&backend));
+        manager
+            .begin(spec("op-takeover-conflict", capability), &owner("old", 1))
+            .await
+            .unwrap();
+        let queries_before = backend.queries.load(Ordering::SeqCst);
+        let store = Arc::new(FencedConflictStore {
+            inner: Arc::clone(&inner),
+            fail_next: std::sync::atomic::AtomicBool::new(true),
+        });
+        let conflicted = RemoteOperations::new(store, Arc::clone(&backend));
+        let error = conflicted
+            .recover("op-takeover-conflict", &owner("new", 2))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RemoteOperationError::StaleOwner(_)));
+        assert_eq!(backend.queries.load(Ordering::SeqCst), queries_before);
+        let unchanged = inner.load("op-takeover-conflict").await.unwrap().unwrap();
+        assert_eq!(unchanged.owner_id.as_deref(), Some("old"));
+        assert_eq!(unchanged.owner_fence, 1);
     }
 
     #[tokio::test]
@@ -1918,5 +2138,134 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, RemoteOperationError::NotFound(_)));
+    }
+
+    struct RevisionOnlyStore;
+
+    #[async_trait]
+    impl RemoteOperationStore for RevisionOnlyStore {
+        async fn load(
+            &self,
+            _operation_id: &str,
+        ) -> Result<Option<RemoteOperationRecord>, RemoteOperationError> {
+            Ok(None)
+        }
+        async fn create(&self, _record: RemoteOperationRecord) -> Result<(), RemoteOperationError> {
+            Ok(())
+        }
+        async fn replace(
+            &self,
+            _expected_revision: u64,
+            _record: RemoteOperationRecord,
+        ) -> Result<(), RemoteOperationError> {
+            Ok(())
+        }
+        async fn list(&self) -> Result<Vec<RemoteOperationRecord>, RemoteOperationError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_store_without_fenced_replace_fails_closed() {
+        let store: Arc<dyn RemoteOperationStore> = Arc::new(RevisionOnlyStore);
+        let record = RemoteOperationRecord {
+            operation_id: "op-unfenced".to_string(),
+            tenant: "team-a".to_string(),
+            service: "checker".to_string(),
+            run_id: "run-1".to_string(),
+            params_hash: "hash".to_string(),
+            verification: VerificationCapability::default(),
+            handle: None,
+            state: RemoteOperationState::InFlight,
+            owner_id: Some("w".to_string()),
+            owner_fence: 1,
+            revision: 0,
+            observation: None,
+            error: None,
+            first_attempt_at_ms: 0,
+            cancel_requested_at_ms: None,
+            related_operation_id: None,
+            updated_at_ms: 0,
+        };
+        assert!(store.replace(0, record.clone()).await.is_ok());
+        let error = store
+            .replace_if_owner(0, Some("w"), 1, record)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RemoteOperationError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn begin_fails_closed_before_remote_send_when_store_lacks_fenced_writes() {
+        struct TrackingRevisionOnlyStore {
+            records: Mutex<HashMap<String, RemoteOperationRecord>>,
+        }
+        #[async_trait]
+        impl RemoteOperationStore for TrackingRevisionOnlyStore {
+            async fn load(
+                &self,
+                operation_id: &str,
+            ) -> Result<Option<RemoteOperationRecord>, RemoteOperationError> {
+                Ok(self.records.lock().await.get(operation_id).cloned())
+            }
+            async fn create(
+                &self,
+                record: RemoteOperationRecord,
+            ) -> Result<(), RemoteOperationError> {
+                self.records
+                    .lock()
+                    .await
+                    .insert(record.operation_id.clone(), record);
+                Ok(())
+            }
+            async fn replace(
+                &self,
+                expected_revision: u64,
+                mut record: RemoteOperationRecord,
+            ) -> Result<(), RemoteOperationError> {
+                let mut records = self.records.lock().await;
+                let existing = records
+                    .get_mut(&record.operation_id)
+                    .ok_or_else(|| RemoteOperationError::NotFound(record.operation_id.clone()))?;
+                if existing.revision != expected_revision {
+                    return Err(RemoteOperationError::Conflict(format!(
+                        "expected revision {expected_revision}, found {}",
+                        existing.revision
+                    )));
+                }
+                record.revision = expected_revision + 1;
+                *existing = record;
+                Ok(())
+            }
+            async fn list(&self) -> Result<Vec<RemoteOperationRecord>, RemoteOperationError> {
+                Ok(self.records.lock().await.values().cloned().collect())
+            }
+        }
+
+        let store = Arc::new(TrackingRevisionOnlyStore {
+            records: Mutex::new(HashMap::new()),
+        });
+        let backend = Arc::new(MockRemote::default());
+        let manager = RemoteOperations::new(store.clone(), backend.clone());
+        let error = manager
+            .begin(
+                spec("op-unfenced-begin", VerificationCapability::default()),
+                &owner("worker-1", 1),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RemoteOperationError::Unsupported(_)));
+        assert_eq!(
+            backend.sends.load(Ordering::SeqCst),
+            0,
+            "no remote request may be sent when the fenced store write is unsupported"
+        );
+        let stored = store.records.lock().await;
+        let record = stored.get("op-unfenced-begin").expect("record created");
+        assert_eq!(
+            record.state,
+            RemoteOperationState::Prepared,
+            "the record must not be left InFlight after the pre-send fence fails"
+        );
     }
 }

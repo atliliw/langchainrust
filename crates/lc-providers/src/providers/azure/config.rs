@@ -46,6 +46,9 @@ pub struct AzureOpenAIConfig {
     pub capability_enforcement: CapabilityEnforcement,
     /// Optional observer for capability decisions.
     pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
+    /// Request-time credential resolver (0.37.0 F04). When set, its
+    /// short-lived secret replaces `api_key` at send time.
+    pub credential_resolver: Option<Arc<dyn crate::credential_auth::CredentialResolver>>,
 }
 
 impl std::fmt::Debug for AzureOpenAIConfig {
@@ -68,6 +71,10 @@ impl std::fmt::Debug for AzureOpenAIConfig {
             .field(
                 "capability_observer",
                 &self.capability_observer.as_ref().map(|_| "<observer>"),
+            )
+            .field(
+                "credential_resolver",
+                &self.credential_resolver.as_ref().map(|_| "<resolver>"),
             )
             .finish()
     }
@@ -95,6 +102,7 @@ impl AzureOpenAIConfig {
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
             capability_observer: None,
+            credential_resolver: None,
         }
     }
 
@@ -141,6 +149,7 @@ impl AzureOpenAIConfig {
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
             capability_observer: None,
+            credential_resolver: None,
         })
     }
 
@@ -202,6 +211,15 @@ impl AzureOpenAIConfig {
         {
             self.capabilities = Some(capabilities);
         }
+        self
+    }
+
+    /// Attaches a request-time credential resolver (0.37.0 F04).
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: Arc<dyn crate::credential_auth::CredentialResolver>,
+    ) -> Self {
+        self.credential_resolver = Some(resolver);
         self
     }
 

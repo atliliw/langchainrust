@@ -176,6 +176,7 @@ pub(crate) async fn run_task(
         }
         if stored.task.status.can_transition_to(&TaskStatus::Working) {
             stored.task.status = TaskStatus::Working;
+            stored.task.status_message = None;
             stored.touch();
             // 0.22.0 audit fix: compare-and-update so a terminal state written
             // concurrently (e.g. tasks/cancel) is not clobbered by this write.
@@ -185,6 +186,7 @@ pub(crate) async fn run_task(
                     &event_bus,
                     task_id,
                     stored.task.context_id.as_deref(),
+                    stored.subscription_id.as_deref(),
                     TaskStatus::Working,
                     None,
                 );
@@ -232,6 +234,7 @@ pub(crate) async fn run_task(
                         stored.task.push_artifact(artifact.clone());
                     }
                     stored.task.status = TaskStatus::Completed;
+                    stored.task.status_message = None;
                     stored.result = Some(A2ATaskResult::new(output.clone()));
                     stored.error = None;
                     stored.touch();
@@ -240,16 +243,24 @@ pub(crate) async fn run_task(
                     if cas_apply(store, task_id, &stored).await {
                         tracing::debug!(output_len = output.chars().count(), "task completed");
                         let context_id = stored.task.context_id.clone();
+                        let subscription_id = stored.subscription_id.clone();
                         publish_status(
                             &event_bus,
                             task_id,
                             context_id.as_deref(),
+                            subscription_id.as_deref(),
                             TaskStatus::Completed,
                             None,
                         );
                         // The streamed artifact carries the output as a text
                         // part (A2A v0.3 TaskArtifact), not a bare string.
-                        publish_artifact(&event_bus, task_id, context_id.as_deref(), artifact);
+                        publish_artifact(
+                            &event_bus,
+                            task_id,
+                            context_id.as_deref(),
+                            subscription_id.as_deref(),
+                            artifact,
+                        );
                     }
                 }
             } else {
@@ -277,6 +288,7 @@ pub(crate) async fn run_task(
                 if let Some(mut stored) = read_with_retry(store, task_id).await {
                     if stored.task.status.can_transition_to(&target) {
                         stored.task.status = target;
+                        stored.task.status_message = Some(A2AMessage::agent(prompt.clone()));
                         stored.error = Some(prompt.clone());
                         stored.touch();
                         // 0.22.0 audit fix: CAS transition (see above).
@@ -286,6 +298,7 @@ pub(crate) async fn run_task(
                                 &event_bus,
                                 task_id,
                                 stored.task.context_id.as_deref(),
+                                stored.subscription_id.as_deref(),
                                 target,
                                 Some(&prompt),
                             );
@@ -295,6 +308,7 @@ pub(crate) async fn run_task(
             } else if let Some(mut stored) = read_with_retry(store, task_id).await {
                 if stored.task.status.can_transition_to(&TaskStatus::Failed) {
                     stored.task.status = TaskStatus::Failed;
+                    stored.task.status_message = Some(A2AMessage::agent(e.to_string()));
                     stored.error = Some(e.to_string());
                     stored.touch();
                     // 0.22.0 audit fix: CAS transition (see above).
@@ -304,6 +318,7 @@ pub(crate) async fn run_task(
                             &event_bus,
                             task_id,
                             stored.task.context_id.as_deref(),
+                            stored.subscription_id.as_deref(),
                             TaskStatus::Failed,
                             Some(&e.to_string()),
                         );
@@ -396,6 +411,9 @@ pub(crate) async fn run_workflow(
         Some((step_id, message)) => {
             if finalize.task.status.can_transition_to(&TaskStatus::Failed) {
                 finalize.task.status = TaskStatus::Failed;
+                finalize.task.status_message = Some(A2AMessage::agent(format!(
+                    "step `{step_id}` failed: {message}"
+                )));
                 // B2 (0.26.0): a failing workflow no longer discards the outputs
                 // of steps that already ran — routes.rs:432 documents that "the
                 // results already aggregated are still returned" on failure, but
@@ -416,15 +434,23 @@ pub(crate) async fn run_workflow(
                 // overwritten by the workflow's failure write.
                 if cas_apply(store, task_id, &finalize).await {
                     let context_id = finalize.task.context_id.clone();
+                    let subscription_id = finalize.subscription_id.clone();
                     publish_status(
                         &event_bus,
                         task_id,
                         context_id.as_deref(),
+                        subscription_id.as_deref(),
                         TaskStatus::Failed,
                         error.as_deref(),
                     );
                     if let Some(artifact) = artifact {
-                        publish_artifact(&event_bus, task_id, context_id.as_deref(), artifact);
+                        publish_artifact(
+                            &event_bus,
+                            task_id,
+                            context_id.as_deref(),
+                            subscription_id.as_deref(),
+                            artifact,
+                        );
                     }
                 }
             }
@@ -436,6 +462,7 @@ pub(crate) async fn run_workflow(
                 .can_transition_to(&TaskStatus::Completed)
             {
                 finalize.task.status = TaskStatus::Completed;
+                finalize.task.status_message = None;
                 let task_result = A2ATaskResult::new(aggregated.clone());
                 finalize.result = Some(task_result);
                 let artifact = A2AArtifact::text(task_id, aggregated);
@@ -446,14 +473,22 @@ pub(crate) async fn run_workflow(
                 // overwritten by the workflow's completion write.
                 if cas_apply(store, task_id, &finalize).await {
                     let context_id = finalize.task.context_id.clone();
+                    let subscription_id = finalize.subscription_id.clone();
                     publish_status(
                         &event_bus,
                         task_id,
                         context_id.as_deref(),
+                        subscription_id.as_deref(),
                         TaskStatus::Completed,
                         None,
                     );
-                    publish_artifact(&event_bus, task_id, context_id.as_deref(), artifact);
+                    publish_artifact(
+                        &event_bus,
+                        task_id,
+                        context_id.as_deref(),
+                        subscription_id.as_deref(),
+                        artifact,
+                    );
                 }
             }
         }

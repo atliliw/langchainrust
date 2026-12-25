@@ -326,6 +326,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let optional_report = optional_runner.run("inspect project vA", HostConstraints::new())?;
     assert_eq!(optional_report.stop, CollaborationStop::Accepted);
+    let required_total = optional_report
+        .plan
+        .acceptance
+        .iter()
+        .filter(|criterion| criterion.required)
+        .count();
+    let required_passed = optional_report.revisions[0]
+        .evaluation
+        .as_ref()
+        .expect("evaluation")
+        .checks
+        .iter()
+        .filter(|check| {
+            optional_report
+                .plan
+                .acceptance
+                .iter()
+                .any(|criterion| criterion.id == check.criterion_id && criterion.required)
+        })
+        .all(|check| check.passed);
+    assert!(required_passed);
+    assert_eq!(required_total, 1);
+    println!(
+        "   optional stats: required_passed={required_passed} required_total={required_total} total_checks={}",
+        optional_report.revisions[0]
+            .evaluation
+            .as_ref()
+            .expect("evaluation")
+            .checks
+            .len()
+    );
     print_report(
         "5. optional criterion failed but accepted",
         &optional_report,
@@ -426,6 +457,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         "9. tool policy violation",
         &tool_report,
         tool_runner.handoffs().all()?.len(),
+    );
+
+    // 10. Tool-policy enforcement is based on the executor's self-reported
+    // tool_calls. An executor that reports no tools cannot be caught here;
+    // hosts requiring a hard guarantee must enforce tool dispatch through the
+    // runtime governance layer.
+    let unreported_runner = CollaborationRunner::new(
+        Arc::new(DemoPlanner),
+        Arc::new(ScriptedExecutor::new(vec!["status OK"], 0.01, 10).with_tools(&[])),
+        rule_evaluator(),
+        Arc::new(StaticArtifacts {
+            files: BTreeMap::from([("artifact-0.txt".to_string(), "status OK".to_string())]),
+        }),
+        dir.path().join("handoffs-tool-unreported"),
+    )?;
+    let unreported_report = unreported_runner.run("inspect project vA", HostConstraints::new())?;
+    assert_eq!(unreported_report.stop, CollaborationStop::Accepted);
+    print_report(
+        "10. unreported tool_calls cannot be caught by self-report policy (host must govern dispatch)",
+        &unreported_report,
+        unreported_runner.handoffs().all()?.len(),
     );
 
     println!("Collaboration template demo complete (simulated metrics).");

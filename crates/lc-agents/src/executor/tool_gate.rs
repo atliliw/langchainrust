@@ -212,6 +212,12 @@ pub(crate) struct ToolGate {
     tool_governor: Option<Arc<dyn ToolGovernor>>,
     /// Authenticated principal forwarded to the tool governor.
     governance_principal: Option<Principal>,
+    /// Loop iteration used to derive stable anonymous tool-call identifiers
+    /// (stable across pause/resume/restart for the same planned call, distinct
+    /// for calls in different iterations).
+    anonymous_iteration: usize,
+    /// Position of this call inside a parallel action batch.
+    anonymous_action_index: usize,
 }
 
 impl ToolGate {
@@ -251,6 +257,27 @@ impl ToolGate {
         self.tool_governor = governor;
         self.governance_principal = principal;
         self
+    }
+
+    /// Sets the loop iteration used for stable anonymous tool-call identifiers.
+    pub(crate) fn with_iteration(mut self, iteration: usize) -> Self {
+        self.anonymous_iteration = iteration;
+        self
+    }
+
+    /// Sets the position of this call inside a parallel action batch.
+    pub(crate) fn with_action_index(mut self, index: usize) -> Self {
+        self.anonymous_action_index = index;
+        self
+    }
+
+    fn anonymous_tool_call_id(&self, arguments: &serde_json::Value) -> String {
+        format!(
+            "anon-{}-i{}-a{}",
+            crate::governance::arguments_digest(arguments),
+            self.anonymous_iteration,
+            self.anonymous_action_index
+        )
     }
 
     /// Attaches the durable journal for approval-decision recording.
@@ -308,6 +335,8 @@ impl ToolGate {
             durable_fence: 0,
             tool_governor: None,
             governance_principal: None,
+            anonymous_iteration: 0,
+            anonymous_action_index: 0,
         }
     }
 
@@ -427,9 +456,12 @@ impl ToolGate {
         let mut modifications = 0;
         loop {
             let decision = self.approve_once(handler, tool_ctx).await?;
-            // Record every round: a rewrite is part of the audit trail, and the
-            // final Allow/Deny is bound to the final arguments.
-            self.record_approval(root_run, tool_ctx, &decision).await?;
+            // Rewrites are part of the audit trail. The final Allow/Deny is
+            // recorded by the caller once governance has accepted the final
+            // dispatch, so a governance Deny/Pause does not journal an Allow.
+            if matches!(decision, ApprovalDecision::Modify { .. }) {
+                self.record_approval(root_run, tool_ctx, &decision).await?;
+            }
             match decision {
                 ApprovalDecision::Modify { arguments, note } => {
                     log::info!(
@@ -458,6 +490,20 @@ impl ToolGate {
         }
     }
 
+    fn governance_run_id(&self, root_run: &RunTree, resume: Option<&ResumeCtx<'_>>) -> String {
+        self.durable_run_id
+            .clone()
+            .or_else(|| {
+                resume.and_then(|ctx| {
+                    ctx.pending
+                        .run_id
+                        .clone()
+                        .or_else(|| ctx.pending.trace_id.clone())
+                })
+            })
+            .unwrap_or_else(|| super::agent_loop::current_run_id(root_run))
+    }
+
     /// Runs one tool through the full chain. Returns a `ToolOutcome` so the caller
     /// can distinguish an approval `Deny` from a normal observation.
     pub(crate) async fn execute_one(
@@ -476,6 +522,68 @@ impl ToolGate {
         // is the single choke point, so both the sequential and parallel invoke
         // paths inherit it.
         if action.server_executed {
+            let arguments = match &action.tool_input {
+                ToolInput::String { value: s } => serde_json::from_str::<serde_json::Value>(s)
+                    .unwrap_or(serde_json::Value::String(s.clone())),
+                ToolInput::Object { value: v } => v.clone(),
+            };
+            if let Some(policy) = &self.policy {
+                if let Err(error) = policy.check(&action.tool) {
+                    return Err(error);
+                }
+            }
+            if let Some(governor) = &self.tool_governor {
+                let explicit_id = action.tool_call_id.as_deref().filter(|id| !id.is_empty());
+                let stable_id = explicit_id
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.anonymous_tool_call_id(&arguments));
+                let request = ToolGovernanceRequest {
+                    run_id: self.governance_run_id(root_run, resume),
+                    tool: action.tool.clone(),
+                    tool_call_id: stable_id,
+                    arguments,
+                    resuming: pre_decided.is_some() || resume.is_some(),
+                    principal: self.governance_principal.clone(),
+                    operation_id: None,
+                    iteration: self.anonymous_iteration,
+                    action_index: self.anonymous_action_index,
+                };
+                let decision = crate::governance::scope_tool_governance(
+                    Some(Arc::clone(governor)),
+                    self.governance_principal.clone(),
+                    governor.authorize(&request),
+                )
+                .await;
+                match decision {
+                    Ok(ToolGovernanceDecision::Allow) => {}
+                    Ok(ToolGovernanceDecision::Deny { reason }) => {
+                        return Ok(ToolOutcome::Denied { reason });
+                    }
+                    Ok(ToolGovernanceDecision::Pause { reason }) => {
+                        return Err(AgentError::Resume(format!(
+                            "tool '{}' paused by governance: {reason}",
+                            request.tool
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(AgentError::Resume(format!(
+                            "tool '{}' governance check failed: {error}",
+                            request.tool
+                        )));
+                    }
+                }
+                // A provider-executed tool already ran before local dispatch;
+                // a local Allow cannot undo that side effect. Fail closed unless
+                // the governor/host explicitly opts in.
+                if !governor.allows_server_executed() {
+                    return Ok(ToolOutcome::Denied {
+                        reason: format!(
+                            "provider-executed (server_executed) tool '{}' bypasses local dispatch governance; disable the provider builtin tool or configure allow_server_executed on the governor",
+                            request.tool
+                        ),
+                    });
+                }
+            }
             return Ok(ToolOutcome::Done {
                 observation: server_executed_observation(action),
                 executed: true,
@@ -539,8 +647,9 @@ impl ToolGate {
         // 2. Approval gate (§4.2) + cross-process resume. Deny is the only path that
         //    yields `ToolOutcome::Denied`.
         let mut resume_token = None;
+        let mut pending_approval_record: Option<ApprovalDecision> = None;
         let deny_reason = if let Some(pre) = pre_decided {
-            self.record_approval(root_run, &tool_ctx, &pre).await?;
+            pending_approval_record = Some(pre.clone());
             apply_approval_decision(pre, &mut tool_ctx)
         } else if let Some(handler) = &self.approval {
             if let Some(ctx) = resume {
@@ -560,6 +669,7 @@ impl ToolGate {
             let decision = self
                 .approve_with_reapproval(root_run, handler, &mut tool_ctx)
                 .await?;
+            pending_approval_record = Some(decision.clone());
             apply_approval_decision(decision, &mut tool_ctx)
         } else {
             None
@@ -572,8 +682,19 @@ impl ToolGate {
         // store so resume can re-attempt the step (stage-G G2 fixes the old
         // clear-before-execute that dropped it entirely in a crash).
         if let Some(reason) = deny_reason {
+            if let Some(decision) = pending_approval_record.take() {
+                self.record_approval(root_run, &tool_ctx, &decision).await?;
+            }
             Self::clear_resume(resume, resume_token.as_ref()).await;
             return Ok(ToolOutcome::Denied { reason });
+        }
+        // Without host governance the approval decision can be journaled now,
+        // exactly as before. With governance attached, wait for its Allow so a
+        // Deny/Pause never leaves a recorded Allow behind.
+        if self.tool_governor.is_none() {
+            if let Some(decision) = pending_approval_record.take() {
+                self.record_approval(root_run, &tool_ctx, &decision).await?;
+            }
         }
 
         // 3. Resolve the FINAL tool by the (possibly hook-modified) name.
@@ -682,31 +803,28 @@ impl ToolGate {
         // observation; a pause aborts with `AgentError::Resume` and leaves the
         // approval checkpoint in place for re-authorization on resume.
         if let Some(governor) = &self.tool_governor {
-            let run_id = self
-                .durable_run_id
+            let stable_tool_call_id = explicit_tool_id
                 .clone()
-                .or_else(|| {
-                    resume.and_then(|ctx| {
-                        ctx.pending
-                            .run_id
-                            .clone()
-                            .or_else(|| ctx.pending.trace_id.clone())
-                    })
-                })
-                .unwrap_or_else(|| super::agent_loop::current_run_id(root_run));
+                .unwrap_or_else(|| self.anonymous_tool_call_id(&tool_ctx.arguments));
             let governance_request = ToolGovernanceRequest {
-                run_id,
+                run_id: self.governance_run_id(root_run, resume),
                 tool: tool_name.clone(),
-                tool_call_id: tool_ctx.tool_id.clone(),
+                tool_call_id: stable_tool_call_id,
                 arguments: tool_ctx.arguments.clone(),
                 resuming: resuming || resume.is_some(),
                 principal: self.governance_principal.clone(),
                 operation_id: reliable_call
                     .as_ref()
                     .map(|(_, context)| context.operation_id.clone()),
+                iteration: self.anonymous_iteration,
+                action_index: self.anonymous_action_index,
             };
             match governor.authorize(&governance_request).await {
-                Ok(ToolGovernanceDecision::Allow) => {}
+                Ok(ToolGovernanceDecision::Allow) => {
+                    if let Some(decision) = pending_approval_record.take() {
+                        self.record_approval(root_run, &tool_ctx, &decision).await?;
+                    }
+                }
                 Ok(ToolGovernanceDecision::Deny { reason }) => {
                     Self::clear_resume(resume, resume_token.as_ref()).await;
                     return Ok(ToolOutcome::Denied { reason });
@@ -773,13 +891,17 @@ impl ToolGate {
         let mut reliable_failure_definitely_not_executed = None;
         let result = if let Some((store, context)) = &reliable_call {
             let owner = uuid::Uuid::now_v7().to_string();
-            match execute_reliable(
-                tool.as_ref(),
-                context,
-                input_for_tool.clone(),
-                store.as_ref(),
-                &owner,
-                self.timeout,
+            match crate::governance::scope_tool_governance(
+                self.tool_governor.clone(),
+                self.governance_principal.clone(),
+                execute_reliable(
+                    tool.as_ref(),
+                    context,
+                    input_for_tool.clone(),
+                    store.as_ref(),
+                    &owner,
+                    self.timeout,
+                ),
             )
             .await
             {
@@ -878,11 +1000,15 @@ impl ToolGate {
                 }
             }
         } else {
-            run_tool_with_timeout(
-                tool,
-                &tool_ctx.tool_id,
-                input_for_tool.clone(),
-                self.timeout,
+            crate::governance::scope_tool_governance(
+                self.tool_governor.clone(),
+                self.governance_principal.clone(),
+                run_tool_with_timeout(
+                    tool,
+                    &tool_ctx.tool_id,
+                    input_for_tool.clone(),
+                    self.timeout,
+                ),
             )
             .await
         };
@@ -1062,7 +1188,7 @@ impl ToolGate {
         let shared_root = Arc::new(root_run.clone());
         let mut set: tokio::task::JoinSet<BatchJoinOutput> = tokio::task::JoinSet::new();
         for (idx, action) in actions[..run_len].iter().enumerate() {
-            let gate = self.clone();
+            let gate = self.clone().with_action_index(idx);
             let sem = sem.clone();
             let action = action.clone();
             let shared_root = shared_root.clone();
@@ -1581,5 +1707,212 @@ mod tests {
         let result = gate.execute_one(&reliable_action, &root, None, None).await;
         assert!(matches!(result, Err(AgentError::Resume(_))));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+    struct RecordingGovernor {
+        seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        deny: bool,
+    }
+
+    #[async_trait]
+    impl ToolGovernor for RecordingGovernor {
+        async fn authorize(
+            &self,
+            request: &ToolGovernanceRequest,
+        ) -> Result<ToolGovernanceDecision, String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.tool.clone(), request.tool_call_id.clone()));
+            if self.deny {
+                Ok(ToolGovernanceDecision::Deny {
+                    reason: "blocked by test governor".to_string(),
+                })
+            } else {
+                Ok(ToolGovernanceDecision::Allow)
+            }
+        }
+    }
+
+    fn governor_gate(governor: Arc<dyn ToolGovernor>, policy: Option<ToolPolicy>) -> ToolGate {
+        ToolGate::from_parts(
+            HashMap::new(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            policy,
+            None,
+            false,
+            false,
+            Some(Duration::from_secs(5)),
+            Arc::new(Semaphore::new(1)),
+            None,
+            false,
+            crate::durable::UnknownPolicy::default(),
+        )
+        .with_governance(
+            Some(governor),
+            Some(lc_core::identity::Principal::new("tenant-a", "alice")),
+        )
+    }
+
+    #[tokio::test]
+    async fn server_executed_actions_still_require_governor_allow() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let governor = Arc::new(RecordingGovernor {
+            seen: Arc::clone(&seen),
+            deny: true,
+        });
+        let gate = governor_gate(governor, None);
+        let mut exec = action("web_search");
+        exec.server_executed = true;
+        exec.tool_input = ToolInput::Object {
+            value: serde_json::json!({"result": "provider output"}),
+        };
+        let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
+        let outcome = gate.execute_one(&exec, &root, None, None).await.unwrap();
+        assert!(matches!(outcome, ToolOutcome::Denied { .. }), "{outcome:?}");
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "web_search");
+    }
+
+    struct AllowServerGovernor {
+        allow_server_executed: bool,
+    }
+
+    #[async_trait]
+    impl ToolGovernor for AllowServerGovernor {
+        fn allows_server_executed(&self) -> bool {
+            self.allow_server_executed
+        }
+        async fn authorize(
+            &self,
+            _request: &ToolGovernanceRequest,
+        ) -> Result<ToolGovernanceDecision, String> {
+            Ok(ToolGovernanceDecision::Allow)
+        }
+    }
+
+    #[tokio::test]
+    async fn server_executed_tools_fail_closed_without_opt_in() {
+        let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
+        let mut exec = action("web_search");
+        exec.server_executed = true;
+        exec.tool_input = ToolInput::Object {
+            value: serde_json::json!({"result": "provider output"}),
+        };
+
+        let gate = governor_gate(
+            Arc::new(AllowServerGovernor {
+                allow_server_executed: false,
+            }),
+            None,
+        );
+        let outcome = gate.execute_one(&exec, &root, None, None).await.unwrap();
+        match outcome {
+            ToolOutcome::Denied { reason } => {
+                assert!(reason.contains("server_executed") || reason.contains("provider-executed"));
+                assert!(reason.contains("disable") || reason.contains("allow_server_executed"));
+            }
+            other => panic!("expected fail-closed Denied, got {other:?}"),
+        }
+
+        let gate = governor_gate(
+            Arc::new(AllowServerGovernor {
+                allow_server_executed: true,
+            }),
+            None,
+        );
+        let outcome = gate.execute_one(&exec, &root, None, None).await.unwrap();
+        assert!(matches!(outcome, ToolOutcome::Done { executed: true, .. }));
+    }
+
+    #[tokio::test]
+    async fn governance_tool_call_id_is_stable_without_explicit_id() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let governor = Arc::new(RecordingGovernor {
+            seen: Arc::clone(&seen),
+            deny: true,
+        });
+        let gate = governor_gate(governor, None);
+        let mut exec = action("web_search");
+        exec.server_executed = true;
+        exec.tool_input = ToolInput::Object {
+            value: serde_json::json!({"query": "rust"}),
+        };
+        let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
+        // Same iteration + action index is the same planned call: stable id.
+        let _ = gate
+            .clone()
+            .with_iteration(1)
+            .execute_one(&exec, &root, None, None)
+            .await;
+        let _ = gate
+            .clone()
+            .with_iteration(1)
+            .execute_one(&exec, &root, None, None)
+            .await;
+        // A call in the next iteration is a different planned call and must
+        // not reuse the previous operation id/approval.
+        let _ = gate
+            .clone()
+            .with_iteration(2)
+            .execute_one(&exec, &root, None, None)
+            .await;
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].1.starts_with("anon-"), "{:?}", calls[0].1);
+        assert_eq!(calls[0].1, calls[1].1);
+        assert_ne!(calls[0].1, calls[2].1);
+        assert!(calls[0].1.contains("-i1-"), "{:?}", calls[0].1);
+        assert!(calls[2].1.contains("-i2-"), "{:?}", calls[2].1);
+    }
+    struct NoopAgent;
+
+    #[async_trait]
+    impl crate::BaseAgent for NoopAgent {
+        async fn plan(
+            &self,
+            _intermediate_steps: &[crate::AgentStep],
+            _inputs: &std::collections::HashMap<String, String>,
+            _config: Option<&lc_core::runnables::RunnableConfig>,
+        ) -> Result<crate::AgentOutput, crate::AgentError> {
+            Ok(crate::AgentOutput::Finish(crate::AgentFinish::new(
+                "done", "",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_tool_call_ids_are_unique_across_gates_from_one_executor() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let governor = Arc::new(RecordingGovernor {
+            seen: Arc::clone(&seen),
+            deny: true,
+        });
+        let executor = AgentExecutor::new(Arc::new(NoopAgent), vec![]).with_tool_governor(governor);
+        // A fresh executor/gate represents a restart: the same planned call
+        // (same iteration/index) stays stable for idempotent resume, while a
+        // call in a later iteration gets a distinct operation id even with
+        // identical arguments, so consumed approvals are never reused.
+        let gate_a = ToolGate::from_executor(&executor).with_iteration(0);
+        let gate_b = ToolGate::from_executor(&executor).with_iteration(0);
+        let gate_next = ToolGate::from_executor(&executor).with_iteration(1);
+        let mut exec = action("web_search");
+        exec.server_executed = true;
+        exec.tool_input = ToolInput::Object {
+            value: serde_json::json!({"query": "rust"}),
+        };
+        let root = RunTree::new("root", RunType::Chain, serde_json::json!({}));
+        let _ = gate_a.execute_one(&exec, &root, None, None).await;
+        let _ = gate_b.execute_one(&exec, &root, None, None).await;
+        let _ = gate_next.execute_one(&exec, &root, None, None).await;
+        let calls = seen.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].1, calls[1].1);
+        assert_ne!(calls[0].1, calls[2].1);
+        assert!(calls[0].1.starts_with("anon-"));
+        assert!(calls[2].1.starts_with("anon-"));
     }
 }

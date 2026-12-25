@@ -287,34 +287,52 @@ impl Spend {
     /// Adds one step that must report all three dimensions; a missing value
     /// marks that dimension unknown (while known values still accumulate and
     /// remain subject to budget checks).
-    fn add(&mut self, cost: Option<f64>, tokens: Option<u64>, duration: Option<u64>) {
+    fn add(
+        &mut self,
+        cost: Option<f64>,
+        tokens: Option<u64>,
+        duration: Option<u64>,
+    ) -> Result<(), CollaborationError> {
         self.cost_known = self.cost_known && cost.is_some();
-        if let Some(cost) = cost {
-            self.cost_usd += cost;
-        }
         self.tokens_known = self.tokens_known && tokens.is_some();
-        if let Some(tokens) = tokens {
-            self.tokens += tokens;
-        }
         self.duration_known = self.duration_known && duration.is_some();
-        if let Some(duration) = duration {
-            self.duration_ms += duration;
-        }
+        self.add_optional(cost, tokens, duration)
     }
 
     /// Adds optional usage reported by an evaluator. Only reported values are
     /// added; an unreported dimension does not turn an already-known
-    /// accumulated value into "unknown".
-    fn add_optional(&mut self, cost: Option<f64>, tokens: Option<u64>, duration: Option<u64>) {
+    /// accumulated value into "unknown". Rejects negative/non-finite cost and
+    /// token/duration overflow instead of saturating or wrapping.
+    fn add_optional(
+        &mut self,
+        cost: Option<f64>,
+        tokens: Option<u64>,
+        duration: Option<u64>,
+    ) -> Result<(), CollaborationError> {
         if let Some(cost) = cost {
+            if !cost.is_finite() || cost < 0.0 {
+                return Err(CollaborationError::InvalidUsage(format!(
+                    "cost_usd must be finite and non-negative, got {cost}"
+                )));
+            }
             self.cost_usd += cost;
+            if !self.cost_usd.is_finite() {
+                return Err(CollaborationError::InvalidUsage(
+                    "accumulated cost_usd overflowed".to_string(),
+                ));
+            }
         }
         if let Some(tokens) = tokens {
-            self.tokens += tokens;
+            self.tokens = self.tokens.checked_add(tokens).ok_or_else(|| {
+                CollaborationError::InvalidUsage("accumulated tokens overflowed".to_string())
+            })?;
         }
         if let Some(duration) = duration {
-            self.duration_ms += duration;
+            self.duration_ms = self.duration_ms.checked_add(duration).ok_or_else(|| {
+                CollaborationError::InvalidUsage("accumulated duration_ms overflowed".to_string())
+            })?;
         }
+        Ok(())
     }
 
     /// Dimensions for which at least one step left usage unreported.
@@ -413,11 +431,14 @@ pub struct ExecutionOutcome {
     /// Produced artifacts.
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
-    /// Tools actually invoked by the executor during this revision.
+    /// Tools the executor reports as invoked during this revision.
     ///
     /// The runner checks these against `plan.allowed_tools`; using any tool
     /// outside the allowed list rejects the revision with
-    /// [`CollaborationStop::ToolPolicyViolation`].
+    /// [`CollaborationStop::ToolPolicyViolation`]. This is self-reported:
+    /// enforcement is only as complete as the executor's reporting, so hosts
+    /// requiring hard guarantees must also enforce tool dispatch through the
+    /// runtime `ToolGovernor`/`ApprovalHandler`.
     #[serde(default)]
     pub tool_calls: Vec<String>,
     /// Executor's own success claim (never trusted on its own).
@@ -662,6 +683,21 @@ impl Evaluator for RuleEvaluator {
                 reason: Some(error.clone()),
             });
             report.feedback.push(error.clone());
+            report.accepted = false;
+        }
+        if input.acceptance.is_empty()
+            && input.artifacts.is_empty()
+            && input.artifact_errors.is_empty()
+        {
+            // With no acceptance criteria, an empty submission has nothing to
+            // evaluate: require at least one artifact instead of accepting an
+            // empty result implicitly.
+            report.checks.push(CheckResult {
+                criterion_id: "artifacts".to_string(),
+                passed: false,
+                reason: Some("no artifacts submitted".to_string()),
+            });
+            report.feedback.push("no artifacts submitted".to_string());
             report.accepted = false;
         }
         for criterion in &input.acceptance {
@@ -1008,6 +1044,9 @@ pub struct CollaborationReport {
     /// Plan change request, when `stop` is `PlanChangeRequiresHost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_change_request: Option<PlanChangeRequest>,
+    /// Explicit caveats (for example an accepted result that exceeded budget).
+    #[serde(default)]
+    pub caveats: Vec<String>,
 }
 
 impl CollaborationReport {
@@ -1038,6 +1077,9 @@ pub enum CollaborationError {
     /// Handoff file store failed.
     #[error("handoff store failed: {0}")]
     Handoff(String),
+    /// Usage reported by a role is invalid (negative/non-finite cost or overflow).
+    #[error("invalid usage: {0}")]
+    InvalidUsage(String),
 }
 
 fn merge_plan(
@@ -1109,6 +1151,127 @@ fn tool_policy_errors(plan: &Plan, outcome: &ExecutionOutcome) -> Vec<String> {
         .filter(|tool| !plan.allowed_tools.contains(tool))
         .map(|tool| format!("tool '{tool}' is not in the plan's allowed tools"))
         .collect()
+}
+
+fn required_checks_passed_and_total(plan: &Plan, evaluation: &EvaluationReport) -> (usize, usize) {
+    let required: Vec<&str> = plan
+        .acceptance
+        .iter()
+        .filter(|criterion| criterion.required)
+        .map(|criterion| criterion.id.as_str())
+        .collect();
+    let mut passed = 0usize;
+    for id in &required {
+        // Use the same last-check semantics as `enforce_required_checks`: if
+        // an evaluator reports the same criterion twice (passed then failed),
+        // the final verdict is the failing one.
+        if evaluation
+            .checks
+            .iter()
+            .rev()
+            .find(|check| check.criterion_id == *id)
+            .is_some_and(|check| check.passed)
+        {
+            passed += 1;
+        }
+    }
+    (passed, required.len())
+}
+
+/// Ensures every required plan criterion has an explicit passed check. A
+/// custom evaluator that silently omits a required criterion can never make
+/// the result accepted; missing required checks are recorded as failed checks
+/// and returned as feedback for the next revision.
+fn enforce_required_checks(plan: &Plan, evaluation: &mut EvaluationReport) -> bool {
+    let mut all_ok = true;
+    for criterion in plan
+        .acceptance
+        .iter()
+        .filter(|criterion| criterion.required)
+    {
+        let latest_check = evaluation
+            .checks
+            .iter()
+            .rev()
+            .find(|check| check.criterion_id == criterion.id);
+        match latest_check {
+            Some(check) if check.passed => {}
+            Some(_) => {
+                all_ok = false;
+                evaluation.feedback.push(format!(
+                    "required criterion '{}' did not pass",
+                    criterion.id
+                ));
+            }
+            None => {
+                all_ok = false;
+                evaluation.checks.push(CheckResult {
+                    criterion_id: criterion.id.clone(),
+                    passed: false,
+                    reason: Some("evaluator did not report this required check".to_string()),
+                });
+                evaluation.feedback.push(format!(
+                    "required criterion '{}' was not reported by the evaluator",
+                    criterion.id
+                ));
+            }
+        }
+    }
+    if !all_ok {
+        evaluation.accepted = false;
+    }
+    all_ok
+}
+
+/// Ensures a custom evaluator's `accepted` flag cannot override artifact or
+/// tool-policy errors detected by the runner. Missing checks are appended and
+/// the report is forced to rejected so reports, metrics and stop reasons stay
+/// consistent.
+fn record_evaluation_failure(evaluation: &mut EvaluationReport, criterion_id: &str, error: &str) {
+    evaluation.accepted = false;
+    let already_recorded = evaluation.checks.iter().any(|check| {
+        check.criterion_id == criterion_id
+            && !check.passed
+            && check.reason.as_deref() == Some(error)
+    });
+    if !already_recorded {
+        evaluation.checks.push(CheckResult {
+            criterion_id: criterion_id.to_string(),
+            passed: false,
+            reason: Some(error.to_string()),
+        });
+    }
+    if !evaluation.feedback.iter().any(|item| item == error) {
+        evaluation.feedback.push(error.to_string());
+    }
+}
+
+fn enforce_evaluation_integrity(
+    evaluation: &mut EvaluationReport,
+    plan: &Plan,
+    outcome: &ExecutionOutcome,
+    artifact_errors: &[String],
+    tool_policy_errors: &[String],
+) {
+    for (criterion_id, errors) in [
+        ("tool_policy", tool_policy_errors),
+        ("artifacts", artifact_errors),
+    ] {
+        for error in errors {
+            record_evaluation_failure(evaluation, criterion_id, error);
+        }
+    }
+    // A custom evaluator may return accepted=true without inspecting the
+    // submission. When the plan has no acceptance criteria to check and the
+    // executor neither submitted an artifact nor claimed success, there is
+    // nothing to accept: force rejection so custom and rule evaluators agree.
+    if evaluation.accepted
+        && plan.acceptance.is_empty()
+        && outcome.artifacts.is_empty()
+        && !outcome.claimed_success
+    {
+        record_evaluation_failure(evaluation, "artifacts", "no artifacts submitted");
+    }
 }
 
 fn budget_exhausted(budget: &Budget, spend: &Spend) -> Option<String> {
@@ -1188,9 +1351,18 @@ pub struct PathMetrics {
 /// Comparison of single-agent and three-role paths on the same task.
 ///
 /// Cost/token/duration metrics use the same accounting on both sides: executor
-/// (or single-agent) usage plus any evaluator usage that was reported. Each
-/// dimension is `None` only when at least one contributing step left it
-/// unknown. `allowed_tools` is enforced on both paths.
+/// (or single-agent) usage plus any evaluator usage that was *reported*. A
+/// dimension is `None` only when a required executor/single-agent step left
+/// that dimension unreported; an evaluator that omits an optional dimension
+/// does not make the total unknown. `passed_checks`/`required_checks` count
+/// only required acceptance criteria (plus any artifact/tool-policy failures are
+/// reflected separately in `accepted`). A reported evaluator usage is added to
+/// the total, while a missing optional evaluator dimension never clears an
+/// already-known total. `allowed_tools` is enforced on both paths from the
+/// executor's self-reported `tool_calls` (a host that needs stronger
+/// enforcement must govern tool dispatch itself). Custom evaluators are
+/// validated against the plan: a required criterion without an explicit passed
+/// check makes the result rejected even if the evaluator reports `accepted`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathComparison {
     /// Metrics of the single-agent path.
@@ -1322,6 +1494,7 @@ impl CollaborationRunner {
             handoff_versions: Vec::new(),
             feedback: Vec::new(),
             plan_change_request: None,
+            caveats: Vec::new(),
         };
         let mut handoff = self.handoffs.append_plan(
             &plan,
@@ -1360,7 +1533,7 @@ impl CollaborationRunner {
                 .map_err(CollaborationError::Executor)?;
             report
                 .spend
-                .add(outcome.cost_usd, outcome.tokens, outcome.duration_ms);
+                .add(outcome.cost_usd, outcome.tokens, outcome.duration_ms)?;
             let (contents, artifact_errors) = self.load_artifacts(&outcome);
             let tool_policy_errors = tool_policy_errors(&plan, &outcome);
             let mut executor_notes = artifact_errors.clone();
@@ -1374,13 +1547,21 @@ impl CollaborationRunner {
                 executor_notes,
             )?;
             report.handoff_versions.push(handoff);
-            let evaluation = self.evaluate(
+            let mut evaluation = self.evaluate(
                 &plan,
                 &outcome,
                 &contents,
                 &artifact_errors,
                 &tool_policy_errors,
             )?;
+            enforce_evaluation_integrity(
+                &mut evaluation,
+                &plan,
+                &outcome,
+                &artifact_errors,
+                &tool_policy_errors,
+            );
+            enforce_required_checks(&plan, &mut evaluation);
             // Evaluator usage is optional and accounted identically in both
             // paths: reported values are added; unreported dimensions do not
             // invalidate known executor totals.
@@ -1388,33 +1569,8 @@ impl CollaborationRunner {
                 evaluation.cost_usd,
                 evaluation.tokens,
                 evaluation.duration_ms,
-            );
+            )?;
             let mut revision_handoffs = vec![handoff];
-
-            if let Some(request) = evaluation.plan_change_request.clone() {
-                handoff = self.handoffs.append(
-                    plan.version,
-                    Role::Evaluator,
-                    Role::Host,
-                    "plan change requested".to_string(),
-                    outcome.artifacts.clone(),
-                    vec![request.detail.clone()],
-                )?;
-                revision_handoffs.push(handoff);
-                report.handoff_versions.push(handoff);
-                report.revisions.push(RevisionRecord {
-                    revision,
-                    outcome,
-                    evaluation: Some(evaluation),
-                    artifact_errors,
-                    tool_policy_errors,
-                    handoff_versions: revision_handoffs,
-                });
-                report.stop = CollaborationStop::PlanChangeRequiresHost;
-                report.plan_change_request = Some(request);
-                report.feedback = vec!["plan change requires host confirmation".to_string()];
-                break;
-            }
 
             if !tool_policy_errors.is_empty() {
                 handoff = self.handoffs.append(
@@ -1443,6 +1599,31 @@ impl CollaborationRunner {
                 });
                 report.stop = CollaborationStop::ToolPolicyViolation;
                 report.feedback = feedback;
+                break;
+            }
+
+            if let Some(request) = evaluation.plan_change_request.clone() {
+                handoff = self.handoffs.append(
+                    plan.version,
+                    Role::Evaluator,
+                    Role::Host,
+                    "plan change requested".to_string(),
+                    outcome.artifacts.clone(),
+                    vec![request.detail.clone()],
+                )?;
+                revision_handoffs.push(handoff);
+                report.handoff_versions.push(handoff);
+                report.revisions.push(RevisionRecord {
+                    revision,
+                    outcome,
+                    evaluation: Some(evaluation),
+                    artifact_errors,
+                    tool_policy_errors,
+                    handoff_versions: revision_handoffs,
+                });
+                report.stop = CollaborationStop::PlanChangeRequiresHost;
+                report.plan_change_request = Some(request);
+                report.feedback = vec!["plan change requires host confirmation".to_string()];
                 break;
             }
 
@@ -1476,6 +1657,11 @@ impl CollaborationRunner {
                 handoff_versions: revision_handoffs,
             });
             if accepted {
+                if let Some(reason) = &stop_budget {
+                    report
+                        .caveats
+                        .push(format!("accepted result exceeded budget: {reason}"));
+                }
                 report.stop = CollaborationStop::Accepted;
                 break;
             }
@@ -1525,34 +1711,33 @@ impl CollaborationRunner {
         // quality is comparable.
         let (contents, artifact_errors) = self.load_artifacts(&outcome);
         let single_policy_errors = tool_policy_errors(&plan, &outcome);
-        let evaluation = self.evaluate(
+        let mut evaluation = self.evaluate(
             &plan,
             &outcome,
             &contents,
             &artifact_errors,
             &single_policy_errors,
         )?;
-        let passed_checks = evaluation
-            .checks
-            .iter()
-            .filter(|check| check.passed)
-            .count();
-        let required_checks = evaluation
-            .checks
-            .iter()
-            .filter(|check| {
-                check.criterion_id != "artifacts" && check.criterion_id != "tool_policy"
-            })
-            .count();
+        enforce_evaluation_integrity(
+            &mut evaluation,
+            &plan,
+            &outcome,
+            &artifact_errors,
+            &single_policy_errors,
+        );
+        enforce_required_checks(&plan, &mut evaluation);
+        let (required_passed, required_checks) =
+            required_checks_passed_and_total(&plan, &evaluation);
+        let passed_checks = required_passed;
         // Same accounting as the three-role path: executor/single usage plus
         // optional evaluator usage.
         let mut single_spend = Spend::default();
-        single_spend.add(outcome.cost_usd, outcome.tokens, outcome.duration_ms);
+        single_spend.add(outcome.cost_usd, outcome.tokens, outcome.duration_ms)?;
         single_spend.add_optional(
             evaluation.cost_usd,
             evaluation.tokens,
             evaluation.duration_ms,
-        );
+        )?;
         let single_metrics = PathMetrics {
             accepted: evaluation.accepted && single_policy_errors.is_empty(),
             passed_checks,
@@ -1578,17 +1763,8 @@ impl CollaborationRunner {
             .revisions
             .last()
             .and_then(|record| record.evaluation.as_ref());
-        let passed_three = last_evaluation.map_or(0, |report| {
-            report.checks.iter().filter(|check| check.passed).count()
-        });
-        let required_three = last_evaluation.map_or(0, |report| {
-            report
-                .checks
-                .iter()
-                .filter(|check| {
-                    check.criterion_id != "artifacts" && check.criterion_id != "tool_policy"
-                })
-                .count()
+        let (passed_three, required_three) = last_evaluation.map_or((0, 0), |report| {
+            required_checks_passed_and_total(&plan, report)
         });
         let three_metrics = PathMetrics {
             accepted: collaboration.accepted(),
@@ -2444,6 +2620,36 @@ mod tests {
         let report = runner.run("task", HostConstraints::new()).unwrap();
         assert_eq!(report.stop, CollaborationStop::ReworkLimitExceeded);
         assert!(!report.accepted());
+
+        // Even without claiming success, an empty submission with no criteria
+        // is rejected because RuleEvaluator requires at least one artifact.
+        struct SilentEmptyExecutor;
+        impl Executor for SilentEmptyExecutor {
+            fn execute(&self, _context: &ExecutionContext) -> Result<ExecutionOutcome, String> {
+                Ok(ExecutionOutcome::new("done"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(EmptyPlanner),
+            Arc::new(SilentEmptyExecutor),
+            rule_evaluator(),
+            Arc::new(MapSource {
+                files: BTreeMap::new(),
+            }),
+            dir.path().join("handoffs-empty"),
+        )
+        .unwrap();
+        let report = runner.run("task", HostConstraints::new()).unwrap();
+        assert_eq!(report.stop, CollaborationStop::ReworkLimitExceeded);
+        assert!(!report.accepted());
+        let evaluation = report.revisions[0].evaluation.as_ref().unwrap();
+        assert!(!evaluation.accepted);
+        assert!(evaluation.checks.iter().any(|check| {
+            check.criterion_id == "artifacts"
+                && !check.passed
+                && check.reason.as_deref() == Some("no artifacts submitted")
+        }));
     }
 
     #[test]
@@ -2586,5 +2792,434 @@ mod tests {
         versions.sort_unstable();
         assert_eq!(versions, (1..=8).collect::<Vec<_>>());
         assert_eq!(store.all().unwrap().len(), 8);
+    }
+
+    struct UsageExecutor {
+        cost: Option<f64>,
+        tokens: Option<u64>,
+        duration: Option<u64>,
+        tools: Vec<String>,
+    }
+
+    impl Executor for UsageExecutor {
+        fn execute(&self, context: &ExecutionContext) -> Result<ExecutionOutcome, String> {
+            let path = format!("artifact-{}.txt", context.revision);
+            let mut outcome = ExecutionOutcome::new("done")
+                .with_artifact(
+                    ArtifactRef::new("a-0", path).with_digest(artifact_digest("status OK")),
+                )
+                .with_claimed_success(true)
+                .with_tool_calls(self.tools.clone());
+            if let Some(cost) = self.cost {
+                outcome = outcome.with_cost_usd(cost);
+            }
+            if let Some(tokens) = self.tokens {
+                outcome = outcome.with_tokens(tokens);
+            }
+            if let Some(duration) = self.duration {
+                outcome = outcome.with_duration_ms(duration);
+            }
+            Ok(outcome)
+        }
+    }
+
+    fn usage_runner(
+        dir: &Path,
+        executor: UsageExecutor,
+        evaluator: Arc<dyn Evaluator>,
+    ) -> CollaborationRunner {
+        CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            Arc::new(executor),
+            evaluator,
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "status OK".to_string())]),
+            }),
+            dir.join("handoffs"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn invalid_usage_is_rejected_and_overflow_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_cost in [-1.0, f64::NAN, f64::INFINITY] {
+            let runner = usage_runner(
+                dir.path(),
+                UsageExecutor {
+                    cost: Some(bad_cost),
+                    tokens: None,
+                    duration: None,
+                    tools: vec!["write_file".to_string()],
+                },
+                rule_evaluator(),
+            );
+            let error = runner.run("task", HostConstraints::new()).unwrap_err();
+            assert!(
+                matches!(error, CollaborationError::InvalidUsage(_)),
+                "expected InvalidUsage for {bad_cost}, got {error:?}"
+            );
+        }
+        let mut spend = Spend::default();
+        spend.add_optional(None, Some(u64::MAX), None).unwrap();
+        let overflow = spend.add_optional(None, Some(1), None).unwrap_err();
+        assert!(matches!(overflow, CollaborationError::InvalidUsage(_)));
+        let mut spend = Spend::default();
+        spend.add_optional(None, None, Some(u64::MAX)).unwrap();
+        assert!(matches!(
+            spend.add_optional(None, None, Some(1)),
+            Err(CollaborationError::InvalidUsage(_))
+        ));
+    }
+
+    #[test]
+    fn accepted_over_budget_reports_caveat_and_optional_criterion_not_counted_required() {
+        struct OptionalPlanner;
+        impl Planner for OptionalPlanner {
+            fn plan(&self, input: &PlannerInput) -> Result<PlanDraft, String> {
+                let mut draft = PlanDraft::new(input.task.clone());
+                draft.acceptance.push(AcceptanceCriterion::new(
+                    "contains-ok",
+                    "artifact must contain OK",
+                ));
+                draft
+                    .acceptance
+                    .push(AcceptanceCriterion::new("optional-note", "optional").optional());
+                draft.allowed_tools = vec!["write_file".to_string()];
+                draft.budget = Budget::new().with_max_rework(2);
+                Ok(draft)
+            }
+        }
+        struct OptionalVerifier;
+        impl CriterionVerifier for OptionalVerifier {
+            fn verify(
+                &self,
+                input: &EvaluatorInput,
+                criterion: &AcceptanceCriterion,
+            ) -> CheckResult {
+                if criterion.id == "optional-note" {
+                    return CheckResult {
+                        criterion_id: criterion.id.clone(),
+                        passed: false,
+                        reason: Some("optional failed".to_string()),
+                    };
+                }
+                ContainsOk.verify(input, criterion)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(OptionalPlanner),
+            Arc::new(UsageExecutor {
+                cost: Some(2.0),
+                tokens: None,
+                duration: None,
+                tools: vec!["write_file".to_string()],
+            }),
+            Arc::new(RuleEvaluator::new("rule-v1", Arc::new(OptionalVerifier))),
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "status OK".to_string())]),
+            }),
+            dir.path().join("handoffs"),
+        )
+        .unwrap();
+        let constraints = HostConstraints::new().with_budget(Budget::new().with_max_cost_usd(1.0));
+        struct SingleOk;
+        impl SingleAgent for SingleOk {
+            fn run(
+                &self,
+                _task: &str,
+                _constraints: &HostConstraints,
+            ) -> Result<ExecutionOutcome, String> {
+                Ok(ExecutionOutcome::new("single")
+                    .with_artifact(ArtifactRef::new("a-0", "artifact-0.txt"))
+                    .with_claimed_success(true)
+                    .with_tool_call("write_file")
+                    .with_cost_usd(0.01))
+            }
+        }
+        let comparison = runner
+            .compare_with_single(&SingleOk, "task", constraints)
+            .unwrap();
+        assert!(comparison.three_role.accepted);
+        assert_eq!(comparison.three_role.required_checks, 1);
+        assert_eq!(comparison.three_role.passed_checks, 1);
+        assert_eq!(comparison.single.required_checks, 1);
+        assert_eq!(comparison.single.passed_checks, 1);
+        assert!(comparison
+            .collaboration
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("accepted result exceeded budget")));
+    }
+
+    #[test]
+    fn tool_policy_violation_takes_priority_over_plan_change_request() {
+        struct ChangeAsking;
+        impl Evaluator for ChangeAsking {
+            fn evaluate(&self, _input: &EvaluatorInput) -> Result<EvaluationReport, String> {
+                let mut report = EvaluationReport::new("change-asker", false);
+                report.plan_change_request = Some(PlanChangeRequest {
+                    requested_by: "change-asker".to_string(),
+                    detail: "change acceptance".to_string(),
+                });
+                Ok(report)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = usage_runner(
+            dir.path(),
+            UsageExecutor {
+                cost: Some(0.01),
+                tokens: None,
+                duration: None,
+                tools: vec!["shell".to_string()],
+            },
+            Arc::new(ChangeAsking),
+        );
+        let report = runner.run("task", HostConstraints::new()).unwrap();
+        assert_eq!(report.stop, CollaborationStop::ToolPolicyViolation);
+        assert!(report.plan_change_request.is_none());
+    }
+
+    #[test]
+    fn custom_evaluator_cannot_accept_past_artifact_or_tool_policy_errors() {
+        struct AlwaysAccept;
+        impl Evaluator for AlwaysAccept {
+            fn evaluate(&self, _input: &EvaluatorInput) -> Result<EvaluationReport, String> {
+                Ok(EvaluationReport::new("always-accept", true))
+            }
+        }
+        // Missing artifact: the custom evaluator returns accepted=true, but the
+        // runner must force rejection and record the artifact error.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            Arc::new(ScriptedExecutor::new(vec![])),
+            Arc::new(AlwaysAccept),
+            Arc::new(MapSource {
+                files: BTreeMap::new(),
+            }),
+            dir.path().join("handoffs-integrity"),
+        )
+        .unwrap();
+        let constraints = HostConstraints::new().with_budget(Budget::new().with_max_rework(0));
+        let report = runner.run("task", constraints).unwrap();
+        assert!(!report.accepted());
+        assert_eq!(report.stop, CollaborationStop::ReworkLimitExceeded);
+        let evaluation = report.revisions[0].evaluation.as_ref().unwrap();
+        assert!(!evaluation.accepted);
+        assert!(evaluation.checks.iter().any(|check| {
+            check.criterion_id == "artifacts" && !check.passed && check.reason.is_some()
+        }));
+        assert!(!evaluation.feedback.is_empty());
+
+        // Disallowed tool: the run stops as ToolPolicyViolation and the saved
+        // evaluation is rejected too.
+        struct DisallowedToolExecutor;
+        impl Executor for DisallowedToolExecutor {
+            fn execute(&self, _context: &ExecutionContext) -> Result<ExecutionOutcome, String> {
+                Ok(ExecutionOutcome::new("used shell")
+                    .with_artifact(ArtifactRef::new("artifact-0.txt", "out.txt"))
+                    .with_tool_calls(vec!["shell".to_string()]))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            Arc::new(DisallowedToolExecutor),
+            Arc::new(AlwaysAccept),
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "status OK".to_string())]),
+            }),
+            dir.path().join("handoffs-policy"),
+        )
+        .unwrap();
+        let constraints = HostConstraints::new().with_budget(Budget::new().with_max_rework(0));
+        let report = runner.run("task", constraints).unwrap();
+        assert_eq!(report.stop, CollaborationStop::ToolPolicyViolation);
+        assert!(!report.accepted());
+        let evaluation = report.revisions[0].evaluation.as_ref().unwrap();
+        assert!(!evaluation.accepted);
+        assert!(evaluation
+            .checks
+            .iter()
+            .any(|check| { check.criterion_id == "tool_policy" && !check.passed }));
+    }
+
+    #[test]
+    fn custom_evaluator_cannot_accept_empty_submission_without_success_claim() {
+        struct EmptyCriteriaPlanner;
+        impl Planner for EmptyCriteriaPlanner {
+            fn plan(&self, input: &PlannerInput) -> Result<PlanDraft, String> {
+                let mut draft = PlanDraft::new(input.task.clone());
+                draft.allowed_tools = vec!["write_file".to_string()];
+                draft.budget = Budget::new().with_max_rework(0);
+                Ok(draft)
+            }
+        }
+        struct AlwaysAccept;
+        impl Evaluator for AlwaysAccept {
+            fn evaluate(&self, _input: &EvaluatorInput) -> Result<EvaluationReport, String> {
+                Ok(EvaluationReport::new("always-accept", true))
+            }
+        }
+        struct SilentExecutor;
+        impl Executor for SilentExecutor {
+            fn execute(&self, _context: &ExecutionContext) -> Result<ExecutionOutcome, String> {
+                Ok(ExecutionOutcome::new("done"))
+            }
+        }
+
+        // No criteria, no artifacts, no success claim: a custom evaluator's
+        // accepted=true must not stand.
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(EmptyCriteriaPlanner),
+            Arc::new(SilentExecutor),
+            Arc::new(AlwaysAccept),
+            Arc::new(MapSource {
+                files: BTreeMap::new(),
+            }),
+            dir.path().join("handoffs-empty-custom"),
+        )
+        .unwrap();
+        let report = runner.run("task", HostConstraints::new()).unwrap();
+        assert!(!report.accepted());
+        assert_eq!(report.stop, CollaborationStop::ReworkLimitExceeded);
+        let evaluation = report.revisions[0].evaluation.as_ref().unwrap();
+        assert!(!evaluation.accepted);
+        assert!(evaluation.checks.iter().any(|check| {
+            check.criterion_id == "artifacts"
+                && !check.passed
+                && check.reason.as_deref() == Some("no artifacts submitted")
+        }));
+        assert!(evaluation
+            .feedback
+            .iter()
+            .any(|item| item == "no artifacts submitted"));
+
+        // With an artifact and no criteria the custom evaluator's acceptance
+        // still holds (also verifies the empty-submission guard is narrow).
+        struct ArtifactExecutor;
+        impl Executor for ArtifactExecutor {
+            fn execute(&self, _context: &ExecutionContext) -> Result<ExecutionOutcome, String> {
+                Ok(ExecutionOutcome::new("done")
+                    .with_artifact(ArtifactRef::new("a-0", "artifact-0.txt")))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(EmptyCriteriaPlanner),
+            Arc::new(ArtifactExecutor),
+            Arc::new(AlwaysAccept),
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "anything".to_string())]),
+            }),
+            dir.path().join("handoffs-empty-custom-artifact"),
+        )
+        .unwrap();
+        let report = runner.run("task", HostConstraints::new()).unwrap();
+        assert!(report.accepted());
+    }
+
+    #[test]
+    fn custom_evaluator_omitting_required_check_is_rejected() {
+        struct LazyEvaluator;
+        impl Evaluator for LazyEvaluator {
+            fn evaluate(&self, _input: &EvaluatorInput) -> Result<EvaluationReport, String> {
+                // Claims acceptance without reporting any checks.
+                Ok(EvaluationReport::new("lazy", true))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            Arc::new(ScriptedExecutor::new(vec!["status OK"])),
+            Arc::new(LazyEvaluator),
+            Arc::new(MapSource {
+                files: BTreeMap::from([("artifact-0.txt".to_string(), "status OK".to_string())]),
+            }),
+            dir.path().join("handoffs-lazy"),
+        )
+        .unwrap();
+        let constraints = HostConstraints::new().with_budget(Budget::new().with_max_rework(0));
+        let report = runner.run("task", constraints).unwrap();
+        assert!(!report.accepted());
+        assert_eq!(report.stop, CollaborationStop::ReworkLimitExceeded);
+        let evaluation = report.revisions[0].evaluation.as_ref().unwrap();
+        assert!(!evaluation.accepted);
+        assert!(evaluation.checks.iter().any(|check| {
+            check.criterion_id == "contains-ok"
+                && !check.passed
+                && check
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("did not report")
+        }));
+        assert!(report
+            .feedback
+            .iter()
+            .any(|feedback| feedback.contains("was not reported by the evaluator")));
+    }
+    #[test]
+    fn required_check_metrics_use_last_check_semantics() {
+        struct PassThenFailEvaluator;
+        impl Evaluator for PassThenFailEvaluator {
+            fn evaluate(&self, _input: &EvaluatorInput) -> Result<EvaluationReport, String> {
+                let mut report = EvaluationReport::new("pass-then-fail", true);
+                report.checks.push(CheckResult {
+                    criterion_id: "contains-ok".to_string(),
+                    passed: true,
+                    reason: None,
+                });
+                report.checks.push(CheckResult {
+                    criterion_id: "contains-ok".to_string(),
+                    passed: false,
+                    reason: Some("final assertion failed".to_string()),
+                });
+                Ok(report)
+            }
+        }
+        struct Single;
+        impl SingleAgent for Single {
+            fn run(
+                &self,
+                _task: &str,
+                _constraints: &HostConstraints,
+            ) -> Result<ExecutionOutcome, String> {
+                Ok(ExecutionOutcome::new("single")
+                    .with_artifact(
+                        ArtifactRef::new("single", "single.txt")
+                            .with_digest(artifact_digest("not good")),
+                    )
+                    .with_claimed_success(true)
+                    .with_tool_calls(Vec::new()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CollaborationRunner::new(
+            Arc::new(FixedPlanner),
+            Arc::new(ScriptedExecutor::new(vec!["status OK"])),
+            Arc::new(PassThenFailEvaluator),
+            Arc::new(MapSource {
+                files: BTreeMap::from([
+                    ("artifact-0.txt".to_string(), "status OK".to_string()),
+                    ("single.txt".to_string(), "not good".to_string()),
+                ]),
+            }),
+            dir.path().join("handoffs-last-check"),
+        )
+        .unwrap();
+        let comparison = runner
+            .compare_with_single(&Single, "task", HostConstraints::new())
+            .unwrap();
+        assert!(!comparison.single.accepted);
+        assert_eq!(comparison.single.passed_checks, 0);
+        assert_eq!(comparison.single.required_checks, 1);
+        assert!(!comparison.three_role.accepted);
+        assert_eq!(comparison.three_role.passed_checks, 0);
+        assert_eq!(comparison.three_role.required_checks, 1);
     }
 }

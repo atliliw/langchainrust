@@ -115,6 +115,27 @@ pub enum StoreError {
     CapacityExceeded(String),
 }
 
+/// Whether an existing task may be replaced by `update` on a workflow re-run.
+///
+/// The existing task must already be terminal (an active task is never
+/// overwritten by the same workflow id), and ownership must match exactly:
+/// owner and optional tenant id both equal. A legacy open task (no owner, no
+/// tenant) is claimable only by another tenant-less caller, so multi-tenant
+/// callers cannot take over legacy tasks without an explicit migration.
+fn claimable_for_rerun(existing: &A2ATask, update: &A2ATask) -> bool {
+    if !existing.status.is_terminal() {
+        return false;
+    }
+    match (&existing.owner, &update.owner) {
+        (Some(actual), Some(candidate)) => {
+            candidate == actual && existing.tenant_id == update.tenant_id
+        }
+        (None, Some(_)) => existing.tenant_id.is_none() && update.tenant_id.is_none(),
+        (None, None) => existing.tenant_id.is_none(),
+        (Some(_), None) => false,
+    }
+}
+
 /// Task persistence backend (P1-1).
 ///
 /// The four operations mirror the A2A `tasks/*` surface: create/update
@@ -142,22 +163,7 @@ pub trait TaskStore: Send + Sync {
     async fn upsert_claimed(&self, task_id: &str, update: StoredTask) -> Result<bool, StoreError> {
         match self.get(task_id).await? {
             Some(current) => {
-                let claimable = match &current.task.owner {
-                    // Owned: the re-run caller must be the same owner (and
-                    // tenant when the existing task is tenant-scoped).
-                    Some(actual) => {
-                        update.task.owner.as_deref() == Some(actual.as_str())
-                            && match &current.task.tenant_id {
-                                Some(tenant) => {
-                                    update.task.tenant_id.as_deref() == Some(tenant.as_str())
-                                }
-                                None => true,
-                            }
-                    }
-                    // Open task: any caller may re-run.
-                    None => current.task.tenant_id.is_none(),
-                };
-                if claimable {
+                if claimable_for_rerun(&current.task, &update.task) {
                     self.upsert(update).await?;
                     Ok(true)
                 } else {
@@ -169,6 +175,63 @@ pub trait TaskStore: Send + Sync {
                 Ok(true)
             }
         }
+    }
+
+    /// Atomically replace the stored task only when its current ownership
+    /// matches `expected_owner`/`expected_tenant` (used by administrator
+    /// ownership migration). Returns `false` when the task is missing or its
+    /// ownership changed concurrently.
+    async fn compare_and_update_ownership(
+        &self,
+        task_id: &str,
+        expected_owner: Option<&str>,
+        expected_tenant: Option<&str>,
+        update: StoredTask,
+    ) -> Result<bool, StoreError> {
+        match self.get(task_id).await? {
+            Some(current)
+                if current.task.owner.as_deref() == expected_owner
+                    && current.task.tenant_id.as_deref() == expected_tenant =>
+            {
+                self.upsert(update).await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Atomically migrates ownership of the latest stored snapshot.
+    ///
+    /// Unlike `get` + `upsert`, this only rewrites the owner/tenant on the
+    /// current record under the backend's write lock, so a concurrent
+    /// completion, artifact append or cancellation that landed after the
+    /// caller's read is preserved instead of being rolled back. The existing
+    /// ownership must still match `expected_owner`/`expected_tenant`; returns
+    /// `None` when the task is missing or ownership changed concurrently.
+    async fn migrate_task_owner(
+        &self,
+        task_id: &str,
+        expected_owner: Option<&str>,
+        expected_tenant: Option<&str>,
+        principal: &lc_core::Principal,
+    ) -> Result<Option<StoredTask>, StoreError> {
+        let Some(current) = self.get(task_id).await? else {
+            return Ok(None);
+        };
+        if current.task.owner.as_deref() != expected_owner
+            || current.task.tenant_id.as_deref() != expected_tenant
+        {
+            return Ok(None);
+        }
+        let mut updated = current;
+        updated.task = updated
+            .task
+            .clone()
+            .with_owner(principal.subject.clone())
+            .with_tenant_id(principal.tenant_id.clone());
+        updated.touch();
+        self.upsert(updated.clone()).await?;
+        Ok(Some(updated))
     }
 
     /// Fetch a task snapshot by id, or `None` if absent.
@@ -188,9 +251,17 @@ pub trait TaskStore: Send + Sync {
     /// 0.22.0 audit fix: this closes the check-then-act window where a
     /// handler read a task, validated its status, and wrote it back — a
     /// concurrent writer (e.g. `tasks/cancel` racing the chain completing)
-    /// could overwrite the other's terminal state in between. The default
-    /// implementation is a racy `get` + `upsert` fallback; backends that can
-    /// should override it with a truly atomic operation.
+    /// could overwrite the other's terminal state in between.
+    ///
+    /// # Concurrency contract
+    ///
+    /// The default implementation below is a **non-atomic** `get` + `upsert`
+    /// fallback kept only for simple single-writer/legacy stores. Any backend
+    /// that may serve concurrent workers (`tasks/cancel` vs completion,
+    /// concurrent continuations, multiple server instances) **must override
+    /// this method** with an atomic compare-and-update (the bundled
+    /// [`InMemoryTaskStore`] and [`FileTaskStore`] do). Leaving the default in
+    /// such a deployment reintroduces the check-then-act race.
     async fn compare_and_update(
         &self,
         task_id: &str,
@@ -312,20 +383,7 @@ impl TaskStore for InMemoryTaskStore {
         // our `get` and our `upsert` (F4 TOCTOU close — mirrors `caller_owns`).
         let mut guard = self.inner.write().await;
         let claimable = match guard.get(task_id) {
-            // Owned task: the re-run caller must be the same owner (and tenant).
-            Some(current) => match &current.task.owner {
-                Some(actual) => {
-                    update.task.owner.as_deref() == Some(actual.as_str())
-                        && match &current.task.tenant_id {
-                            Some(tenant) => {
-                                update.task.tenant_id.as_deref() == Some(tenant.as_str())
-                            }
-                            None => true,
-                        }
-                }
-                // Open task: only a tenant-less legacy task is claimable.
-                None => current.task.tenant_id.is_none(),
-            },
+            Some(current) => claimable_for_rerun(&current.task, &update.task),
             // Absent: freely create.
             None => true,
         };
@@ -334,6 +392,54 @@ impl TaskStore for InMemoryTaskStore {
         }
         self.insert_locked(&mut guard, update);
         Ok(true)
+    }
+
+    async fn compare_and_update_ownership(
+        &self,
+        task_id: &str,
+        expected_owner: Option<&str>,
+        expected_tenant: Option<&str>,
+        update: StoredTask,
+    ) -> Result<bool, StoreError> {
+        let mut guard = self.inner.write().await;
+        let Some(current) = guard.get(task_id) else {
+            return Ok(false);
+        };
+        if current.task.owner.as_deref() != expected_owner
+            || current.task.tenant_id.as_deref() != expected_tenant
+        {
+            return Ok(false);
+        }
+        self.insert_locked(&mut guard, update);
+        Ok(true)
+    }
+
+    async fn migrate_task_owner(
+        &self,
+        task_id: &str,
+        expected_owner: Option<&str>,
+        expected_tenant: Option<&str>,
+        principal: &lc_core::Principal,
+    ) -> Result<Option<StoredTask>, StoreError> {
+        let mut guard = self.inner.write().await;
+        let Some(current) = guard.get(task_id) else {
+            return Ok(None);
+        };
+        if current.task.owner.as_deref() != expected_owner
+            || current.task.tenant_id.as_deref() != expected_tenant
+        {
+            return Ok(None);
+        }
+        let mut updated = current.clone();
+        updated.task = updated
+            .task
+            .clone()
+            .with_owner(principal.subject.clone())
+            .with_tenant_id(principal.tenant_id.clone());
+        updated.touch();
+        let result = updated.clone();
+        self.insert_locked(&mut guard, updated);
+        Ok(Some(result))
     }
 
     async fn get(&self, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
@@ -664,18 +770,7 @@ impl TaskStore for FileTaskStore {
         let id = task_id.to_string();
         self.run_locked(task_id.to_string(), move |root| {
             let claimable = match read_snapshot(root, &id)? {
-                Some(current) => match &current.task.owner {
-                    Some(actual) => {
-                        update.task.owner.as_deref() == Some(actual.as_str())
-                            && match &current.task.tenant_id {
-                                Some(tenant) => {
-                                    update.task.tenant_id.as_deref() == Some(tenant.as_str())
-                                }
-                                None => true,
-                            }
-                    }
-                    None => current.task.tenant_id.is_none(),
-                },
+                Some(current) => claimable_for_rerun(&current.task, &update.task),
                 None => true,
             };
             if !claimable {
@@ -683,6 +778,61 @@ impl TaskStore for FileTaskStore {
             }
             write_snapshot(root, &id, &update)?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn compare_and_update_ownership(
+        &self,
+        task_id: &str,
+        expected_owner: Option<&str>,
+        expected_tenant: Option<&str>,
+        update: StoredTask,
+    ) -> Result<bool, StoreError> {
+        let id = task_id.to_string();
+        let expected_owner = expected_owner.map(str::to_string);
+        let expected_tenant = expected_tenant.map(str::to_string);
+        self.run_locked(task_id.to_string(), move |root| {
+            let Some(current) = read_snapshot(root, &id)? else {
+                return Ok(false);
+            };
+            if current.task.owner != expected_owner || current.task.tenant_id != expected_tenant {
+                return Ok(false);
+            }
+            write_snapshot(root, &id, &update)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn migrate_task_owner(
+        &self,
+        task_id: &str,
+        expected_owner: Option<&str>,
+        expected_tenant: Option<&str>,
+        principal: &lc_core::Principal,
+    ) -> Result<Option<StoredTask>, StoreError> {
+        let id = task_id.to_string();
+        let expected_owner = expected_owner.map(str::to_string);
+        let expected_tenant = expected_tenant.map(str::to_string);
+        let principal = principal.clone();
+        self.run_locked(task_id.to_string(), move |root| {
+            let Some(current) = read_snapshot(root, &id)? else {
+                return Ok(None);
+            };
+            if current.task.owner != expected_owner || current.task.tenant_id != expected_tenant {
+                return Ok(None);
+            }
+            let mut updated = current;
+            updated.task = updated
+                .task
+                .clone()
+                .with_owner(principal.subject.clone())
+                .with_tenant_id(principal.tenant_id.clone());
+            updated.touch();
+            let result = updated.clone();
+            write_snapshot(root, &id, &updated)?;
+            Ok(Some(result))
         })
         .await
     }
@@ -1079,11 +1229,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_claimed_allows_same_owner_rerun() {
+    async fn upsert_claimed_allows_same_owner_rerun_after_terminal() {
         let store = InMemoryTaskStore::new();
         store
             .upsert(StoredTask::new(
-                sample_task("t1", TaskStatus::Working).with_owner("a"),
+                sample_task("t1", TaskStatus::Completed).with_owner("a"),
             ))
             .await
             .unwrap();
@@ -1092,12 +1242,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upsert_claimed_rejects_active_same_owner_workflow_rerun() {
+        let store = InMemoryTaskStore::new();
+        store
+            .upsert(StoredTask::new(
+                sample_task("t1", TaskStatus::Working).with_owner("a"),
+            ))
+            .await
+            .unwrap();
+        let rerun = StoredTask::new(sample_task("t1", TaskStatus::Working).with_owner("a"));
+        assert!(!store.upsert_claimed("t1", rerun).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn upsert_claimed_rejects_different_owner() {
         // F4 TOCTOU: a competing tenant must not clobber the existing task.
         let store = InMemoryTaskStore::new();
         store
             .upsert(StoredTask::new(
-                sample_task("t1", TaskStatus::Working).with_owner("a"),
+                sample_task("t1", TaskStatus::Completed).with_owner("a"),
             ))
             .await
             .unwrap();
@@ -1118,15 +1281,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upsert_claimed_open_task_claimable_by_anyone() {
-        // A task with no owner is open to any caller (mirrors `caller_owns`).
+    async fn upsert_claimed_requires_exact_tenant_and_blocks_legacy_takeover() {
         let store = InMemoryTaskStore::new();
+        let legacy = StoredTask::new(sample_task("t1", TaskStatus::Completed).with_owner("a"));
+        store.upsert(legacy).await.unwrap();
+        // A tenant-bound caller must not claim a legacy tenant-less task.
+        let tenant_caller = StoredTask::new(
+            sample_task("t1", TaskStatus::Working)
+                .with_owner("a")
+                .with_tenant_id("tenant-a"),
+        );
+        assert!(!store.upsert_claimed("t1", tenant_caller).await.unwrap());
+
+        // Same owner, wrong tenant on a tenant-scoped task is rejected.
         store
-            .upsert(StoredTask::new(sample_task("t1", TaskStatus::Working)))
+            .upsert(StoredTask::new(
+                sample_task("t2", TaskStatus::Completed)
+                    .with_owner("a")
+                    .with_tenant_id("tenant-a"),
+            ))
             .await
             .unwrap();
-        let c = StoredTask::new(sample_task("t1", TaskStatus::Working).with_owner("c"));
-        assert!(store.upsert_claimed("t1", c).await.unwrap());
+        let wrong_tenant = StoredTask::new(
+            sample_task("t2", TaskStatus::Working)
+                .with_owner("a")
+                .with_tenant_id("tenant-b"),
+        );
+        assert!(!store.upsert_claimed("t2", wrong_tenant).await.unwrap());
+        let same_tenant = StoredTask::new(
+            sample_task("t2", TaskStatus::Working)
+                .with_owner("a")
+                .with_tenant_id("tenant-a"),
+        );
+        assert!(store.upsert_claimed("t2", same_tenant).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn upsert_claimed_open_task_claimable_only_by_tenant_less_caller() {
+        // A legacy open task is open only to legacy (tenant-less) callers; a
+        // tenant-bound caller needs an explicit migration.
+        let store = InMemoryTaskStore::new();
+        store
+            .upsert(StoredTask::new(sample_task("t1", TaskStatus::Completed)))
+            .await
+            .unwrap();
+        let tenant_caller = StoredTask::new(
+            sample_task("t1", TaskStatus::Working)
+                .with_owner("c")
+                .with_tenant_id("tenant-a"),
+        );
+        assert!(!store.upsert_claimed("t1", tenant_caller).await.unwrap());
+        let legacy = StoredTask::new(sample_task("t1", TaskStatus::Working).with_owner("c"));
+        assert!(store.upsert_claimed("t1", legacy).await.unwrap());
         assert_eq!(
             store
                 .get("t1")

@@ -107,6 +107,8 @@ pub struct ApprovalContext {
     pub policy_version: String,
     /// Now (Unix ms).
     pub now_ms: u64,
+    /// Run that owns this operation, when the snapshot is bound to a run.
+    pub run_id: Option<String>,
 }
 
 /// Approval errors.
@@ -500,19 +502,28 @@ impl<S: ApprovalStore + ?Sized> DynamicApprovals<S> {
                 && record.operation_id == operation_id;
             let versions_match = record.resource_version == context.resource_version
                 && record.policy_version == context.policy_version;
+            let run_matches = match &record.run_id {
+                Some(expected) => context.run_id.as_deref() == Some(expected.as_str()),
+                None => true,
+            };
 
             if record.state == ApprovalState::Consumed {
+                // Validate the full binding before revealing whether the
+                // approval has expired, so a different tenant/subject or
+                // run/operation cannot probe the expiry state of an approval.
                 return match record.consumed_by_operation_id.as_deref() {
                     Some(same) if same == operation_id => {
                         // Replays are idempotent only for the exact binding that
                         // consumed the approval. A different tenant, subject,
-                        // argument digest, resource or version must never receive
-                        // the old success.
-                        if !identity_matches || !versions_match {
+                        // argument digest, resource, version or run must never
+                        // receive the old success.
+                        if !identity_matches || !versions_match || !run_matches {
                             Err(ApprovalError::Invalid(
-                                "consumed approval does not match tenant/subject/action/parameters/resource/version/policy/operation"
+                                "consumed approval does not match tenant/subject/action/parameters/resource/version/policy/run/operation"
                                     .to_string(),
                             ))
+                        } else if record.expires_at_ms <= context.now_ms {
+                            Err(ApprovalError::Expired(approval_id.to_string()))
                         } else {
                             Ok(record)
                         }
@@ -546,9 +557,9 @@ impl<S: ApprovalStore + ?Sized> DynamicApprovals<S> {
                     Err(error) => return Err(error),
                 }
             }
-            if !identity_matches {
+            if !identity_matches || !run_matches {
                 return Err(ApprovalError::Invalid(
-                    "approval does not match tenant/subject/action/parameters/resource/operation"
+                    "approval does not match tenant/subject/action/parameters/resource/run/operation"
                         .to_string(),
                 ));
             }
@@ -852,17 +863,6 @@ fn path_entry_exists(path: &Path) -> bool {
     // Treat the link itself as present so a later `canonicalize` failure is
     // rejected instead of silently treating the path as a fresh file.
     std::fs::symlink_metadata(path).is_ok()
-}
-
-fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
-    let mut current = Some(path);
-    while let Some(candidate) = current {
-        if path_entry_exists(candidate) {
-            return Some(candidate);
-        }
-        current = candidate.parent();
-    }
-    None
 }
 
 /// Resolves a path to a canonical absolute path, including nonexistent tails.
@@ -1218,6 +1218,7 @@ mod tests {
             resource_version: "v1".to_string(),
             policy_version: "p1".to_string(),
             now_ms: now,
+            run_id: Some("run-1".to_string()),
         }
     }
 
@@ -1281,6 +1282,70 @@ mod tests {
                 .await,
             Err(ApprovalError::Invalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn consumed_replay_checks_binding_and_run_before_expiry() {
+        let store = Arc::new(MemoryApprovalStore::new());
+        let approvals = DynamicApprovals::new(store);
+        approvals.request(snapshot("ap-run", 10_000)).await.unwrap();
+        approvals
+            .decide("ap-run", ApprovalVerdict::Allow, "approver", 100)
+            .await
+            .unwrap();
+        approvals
+            .authorize_operation("ap-run", "op-1", &context(200))
+            .await
+            .unwrap();
+
+        // Wrong run after expiry must be rejected as invalid, not reveal expiry.
+        let mut wrong_run_expired = context(20_000);
+        wrong_run_expired.run_id = Some("run-2".to_string());
+        assert!(matches!(
+            approvals
+                .authorize_operation("ap-run", "op-1", &wrong_run_expired)
+                .await,
+            Err(ApprovalError::Invalid(_))
+        ));
+        // Missing run id also does not match a run-bound snapshot.
+        let mut missing_run = context(20_000);
+        missing_run.run_id = None;
+        assert!(matches!(
+            approvals
+                .authorize_operation("ap-run", "op-1", &missing_run)
+                .await,
+            Err(ApprovalError::Invalid(_))
+        ));
+        // Exact same binding now expired is idempotently rejected as expired.
+        assert!(matches!(
+            approvals
+                .authorize_operation("ap-run", "op-1", &context(20_000))
+                .await,
+            Err(ApprovalError::Expired(_))
+        ));
+
+        // First consumption also enforces run binding and leaves the snapshot
+        // unconsumed on mismatch.
+        approvals
+            .request(snapshot("ap-run-2", 10_000))
+            .await
+            .unwrap();
+        approvals
+            .decide("ap-run-2", ApprovalVerdict::Allow, "approver", 100)
+            .await
+            .unwrap();
+        let mut wrong_run = context(200);
+        wrong_run.run_id = Some("run-2".to_string());
+        assert!(matches!(
+            approvals
+                .authorize_operation("ap-run-2", "op-1", &wrong_run)
+                .await,
+            Err(ApprovalError::Invalid(_))
+        ));
+        assert_eq!(
+            approvals.get("ap-run-2").await.unwrap().unwrap().state,
+            ApprovalState::Approved
+        );
     }
 
     #[tokio::test]
@@ -1786,5 +1851,62 @@ mod tests {
             message.contains("ap-corrupt.json"),
             "unexpected error: {message}"
         );
+    }
+    #[tokio::test]
+    async fn consumed_approval_replay_rejects_after_expiry() {
+        use std::sync::Arc;
+        let store = Arc::new(MemoryApprovalStore::new());
+        let approvals = DynamicApprovals::new(Arc::clone(&store));
+        let now = 1_000u64;
+        approvals
+            .request(ApprovalSnapshot {
+                approval_id: "ap-exp-irrelevant".to_string(),
+                tenant: "t".to_string(),
+                subject: "u".to_string(),
+                run_id: None,
+                action: "a".to_string(),
+                params_hash: "h".to_string(),
+                resource_id: "r".to_string(),
+                resource_version: "v1".to_string(),
+                policy_version: "p1".to_string(),
+                operation_id: "op-1".to_string(),
+                expires_at_ms: now + 100,
+                state: ApprovalState::Pending,
+                verdict: None,
+                decided_by: None,
+                consumed_by_operation_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        approvals
+            .decide("ap-exp-irrelevant", ApprovalVerdict::Allow, "u", now)
+            .await
+            .unwrap();
+        let context = ApprovalContext {
+            tenant: "t".to_string(),
+            subject: "u".to_string(),
+            action: "a".to_string(),
+            params_hash: "h".to_string(),
+            resource_id: "r".to_string(),
+            resource_version: "v1".to_string(),
+            policy_version: "p1".to_string(),
+            now_ms: now + 50,
+            run_id: None,
+        };
+        approvals
+            .authorize_operation("ap-exp-irrelevant", "op-1", &context)
+            .await
+            .unwrap();
+        let mut late = context.clone();
+        late.now_ms = now + 200;
+        assert!(matches!(
+            approvals
+                .authorize_operation("ap-exp-irrelevant", "op-1", &late)
+                .await,
+            Err(ApprovalError::Expired(_))
+        ));
     }
 }

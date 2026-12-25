@@ -50,7 +50,8 @@ pub mod verifier;
 pub use eval_sets::{
     calibrate_judge, calibrate_judge_from_file, parse_human_annotations_jsonl,
     read_human_annotations, EvaluationSplit, HumanAnnotation, JudgeCalibrationReport,
-    SplitReliabilityPlan, SplitReliabilityReport, SplitReliabilityRunner, SplitTask,
+    SplitReliabilityError, SplitReliabilityPlan, SplitReliabilityReport, SplitReliabilityRunner,
+    SplitTask,
 };
 pub use judge_reliability::{
     cohen_kappa, order_swap_consistent, reliability_report, same_family, ReliabilityReport,

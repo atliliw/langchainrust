@@ -21,8 +21,15 @@
 //! - call count and cumulative tokens before each call; cumulative tokens are
 //!   updated from provider-reported usage (prompt + completion tokens);
 //! - request output cap via provider config `max_tokens`;
-//! - timeout around complete and around stream consumption;
-//! - the stream path also counts usage and enforces the same token budget.
+//! - one timeout deadline around `complete`, and one shared deadline covering
+//!   both stream setup and stream consumption;
+//! - the stream path also counts usage and enforces the same token budget; a
+//!   stream error (transport error, timeout or budget violation) terminates
+//!   the stream instead of allowing further polls;
+//! - provider responses/streams that do not report token usage fail the
+//!   budget check explicitly instead of silently bypassing the token budget
+//!   (call count/timeout/request cap still apply);
+//! - calls are counted per attempted call, including timed-out/error attempts.
 //!
 //! Cost source: provider-reported token usage. If both price variables are
 //! absent, cost is reported as **unknown**. Estimates are marked as estimates;
@@ -61,22 +68,45 @@ struct UsageCounters {
     calls: AtomicU64,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
+    /// Tokens reported only as `total_tokens` (no input/output split). Counted
+    /// toward the token budget but never attributed to input or output prices.
+    total_only_tokens: AtomicU64,
 }
 
 impl UsageCounters {
     fn total_tokens(&self) -> u64 {
-        self.input_tokens.load(Ordering::SeqCst) + self.output_tokens.load(Ordering::SeqCst)
+        self.input_tokens.load(Ordering::SeqCst)
+            + self.output_tokens.load(Ordering::SeqCst)
+            + self.total_only_tokens.load(Ordering::SeqCst)
     }
 }
 
-fn split_usage(usage: &TokenUsage) -> (u64, u64) {
+fn split_usage(usage: &TokenUsage) -> (u64, u64, u64) {
     let input = usage.prompt_tokens as u64;
     let output = usage.completion_tokens as u64;
     if input == 0 && output == 0 {
-        (0, usage.total_tokens as u64)
+        (0, 0, usage.total_tokens as u64)
     } else {
-        (input, output)
+        (input, output, 0)
     }
+}
+
+/// Estimates cost from provider-reported input/output tokens. Returns `None`
+/// when prices are missing or when the provider only reported `total_tokens`
+/// (a split-based estimate would misattribute tokens to a single price).
+fn estimate_cost(
+    input_tokens: u64,
+    output_tokens: u64,
+    total_only_tokens: u64,
+    input_price: Option<f64>,
+    output_price: Option<f64>,
+) -> Option<f64> {
+    if total_only_tokens > 0 {
+        return None;
+    }
+    let input = input_price?;
+    let output = output_price?;
+    Some(input_tokens as f64 / 1_000_000.0 * input + output_tokens as f64 / 1_000_000.0 * output)
 }
 
 /// Wraps a real model backend with framework-controlled budgets.
@@ -120,13 +150,16 @@ impl BudgetedBackend {
     }
 
     fn record_usage(&self, usage: &TokenUsage) -> Result<(), String> {
-        let (input, output) = split_usage(usage);
+        let (input, output, total_only) = split_usage(usage);
         self.counters
             .input_tokens
             .fetch_add(input, Ordering::SeqCst);
         self.counters
             .output_tokens
             .fetch_add(output, Ordering::SeqCst);
+        self.counters
+            .total_only_tokens
+            .fetch_add(total_only, Ordering::SeqCst);
         let total = self.counters.total_tokens();
         if total > self.budget.max_tokens {
             return Err(format!(
@@ -146,6 +179,12 @@ impl ChatBackend for BudgetedBackend {
 
     async fn complete(&self, messages: Vec<Message>) -> Result<LLMResult, String> {
         self.start_call()?;
+        if self.budget.timeout > Duration::from_millis(MAX_DEMO_TIMEOUT_MS) {
+            return Err(format!(
+                "timeout {}ms exceeds maximum {MAX_DEMO_TIMEOUT_MS}ms",
+                self.budget.timeout.as_millis()
+            ));
+        }
         let result = tokio::time::timeout(self.budget.timeout, self.inner.complete(messages))
             .await
             .map_err(|_| {
@@ -154,8 +193,14 @@ impl ChatBackend for BudgetedBackend {
                     self.budget.timeout.as_millis()
                 )
             })??;
-        if let Some(usage) = &result.token_usage {
-            self.record_usage(usage)?;
+        match &result.token_usage {
+            Some(usage) => self.record_usage(usage)?,
+            None => {
+                return Err(
+                    "provider did not report token usage; token budget cannot be verified"
+                        .to_string(),
+                )
+            }
         }
         Ok(result)
     }
@@ -165,7 +210,23 @@ impl ChatBackend for BudgetedBackend {
         messages: Vec<Message>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String> {
         self.start_call()?;
-        let inner = tokio::time::timeout(self.budget.timeout, self.inner.stream_chat(messages))
+        if self.budget.timeout > Duration::from_millis(MAX_DEMO_TIMEOUT_MS) {
+            return Err(format!(
+                "timeout {}ms exceeds maximum {MAX_DEMO_TIMEOUT_MS}ms",
+                self.budget.timeout.as_millis()
+            ));
+        }
+        // Setup and stream consumption share one deadline so the total wall
+        // clock is bounded by one timeout instead of two.
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.budget.timeout)
+            .ok_or_else(|| {
+                format!(
+                    "timeout {}ms overflows deadline",
+                    self.budget.timeout.as_millis()
+                )
+            })?;
+        let inner = tokio::time::timeout_at(deadline, self.inner.stream_chat(messages))
             .await
             .map_err(|_| {
                 format!(
@@ -173,32 +234,45 @@ impl ChatBackend for BudgetedBackend {
                     self.budget.timeout.as_millis()
                 )
             })??;
-        let deadline = tokio::time::Instant::now() + self.budget.timeout;
         let counters = Arc::clone(&self.counters);
         let max_tokens = self.budget.max_tokens;
         let timeout_ms = self.budget.timeout.as_millis();
         let stream = futures_util::stream::unfold(
-            (inner, deadline, counters, false),
-            move |(mut stream, deadline, counters, done)| async move {
+            (inner, deadline, counters, false, false),
+            move |(mut stream, deadline, counters, done, saw_usage)| async move {
                 if done {
                     return None;
                 }
                 let item = match tokio::time::timeout_at(deadline, stream.next()).await {
                     Err(_) => {
                         let error = format!("model stream timed out after {timeout_ms}ms");
-                        return Some((Err(error), (stream, deadline, counters, true)));
+                        return Some((Err(error), (stream, deadline, counters, true, saw_usage)));
                     }
                     Ok(item) => item,
                 };
                 let next_done = item.is_none();
+                let mut next_saw_usage = saw_usage;
                 let result = match item {
-                    None => return None,
+                    None => {
+                        if !saw_usage {
+                            let error = "provider stream did not report token usage; token budget cannot be verified".to_string();
+                            return Some((
+                                Err(error),
+                                (stream, deadline, counters, true, saw_usage),
+                            ));
+                        }
+                        return None;
+                    }
                     Some(Err(error)) => Err(error),
                     Some(Ok(chunk)) => {
                         if let Some(usage) = &chunk.token_usage {
-                            let (input, output) = split_usage(usage);
+                            next_saw_usage = true;
+                            let (input, output, total_only) = split_usage(usage);
                             counters.input_tokens.fetch_add(input, Ordering::SeqCst);
                             counters.output_tokens.fetch_add(output, Ordering::SeqCst);
+                            counters
+                                .total_only_tokens
+                                .fetch_add(total_only, Ordering::SeqCst);
                             let total = counters.total_tokens();
                             if total > max_tokens {
                                 Err(format!("token budget exceeded: {total} > {max_tokens}"))
@@ -210,12 +284,21 @@ impl ChatBackend for BudgetedBackend {
                         }
                     }
                 };
-                Some((result, (stream, deadline, counters, next_done)))
+                // Any error chunk terminates the stream so callers cannot keep
+                // polling past a failed/timed-out/budget-violating item.
+                let stream_done = next_done || result.is_err();
+                Some((
+                    result,
+                    (stream, deadline, counters, stream_done, next_saw_usage),
+                ))
             },
         );
         Ok(Box::pin(stream))
     }
 }
+
+/// Upper bound for demo timeouts (24 hours) to keep deadline arithmetic safe.
+const MAX_DEMO_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 fn read_u64_env(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -252,7 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let request_max_tokens = read_u64_env("LC_DEMO_REQUEST_MAX_TOKENS", 256)
         .max(1)
         .min(max_tokens);
-    let timeout_ms = read_u64_env("LC_DEMO_TIMEOUT_MS", 30_000).max(1);
+    let timeout_ms = read_u64_env("LC_DEMO_TIMEOUT_MS", 30_000).clamp(1, MAX_DEMO_TIMEOUT_MS);
     let input_price = read_price_env("LC_DEMO_INPUT_PRICE_PER_M");
     let output_price = read_price_env("LC_DEMO_OUTPUT_PRICE_PER_M");
 
@@ -311,6 +394,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input_tokens = backend.counters.input_tokens.load(Ordering::SeqCst);
     let output_tokens = backend.counters.output_tokens.load(Ordering::SeqCst);
     let total_tokens = backend.counters.total_tokens();
+    let total_only_tokens = backend.counters.total_only_tokens.load(Ordering::SeqCst);
     println!("phase: {:?}", progress.phase);
     if let Some(error) = &progress.error {
         println!("error: {error}");
@@ -319,14 +403,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "usage: calls={calls}/{max_calls} input_tokens={input_tokens} output_tokens={output_tokens} total_tokens={total_tokens}/{max_tokens}"
     );
-    match (input_price, output_price) {
-        (Some(input), Some(output)) => {
-            let estimate = input_tokens as f64 / 1_000_000.0 * input
-                + output_tokens as f64 / 1_000_000.0 * output;
+    match (
+        estimate_cost(input_tokens, output_tokens, total_only_tokens, input_price, output_price),
+        input_price,
+        output_price,
+    ) {
+        (Some(estimate), _, _) => {
             println!(
                 "estimated cost (host prices, estimate only; vendor bill authoritative): ${estimate:.6}"
             );
         }
+        (None, Some(_), Some(_)) => println!(
+            "estimated cost: unknown (provider reported only total_tokens; input/output split unavailable)"
+        ),
         _ => println!("estimated cost: unknown"),
     }
 
@@ -447,6 +536,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_usage_is_rejected_instead_of_bypassing_the_token_budget() {
+        struct NoUsage;
+        #[async_trait]
+        impl ChatBackend for NoUsage {
+            fn ready(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn complete(&self, _messages: Vec<Message>) -> Result<LLMResult, String> {
+                Ok(LLMResult {
+                    content: "ok".to_string(),
+                    model: "mock".to_string(),
+                    token_usage: None,
+                    tool_calls: None,
+                    thinking_content: None,
+                    finish_reason: None,
+                })
+            }
+            async fn stream_chat(
+                &self,
+                _messages: Vec<Message>,
+            ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String>
+            {
+                Ok(Box::pin(futures_util::stream::iter(vec![Ok(
+                    StreamChunk {
+                        text: "ok".to_string(),
+                        ..StreamChunk::default()
+                    },
+                )])))
+            }
+        }
+        let backend = BudgetedBackend::new(Arc::new(NoUsage), budget(2, 100, 1000));
+        let error = backend.complete(vec![]).await.unwrap_err();
+        assert!(error.contains("did not report token usage"), "{error}");
+        let mut stream = backend.stream_chat(vec![]).await.unwrap();
+        let mut last = None;
+        while let Some(item) = stream.next().await {
+            last = Some(item);
+        }
+        assert!(
+            matches!(&last, Some(Err(error)) if error.contains("did not report token usage")),
+            "unexpected stream result: {last:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn call_count_budget_is_enforced() {
         let mock = Arc::new(MockBackend {
             usage: usage(1, 1),
@@ -519,5 +653,151 @@ mod tests {
             matches!(&second, Err(error) if error.contains("token budget exceeded")),
             "unexpected stream result: {second:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn total_only_usage_counts_toward_budget_but_cost_is_unknown() {
+        let total_only = TokenUsage {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 13,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+        };
+        let mock = Arc::new(MockBackend {
+            usage: total_only,
+            delay: Duration::ZERO,
+            stream_usage: None,
+        });
+        let backend = BudgetedBackend::new(mock.clone(), budget(1, 20, 1000));
+        assert!(backend.complete(vec![]).await.is_ok());
+        assert_eq!(backend.counters.input_tokens.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.counters.output_tokens.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            backend.counters.total_only_tokens.load(Ordering::SeqCst),
+            13
+        );
+        assert_eq!(backend.counters.total_tokens(), 13);
+        // The token budget still sees total-only usage.
+        let second = BudgetedBackend::new(mock, budget(2, 12, 1000));
+        let error = second.complete(vec![]).await.unwrap_err();
+        assert!(error.contains("token budget exceeded"), "{error}");
+        // Cost is not guessed from total-only usage even when prices are set.
+        assert_eq!(estimate_cost(0, 0, 13, Some(2.0), Some(8.0)), None);
+        assert_eq!(
+            estimate_cost(1_000_000, 1_000_000, 0, Some(2.0), Some(8.0)),
+            Some(10.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_error_chunk_terminates_the_stream() {
+        struct ErrorStream;
+        #[async_trait]
+        impl ChatBackend for ErrorStream {
+            fn ready(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn complete(&self, _messages: Vec<Message>) -> Result<LLMResult, String> {
+                unreachable!("only stream_chat is used")
+            }
+            async fn stream_chat(
+                &self,
+                _messages: Vec<Message>,
+            ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String>
+            {
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamChunk {
+                        text: "first".to_string(),
+                        ..StreamChunk::default()
+                    }),
+                    Err("transport dropped".to_string()),
+                    Ok(StreamChunk {
+                        text: "must not be delivered".to_string(),
+                        ..StreamChunk::default()
+                    }),
+                ])))
+            }
+        }
+        let backend = BudgetedBackend::new(Arc::new(ErrorStream), budget(1, 100, 1000));
+        let mut stream = backend.stream_chat(vec![]).await.unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(error.contains("transport dropped"), "{error}");
+        assert!(
+            stream.next().await.is_none(),
+            "a stream error must terminate further polling"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_setup_and_consumption_share_one_deadline() {
+        struct SlowStream;
+        #[async_trait]
+        impl ChatBackend for SlowStream {
+            fn ready(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn complete(&self, _messages: Vec<Message>) -> Result<LLMResult, String> {
+                unreachable!("only stream_chat is used")
+            }
+            async fn stream_chat(
+                &self,
+                _messages: Vec<Message>,
+            ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String>
+            {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let chunk = async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Ok(StreamChunk {
+                        token_usage: Some(usage(1, 1)),
+                        ..StreamChunk::default()
+                    })
+                };
+                Ok(Box::pin(futures_util::stream::once(chunk)))
+            }
+        }
+        let backend = BudgetedBackend::new(Arc::new(SlowStream), budget(1, 100, 200));
+        // Setup alone fits in the 200ms budget; the combined setup (120ms)
+        // plus chunk delay (120ms) must time out under the shared deadline.
+        let mut stream = backend.stream_chat(vec![]).await.unwrap();
+        let item = stream.next().await.expect("stream must yield one item");
+        assert!(
+            matches!(&item, Err(error) if error.contains("timed out")),
+            "expected shared-deadline timeout, got {item:?}"
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn excessive_timeout_is_rejected_without_panicking() {
+        struct NeverCalled;
+        #[async_trait]
+        impl ChatBackend for NeverCalled {
+            fn ready(&self) -> Result<(), String> {
+                Ok(())
+            }
+            async fn complete(&self, _messages: Vec<Message>) -> Result<LLMResult, String> {
+                unreachable!("timeout must be validated before the provider call")
+            }
+            async fn stream_chat(
+                &self,
+                _messages: Vec<Message>,
+            ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, String>> + Send>>, String>
+            {
+                unreachable!("timeout must be validated before the provider call")
+            }
+        }
+        let backend = BudgetedBackend::new(Arc::new(NeverCalled), budget(2, 100, u64::MAX));
+        let complete_error = backend.complete(vec![]).await.unwrap_err();
+        assert!(
+            complete_error.contains("exceeds maximum"),
+            "{complete_error}"
+        );
+        let stream_error = match backend.stream_chat(vec![]).await {
+            Ok(_) => panic!("excessive timeout must be rejected"),
+            Err(error) => error,
+        };
+        assert!(stream_error.contains("exceeds maximum"), "{stream_error}");
     }
 }

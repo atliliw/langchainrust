@@ -99,7 +99,8 @@ pub use executor::{
 };
 pub use function_calling::{FunctionCallingAgent, ToolCallingMode};
 pub use governance::{
-    arguments_digest, canonical_json, ToolGovernanceDecision, ToolGovernanceRequest, ToolGovernor,
+    arguments_digest, canonical_json, combine_tool_governors, current_tool_governance,
+    scope_tool_governance, ToolGovernanceDecision, ToolGovernanceRequest, ToolGovernor,
 };
 #[cfg(feature = "graph")]
 pub use graph_approval::ApprovalGate;

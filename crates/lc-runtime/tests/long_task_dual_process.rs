@@ -24,6 +24,42 @@ const RUN_ID: &str = "dual-process-run";
 const QUESTION_ID: &str = "q-1";
 const ROLE_ENV: &str = "LC_DUAL_PROCESS_ROLE";
 const DIR_ENV: &str = "LC_DUAL_PROCESS_DIR";
+const EXPECTED_SCOPE: &str = "scope B";
+
+fn fnv_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Deterministic verifier over the actual run output (same contract as the
+/// example): digest from real output, pass only when the confirmed scope is
+/// present.
+fn verify_output(output: &str) -> (String, EvidenceCheck) {
+    let digest = fnv_hex(output.as_bytes());
+    if output.contains(&format!("scope: {EXPECTED_SCOPE}")) {
+        (
+            digest.clone(),
+            EvidenceCheck::passed("scope-check", "demo-verifier-v1", "vA")
+                .with_artifact_digest(digest)
+                .with_evidence(format!("run output: {output}")),
+        )
+    } else {
+        (
+            digest.clone(),
+            EvidenceCheck::failed(
+                "scope-check",
+                "demo-verifier-v1",
+                "vA",
+                format!("run output does not contain '{EXPECTED_SCOPE}': {output}"),
+            )
+            .with_artifact_digest(digest),
+        )
+    }
+}
 
 /// Deterministic runner: on the first attempt it asks for input and pauses; on
 /// the resumed attempt it reads the persisted answer and completes the run.
@@ -133,7 +169,7 @@ async fn process_b(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let output = progress.output.clone().unwrap_or_default();
     assert_eq!(progress.phase, TaskPhase::Succeeded);
     assert!(
-        output.contains("scope B"),
+        output.contains(&format!("scope: {EXPECTED_SCOPE}")),
         "unexpected completed output: {output}"
     );
 
@@ -153,17 +189,19 @@ async fn process_b(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         "journal must contain the final output"
     );
 
+    let (digest, check) = verify_output(&output);
+    assert_eq!(
+        check.status,
+        lc_runtime::CheckStatus::Passed,
+        "completed output must satisfy the deterministic scope verifier"
+    );
     let report = EvidenceReport::assemble(
         RUN_ID,
         "vA",
-        Some("simulated-artifact-digest".to_string()),
+        Some(digest),
         ExecutionState::Confirmed,
         None,
-        vec![
-            EvidenceCheck::passed("scope-check", "demo-verifier-v1", "vA")
-                .with_artifact_digest("simulated-artifact-digest")
-                .with_evidence("answer applied once: scope B"),
-        ],
+        vec![check],
     );
     service.save_evidence_report(&report).await?;
     let stored = service
@@ -171,6 +209,11 @@ async fn process_b(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .expect("stored evidence report");
     assert_eq!(stored.conclusion, EvidenceConclusion::Verified);
+    assert_eq!(
+        stored.artifact_digest.as_deref(),
+        Some(fnv_hex(output.as_bytes()).as_str()),
+        "report digest must be derived from the actual output"
+    );
     println!(
         "[child B] completed: output={output:?} report={:?}",
         stored.conclusion
@@ -244,16 +287,20 @@ fn dual_process_recovery_across_real_processes() {
             .expect("progress")
             .expect("persisted progress");
         assert_eq!(progress.phase, TaskPhase::Succeeded);
-        assert!(progress
-            .output
-            .as_deref()
-            .is_some_and(|output| output.contains("scope B")));
+        let output = progress.output.clone().unwrap_or_default();
+        assert!(output.contains(&format!("scope: {EXPECTED_SCOPE}")));
         let report = service
             .evidence_report(RUN_ID)
             .await
             .expect("report read")
             .expect("persisted report");
+        let (expected_digest, expected_check) = verify_output(&output);
         assert_eq!(report.conclusion, EvidenceConclusion::Verified);
+        assert_eq!(
+            report.artifact_digest.as_deref(),
+            Some(expected_digest.as_str())
+        );
+        assert_eq!(report.checks, vec![expected_check]);
         let events = service.events(RUN_ID).await.expect("events");
         let provided = events
             .iter()
@@ -263,4 +310,21 @@ fn dual_process_recovery_across_real_processes() {
             .count();
         assert_eq!(provided, 1);
     });
+}
+
+#[test]
+fn forged_or_wrong_output_cannot_be_verified() {
+    let (_, wrong) = verify_output("completed: inspect project vA (scope: tampered)");
+    assert_eq!(wrong.status, lc_runtime::CheckStatus::Failed);
+    let wrong_report = EvidenceReport::assemble(
+        RUN_ID,
+        "vA",
+        Some(fnv_hex(b"completed: inspect project vA (scope: tampered)")),
+        ExecutionState::Confirmed,
+        None,
+        vec![wrong],
+    );
+    assert_ne!(wrong_report.conclusion, EvidenceConclusion::Verified);
+    let (_, good) = verify_output("completed: inspect project vA (scope: scope B)");
+    assert_eq!(good.status, lc_runtime::CheckStatus::Passed);
 }

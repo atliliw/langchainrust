@@ -277,6 +277,7 @@ pub fn progress_from_events(
     let mut planned_iteration = 0usize;
     let mut completed_steps: Vec<TaskStepView> = Vec::new();
     let mut applied_ids: HashSet<String> = HashSet::new();
+    let mut applied_anonymous: HashMap<String, usize> = HashMap::new();
     let mut pending_approvals: BTreeMap<String, PendingApprovalView> = BTreeMap::new();
     let mut artifacts: Vec<ArtifactRef> = Vec::new();
     let mut open_question: Option<OpenQuestion> = None;
@@ -329,6 +330,8 @@ pub fn progress_from_events(
             } => {
                 if let Some(id) = &action.tool_call_id {
                     applied_ids.insert(id.clone());
+                } else {
+                    *applied_anonymous.entry(action.tool.clone()).or_default() += 1;
                 }
                 completed_steps.push(TaskStepView {
                     iteration: Some(planned_iteration),
@@ -418,11 +421,15 @@ pub fn progress_from_events(
 
     let pending_actions: Vec<AgentAction> = planned_actions
         .into_iter()
-        .filter(|action| {
-            action
-                .tool_call_id
-                .as_deref()
-                .is_none_or(|id| !applied_ids.contains(id))
+        .filter(|action| match action.tool_call_id.as_deref() {
+            Some(id) => !applied_ids.contains(id),
+            None => match applied_anonymous.get_mut(&action.tool) {
+                Some(remaining) if *remaining > 0 => {
+                    *remaining -= 1;
+                    false
+                }
+                _ => true,
+            },
         })
         .collect();
     let pending_approval = pending_approvals.into_values().next();
@@ -688,9 +695,18 @@ impl HandoffRecord {
             return text;
         }
         let marker = "\n[handoff truncated]\n";
+        // A budget smaller than the closing tag cannot contain a valid block:
+        // return empty (or just the closing tag when it fits) so the result
+        // never exceeds `max_bytes`.
+        if max_bytes < CLOSE.len() {
+            return String::new();
+        }
         let budget = max_bytes
             .saturating_sub(CLOSE.len())
             .saturating_sub(marker.len());
+        if budget == 0 {
+            return CLOSE.to_string();
+        }
         let mut end = budget.min(text.len());
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
@@ -1035,6 +1051,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn step_applied_without_tool_call_id_clears_matching_pending_action() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let handle = RunHandle::new(Arc::clone(&journal), "run-1");
+        handle
+            .append(RunEventKind::RunStarted {
+                input: "task".to_string(),
+                agent: None,
+                fork_of: None,
+            })
+            .await
+            .unwrap();
+        let anonymous = AgentAction {
+            tool: "echo".to_string(),
+            tool_input: ToolInput::String {
+                value: "x".to_string(),
+            },
+            log: String::new(),
+            tool_call_id: None,
+            server_executed: false,
+        };
+        let still_pending = anonymous.clone();
+        handle
+            .append(RunEventKind::Plan {
+                iteration: 0,
+                actions: vec![anonymous.clone(), still_pending],
+                output: None,
+            })
+            .await
+            .unwrap();
+        handle
+            .append(RunEventKind::StepApplied {
+                action: anonymous,
+                observation: "ok".to_string(),
+                executed: true,
+            })
+            .await
+            .unwrap();
+        let events = journal.events("run-1").await.unwrap();
+        let progress = progress_from_events(
+            "run-1",
+            &events,
+            Some(&RunRequestStatus::Leased {
+                worker: "w".to_string(),
+                expires_at_ms: 0,
+            }),
+        );
+        assert_eq!(progress.completed_steps.len(), 1);
+        assert_eq!(
+            progress.pending_actions.len(),
+            1,
+            "one of two identical anonymous actions was applied; the other stays pending"
+        );
+    }
+
+    #[tokio::test]
     async fn recovery_assessment_reports_open_tool_and_required_conditions() {
         let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
         let handle = RunHandle::new(Arc::clone(&journal), "run-1");
@@ -1291,6 +1362,24 @@ mod tests {
         assert!(truncated.ends_with("</handoff_context>\n"));
         assert!(truncated.contains("[handoff truncated]"));
         assert_eq!(truncated.matches("</handoff_context>").count(), 1);
+    }
+
+    #[test]
+    fn handoff_prompt_respects_tiny_max_bytes() {
+        let record = bare_handoff(1);
+        for limit in [0usize, 1, 8, 15] {
+            let rendered = record.render_for_prompt(limit);
+            assert!(
+                rendered.len() <= limit,
+                "limit {limit} produced {} bytes",
+                rendered.len()
+            );
+        }
+        let close = "</handoff_context>\n";
+        assert_eq!(record.render_for_prompt(close.len()), close);
+        let rendered = record.render_for_prompt(close.len() + 10);
+        assert!(rendered.len() <= close.len() + 10);
+        assert!(rendered.ends_with(close));
     }
 
     #[tokio::test]

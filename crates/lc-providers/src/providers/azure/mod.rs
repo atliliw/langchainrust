@@ -47,7 +47,7 @@ use std::pin::Pin;
 
 use self::types::*;
 use crate::openai::sse::{SSEParser, SseByteFramer, StreamToolCallAccumulator};
-use crate::provider_http::{provider_api_client, provider_sse_client};
+use crate::provider_http::{provider_api_client, provider_sse_client, resolve_provider_api_key};
 use crate::sampling::SamplingOverride;
 use crate::ProviderError;
 use lc_callbacks::RunType;
@@ -110,16 +110,25 @@ impl AzureOpenAIChat {
     }
 
     /// Per-request options for Azure: the Azure OpenAI dialect authenticates
-    /// with the `api-key` header (not `Authorization: Bearer`). An empty key
-    /// omits the header rather than sending an invalid empty value.
-    fn request_options(&self) -> RequestOptions {
+    /// with the `api-key` header (not `Authorization: Bearer`). A configured
+    /// credential resolver is called at request time; an empty resolved/static
+    /// key omits the header rather than sending an invalid empty value.
+    pub(crate) async fn request_options(&self) -> Result<RequestOptions, AzureOpenAIError> {
+        let key = resolve_provider_api_key(
+            self.config.credential_resolver.as_ref(),
+            "azure",
+            &self.config.api_key,
+        )
+        .await
+        .map_err(AzureOpenAIError::Config)?;
         let mut opts = RequestOptions::new();
-        if !self.config.api_key.is_empty() {
-            if let Ok(value) = HeaderValue::from_str(self.config.api_key.expose_secret()) {
-                opts = opts.header(HeaderName::from_static("api-key"), value);
-            }
+        if !key.is_empty() {
+            let value = HeaderValue::from_str(key.expose_secret()).map_err(|e| {
+                AzureOpenAIError::Config(format!("invalid Azure API key header: {e}"))
+            })?;
+            opts = opts.header(HeaderName::from_static("api-key"), value);
         }
-        opts
+        Ok(opts)
     }
 
     /// Maps a unified-layer error onto the Azure error enum while keeping the
@@ -456,7 +465,7 @@ impl AzureOpenAIChat {
         // POST pre-dispatch-only retry semantics live in lc_core::http.
         let response = self
             .http_api
-            .post_json_with(&url, &body, self.request_options())
+            .post_json_with(&url, &body, self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 
@@ -536,7 +545,7 @@ impl AzureOpenAIChat {
         // the response head arrives the stream runs without reconnecting.
         let byte_stream = self
             .http_sse
-            .open_sse(&url, Some(&body), self.request_options())
+            .open_sse(&url, Some(&body), self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
         let parser = Arc::new(Mutex::new((SSEParser::new(), SseByteFramer::new())));

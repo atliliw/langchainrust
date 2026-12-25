@@ -1077,8 +1077,9 @@ async fn resume_rejected_when_inflight_releases_message_id() {
     assert_eq!(resp.error.unwrap().code, -32000);
 
     // The rejected resume released its message_id reservation.
+    let scoped = server.scoped_message_id(&Caller::anonymous(), "resume-idem");
     assert!(
-        server.message_ids.read().await.get("resume-idem").is_none(),
+        server.message_ids.read().await.get(&scoped).is_none(),
         "message_id reservation leaked after rejected resume"
     );
 
@@ -2339,33 +2340,37 @@ async fn send_subscribe_persists_and_echoes_context_id_and_subscription() {
     );
     let resp = server.handle_a2a_request(req).await;
     assert!(!resp.is_error(), "sendSubscribe failed: {:?}", resp.error);
-    let task_id = resp.result.unwrap()["task"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let result = resp.result.unwrap();
+    let task_id = result["task"]["id"].as_str().unwrap().to_string();
+    // The subscription id is echoed explicitly, not overloaded onto contextId.
+    assert_eq!(result["subscriptionId"].as_str(), Some("sub-1"));
+    assert_eq!(result["task"]["contextId"].as_str(), Some("ctx-1"));
     let fetched = server
         .handle_a2a_request(A2ARequest::get_task(2, &task_id))
         .await;
-    assert_eq!(
-        fetched.result.unwrap()["task"]["contextId"].as_str(),
-        Some("ctx-1")
-    );
+    let fetched = fetched.result.unwrap();
+    assert_eq!(fetched["task"]["contextId"].as_str(), Some("ctx-1"));
+    assert_eq!(fetched["subscriptionId"].as_str(), Some("sub-1"));
     let stored = server.store.get(&task_id).await.unwrap().expect("stored");
     assert_eq!(stored.subscription_id.as_deref(), Some("sub-1"));
 
     let mut saw_context = false;
+    let mut saw_subscription = false;
     let mut saw_completed = false;
-    for _ in 0..8 {
+    for _ in 0..16 {
         match rx.recv().await {
             Ok(event) => {
                 assert_eq!(event.id(), task_id);
                 if event.context_id() == Some("ctx-1") {
                     saw_context = true;
                 }
+                if event.subscription_id() == Some("sub-1") {
+                    saw_subscription = true;
+                }
                 if event.status_value() == Some(TaskStatus::Completed) {
                     saw_completed = true;
                 }
-                if saw_context && saw_completed {
+                if saw_context && saw_subscription && saw_completed {
                     break;
                 }
             }
@@ -2373,6 +2378,7 @@ async fn send_subscribe_persists_and_echoes_context_id_and_subscription() {
         }
     }
     assert!(saw_context, "notifications must echo contextId");
+    assert!(saw_subscription, "notifications must echo subscription id");
     assert!(saw_completed);
 }
 
@@ -2487,4 +2493,499 @@ async fn multi_tenant_blocks_legacy_ownerless_task_until_admin_migration() {
         .handle_a2a_request_authenticated(A2ARequest::get_task(2, "legacy-1"), Some("tok"))
         .await;
     assert!(!allowed.is_error(), "migrated task should be readable");
+}
+
+#[tokio::test]
+async fn single_tenant_mode_enforces_tenant_isolation_for_same_owner() {
+    let store: Arc<dyn TaskStore> = Arc::new(InMemoryTaskStore::new());
+    let server = A2AServer::new(Arc::new(EchoChain))
+        .with_store(store.clone())
+        .with_auth_principal("tok-a", lc_core::Principal::new("tenant-a", "alice"))
+        .with_auth_principal("tok-b", lc_core::Principal::new("tenant-b", "alice"));
+
+    let sent = server
+        .handle_a2a_request_authenticated(
+            A2ARequest::send_task(1, &A2AMessage::user("hi")),
+            Some("tok-a"),
+        )
+        .await;
+    assert!(!sent.is_error(), "send failed: {:?}", sent.error);
+    let task_id = sent.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let denied_get = server
+        .handle_a2a_request_authenticated(A2ARequest::get_task(2, &task_id), Some("tok-b"))
+        .await;
+    assert!(denied_get.is_error(), "cross-tenant get must be denied");
+    let denied_cancel = server
+        .handle_a2a_request_authenticated(A2ARequest::cancel_task(3, &task_id), Some("tok-b"))
+        .await;
+    assert!(
+        denied_cancel.is_error(),
+        "cross-tenant cancel must be denied"
+    );
+
+    let input_task = A2ATask::new("input-1", A2AMessage::user("init"))
+        .with_status(TaskStatus::InputRequired)
+        .with_owner("alice")
+        .with_tenant_id("tenant-a");
+    store
+        .upsert(StoredTask::new(input_task))
+        .await
+        .expect("seed input task");
+    let denied_continue = server
+        .handle_a2a_request_authenticated(
+            A2ARequest::continue_task(4, "input-1", &A2AMessage::user("more")),
+            Some("tok-b"),
+        )
+        .await;
+    assert!(
+        denied_continue.is_error(),
+        "cross-tenant continuation must be denied"
+    );
+    let allowed = server
+        .handle_a2a_request_authenticated(A2ARequest::get_task(5, "input-1"), Some("tok-a"))
+        .await;
+    assert!(!allowed.is_error(), "owner tenant must still access task");
+}
+
+#[tokio::test]
+async fn message_id_idempotency_is_namespaced_by_tenant_and_owner() {
+    let server = A2AServer::new(Arc::new(EchoChain))
+        .with_auth_principal("tok-a", lc_core::Principal::new("tenant-a", "alice"))
+        .with_auth_principal("tok-b", lc_core::Principal::new("tenant-b", "alice"));
+    let msg = A2AMessage::user("hello");
+
+    let first = server
+        .handle_a2a_request_authenticated(
+            A2ARequest::send_task_with_message_id(1, &msg, "shared-mid"),
+            Some("tok-a"),
+        )
+        .await;
+    assert!(!first.is_error(), "tenant A send failed: {:?}", first.error);
+    let id_a = first.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Tenant B reusing the same message_id must not be blocked by tenant A.
+    let second = server
+        .handle_a2a_request_authenticated(
+            A2ARequest::send_task_with_message_id(2, &msg, "shared-mid"),
+            Some("tok-b"),
+        )
+        .await;
+    assert!(
+        !second.is_error(),
+        "tenant B send failed: {:?}",
+        second.error
+    );
+    let id_b = second.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id_a, id_b, "tenants must get separate tasks");
+
+    // Retrying within tenant A is still idempotent.
+    let retry = server
+        .handle_a2a_request_authenticated(
+            A2ARequest::send_task_with_message_id(3, &msg, "shared-mid"),
+            Some("tok-a"),
+        )
+        .await;
+    assert!(!retry.is_error());
+    assert_eq!(
+        retry.result.unwrap()["task"]["id"].as_str(),
+        Some(id_a.as_str())
+    );
+}
+
+#[tokio::test]
+async fn workflow_cannot_take_over_legacy_or_overwrite_active_task() {
+    let store: Arc<dyn TaskStore> = Arc::new(InMemoryTaskStore::new());
+    let legacy =
+        A2ATask::new("wf-legacy", A2AMessage::user("old")).with_status(TaskStatus::Completed);
+    store
+        .upsert(StoredTask::new(legacy))
+        .await
+        .expect("seed legacy");
+    let active = A2ATask::new("wf-active", A2AMessage::user("running"))
+        .with_status(TaskStatus::Working)
+        .with_owner("alice")
+        .with_tenant_id("tenant-a");
+    store
+        .upsert(StoredTask::new(active))
+        .await
+        .expect("seed active");
+
+    let server = A2AServer::new(Arc::new(EchoChain))
+        .with_store(store.clone())
+        .with_auth_principal("tok", lc_core::Principal::new("tenant-a", "alice"))
+        .with_multi_tenant(true);
+
+    let legacy_wf =
+        A2AWorkflow::new(vec![WorkflowStep::new("s1", "hi")]).with_workflow_id("wf-legacy");
+    let legacy_resp = server
+        .handle_a2a_request_authenticated(A2ARequest::run_workflow(1, &legacy_wf), Some("tok"))
+        .await;
+    assert!(
+        legacy_resp.is_error(),
+        "tenant caller must not claim legacy tenant-less workflow task"
+    );
+    let untouched = store.get("wf-legacy").await.unwrap().expect("legacy");
+    assert!(untouched.task.owner.is_none());
+    assert!(untouched.task.tenant_id.is_none());
+
+    let active_wf =
+        A2AWorkflow::new(vec![WorkflowStep::new("s1", "hi")]).with_workflow_id("wf-active");
+    let active_resp = server
+        .handle_a2a_request_authenticated(A2ARequest::run_workflow(2, &active_wf), Some("tok"))
+        .await;
+    assert!(
+        active_resp.is_error(),
+        "active workflow task must not be overwritten"
+    );
+    assert_eq!(
+        store.get("wf-active").await.unwrap().unwrap().task.status,
+        TaskStatus::Working
+    );
+}
+
+#[tokio::test]
+async fn v1_get_task_preserves_input_auth_and_failure_reasons() {
+    let v1_get = |id: u64, task_id: &str| {
+        A2ARequest::new(
+            id,
+            "GetTask",
+            Some(serde_json::json!({ "taskId": task_id })),
+        )
+    };
+
+    // input-required
+    let server = A2AServer::new(Arc::new(InputRequiredChain));
+    let sent = server
+        .handle_a2a_request(A2ARequest::send_task(1, &A2AMessage::user("hi")))
+        .await;
+    let task_id = sent.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_status(&server, &task_id, "input-required").await;
+    let task = server
+        .handle_a2a_request(v1_get(10, &task_id))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(task["status"]["state"], "TASK_STATE_INPUT_REQUIRED");
+    assert!(
+        task["status"]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("please provide your name"),
+        "v1 GetTask must preserve the input prompt"
+    );
+
+    // auth-required
+    let server = A2AServer::new(Arc::new(AuthThenEchoChain {
+        failed_once: std::sync::atomic::AtomicBool::new(false),
+    }));
+    let sent = server
+        .handle_a2a_request(A2ARequest::send_task(2, &A2AMessage::user("hello")))
+        .await;
+    let task_id = sent.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_status(&server, &task_id, "auth-required").await;
+    let task = server
+        .handle_a2a_request(v1_get(11, &task_id))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(task["status"]["state"], "TASK_STATE_AUTH_REQUIRED");
+    assert!(
+        task["status"]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("authentication required"),
+        "v1 GetTask must preserve the auth prompt"
+    );
+
+    // failed
+    let server = A2AServer::new(Arc::new(FailChain));
+    let sent = server
+        .handle_a2a_request(A2ARequest::send_task(3, &A2AMessage::user("boom")))
+        .await;
+    let task_id = sent.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_status(&server, &task_id, "failed").await;
+    let task = server
+        .handle_a2a_request(v1_get(12, &task_id))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(task["status"]["state"], "TASK_STATE_FAILED");
+    assert!(
+        task["status"]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("intentional failure"),
+        "v1 GetTask must preserve the failure reason"
+    );
+}
+
+#[tokio::test]
+async fn send_subscribe_without_context_does_not_impersonate_context_id() {
+    let server = echo_server().with_streaming(4);
+    let req = A2ARequest::send_subscribe_with_context(
+        1,
+        &A2AMessage::user("hello"),
+        Some("sub-only".to_string()),
+        None,
+    );
+    let resp = server.handle_a2a_request(req).await;
+    assert!(!resp.is_error(), "sendSubscribe failed: {:?}", resp.error);
+    let result = resp.result.unwrap();
+    assert_eq!(result["subscriptionId"].as_str(), Some("sub-only"));
+    assert!(
+        result["task"].get("contextId").is_none(),
+        "subscription id must not be written into contextId"
+    );
+    let task_id = result["task"]["id"].as_str().unwrap().to_string();
+    let fetched = server
+        .handle_a2a_request(A2ARequest::get_task(2, &task_id))
+        .await
+        .result
+        .unwrap();
+    assert!(fetched["task"].get("contextId").is_none());
+    assert_eq!(fetched["subscriptionId"].as_str(), Some("sub-only"));
+}
+
+#[tokio::test]
+async fn migrate_task_owner_requires_valid_principal_and_snapshot_match() {
+    let store: Arc<dyn TaskStore> = Arc::new(InMemoryTaskStore::new());
+    let legacy =
+        A2ATask::new("legacy-1", A2AMessage::user("old")).with_status(TaskStatus::Completed);
+    store
+        .upsert(StoredTask::new(legacy))
+        .await
+        .expect("seed legacy");
+    let server = A2AServer::new(Arc::new(EchoChain)).with_store(store.clone());
+
+    assert!(server
+        .migrate_task_owner("legacy-1", &lc_core::Principal::new("", "alice"))
+        .await
+        .is_err());
+    assert!(server
+        .migrate_task_owner("legacy-1", &lc_core::Principal::new("tenant-a", "   "))
+        .await
+        .is_err());
+
+    // Stale expected ownership does not apply.
+    let migrated_task = store
+        .get("legacy-1")
+        .await
+        .unwrap()
+        .unwrap()
+        .task
+        .clone()
+        .with_owner("alice")
+        .with_tenant_id("tenant-a");
+    assert!(!store
+        .compare_and_update_ownership(
+            "legacy-1",
+            Some("wrong"),
+            None,
+            StoredTask::new(migrated_task.clone()),
+        )
+        .await
+        .unwrap());
+
+    let ok = server
+        .migrate_task_owner("legacy-1", &lc_core::Principal::new("tenant-a", "alice"))
+        .await
+        .expect("migration");
+    assert_eq!(ok.owner.as_deref(), Some("alice"));
+    assert_eq!(ok.tenant_id.as_deref(), Some("tenant-a"));
+    // The previous (ownerless) snapshot is now stale.
+    assert!(!store
+        .compare_and_update_ownership(
+            "legacy-1",
+            None,
+            None,
+            StoredTask::new(migrated_task.with_owner("bob").with_tenant_id("tenant-b")),
+        )
+        .await
+        .unwrap());
+}
+
+#[test]
+fn auth_required_detection_structurally_prefers_and_avoids_false_positives() {
+    use super::message::is_auth_required;
+    assert!(!is_auth_required(&ChainError::ExecutionError(
+        "downstream returned 401/authentication failed".to_string()
+    )));
+    assert!(!is_auth_required(&ChainError::ExecutionError(
+        "401".to_string()
+    )));
+    assert!(!is_auth_required(&ChainError::ExecutionError(
+        "downstream returned 401 unauthorized".to_string()
+    )));
+    assert!(is_auth_required(&ChainError::ExecutionError(
+        "authentication required: missing bearer token".to_string()
+    )));
+    let nested = ChainError::Nested {
+        context: "model call".to_string(),
+        source: Box::new(crate::AuthError::Required),
+    };
+    assert!(
+        is_auth_required(&nested),
+        "structured AuthError source must map to auth-required"
+    );
+}
+
+#[tokio::test]
+async fn migrate_owner_atomically_preserves_concurrent_completion_and_artifacts() {
+    let store: Arc<dyn TaskStore> = Arc::new(InMemoryTaskStore::new());
+    let legacy =
+        A2ATask::new("mig-concurrent", A2AMessage::user("old")).with_status(TaskStatus::Working);
+    store
+        .upsert(StoredTask::new(legacy))
+        .await
+        .expect("seed legacy");
+
+    // The administrator's initial read sees an ownerless task.
+    let snapshot = store.get("mig-concurrent").await.unwrap().unwrap();
+    let expected_owner = snapshot.task.owner.clone();
+    let expected_tenant = snapshot.task.tenant_id.clone();
+
+    // Another worker completes the task and appends an artifact before the
+    // ownership rewrite lands.
+    let mut completed = snapshot.clone();
+    completed.task.status = TaskStatus::Completed;
+    completed
+        .task
+        .push_artifact(crate::protocol::A2AArtifact::text("a-1", "final report"));
+    completed.result = Some(crate::protocol::A2ATaskResult::new("final report"));
+    completed.touch();
+    store.upsert(completed).await.unwrap();
+
+    let principal = lc_core::Principal::new("tenant-a", "alice");
+    let migrated = store
+        .migrate_task_owner(
+            "mig-concurrent",
+            expected_owner.as_deref(),
+            expected_tenant.as_deref(),
+            &principal,
+        )
+        .await
+        .unwrap()
+        .expect("ownership migrated");
+    assert_eq!(migrated.task.owner.as_deref(), Some("alice"));
+    assert_eq!(migrated.task.tenant_id.as_deref(), Some("tenant-a"));
+    assert_eq!(
+        migrated.task.status,
+        TaskStatus::Completed,
+        "migration must not roll back a concurrent completion"
+    );
+    assert_eq!(migrated.task.artifacts.len(), 1);
+    assert_eq!(
+        migrated.result.as_ref().map(|r| r.output.as_str()),
+        Some("final report")
+    );
+    let stored = store.get("mig-concurrent").await.unwrap().unwrap();
+    assert_eq!(stored.task.status, TaskStatus::Completed);
+    assert_eq!(stored.task.artifacts.len(), 1);
+}
+
+#[tokio::test]
+async fn send_subscribe_subscription_id_survives_replay_and_continue() {
+    // Replay with the same message_id returns the subscription id again.
+    let server = echo_server().with_streaming(16);
+    let msg = A2AMessage::user("hello");
+    let req = A2ARequest::send_subscribe_with_context(
+        1,
+        &msg,
+        Some("sub-replay".to_string()),
+        Some("ctx-replay".to_string()),
+    )
+    .with_message_id("mid-sub-replay");
+    let first = server.handle_a2a_request(req.clone()).await;
+    assert!(!first.is_error(), "sendSubscribe failed: {:?}", first.error);
+    let first = first.result.unwrap();
+    let task_id = first["task"]["id"].as_str().unwrap().to_string();
+    assert_eq!(first["subscriptionId"].as_str(), Some("sub-replay"));
+    let replay = server.handle_a2a_request(req).await;
+    assert!(!replay.is_error(), "replay failed: {:?}", replay.error);
+    let replay = replay.result.unwrap();
+    assert_eq!(replay["task"]["id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(replay["subscriptionId"].as_str(), Some("sub-replay"));
+
+    // Continuation preserves the original subscription id.
+    let flow = A2AServer::new(Arc::new(InputRequiredChain)).with_streaming(16);
+    let sub = flow
+        .handle_a2a_request(A2ARequest::send_subscribe_with_context(
+            10,
+            &A2AMessage::user("hi"),
+            Some("sub-continue".to_string()),
+            Some("ctx-continue".to_string()),
+        ))
+        .await;
+    assert!(!sub.is_error(), "subscribe failed: {:?}", sub.error);
+    let sub = sub.result.unwrap();
+    let task_id = sub["task"]["id"].as_str().unwrap().to_string();
+    assert_eq!(sub["subscriptionId"].as_str(), Some("sub-continue"));
+    wait_for_status(&flow, &task_id, "input-required").await;
+    let continued = flow
+        .handle_a2a_request(
+            A2ARequest::continue_task(11, &task_id, &A2AMessage::user("alice"))
+                .with_message_id("mid-sub-continue"),
+        )
+        .await;
+    assert!(
+        !continued.is_error(),
+        "continue failed: {:?}",
+        continued.error
+    );
+    let continued = continued.result.unwrap();
+    assert_eq!(continued["task"]["id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(continued["subscriptionId"].as_str(), Some("sub-continue"));
+}
+
+#[tokio::test]
+async fn message_id_namespaces_do_not_collide_on_delimiter_characters() {
+    // The old format joined tenant/owner/message_id with \u{1f}; these two
+    // tuples produced the exact same old key. Length-prefixed namespaces must
+    // keep them distinct.
+    let server = echo_server().with_trust_metadata_owner(true);
+    let msg = A2AMessage::user("hello");
+    let first = server
+        .handle_a2a_request(
+            A2ARequest::send_task_with_message_id(1, &msg, "b\u{1f}m1").with_owner("a"),
+        )
+        .await;
+    assert!(!first.is_error(), "first failed: {:?}", first.error);
+    let task_a = first.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let second = server
+        .handle_a2a_request(
+            A2ARequest::send_task_with_message_id(2, &msg, "m1").with_owner("a\u{1f}b"),
+        )
+        .await;
+    assert!(!second.is_error(), "second failed: {:?}", second.error);
+    let task_b = second.result.unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        task_a, task_b,
+        "different principals must not share a message_id namespace"
+    );
 }

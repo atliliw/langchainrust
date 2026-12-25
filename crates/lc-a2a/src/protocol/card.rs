@@ -344,24 +344,36 @@ impl AgentCard {
 
     /// v1.0.1 negotiation constrained to one tenant.
     ///
-    /// Matches the first interface whose transport and protocol version match
-    /// AND whose `tenant` equals `tenant` (both `None` means a tenant-neutral
-    /// interface). Use this for multi-tenant cards that advertise one
-    /// interface per tenant; [`Self::negotiate`] keeps the legacy
-    /// tenant-agnostic behavior for older callers.
+    /// Prefers the first interface whose transport, protocol version and
+    /// `tenant` match exactly; when none matches, falls back to a
+    /// tenant-neutral interface (`tenant == None`), which is valid for any
+    /// requested tenant. Use this for multi-tenant cards that advertise one
+    /// interface per tenant plus an optional shared/neutral endpoint;
+    /// [`Self::negotiate`] keeps the legacy tenant-agnostic behavior.
     pub fn negotiate_for_tenant(
         &self,
         transport: A2ATransport,
         client_versions: &[&str],
         tenant: Option<&str>,
     ) -> Result<AgentInterface, String> {
-        self.supported_interfaces
+        let matching = |interface: &&AgentInterface, expected_tenant: Option<&str>| {
+            interface.transport == transport
+                && client_versions.contains(&interface.protocol_version.as_str())
+                && interface.tenant.as_deref() == expected_tenant
+        };
+        let exact = self
+            .supported_interfaces
             .iter()
-            .find(|interface| {
-                interface.transport == transport
-                    && client_versions.contains(&interface.protocol_version.as_str())
-                    && interface.tenant.as_deref() == tenant
-            })
+            .find(|interface| matching(interface, tenant));
+        let neutral = if exact.is_none() && tenant.is_some() {
+            self.supported_interfaces
+                .iter()
+                .find(|interface| matching(interface, None))
+        } else {
+            None
+        };
+        exact
+            .or(neutral)
             .cloned()
             .ok_or_else(|| {
                 format!(
@@ -452,7 +464,19 @@ mod tenant_negotiation_tests {
             .negotiate_for_tenant(A2ATransport::JsonRpc, &["1.0.1"], None)
             .unwrap();
         assert_eq!(neutral.url, "https://shared.example");
-        assert!(card
+        // Unknown tenants fall back to the tenant-neutral interface.
+        let neutral_fallback = card
+            .negotiate_for_tenant(A2ATransport::JsonRpc, &["1.0.1"], Some("tenant-c"))
+            .unwrap();
+        assert_eq!(neutral_fallback.url, "https://shared.example");
+        // A card with no neutral interface rejects unknown tenants.
+        let tenant_only = AgentCard::new("multi", "multi-tenant agent", "http://example")
+            .with_protocol_version("1.0.1")
+            .with_supported_interface(
+                AgentInterface::new("1.0.1", A2ATransport::JsonRpc, "https://a.example")
+                    .with_tenant("tenant-a"),
+            );
+        assert!(tenant_only
             .negotiate_for_tenant(A2ATransport::JsonRpc, &["1.0.1"], Some("tenant-c"))
             .is_err());
         // Legacy tenant-agnostic negotiation still works.

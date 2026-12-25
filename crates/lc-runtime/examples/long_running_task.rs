@@ -298,6 +298,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         resource_version: "vB".to_string(),
         policy_version: "policy-p1".to_string(),
         now_ms: now_ms + 10,
+        run_id: Some(run_a.clone()),
     };
     let error = approvals
         .authorize_operation(&approval_v1.approval_id, "publish-op-v1", &context_v2)

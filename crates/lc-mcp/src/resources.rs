@@ -3,6 +3,7 @@
 //! MCP Resources lets a Server expose structured data (files, database records, etc.) for a Client to read.
 
 use crate::protocol::MCPError;
+use crate::tasks::TaskCallContext;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +99,45 @@ pub trait ResourceProvider: Send + Sync {
     }
     /// Reads the resource content by URI.
     async fn read_resource(&self, uri: &str) -> Result<Vec<ResourceContent>, MCPError>;
+
+    /// Whether this provider enforces the authenticated caller context carried
+    /// by the `*_with_context` methods.
+    ///
+    /// The default is `false` for legacy providers that only implement
+    /// `list_resources` / `read_resource`. When a caller carries an
+    /// authenticated principal, the server refuses `resources/list|read`
+    /// against a provider that does not declare support instead of silently
+    /// dropping tenant isolation. Tenant-aware providers must override this
+    /// to return `true` and implement the context methods.
+    fn supports_tenant_context(&self) -> bool {
+        false
+    }
+
+    /// `resources/list` with authenticated caller context.
+    ///
+    /// Default delegates to the legacy [`Self::list_resources_page`] for
+    /// compatibility; tenant-aware providers override this to filter by
+    /// principal/tenant.
+    async fn list_resources_page_with_context(
+        &self,
+        cursor: Option<String>,
+        _context: &TaskCallContext,
+    ) -> Result<ListResourcesResult, MCPError> {
+        self.list_resources_page(cursor).await
+    }
+
+    /// `resources/read` with authenticated caller context.
+    ///
+    /// Default delegates to the legacy [`Self::read_resource`] for
+    /// compatibility; tenant-aware providers override this to enforce tenant
+    /// and owner isolation before returning content.
+    async fn read_resource_with_context(
+        &self,
+        uri: &str,
+        _context: &TaskCallContext,
+    ) -> Result<Vec<ResourceContent>, MCPError> {
+        self.read_resource(uri).await
+    }
 }
 
 #[cfg(test)]

@@ -736,14 +736,6 @@ impl AnthropicChat {
         messages: Vec<Message>,
         decision: Option<CapabilityDecision>,
     ) -> Result<LLMResult, AnthropicError> {
-        // §4: fail fast on an empty key (covers manual `Config::new("")` /
-        // post-construction mutation) instead of shipping a keyless `x-api-key`
-        // header that 401s over the wire — mirrors `provider_request_options`.
-        crate::provider_http::ensure_provider_api_key(
-            self.config.api_key.expose_secret(),
-            "ANTHROPIC_API_KEY",
-        )
-        .map_err(AnthropicError::from)?;
         let url = format!("{}/messages", self.config.base_url);
         // B7: fetch inline-only media through the SSRF guard and reject
         // modalities the Messages API does not support (audio/video, non-PDF).
@@ -1679,7 +1671,24 @@ mod credential_auth_tests {
         let chat = AnthropicChat::new(config);
         let options = chat.request_options().await.unwrap();
         let debug = format!("{options:?}");
-        assert!(debug.contains("resolved-anthropic-secret"), "got {debug}");
+        assert!(!debug.contains("resolved-anthropic-secret"), "got {debug}");
+        assert!(debug.contains("[REDACTED]"), "got {debug}");
         assert!(!debug.contains("static-anthropic-key"), "got {debug}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_resolver_works_with_empty_static_key() {
+        let config = AnthropicConfig::new("")
+            .with_credential_resolver(Arc::new(Fixed("resolved-only-secret")));
+        let chat = AnthropicChat::new(config);
+        let options = chat.request_options().await.unwrap();
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("resolved-only-secret"), "got {debug}");
+        // The resolved credential path must be the one validated; no early
+        // empty-static-key rejection blocks resolver-only configuration.
+        let prepared = chat
+            .prepare_request(vec![Message::human("hello")], false)
+            .unwrap();
+        let _ = prepared;
     }
 }

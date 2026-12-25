@@ -15,6 +15,9 @@ pub(crate) fn task_details_response(id: u64, stored: &StoredTask) -> A2AResponse
     if let Some(ref error) = stored.error {
         result["error"] = json!(error);
     }
+    if let Some(ref subscription_id) = stored.subscription_id {
+        result["subscriptionId"] = json!(subscription_id);
+    }
     A2AResponse::ok(id, result)
 }
 
@@ -39,6 +42,7 @@ pub(crate) fn publish_status(
     bus: &Option<Arc<broadcast::Sender<TaskPushNotification>>>,
     task_id: &str,
     context_id: Option<&str>,
+    subscription_id: Option<&str>,
     status: TaskStatus,
     error: Option<&str>,
 ) {
@@ -49,6 +53,10 @@ pub(crate) fn publish_status(
         };
         let event = match context_id {
             Some(context_id) => event.with_context_id(context_id),
+            None => event,
+        };
+        let event = match subscription_id {
+            Some(subscription_id) => event.with_subscription_id(subscription_id),
             None => event,
         };
         let _ = sender.send(event);
@@ -63,12 +71,17 @@ pub(crate) fn publish_artifact(
     bus: &Option<Arc<broadcast::Sender<TaskPushNotification>>>,
     task_id: &str,
     context_id: Option<&str>,
+    subscription_id: Option<&str>,
     artifact: A2AArtifact,
 ) {
     if let Some(sender) = bus {
         let event = TaskPushNotification::artifact(task_id, artifact);
         let event = match context_id {
             Some(context_id) => event.with_context_id(context_id),
+            None => event,
+        };
+        let event = match subscription_id {
+            Some(subscription_id) => event.with_subscription_id(subscription_id),
             None => event,
         };
         let _ = sender.send(event);

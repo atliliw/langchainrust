@@ -270,8 +270,39 @@ pub enum Profile {
     Sse,
 }
 
+/// Renders headers with sensitive auth headers redacted for Debug output.
+fn redacted_headers_debug(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let lower = name.as_str().to_ascii_lowercase();
+            let sensitive = lower.contains("auth")
+                || lower.contains("api-key")
+                || lower.contains("apikey")
+                || lower.contains("cookie")
+                || lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("credential")
+                || lower.contains("key");
+            let rendered = if sensitive {
+                "[REDACTED]".to_string()
+            } else {
+                match value.to_str() {
+                    Ok(text) => text.to_string(),
+                    Err(_) => format!("<{} bytes>", value.as_bytes().len()),
+                }
+            };
+            (name.as_str().to_string(), rendered)
+        })
+        .collect()
+}
+
+fn redacted_bearer(bearer: &Option<String>) -> Option<&'static str> {
+    bearer.as_ref().map(|_| "[REDACTED]")
+}
+
 /// Per-request overrides applied on top of the client defaults.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct RequestOptions {
     bearer: Option<String>,
     headers: HeaderMap,
@@ -279,6 +310,16 @@ pub struct RequestOptions {
     /// `None` (the default), non-idempotent methods (POST/...) are retried
     /// only on pre-dispatch (connect) failures.
     retry_mode: Option<TransportRetryMode>,
+}
+
+impl std::fmt::Debug for RequestOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestOptions")
+            .field("bearer", &redacted_bearer(&self.bearer))
+            .field("headers", &redacted_headers_debug(&self.headers))
+            .field("retry_mode", &self.retry_mode)
+            .finish()
+    }
 }
 
 impl RequestOptions {
@@ -317,7 +358,7 @@ impl RequestOptions {
 
 /// Builder for [`HttpClient`]. Construct via [`HttpClient::api`] /
 /// [`HttpClient::sse`] or [`HttpClient::builder`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClientBuilder {
     profile: Profile,
     connect_timeout: Duration,
@@ -330,6 +371,27 @@ pub struct HttpClientBuilder {
     use_system_proxy: bool,
     cancel: Option<CancellationToken>,
     sse_idle_timeout: Duration,
+}
+
+impl std::fmt::Debug for HttpClientBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpClientBuilder")
+            .field("profile", &self.profile)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("total_timeout", &self.total_timeout)
+            .field("max_bytes", &self.max_bytes)
+            .field("retry", &self.retry)
+            .field("bearer", &redacted_bearer(&self.bearer))
+            .field("user_agent", &self.user_agent)
+            .field(
+                "default_headers",
+                &redacted_headers_debug(&self.default_headers),
+            )
+            .field("use_system_proxy", &self.use_system_proxy)
+            .field("cancel", &self.cancel.is_some())
+            .field("sse_idle_timeout", &self.sse_idle_timeout)
+            .finish()
+    }
 }
 
 impl HttpClientBuilder {
@@ -447,7 +509,7 @@ impl HttpClientBuilder {
 }
 
 /// A configured outbound HTTP client. Cheap to clone (wraps an Arc'd pool).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClient {
     client: reqwest::Client,
     profile: Profile,
@@ -458,6 +520,24 @@ pub struct HttpClient {
     default_headers: HeaderMap,
     cancel: Option<CancellationToken>,
     sse_idle_timeout: Duration,
+}
+
+impl std::fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpClient")
+            .field("profile", &self.profile)
+            .field("total_timeout", &self.total_timeout)
+            .field("max_bytes", &self.max_bytes)
+            .field("retry", &self.retry)
+            .field("bearer", &redacted_bearer(&self.bearer))
+            .field(
+                "default_headers",
+                &redacted_headers_debug(&self.default_headers),
+            )
+            .field("cancel", &self.cancel.is_some())
+            .field("sse_idle_timeout", &self.sse_idle_timeout)
+            .finish()
+    }
 }
 
 impl HttpClient {
@@ -2045,5 +2125,68 @@ Connection: close
             start.elapsed() < Duration::from_secs(2),
             "body read must be bounded by the total deadline"
         );
+    }
+    #[test]
+    fn debug_output_redacts_bearer_and_auth_headers() {
+        let options = RequestOptions::new()
+            .bearer("super-secret-token")
+            .header(
+                HeaderName::from_static("authorization"),
+                HeaderValue::from_static("Bearer header-secret"),
+            )
+            .header(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("api-secret"),
+            )
+            .header(
+                HeaderName::from_static("ocp-apim-subscription-key"),
+                HeaderValue::from_static("apim-secret"),
+            )
+            .header(
+                HeaderName::from_static("x-auth"),
+                HeaderValue::from_static("x-auth-secret"),
+            )
+            .header(
+                HeaderName::from_static("access-key"),
+                HeaderValue::from_static("access-key-secret"),
+            )
+            .header(
+                HeaderName::from_static("x-credential"),
+                HeaderValue::from_static("credential-secret"),
+            )
+            .header(
+                HeaderName::from_static("key"),
+                HeaderValue::from_static("key-secret"),
+            )
+            .header(
+                HeaderName::from_static("x-custom"),
+                HeaderValue::from_static("visible"),
+            );
+        let debug = format!("{options:?}");
+        assert!(!debug.contains("super-secret-token"), "{debug}");
+        assert!(!debug.contains("header-secret"), "{debug}");
+        assert!(!debug.contains("api-secret"), "{debug}");
+        assert!(!debug.contains("apim-secret"), "{debug}");
+        assert!(!debug.contains("x-auth-secret"), "{debug}");
+        assert!(!debug.contains("access-key-secret"), "{debug}");
+        assert!(!debug.contains("credential-secret"), "{debug}");
+        assert!(!debug.contains("key-secret"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(debug.contains("visible"), "{debug}");
+
+        let builder = HttpClient::api().bearer("builder-secret").default_header(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("builder-api-secret"),
+        );
+        let debug = format!("{builder:?}");
+        assert!(!debug.contains("builder-secret"), "{debug}");
+        assert!(!debug.contains("builder-api-secret"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+
+        let client = builder.build().unwrap();
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("builder-secret"), "{debug}");
+        assert!(!debug.contains("builder-api-secret"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
     }
 }

@@ -424,6 +424,17 @@ pub struct A2AServer {
     push_configs: std::sync::RwLock<HashMap<String, PushNotificationConfig>>,
 }
 
+/// Tenant ids are compatible only when both are absent (legacy) or both are
+/// present and equal. A tenant-bound caller and a tenant-less legacy task (or
+/// vice versa) never match.
+pub(crate) fn tenant_ids_match(task: Option<&str>, caller: Option<&str>) -> bool {
+    match (task, caller) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 impl A2AServer {
     /// Create a new A2A server backed by a `BaseChain`.
     pub fn new(chain: Arc<dyn BaseChain>) -> Self {
@@ -665,23 +676,33 @@ impl A2AServer {
         task_id: &str,
         principal: &lc_core::Principal,
     ) -> Result<A2ATask, String> {
-        let mut stored = self
+        if principal.tenant_id.trim().is_empty() || principal.subject.trim().is_empty() {
+            return Err("migration requires a non-empty tenant_id and subject".to_string());
+        }
+        let stored = self
             .store
             .get(task_id)
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("task '{task_id}' not found"))?;
-        stored.task = stored
-            .task
-            .clone()
-            .with_owner(principal.subject.clone())
-            .with_tenant_id(principal.tenant_id.clone());
-        stored.touch();
-        self.store
-            .upsert(stored.clone())
+        let expected_owner = stored.task.owner.clone();
+        let expected_tenant = stored.task.tenant_id.clone();
+        let migrated = self
+            .store
+            .migrate_task_owner(
+                task_id,
+                expected_owner.as_deref(),
+                expected_tenant.as_deref(),
+                principal,
+            )
             .await
-            .map_err(|error| error.to_string())?;
-        Ok(stored.task)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "task '{task_id}' ownership changed concurrently; reload and retry migration"
+                )
+            })?;
+        Ok(migrated.task)
     }
 
     /// Install a custom [`Authenticator`] as the sole authority for resolving
@@ -1094,16 +1115,33 @@ impl A2AServer {
                 _ => false,
             };
         }
-        // Single-tenant compatibility: ownerless tasks remain open; when both
-        // sides carry a tenant id it must still match.
-        match &task.owner {
-            Some(task_owner) => caller.owner.as_deref() == Some(task_owner.as_str()),
-            None => match (&task.tenant_id, &caller.tenant_id) {
+        // Single-tenant compatibility: ownerless legacy tasks remain open;
+        // owned tasks require the same owner. When either side carries a tenant
+        // id, tenant ids must also match exactly (both Some and equal).
+        match (&task.owner, &caller.owner) {
+            (Some(task_owner), Some(caller_owner)) => {
+                task_owner == caller_owner
+                    && tenant_ids_match(task.tenant_id.as_deref(), caller.tenant_id.as_deref())
+            }
+            (Some(_), None) => false,
+            (None, _) => match (&task.tenant_id, &caller.tenant_id) {
                 (Some(task_tenant), Some(caller_tenant)) => task_tenant == caller_tenant,
                 (Some(_), None) => false,
                 _ => true,
             },
         }
+    }
+
+    /// Namespace a `message_id` by the caller's tenant/owner so unrelated
+    /// principals can safely reuse the same client-chosen id.
+    fn scoped_message_id(&self, caller: &Caller, mid: &str) -> String {
+        let tenant = caller.tenant_id.as_deref().unwrap_or("");
+        let owner = if caller.shared {
+            SHARED_OWNER
+        } else {
+            caller.owner.as_deref().unwrap_or("")
+        };
+        format!("{}:{tenant}:{}:{owner}:{mid}", tenant.len(), owner.len())
     }
 
     /// Resolve the chain for a skill id, falling back to the default chain

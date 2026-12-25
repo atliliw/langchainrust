@@ -129,10 +129,23 @@ impl Skill {
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self, SkillError> {
         let dir = dir.into();
         let skill_path = dir.join("SKILL.md");
-        if !skill_path.is_file() {
-            return Err(SkillError::MissingSkillFile(
-                skill_path.display().to_string(),
-            ));
+        match fs::symlink_metadata(&skill_path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(SkillError::ResourcePath(
+                    "SKILL.md must not be a symlink".to_string(),
+                ));
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(SkillError::MissingSkillFile(
+                    skill_path.display().to_string(),
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(SkillError::MissingSkillFile(
+                    skill_path.display().to_string(),
+                ));
+            }
         }
         let bytes = read_limited(&skill_path, MAX_SKILL_MD_BYTES, "SKILL.md")?;
         let raw = String::from_utf8(bytes).map_err(|error| {
@@ -238,22 +251,22 @@ impl Skill {
         let skill_path = self.dir.join("SKILL.md");
         let bytes = read_limited(&skill_path, MAX_SKILL_MD_BYTES, "SKILL.md")?;
         let current_digest = sha256_hex(&bytes);
-        if approval.digest != current_digest {
+        if approval.digest != self.digest || approval.digest != current_digest {
             return Err(SkillError::PermissionDenied(
                 "skill content changed after approval; re-evaluate authorization".to_string(),
             ));
         }
         let manifest = bundle_manifest(&self.dir)?;
         let current_bundle_digest = bundle_manifest_digest(&manifest);
+        if current_bundle_digest != self.bundle_digest {
+            return Err(SkillError::PermissionDenied(
+                "skill bundle changed after load; re-evaluate authorization".to_string(),
+            ));
+        }
         match &approval.bundle_digest {
             Some(expected) if *expected != current_bundle_digest => {
                 return Err(SkillError::PermissionDenied(
                     "skill bundle changed after approval; re-evaluate authorization".to_string(),
-                ));
-            }
-            None if current_bundle_digest != self.bundle_digest => {
-                return Err(SkillError::PermissionDenied(
-                    "skill bundle changed after load; re-evaluate authorization".to_string(),
                 ));
             }
             _ => {}
@@ -283,6 +296,10 @@ impl Skill {
     ///
     /// Rejects `..`, absolute paths, symlinks, files over 1 MiB and any content
     /// that no longer matches the bundle manifest recorded at load time.
+    ///
+    /// Path checks are best-effort against same-user symlink races (see
+    /// [`read_limited`]); the bundle digest comparison after reading detects
+    /// content substitution before the bytes are returned.
     pub fn read_resource(&self, relative: &str) -> Result<Vec<u8>, SkillError> {
         let normalized = safe_relative_path(relative)?;
         let root = self.dir.canonicalize()?;
@@ -318,7 +335,16 @@ impl Skill {
 
 fn read_limited(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, SkillError> {
     use std::io::Read as _;
-    let metadata = fs::metadata(path)?;
+    // Open once and inspect the opened handle's metadata to narrow the
+    // path-check/open race; callers additionally verify the bundle digest.
+    //
+    // Residual boundary: std cannot open with O_NOFOLLOW portably without an
+    // OS-specific flag, so a same-user attacker swapping a path component in
+    // the canonicalize->open window can still race this read. The bundle digest
+    // check after the read and `authorize_execution` re-reading the current
+    // bundle remain the authoritative content-integrity gate.
+    let mut file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(SkillError::ResourcePath(format!(
             "{label} is not a regular file"
@@ -329,7 +355,6 @@ fn read_limited(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, Ski
             "{label} is larger than {max_bytes} bytes"
         )));
     }
-    let mut file = fs::File::open(path)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
@@ -344,6 +369,8 @@ fn safe_relative_path(relative: &str) -> Result<String, SkillError> {
     let relative_path = Path::new(relative);
     if relative.trim().is_empty()
         || relative_path.is_absolute()
+        || relative.contains(':')
+        || relative.chars().any(char::is_control)
         || relative
             .split(['/', '\\'])
             .any(|component| component.is_empty() || component == ".." || component == ".")
@@ -661,6 +688,41 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn safe_relative_paths_reject_cross_platform_traversal_and_drive_paths() {
+        for bad in [
+            "../escape.txt",
+            "..\\escape.txt",
+            "assets/../../escape.txt",
+            "assets\\..\\escape.txt",
+            "/etc/passwd",
+            "\\etc\\passwd",
+            "C:\\Windows\\system32\\x.dll",
+            "C:foo.txt",
+            "\\\\server\\share\\secret.txt",
+            "assets//data.txt",
+            "assets\\\\data.txt",
+            "./a.txt",
+            "assets/./a.txt",
+            "assets/a\0.txt",
+            "   ",
+            "",
+        ] {
+            assert!(
+                safe_relative_path(bad).is_err(),
+                "resource path {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            safe_relative_path("assets/data.txt").unwrap(),
+            "assets/data.txt"
+        );
+        assert_eq!(
+            safe_relative_path("assets\\data.txt").unwrap(),
+            "assets/data.txt"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn skill_resources_reject_symlink_escape() {
@@ -816,5 +878,27 @@ mod tests {
         std::fs::create_dir(root.path().join("plain")).unwrap();
         let skills = Skill::scan(root.path()).unwrap();
         assert_eq!(skills.len(), 2);
+    }
+
+    #[test]
+    fn stale_loaded_skill_cannot_authorize_a_newer_disk_content() {
+        let dir = tempfile::tempdir().unwrap();
+        write_skill(dir.path(), "stale", "stale skill", "body v1");
+        let loaded = Skill::load(dir.path()).unwrap();
+        // Disk content changes after load; approval is minted for the new content.
+        write_skill(dir.path(), "stale", "stale skill", "body v2");
+        let current = Skill::load(dir.path()).unwrap();
+        let approval = SkillExecutionApproval {
+            digest: current.content_digest().to_string(),
+            scripts_allowed: false,
+            network_allowed: false,
+            bundle_digest: Some(current.bundle_digest().to_string()),
+            sandboxed: true,
+        };
+        assert!(matches!(
+            loaded.authorize_execution(&approval),
+            Err(SkillError::PermissionDenied(_))
+        ));
+        assert!(current.authorize_execution(&approval).is_ok());
     }
 }

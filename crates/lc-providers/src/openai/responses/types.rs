@@ -66,7 +66,7 @@ impl BuiltinTool {
 // ---------------------------------------------------------------------------
 
 /// Configuration for the Responses API model.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResponsesConfig {
     /// API key.
     pub api_key: SensitiveString,
@@ -85,6 +85,27 @@ pub struct ResponsesConfig {
     /// Locally-executed function tools bound via
     /// [binding tools on ResponsesModel](crate::openai::responses::model::ResponsesModel::bind_tools).
     pub tools: Vec<ToolDefinition>,
+    /// Request-time credential resolver (0.37.0 F04).
+    pub credential_resolver: Option<std::sync::Arc<dyn crate::credential_auth::CredentialResolver>>,
+}
+
+impl std::fmt::Debug for ResponsesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponsesConfig")
+            .field("api_key", &"***")
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("top_p", &self.top_p)
+            .field("builtin_tools", &self.builtin_tools)
+            .field("tools", &self.tools)
+            .field(
+                "credential_resolver",
+                &self.credential_resolver.as_ref().map(|_| "<resolver>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for ResponsesConfig {
@@ -98,6 +119,7 @@ impl Default for ResponsesConfig {
             top_p: None,
             builtin_tools: Vec::new(),
             tools: Vec::new(),
+            credential_resolver: None,
         }
     }
 }
@@ -151,6 +173,15 @@ impl ResponsesConfig {
     /// Set the max output tokens.
     pub fn with_max_tokens(mut self, max: usize) -> Self {
         self.max_tokens = Some(max);
+        self
+    }
+
+    /// Attaches a request-time credential resolver (0.37.0 F04).
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: std::sync::Arc<dyn crate::credential_auth::CredentialResolver>,
+    ) -> Self {
+        self.credential_resolver = Some(resolver);
         self
     }
 

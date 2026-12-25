@@ -793,6 +793,7 @@ impl AgentExecutor {
                                 .resume_pending_actions(
                                     &pending,
                                     &root_run,
+                                    last_iteration,
                                     &mut intermediate_steps,
                                     &mut metrics,
                                     &mut applied_tool_calls,
@@ -860,6 +861,7 @@ impl AgentExecutor {
                         .resume_pending_actions(
                             &pending_actions,
                             &root_run,
+                            start_iteration,
                             &mut intermediate_steps,
                             &mut metrics,
                             &mut applied_tool_calls,
@@ -1612,46 +1614,50 @@ impl AgentExecutor {
                         // path an approval **Deny** is a soft observation the model can
                         // re-plan around (same as invoke); only a framework guardrail
                         // error ends the stream hard.
-                        let (observation, executed) =
-                            match gate.execute_one(&action, &root_run, None, None).await {
-                                Ok(outcome) => {
-                                    let executed = outcome.executed();
-                                    (outcome.into_observation(), executed)
+                        let (observation, executed) = match gate
+                            .clone()
+                            .with_iteration(iteration)
+                            .execute_one(&action, &root_run, None, None)
+                            .await
+                        {
+                            Ok(outcome) => {
+                                let executed = outcome.executed();
+                                (outcome.into_observation(), executed)
+                            }
+                            Err(e @ AgentError::ToolExecutionError(_)) => {
+                                // The tool ran and failed: it consumes a
+                                // max_tool_calls slot (parallel path parity).
+                                (tool_error_observation(&e), true)
+                            }
+                            Err(AgentError::ToolNotFound(name)) => {
+                                (format!("[Tool not found: {name}]"), false)
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if e.is_resume() {
+                                    record_stream_paused(&task_executor, &root_run, &msg).await;
+                                } else {
+                                    record_stream_failed(&task_executor, &root_run, &msg).await;
                                 }
-                                Err(e @ AgentError::ToolExecutionError(_)) => {
-                                    // The tool ran and failed: it consumes a
-                                    // max_tool_calls slot (parallel path parity).
-                                    (tool_error_observation(&e), true)
-                                }
-                                Err(AgentError::ToolNotFound(name)) => {
-                                    (format!("[Tool not found: {name}]"), false)
-                                }
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    if e.is_resume() {
-                                        record_stream_paused(&task_executor, &root_run, &msg).await;
-                                    } else {
-                                        record_stream_failed(&task_executor, &root_run, &msg).await;
-                                    }
-                                    emit_stream_failure(
-                                        &callbacks,
-                                        &mut root_run,
-                                        &memory,
-                                        &inputs,
-                                        &msg,
-                                    )
-                                    .await;
-                                    publish_metrics(
-                                        &metrics,
-                                        &metrics_store,
-                                        &metrics_sink,
-                                        loop_start,
-                                    )
-                                    .await;
-                                    let _ = tx.send(Err(AgentError::Other(msg))).await;
-                                    return;
-                                }
-                            };
+                                emit_stream_failure(
+                                    &callbacks,
+                                    &mut root_run,
+                                    &memory,
+                                    &inputs,
+                                    &msg,
+                                )
+                                .await;
+                                publish_metrics(
+                                    &metrics,
+                                    &metrics_store,
+                                    &metrics_sink,
+                                    loop_start,
+                                )
+                                .await;
+                                let _ = tx.send(Err(AgentError::Other(msg))).await;
+                                return;
+                            }
+                        };
 
                         if let Err(error) = task_executor
                             .record_durable_event(
@@ -1857,6 +1863,8 @@ impl AgentExecutor {
                         }
 
                         let (observations, executed) = match gate
+                            .clone()
+                            .with_iteration(iteration)
                             .execute_many(
                                 &actions,
                                 &root_run,

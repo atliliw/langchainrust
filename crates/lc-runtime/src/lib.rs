@@ -66,10 +66,10 @@ pub use governance::{
     DynamicApprovals, ExecutionPolicy, FileApprovalStore, MemoryApprovalStore, ResolvedCredential,
 };
 pub use governance_dispatch::{
-    GovernedExecutorConfig, GovernedToolClass, RuntimeToolGovernor, ToolCredentialProvider,
-    ToolGovernanceRule,
+    GovernedExecutorConfig, GovernedToolClass, PrincipalResolver, RuntimeToolGovernor,
+    ToolCredentialProvider, ToolGovernanceRule,
 };
-pub use identity::{IdentityConfig, RUN_OWNERSHIP_EVENT};
+pub use identity::{IdentityConfig, IdentityResolution, RUN_OWNERSHIP_EVENT};
 pub use lc_core::{Principal, RunOwnership};
 pub use mcp_tasks::{
     FileMcpTaskStore, HttpMcpTaskClient, McpInFlightClaim, McpInputRequest, McpRemoteTask,

@@ -9,6 +9,7 @@
 #![cfg(feature = "axum")]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -365,4 +366,185 @@ async fn cancel_moves_task_to_cancelled_phase() {
         .await
         .expect("idempotent cancel");
     assert_eq!(again.status, TaskStatus::Cancelled);
+}
+
+/// Stub chain that counts invocations so idempotent retries can be asserted.
+struct CountingEchoChain {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl BaseChain for CountingEchoChain {
+    fn input_keys(&self) -> Vec<&str> {
+        vec!["input"]
+    }
+    fn output_keys(&self) -> Vec<&str> {
+        vec!["output"]
+    }
+    async fn invoke(&self, inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let input = inputs.get("input").and_then(Value::as_str).unwrap_or("");
+        Ok(HashMap::from([(
+            "output".to_string(),
+            Value::String(input.to_string()),
+        )]))
+    }
+    fn name(&self) -> &str {
+        "counting-echo"
+    }
+}
+
+/// Stub chain that asks for input until the continuation contains "answer".
+struct AskFirstChain {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl BaseChain for AskFirstChain {
+    fn input_keys(&self) -> Vec<&str> {
+        vec!["input"]
+    }
+    fn output_keys(&self) -> Vec<&str> {
+        vec!["output"]
+    }
+    async fn invoke(&self, inputs: HashMap<String, Value>) -> Result<ChainResult, ChainError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let input = inputs.get("input").and_then(Value::as_str).unwrap_or("");
+        if !input.contains("answer") {
+            return Err(ChainError::MissingInput("scope".to_string()));
+        }
+        Ok(HashMap::from([(
+            "output".to_string(),
+            Value::String(format!("done: {input}")),
+        )]))
+    }
+    fn name(&self) -> &str {
+        "ask-first"
+    }
+}
+
+async fn wait_terminal(client: &A2AClient, task_id: &str) -> lc_a2a::A2ATask {
+    let mut task = client.get_task(task_id).await.expect("poll");
+    for _ in 0..300 {
+        if task.status.is_terminal() {
+            return task;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        task = client.get_task(task_id).await.expect("poll");
+    }
+    panic!(
+        "task {task_id} did not reach a terminal state: {:?}",
+        task.status
+    );
+}
+
+#[tokio::test]
+async fn v1_nested_message_id_is_idempotent() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = A2AServer::new(Arc::new(CountingEchoChain {
+        calls: Arc::clone(&calls),
+    }));
+    let base = spawn(server).await;
+    let client = A2AClient::new(base).expect("valid client");
+
+    // A2A v1 places messageId inside the message object (not params.metadata).
+    let message = A2AMessage::user("nested idempotency").with_message_id("v1-nested-idem");
+    let first = client
+        .post_request(A2ARequest::send_task(1, &message))
+        .await
+        .expect("first send");
+    assert!(first.error.is_none(), "unexpected error: {:?}", first.error);
+    let first_id = first.result.unwrap()["task"]["id"]
+        .as_str()
+        .expect("task id")
+        .to_string();
+
+    let retry = client
+        .post_request(A2ARequest::send_task(2, &message))
+        .await
+        .expect("retry send");
+    assert!(retry.error.is_none(), "unexpected error: {:?}", retry.error);
+    assert_eq!(
+        retry.result.unwrap()["task"]["id"].as_str(),
+        Some(first_id.as_str()),
+        "nested message.messageId retry must return the existing task"
+    );
+
+    let task = wait_terminal(&client, &first_id).await;
+    assert_eq!(task.status, TaskStatus::Completed);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "idempotent retry must not invoke the chain twice"
+    );
+}
+
+#[tokio::test]
+async fn v1_nested_task_id_continues_and_nested_context_id_is_persisted() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server = A2AServer::new(Arc::new(AskFirstChain {
+        calls: Arc::clone(&calls),
+    }));
+    let base = spawn(server).await;
+    let client = A2AClient::new(base).expect("valid client");
+
+    // contextId is sent inside the message (A2A v1 shape).
+    let first = client
+        .post_request(A2ARequest::send_task(
+            1,
+            &A2AMessage::user("start check").with_context_id("ctx-nested"),
+        ))
+        .await
+        .expect("first send");
+    assert!(first.error.is_none(), "unexpected error: {:?}", first.error);
+    let task_id = first.result.unwrap()["task"]["id"]
+        .as_str()
+        .expect("task id")
+        .to_string();
+
+    let mut waiting = client.get_task(&task_id).await.expect("poll");
+    for _ in 0..300 {
+        if waiting.status == TaskStatus::InputRequired {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        waiting = client.get_task(&task_id).await.expect("poll");
+    }
+    assert_eq!(waiting.status, TaskStatus::InputRequired);
+    assert_eq!(
+        waiting.context_id.as_deref(),
+        Some("ctx-nested"),
+        "message.contextId must be persisted on the task"
+    );
+
+    // A2A v1 continuation carries taskId inside the message object.
+    let continuation = A2AMessage::user("answer scope").with_task_id(task_id.clone());
+    let resumed = client
+        .post_request(A2ARequest::send_task(2, &continuation))
+        .await
+        .expect("continuation send");
+    assert!(
+        resumed.error.is_none(),
+        "unexpected error: {:?}",
+        resumed.error
+    );
+    assert_eq!(
+        resumed.result.unwrap()["task"]["id"].as_str(),
+        Some(task_id.as_str()),
+        "nested message.taskId must continue the same task"
+    );
+
+    let completed = wait_terminal(&client, &task_id).await;
+    assert_eq!(completed.status, TaskStatus::Completed);
+    assert_eq!(completed.context_id.as_deref(), Some("ctx-nested"));
+    let details = client.get_task_details(&task_id).await.expect("details");
+    assert!(details
+        .result
+        .as_ref()
+        .is_some_and(|result| result.output.contains("done:")));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the original task must run once and resume once"
+    );
 }

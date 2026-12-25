@@ -27,6 +27,41 @@ use lc_runtime::{
 
 const RUN_ID: &str = "dual-process-run";
 const QUESTION_ID: &str = "q-1";
+const EXPECTED_SCOPE: &str = "scope B";
+
+fn fnv_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Deterministic verifier over the actual run output: it must contain the
+/// confirmed scope; the artifact digest is derived from the real output.
+fn verify_output(output: &str) -> (String, EvidenceCheck) {
+    let digest = fnv_hex(output.as_bytes());
+    if output.contains(&format!("scope: {EXPECTED_SCOPE}")) {
+        (
+            digest.clone(),
+            EvidenceCheck::passed("scope-check", "demo-verifier-v1", "vA")
+                .with_artifact_digest(digest)
+                .with_evidence(format!("run output: {output}")),
+        )
+    } else {
+        (
+            digest.clone(),
+            EvidenceCheck::failed(
+                "scope-check",
+                "demo-verifier-v1",
+                "vA",
+                format!("run output does not contain '{EXPECTED_SCOPE}': {output}"),
+            )
+            .with_artifact_digest(digest),
+        )
+    }
+}
 
 struct WaitingRunner {
     journal: Arc<dyn RunJournal>,
@@ -139,17 +174,19 @@ async fn child_b(dir: &Path) -> Result<(), Box<dyn Error>> {
         .count();
     assert_eq!(provided, 1, "input must be applied exactly once");
 
+    let (digest, check) = verify_output(&output);
+    assert_eq!(
+        check.status,
+        lc_runtime::CheckStatus::Passed,
+        "completed output must satisfy the deterministic scope verifier"
+    );
     let report = EvidenceReport::assemble(
         RUN_ID,
         "vA",
-        Some("simulated-artifact-digest".to_string()),
+        Some(digest),
         ExecutionState::Confirmed,
         None,
-        vec![
-            EvidenceCheck::passed("scope-check", "demo-verifier-v1", "vA")
-                .with_artifact_digest("simulated-artifact-digest")
-                .with_evidence("answer applied once: scope B"),
-        ],
+        vec![check],
     );
     service.save_evidence_report(&report).await?;
     let stored = service
@@ -157,6 +194,11 @@ async fn child_b(dir: &Path) -> Result<(), Box<dyn Error>> {
         .await?
         .expect("evidence report");
     assert_eq!(stored.conclusion, EvidenceConclusion::Verified);
+    assert_eq!(
+        stored.artifact_digest.as_deref(),
+        Some(fnv_hex(output.as_bytes()).as_str()),
+        "report digest must be derived from the actual output"
+    );
     println!(
         "[process B] took over, answered once, completed {} (output={output:?}, report={:?})",
         RUN_ID, stored.conclusion
@@ -176,13 +218,28 @@ fn spawn_child(role: &str, dir: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn parse_dir_arg(args: &[String]) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let mut dir = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        if args[index] == "--dir" {
+            let value = args
+                .get(index + 1)
+                .filter(|value| !value.starts_with("--"))
+                .ok_or("--dir requires a directory path")?;
+            dir = Some(PathBuf::from(value));
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(dir)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let dir_arg = args
-        .windows(2)
-        .find(|pair| pair[0] == "--dir")
-        .map(|pair| PathBuf::from(&pair[1]));
+    let dir_arg = parse_dir_arg(&args)?;
     if let Some(index) = args.iter().position(|arg| arg == "--child") {
         let role = args.get(index + 1).ok_or("--child requires a role")?;
         let dir = dir_arg.ok_or("--child requires --dir")?;
@@ -214,11 +271,46 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let progress = service.progress(RUN_ID).await?.expect("progress");
     let report = service.evidence_report(RUN_ID).await?.expect("report");
     assert_eq!(progress.phase, TaskPhase::Succeeded);
+    let output = progress.output.clone().unwrap_or_default();
+    let (expected_digest, expected_check) = verify_output(&output);
     assert_eq!(report.conclusion, EvidenceConclusion::Verified);
+    assert_eq!(
+        report.artifact_digest.as_deref(),
+        Some(expected_digest.as_str())
+    );
+    assert_eq!(report.checks, vec![expected_check]);
     println!(
-        "Verified after both processes exited: phase={:?} output={:?} report={:?}",
-        progress.phase, progress.output, report.conclusion
+        "Verified after both processes exited: phase={:?} output={:?} report={:?} digest={}",
+        progress.phase, progress.output, report.conclusion, expected_digest
     );
     println!("Dual-process recovery demo complete. Temporary data removed on exit.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrong_output_cannot_be_verified() {
+        let (_, check) = verify_output("completed: inspect project vA (scope: wrong)");
+        assert_eq!(check.status, lc_runtime::CheckStatus::Failed);
+        let report = EvidenceReport::assemble(
+            RUN_ID,
+            "vA",
+            Some(fnv_hex(b"completed: inspect project vA (scope: wrong)")),
+            ExecutionState::Confirmed,
+            None,
+            vec![check],
+        );
+        assert_ne!(report.conclusion, EvidenceConclusion::Verified);
+        let (_, good) = verify_output("completed: inspect project vA (scope: scope B)");
+        assert_eq!(good.status, lc_runtime::CheckStatus::Passed);
+    }
+
+    #[test]
+    fn missing_dir_value_is_an_error() {
+        let args = vec!["example".to_string(), "--dir".to_string()];
+        assert!(parse_dir_arg(&args).is_err());
+    }
 }

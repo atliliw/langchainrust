@@ -168,6 +168,15 @@ pub struct TrialResult {
     /// Optional model-judge rationale/evidence text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_rationale: Option<String>,
+    /// Wall-clock time spent in the model-judge call, when a judge ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_latency_ms: Option<u64>,
+    /// Cost reported by the model-judge call, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_cost_usd: Option<f64>,
+    /// Tokens reported by the model-judge call, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_tokens: Option<u64>,
 }
 
 impl TrialResult {
@@ -193,6 +202,9 @@ impl TrialResult {
             config_fingerprint: None,
             resource_limits: None,
             judge_rationale: None,
+            judge_latency_ms: None,
+            judge_cost_usd: None,
+            judge_tokens: None,
         }
     }
 
@@ -253,6 +265,24 @@ impl TrialResult {
     /// Records the model judge's rationale/evidence for this trial.
     pub fn with_judge_rationale(mut self, rationale: impl Into<String>) -> Self {
         self.judge_rationale = Some(rationale.into());
+        self
+    }
+
+    /// Records the wall-clock latency of the model-judge call.
+    pub fn with_judge_latency_ms(mut self, latency_ms: u64) -> Self {
+        self.judge_latency_ms = Some(latency_ms);
+        self
+    }
+
+    /// Records cost reported by the model-judge call.
+    pub fn with_judge_cost_usd(mut self, cost_usd: f64) -> Self {
+        self.judge_cost_usd = Some(cost_usd);
+        self
+    }
+
+    /// Records tokens reported by the model-judge call.
+    pub fn with_judge_tokens(mut self, tokens: u64) -> Self {
+        self.judge_tokens = Some(tokens);
         self
     }
 
@@ -378,6 +408,12 @@ pub enum ReliabilityError {
     /// Two task definitions share the same task id.
     #[error("duplicate task definition for task '{0}'")]
     DuplicateTask(String),
+    /// A task was passed to the runner but not declared in the plan.
+    #[error("task '{0}' is not declared in the reliability plan")]
+    UnexpectedTask(String),
+    /// A task appears in both evaluation splits or is tagged for the wrong split.
+    #[error("task '{0}' conflicts with the exploration/regression split")]
+    TaskSplitConflict(String),
     /// A planned group id has no group configuration.
     #[error("group '{0}' is declared in the plan but has no ReliabilityGroupConfig")]
     MissingGroupConfig(String),
@@ -453,6 +489,27 @@ pub struct GroupReport {
     pub unknown_cost_trials: usize,
     /// Sum of in-trial retries (informational only).
     pub total_retries: u32,
+    /// Trials whose verdict came from a model judge.
+    #[serde(default)]
+    pub judge_trials: usize,
+    /// Model-judge failures/timeouts in this group.
+    #[serde(default)]
+    pub judge_failures: usize,
+    /// Total judge cost when every judge trial reported one (and at least one judge ran).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_cost_usd: Option<f64>,
+    /// Judge trials whose cost is unknown.
+    #[serde(default)]
+    pub unknown_judge_cost_trials: usize,
+    /// Total judge tokens when every judge trial reported them (and at least one judge ran).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_tokens: Option<u64>,
+    /// Judge trials whose token usage is unknown.
+    #[serde(default)]
+    pub unknown_judge_token_trials: usize,
+    /// Mean model-judge wall-clock latency across judge trials that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_judge_latency_ms: Option<u64>,
 }
 
 /// Reliability report over a whole plan.
@@ -489,8 +546,36 @@ pub struct TrialReliabilityReport {
     pub total_cost_usd: Option<f64>,
     /// Observed trials whose cost is unknown.
     pub unknown_cost_trials: usize,
-    /// Mean latency across trials that reported it.
+    /// Mean latency across trials that reported it. In model-judge mode this
+    /// includes both the agent attempt and the judge call.
     pub mean_latency_ms: Option<u64>,
+    /// Number of trials whose verdict came from a model judge.
+    #[serde(default)]
+    pub judge_trials: usize,
+    /// Number of model-judge calls that failed or timed out.
+    #[serde(default)]
+    pub judge_failures: usize,
+    /// Number of model-judge failures caused by timeout.
+    #[serde(default)]
+    pub judge_timeouts: usize,
+    /// Readable list of model-judge failures: `task/group#trial: error`.
+    #[serde(default)]
+    pub judge_errors: Vec<String>,
+    /// Total model-judge cost when every judge trial reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_judge_cost_usd: Option<f64>,
+    /// Judge trials whose cost is unknown.
+    #[serde(default)]
+    pub unknown_judge_cost_trials: usize,
+    /// Total model-judge tokens when every judge trial reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_judge_tokens: Option<u64>,
+    /// Judge trials whose token usage is unknown.
+    #[serde(default)]
+    pub unknown_judge_token_trials: usize,
+    /// Mean model-judge wall-clock latency across judge trials that reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_judge_latency_ms: Option<u64>,
     /// Explicit caveats for missing data, infra failures and denominators.
     pub caveats: Vec<String>,
     /// Individual trial results, so every aggregate traces back to a single
@@ -521,8 +606,8 @@ impl TrialReliabilityReport {
     /// Renders the report as a Markdown table plus caveats.
     pub fn to_markdown(&self) -> String {
         let mut out = String::from(
-            "| Task | Group | Trials | Passed | Infra | pass@k | pass^k | Mean score | Mean latency (ms) | Cost (USD) |\n\
-             |---|---|---|---|---|---|---|---|---|---|\n",
+            "| Task | Group | Trials | Passed | Infra | pass@k | pass^k | Mean score | Mean latency (ms) | Cost (USD) | Judge trials | Judge cost (USD) | Judge tokens | Judge failures | Mean judge latency (ms) |\n\
+             |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
         );
         for group in &self.groups {
             let bool_cell = |value: Option<bool>| match value {
@@ -540,8 +625,22 @@ impl TrialReliabilityReport {
                 }
                 None => "n/a".to_string(),
             };
+            let judge_cost = match group.judge_cost_usd {
+                Some(cost) => format!("{cost:.4}"),
+                None if group.unknown_judge_cost_trials > 0 => {
+                    format!("unknown ({} trials)", group.unknown_judge_cost_trials)
+                }
+                None => "n/a".to_string(),
+            };
+            let judge_tokens = match group.judge_tokens {
+                Some(tokens) => tokens.to_string(),
+                None if group.unknown_judge_token_trials > 0 => {
+                    format!("unknown ({} trials)", group.unknown_judge_token_trials)
+                }
+                None => "n/a".to_string(),
+            };
             out.push_str(&format!(
-                "| {} | {} | {}/{} | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 group.task_id,
                 group.group_id,
                 group.observed_trials,
@@ -555,6 +654,13 @@ impl TrialReliabilityReport {
                     .mean_latency_ms
                     .map_or_else(|| "n/a".to_string(), |value| value.to_string()),
                 cost,
+                group.judge_trials,
+                judge_cost,
+                judge_tokens,
+                group.judge_failures,
+                group
+                    .mean_judge_latency_ms
+                    .map_or_else(|| "n/a".to_string(), |value| value.to_string()),
             ));
         }
         out.push('\n');
@@ -615,6 +721,11 @@ pub fn aggregate_reliability(
                 return Err(ReliabilityError::InvalidCost(cost));
             }
         }
+        if let Some(cost) = trial.judge_cost_usd {
+            if !cost.is_finite() || cost < 0.0 {
+                return Err(ReliabilityError::InvalidCost(cost));
+            }
+        }
         let key = (trial.task_id.clone(), trial.group_id.clone());
         let Some(spec) = planned.get(&key) else {
             return Err(ReliabilityError::UndeclaredGroup {
@@ -663,6 +774,18 @@ pub fn aggregate_reliability(
     let mut total_cost_known = true;
     let mut unknown_cost_trials = 0usize;
     let mut total_trials = 0usize;
+    let mut judge_trials_total = 0usize;
+    let mut judge_failures_total = 0usize;
+    let mut judge_timeouts_total = 0usize;
+    let mut judge_errors: Vec<String> = Vec::new();
+    let mut total_judge_cost = 0.0f64;
+    let mut total_judge_cost_known = true;
+    let mut unknown_judge_cost_trials = 0usize;
+    let mut total_judge_tokens: u128 = 0;
+    let mut total_judge_tokens_known = true;
+    let mut unknown_judge_token_trials = 0usize;
+    let mut judge_latency_sum = 0u128;
+    let mut judge_latency_count = 0usize;
 
     for spec in &plan.groups {
         let key = (spec.task_id.clone(), spec.group_id.clone());
@@ -760,6 +883,92 @@ pub fn aggregate_reliability(
                 latency_count += 1;
             }
         }
+        let judge_trials = observed
+            .iter()
+            .filter(|trial| matches!(trial.source, JudgementSource::ModelJudge { .. }))
+            .count();
+        let judge_failures = observed
+            .iter()
+            .filter(|trial| {
+                matches!(trial.source, JudgementSource::ModelJudge { .. })
+                    && trial.infra_error.is_some()
+            })
+            .count();
+        let mut group_judge_cost = 0.0f64;
+        let mut group_unknown_judge_cost = 0usize;
+        let mut group_judge_tokens: u128 = 0;
+        let mut group_unknown_judge_tokens = 0usize;
+        let mut group_judge_latency_sum = 0u128;
+        let mut group_judge_latency_count = 0usize;
+        for trial in &observed {
+            if !matches!(trial.source, JudgementSource::ModelJudge { .. }) {
+                continue;
+            }
+            if let Some(error) = &trial.infra_error {
+                let is_timeout = error.contains("timed out");
+                judge_failures_total += 1;
+                if is_timeout {
+                    judge_timeouts_total += 1;
+                }
+                judge_errors.push(format!(
+                    "{}/{}#{}: {}",
+                    trial.task_id, trial.group_id, trial.trial_index, error
+                ));
+            }
+            match trial.judge_cost_usd {
+                Some(cost) => {
+                    if !cost.is_finite() || cost < 0.0 {
+                        return Err(ReliabilityError::InvalidCost(cost));
+                    }
+                    group_judge_cost += cost;
+                    total_judge_cost += cost;
+                    if !group_judge_cost.is_finite() || !total_judge_cost.is_finite() {
+                        return Err(ReliabilityError::InvalidCost(cost));
+                    }
+                }
+                None => {
+                    group_unknown_judge_cost += 1;
+                    unknown_judge_cost_trials += 1;
+                    total_judge_cost_known = false;
+                }
+            }
+            match trial.judge_tokens {
+                Some(tokens) => {
+                    group_judge_tokens += tokens as u128;
+                    total_judge_tokens += tokens as u128;
+                }
+                None => {
+                    group_unknown_judge_tokens += 1;
+                    unknown_judge_token_trials += 1;
+                    total_judge_tokens_known = false;
+                }
+            }
+            if let Some(latency) = trial.judge_latency_ms {
+                group_judge_latency_sum += latency as u128;
+                group_judge_latency_count += 1;
+                judge_latency_sum += latency as u128;
+                judge_latency_count += 1;
+            }
+        }
+        judge_trials_total += judge_trials;
+        let group_judge_cost_usd = if judge_trials > 0 && group_unknown_judge_cost == 0 {
+            Some(group_judge_cost)
+        } else {
+            None
+        };
+        let group_judge_tokens = if judge_trials > 0 && group_unknown_judge_tokens == 0 {
+            Some(u64::try_from(group_judge_tokens).unwrap_or(u64::MAX))
+        } else {
+            None
+        };
+        let group_mean_judge_latency = if group_judge_latency_count == 0 {
+            None
+        } else {
+            Some(
+                u64::try_from(group_judge_latency_sum / group_judge_latency_count as u128)
+                    .unwrap_or(u64::MAX),
+            )
+        };
         groups.push(GroupReport {
             task_id: spec.task_id.clone(),
             group_id: spec.group_id.clone(),
@@ -775,6 +984,13 @@ pub fn aggregate_reliability(
             total_cost_usd: group_total_cost,
             unknown_cost_trials: group_unknown_cost,
             total_retries: observed.iter().map(|trial| trial.retries).sum(),
+            judge_trials,
+            judge_failures,
+            judge_cost_usd: group_judge_cost_usd,
+            unknown_judge_cost_trials: group_unknown_judge_cost,
+            judge_tokens: group_judge_tokens,
+            unknown_judge_token_trials: group_unknown_judge_tokens,
+            mean_judge_latency_ms: group_mean_judge_latency,
         });
     }
 
@@ -833,6 +1049,34 @@ pub fn aggregate_reliability(
                 .to_string(),
         );
     }
+    if judge_trials_total > 0 {
+        caveats.push(
+            "model-judge cost/tokens are reported separately in total_judge_cost_usd/total_judge_tokens; total_cost_usd covers agent-reported trial cost only, while mean_latency_ms spans agent+judge time; mean_latency_ms and mean_judge_latency_ms include all observed trials (including incomplete and infrastructure-failed groups), unlike mean_partial_score which uses complete groups only"
+                .to_string(),
+        );
+    }
+    if judge_failures_total > 0 {
+        caveats.push(format!(
+            "{judge_failures_total} model-judge call(s) failed ({judge_timeouts_total} timeout(s)); see judge_errors"
+        ));
+    }
+    if judge_timeouts_total > 0 && (unknown_judge_cost_trials > 0 || unknown_judge_token_trials > 0)
+    {
+        caveats.push(
+            "one or more model-judge calls were invoked then timed out; judge usage (cost/tokens) is unknown and total_judge_cost_usd/total_judge_tokens are not shown"
+                .to_string(),
+        );
+    }
+    if unknown_judge_cost_trials > 0 {
+        caveats.push(format!(
+            "{unknown_judge_cost_trials} judge trial(s) reported unknown cost; total_judge_cost_usd is not shown"
+        ));
+    }
+    if unknown_judge_token_trials > 0 {
+        caveats.push(format!(
+            "{unknown_judge_token_trials} judge trial(s) reported unknown token usage; total_judge_tokens is not shown"
+        ));
+    }
 
     Ok(TrialReliabilityReport {
         k: plan.k,
@@ -865,6 +1109,27 @@ pub fn aggregate_reliability(
             None
         } else {
             Some(u64::try_from(latency_sum / latency_count as u128).unwrap_or(u64::MAX))
+        },
+        judge_trials: judge_trials_total,
+        judge_failures: judge_failures_total,
+        judge_timeouts: judge_timeouts_total,
+        judge_errors,
+        total_judge_cost_usd: if judge_trials_total > 0 && total_judge_cost_known {
+            Some(total_judge_cost)
+        } else {
+            None
+        },
+        unknown_judge_cost_trials,
+        total_judge_tokens: if judge_trials_total > 0 && total_judge_tokens_known {
+            Some(u64::try_from(total_judge_tokens).unwrap_or(u64::MAX))
+        } else {
+            None
+        },
+        unknown_judge_token_trials,
+        mean_judge_latency_ms: if judge_latency_count == 0 {
+            None
+        } else {
+            Some(u64::try_from(judge_latency_sum / judge_latency_count as u128).unwrap_or(u64::MAX))
         },
         caveats,
         trials: trials.to_vec(),
@@ -1062,6 +1327,13 @@ pub struct ModelJudgeOutput {
     pub score: f64,
     /// Optional rationale/evidence text recorded on the trial.
     pub rationale: Option<String>,
+    /// Optional cost of the judge call, when known.
+    pub cost_usd: Option<f64>,
+    /// Optional tokens used by the judge call, when known.
+    pub tokens: Option<u64>,
+    /// Optional latency of the judge call; the runner also measures wall-clock
+    /// time and records the measured value when this is absent.
+    pub latency_ms: Option<u64>,
 }
 
 /// Model judge callable by [`ReliabilityRunner`].
@@ -1128,20 +1400,30 @@ impl ReliabilityModelJudge for VerifierModelJudge {
                 "verifier raw={} max={} confidence={}",
                 score.score, score.max_score, score.confidence
             )),
+            cost_usd: None,
+            tokens: None,
+            latency_ms: None,
         })
     }
 }
 
-fn cleanup_workspaces(workspaces: &[PathBuf], keep: bool) {
+fn cleanup_workspaces(workspaces: &[PathBuf], run_dir: Option<&Path>, keep: bool) {
     if keep {
         return;
     }
     for workspace in workspaces {
         let _ = std::fs::remove_dir_all(workspace);
     }
-    // Best-effort removal of now-empty run/parent directories is skipped; the
-    // caller's workspace_root remains as configured.
+    if let Some(run_dir) = run_dir {
+        // Remove the run directory (including any empty parent trial dirs) but
+        // leave the caller's configured workspace_root untouched.
+        let _ = std::fs::remove_dir_all(run_dir);
+    }
 }
+
+/// Upper bound for a single trial duration (one leap year), keeping platform
+/// clock arithmetic and `tokio::time::timeout` comfortably in range.
+const MAX_TRIAL_DURATION_MS: u64 = 366 * 24 * 60 * 60 * 1000;
 
 fn validate_group_limits(config: &ReliabilityGroupConfig) -> Result<(), ReliabilityError> {
     if config.resource_limits.max_concurrency == Some(0) {
@@ -1149,6 +1431,24 @@ fn validate_group_limits(config: &ReliabilityGroupConfig) -> Result<(), Reliabil
             "group '{}' declares max_concurrency = 0",
             config.group_id
         )));
+    }
+    if let Some(limit_ms) = config.resource_limits.max_duration_ms {
+        if limit_ms == 0 {
+            return Err(ReliabilityError::InvalidResourceLimits(format!(
+                "group '{}' declares max_duration_ms = 0",
+                config.group_id
+            )));
+        }
+        if limit_ms > MAX_TRIAL_DURATION_MS
+            || Instant::now()
+                .checked_add(Duration::from_millis(limit_ms))
+                .is_none()
+        {
+            return Err(ReliabilityError::InvalidResourceLimits(format!(
+                "group '{}' declares max_duration_ms = {limit_ms}, above the supported maximum of {MAX_TRIAL_DURATION_MS}ms",
+                config.group_id
+            )));
+        }
     }
     if config
         .resource_limits
@@ -1264,6 +1564,22 @@ impl ReliabilityRunner {
                 return Err(ReliabilityError::DuplicateTask(task.task_id.clone()));
             }
         }
+        let planned_task_ids: BTreeSet<&str> = self
+            .plan
+            .groups
+            .iter()
+            .map(|group| group.task_id.as_str())
+            .collect();
+        for planned in &planned_task_ids {
+            if !by_task.contains_key(*planned) {
+                return Err(ReliabilityError::MissingTask((*planned).to_string()));
+            }
+        }
+        for task in tasks {
+            if !planned_task_ids.contains(task.task_id.as_str()) {
+                return Err(ReliabilityError::UnexpectedTask(task.task_id.clone()));
+            }
+        }
         let mut configs: BTreeMap<&str, &ReliabilityGroupConfig> = BTreeMap::new();
         for group in &self.groups {
             validate_group_limits(group)?;
@@ -1280,11 +1596,11 @@ impl ReliabilityRunner {
         let mut trials = Vec::new();
         for (group_index, spec) in self.plan.groups.iter().enumerate() {
             let Some(task) = by_task.get(spec.task_id.as_str()) else {
-                cleanup_workspaces(&created_workspaces, self.keep_workspaces);
+                cleanup_workspaces(&created_workspaces, Some(&run_dir), self.keep_workspaces);
                 return Err(ReliabilityError::MissingTask(spec.task_id.clone()));
             };
             let Some(config) = configs.get(spec.group_id.as_str()) else {
-                cleanup_workspaces(&created_workspaces, self.keep_workspaces);
+                cleanup_workspaces(&created_workspaces, Some(&run_dir), self.keep_workspaces);
                 return Err(ReliabilityError::MissingGroupConfig(spec.group_id.clone()));
             };
             let fingerprint = config
@@ -1305,13 +1621,29 @@ impl ReliabilityRunner {
                         run_dir.join(format!("{workspace_prefix}-attempt-{attempt}"))
                     };
                     if workspace.exists() {
-                        std::fs::remove_dir_all(&workspace).map_err(|error| {
-                            ReliabilityError::Workspace(format!("{}: {error}", workspace.display()))
-                        })?;
+                        if let Err(error) = std::fs::remove_dir_all(&workspace) {
+                            cleanup_workspaces(
+                                &created_workspaces,
+                                Some(&run_dir),
+                                self.keep_workspaces,
+                            );
+                            return Err(ReliabilityError::Workspace(format!(
+                                "{}: {error}",
+                                workspace.display()
+                            )));
+                        }
                     }
-                    std::fs::create_dir_all(&workspace).map_err(|error| {
-                        ReliabilityError::Workspace(format!("{}: {error}", workspace.display()))
-                    })?;
+                    if let Err(error) = std::fs::create_dir_all(&workspace) {
+                        cleanup_workspaces(
+                            &created_workspaces,
+                            Some(&run_dir),
+                            self.keep_workspaces,
+                        );
+                        return Err(ReliabilityError::Workspace(format!(
+                            "{}: {error}",
+                            workspace.display()
+                        )));
+                    }
                     created_workspaces.push(workspace.clone());
                     let trial_spec = TrialSpec {
                         task_id: task.task_id.clone(),
@@ -1324,84 +1656,207 @@ impl ReliabilityRunner {
                         resource_limits: config.resource_limits.clone(),
                     };
                     let started = Instant::now();
-                    let agent_result = match config.resource_limits.max_duration_ms {
-                        Some(limit_ms) => match tokio::time::timeout(
-                            Duration::from_millis(limit_ms),
-                            self.agent.run_trial(&trial_spec),
-                        )
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err(format!("trial timed out after {limit_ms}ms")),
-                        },
+                    let trial_deadline = match config.resource_limits.max_duration_ms {
+                        Some(limit_ms) => Some(
+                            started
+                                .checked_add(Duration::from_millis(limit_ms))
+                                .ok_or_else(|| {
+                                    ReliabilityError::InvalidResourceLimits(format!(
+                                        "group '{}' max_duration_ms = {limit_ms} overflows the platform clock",
+                                        config.group_id
+                                    ))
+                                })?,
+                        ),
+                        None => None,
+                    };
+                    let agent_result = match trial_deadline {
+                        Some(deadline) => {
+                            let limit_ms = config.resource_limits.max_duration_ms.unwrap_or(0);
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            match tokio::time::timeout(remaining, self.agent.run_trial(&trial_spec))
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => Err(format!("trial timed out after {limit_ms}ms")),
+                            }
+                        }
                         None => self.agent.run_trial(&trial_spec).await,
                     };
                     let attempt_result: Result<TrialResult, String> = match agent_result {
                         Ok(output) => {
-                            let score = match output.score {
-                                Some(score)
-                                    if !(0.0..=1.0).contains(&score) || !score.is_finite() =>
-                                {
-                                    cleanup_workspaces(&created_workspaces, self.keep_workspaces);
-                                    return Err(ReliabilityError::InvalidScore(score));
-                                }
-                                other => other,
-                            };
                             if let Some(cost) = output.cost_usd {
                                 if !cost.is_finite() || cost < 0.0 {
-                                    cleanup_workspaces(&created_workspaces, self.keep_workspaces);
+                                    cleanup_workspaces(
+                                        &created_workspaces,
+                                        Some(&run_dir),
+                                        self.keep_workspaces,
+                                    );
                                     return Err(ReliabilityError::InvalidCost(cost));
                                 }
                             }
-                            let elapsed_ms =
+                            let agent_elapsed =
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                            let latency_ms = output.latency_ms.unwrap_or(elapsed_ms);
+                            let agent_latency = output.latency_ms.unwrap_or(agent_elapsed);
                             match &self.model_judge {
-                                Some(judge) => match judge.judge(task, &output.candidate).await {
-                                    Ok(verdict) => {
-                                        if !verdict.score.is_finite()
-                                            || !(0.0..=1.0).contains(&verdict.score)
+                                Some(judge) => {
+                                    let (judge_name, version) = judge.identity();
+                                    let judge_started = Instant::now();
+                                    let judge_future = judge.judge(task, &output.candidate);
+                                    // The agent and judge share one trial deadline so
+                                    // their combined wall-clock time cannot exceed
+                                    // `max_duration_ms`.
+                                    let mut judge_skipped = false;
+                                    let judge_result = match trial_deadline {
+                                        Some(deadline) => {
+                                            let remaining =
+                                                deadline.saturating_duration_since(Instant::now());
+                                            if remaining.is_zero() {
+                                                judge_skipped = true;
+                                                Err(format!(
+                                                    "model judge timed out: trial duration budget {}ms exhausted during the agent attempt",
+                                                    config.resource_limits.max_duration_ms.unwrap_or(0)
+                                                ))
+                                            } else {
+                                                match tokio::time::timeout(remaining, judge_future)
+                                                    .await
+                                                {
+                                                    Ok(result) => result,
+                                                    Err(_) => Err(format!(
+                                                        "model judge timed out after {}ms remaining in the trial duration budget",
+                                                        remaining.as_millis()
+                                                    )),
+                                                }
+                                            }
+                                        }
+                                        None => judge_future.await,
+                                    };
+                                    let measured_judge_ms =
+                                        u64::try_from(judge_started.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX);
+                                    let total_latency =
+                                        u64::try_from(started.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX);
+                                    match judge_result {
+                                        Ok(verdict) => {
+                                            if !verdict.score.is_finite()
+                                                || !(0.0..=1.0).contains(&verdict.score)
+                                            {
+                                                cleanup_workspaces(
+                                                    &created_workspaces,
+                                                    Some(&run_dir),
+                                                    self.keep_workspaces,
+                                                );
+                                                return Err(ReliabilityError::InvalidScore(
+                                                    verdict.score,
+                                                ));
+                                            }
+                                            if let Some(cost) = verdict.cost_usd {
+                                                if !cost.is_finite() || cost < 0.0 {
+                                                    cleanup_workspaces(
+                                                        &created_workspaces,
+                                                        Some(&run_dir),
+                                                        self.keep_workspaces,
+                                                    );
+                                                    return Err(ReliabilityError::InvalidCost(
+                                                        cost,
+                                                    ));
+                                                }
+                                            }
+                                            let judge_latency =
+                                                verdict.latency_ms.unwrap_or(measured_judge_ms);
+                                            let mut result = TrialResult::new(
+                                                &task.task_id,
+                                                &spec.group_id,
+                                                trial_index,
+                                                verdict.score >= self.plan.pass_threshold,
+                                            )
+                                            .with_score(verdict.score)
+                                            .with_source(JudgementSource::ModelJudge {
+                                                judge: judge_name,
+                                                version,
+                                            })
+                                            .with_retries(attempt)
+                                            .with_latency_ms(total_latency)
+                                            .with_resource_limits(config.resource_limits.clone())
+                                            .with_judge_latency_ms(judge_latency);
+                                            if let Some(rationale) = verdict.rationale {
+                                                result = result.with_judge_rationale(rationale);
+                                            }
+                                            if let Some(cost) = output.cost_usd {
+                                                result = result.with_cost_usd(cost);
+                                            }
+                                            if let Some(cost) = verdict.cost_usd {
+                                                result = result.with_judge_cost_usd(cost);
+                                            }
+                                            if let Some(tokens) = verdict.tokens {
+                                                result = result.with_judge_tokens(tokens);
+                                            }
+                                            if let Some(trace_ref) = output.trace_ref {
+                                                result = result.with_trace_ref(trace_ref);
+                                            }
+                                            if let Some(fp) = &fingerprint {
+                                                result = result.with_config_fingerprint(fp.clone());
+                                            }
+                                            let _ = agent_latency;
+                                            Ok(result)
+                                        }
+                                        Err(error) => {
+                                            // A judge failure is a trial-level failure:
+                                            // never retry the agent (and its side effects) for it.
+                                            let mut result = TrialResult::new(
+                                                &task.task_id,
+                                                &spec.group_id,
+                                                trial_index,
+                                                false,
+                                            )
+                                            .with_retries(attempt)
+                                            .with_latency_ms(total_latency)
+                                            .with_resource_limits(config.resource_limits.clone())
+                                            .with_source(JudgementSource::ModelJudge {
+                                                judge: judge_name,
+                                                version,
+                                            })
+                                            .with_judge_latency_ms(measured_judge_ms)
+                                            .with_infra_error(format!(
+                                                "model judge failed: {error}"
+                                            ));
+                                            if let Some(cost) = output.cost_usd {
+                                                result = result.with_cost_usd(cost);
+                                            }
+                                            if judge_skipped {
+                                                // The judge was never invoked because the
+                                                // agent consumed the shared trial deadline.
+                                                // Record zero judge usage so the report's
+                                                // total judge cost/tokens stay known.
+                                                result = result
+                                                    .with_judge_cost_usd(0.0)
+                                                    .with_judge_tokens(0);
+                                            }
+                                            if let Some(trace_ref) = output.trace_ref {
+                                                result = result.with_trace_ref(trace_ref);
+                                            }
+                                            if let Some(fp) = &fingerprint {
+                                                result = result.with_config_fingerprint(fp.clone());
+                                            }
+                                            Ok(result)
+                                        }
+                                    }
+                                }
+                                None => {
+                                    let score = match output.score {
+                                        Some(score)
+                                            if !(0.0..=1.0).contains(&score)
+                                                || !score.is_finite() =>
                                         {
                                             cleanup_workspaces(
                                                 &created_workspaces,
+                                                Some(&run_dir),
                                                 self.keep_workspaces,
                                             );
-                                            return Err(ReliabilityError::InvalidScore(
-                                                verdict.score,
-                                            ));
+                                            return Err(ReliabilityError::InvalidScore(score));
                                         }
-                                        let (judge_name, version) = judge.identity();
-                                        let mut result = TrialResult::new(
-                                            &task.task_id,
-                                            &spec.group_id,
-                                            trial_index,
-                                            verdict.score >= self.plan.pass_threshold,
-                                        )
-                                        .with_score(verdict.score)
-                                        .with_source(JudgementSource::ModelJudge {
-                                            judge: judge_name,
-                                            version,
-                                        })
-                                        .with_retries(attempt)
-                                        .with_latency_ms(latency_ms)
-                                        .with_resource_limits(config.resource_limits.clone());
-                                        if let Some(rationale) = verdict.rationale {
-                                            result = result.with_judge_rationale(rationale);
-                                        }
-                                        if let Some(cost) = output.cost_usd {
-                                            result = result.with_cost_usd(cost);
-                                        }
-                                        if let Some(trace_ref) = output.trace_ref {
-                                            result = result.with_trace_ref(trace_ref);
-                                        }
-                                        if let Some(fp) = &fingerprint {
-                                            result = result.with_config_fingerprint(fp.clone());
-                                        }
-                                        Ok(result)
-                                    }
-                                    Err(error) => Err(error),
-                                },
-                                None => {
+                                        other => other,
+                                    };
                                     let mut result = TrialResult::new(
                                         &task.task_id,
                                         &spec.group_id,
@@ -1409,7 +1864,7 @@ impl ReliabilityRunner {
                                         output.passed,
                                     )
                                     .with_retries(attempt)
-                                    .with_latency_ms(latency_ms)
+                                    .with_latency_ms(agent_latency)
                                     .with_resource_limits(config.resource_limits.clone())
                                     .with_source(output.source);
                                     if let Some(score) = score {
@@ -1462,7 +1917,7 @@ impl ReliabilityRunner {
                 trials.push(result);
             }
         }
-        cleanup_workspaces(&created_workspaces, self.keep_workspaces);
+        cleanup_workspaces(&created_workspaces, Some(&run_dir), self.keep_workspaces);
         aggregate_reliability(&self.plan, &trials)
     }
 }
@@ -2290,5 +2745,470 @@ mod tests {
             .unwrap_or("")
             .contains("verifier raw=9"));
         assert_eq!(report.pass_at_k, Some(1.0));
+    }
+
+    struct CountingAgent {
+        calls: std::sync::atomic::AtomicUsize,
+        score: Option<f64>,
+        passed: bool,
+    }
+
+    #[async_trait]
+    impl ReliabilityAgent for CountingAgent {
+        async fn run_trial(&self, _spec: &TrialSpec) -> Result<TrialRunOutput, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut output = TrialRunOutput::new(self.passed)
+                .with_candidate("candidate answer")
+                .with_trace_ref("trace-1");
+            if let Some(score) = self.score {
+                output = output.with_score(score);
+            }
+            Ok(output)
+        }
+    }
+
+    struct ScriptedJudge {
+        delay_ms: u64,
+        response: Result<ModelJudgeOutput, String>,
+    }
+
+    #[async_trait]
+    impl ReliabilityModelJudge for ScriptedJudge {
+        fn identity(&self) -> (String, String) {
+            ("scripted-judge".to_string(), "v1".to_string())
+        }
+
+        async fn judge(
+            &self,
+            _task: &ReliabilityTask,
+            _candidate: &str,
+        ) -> Result<ModelJudgeOutput, String> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            self.response.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn model_judge_timeout_is_a_trial_failure_without_rerunning_agent() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let agent = Arc::new(CountingAgent {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            score: None,
+            passed: true,
+        });
+        let judge = Arc::new(ScriptedJudge {
+            delay_ms: 200,
+            response: Ok(ModelJudgeOutput {
+                score: 1.0,
+                rationale: None,
+                cost_usd: None,
+                tokens: None,
+                latency_ms: None,
+            }),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")
+                .with_resource_limits(TrialResourceLimits::new().with_max_duration_ms(30))
+                .with_max_retries(2)],
+            agent.clone(),
+            dir.path(),
+        )
+        .unwrap()
+        .with_model_judge(judge);
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        let trial = &report.trials[0];
+        assert!(trial
+            .infra_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("model judge timed out"));
+        assert_eq!(trial.retries, 0);
+        assert_eq!(
+            agent.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a judge timeout must not retry the agent"
+        );
+        assert!(trial.judge_latency_ms.is_some());
+        // Workspaces and the run directory are cleaned up even on this path.
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "run directories must be removed after a finished run"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_judge_error_marks_trial_and_usage_is_recorded_even_with_invalid_agent_score() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(CountingAgent {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            score: Some(2.5),
+            passed: true,
+        });
+        // Judge error: trial is marked failed and the agent is not retried.
+        let failing = ReliabilityRunner::new(
+            plan.clone(),
+            vec![ReliabilityGroupConfig::new("g").with_max_retries(2)],
+            agent.clone(),
+            dir.path(),
+        )
+        .unwrap()
+        .with_model_judge(Arc::new(ScriptedJudge {
+            delay_ms: 0,
+            response: Err("judge backend failed".to_string()),
+        }));
+        let report = failing
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        let trial = &report.trials[0];
+        assert!(trial
+            .infra_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("model judge failed: judge backend failed"));
+        assert_eq!(trial.retries, 0);
+        assert_eq!(agent.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Successful judge: agent's invalid score is ignored, judge usage/time recorded.
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")])
+            .unwrap()
+            .with_pass_threshold(0.8)
+            .unwrap();
+        let agent = Arc::new(CountingAgent {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            score: Some(2.5),
+            passed: true,
+        });
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")],
+            agent,
+            dir.path(),
+        )
+        .unwrap()
+        .with_model_judge(Arc::new(ScriptedJudge {
+            delay_ms: 0,
+            response: Ok(ModelJudgeOutput {
+                score: 0.8,
+                rationale: Some("good".to_string()),
+                cost_usd: Some(0.02),
+                tokens: Some(50),
+                latency_ms: Some(7),
+            }),
+        }));
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        let trial = &report.trials[0];
+        assert!(trial.passed);
+        assert_eq!(trial.score, Some(0.8));
+        assert_eq!(trial.judge_cost_usd, Some(0.02));
+        assert_eq!(trial.judge_tokens, Some(50));
+        assert_eq!(trial.judge_latency_ms, Some(7));
+        assert!(matches!(
+            trial.source,
+            JudgementSource::ModelJudge { ref judge, ref version }
+                if judge == "scripted-judge" && version == "v1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn runner_rejects_unexpected_tasks_zero_duration_and_cleans_on_error() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(
+            plan.clone(),
+            vec![ReliabilityGroupConfig::new("g")],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .unwrap();
+        let error = runner
+            .run(&[
+                ReliabilityTask::new("t1", "task"),
+                ReliabilityTask::new("extra", "task"),
+            ])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReliabilityError::UnexpectedTask(_)));
+
+        let zero_duration = ReliabilityRunner::new(
+            plan.clone(),
+            vec![ReliabilityGroupConfig::new("g")
+                .with_resource_limits(TrialResourceLimits::new().with_max_duration_ms(0))],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            zero_duration,
+            ReliabilityError::InvalidResourceLimits(_)
+        ));
+        let huge_duration = ReliabilityRunner::new(
+            plan.clone(),
+            vec![ReliabilityGroupConfig::new("g")
+                .with_resource_limits(TrialResourceLimits::new().with_max_duration_ms(u64::MAX))],
+            Arc::new(AlwaysFailingAgent),
+            dir.path(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            huge_duration,
+            ReliabilityError::InvalidResourceLimits(_)
+        ));
+
+        let bad_agent = Arc::new(CountingAgent {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            score: Some(2.0),
+            passed: false,
+        });
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")],
+            bad_agent,
+            dir.path(),
+        )
+        .unwrap();
+        let error = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ReliabilityError::InvalidScore(_)));
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "workspace cleanup must remove created trial/run directories"
+        );
+    }
+
+    #[test]
+    fn aggregate_reports_complete_judge_usage_separately_from_agent_cost() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let trial = TrialResult::new("t1", "g", 0, true)
+            .with_score(0.9)
+            .with_cost_usd(0.01)
+            .with_source(JudgementSource::ModelJudge {
+                judge: "judge-model".to_string(),
+                version: "v1".to_string(),
+            })
+            .with_judge_cost_usd(0.02)
+            .with_judge_tokens(50)
+            .with_judge_latency_ms(7);
+        let report = aggregate_reliability(&plan, &[trial]).unwrap();
+        assert_eq!(report.judge_trials, 1);
+        assert_eq!(report.judge_failures, 0);
+        assert_eq!(report.total_judge_cost_usd, Some(0.02));
+        assert_eq!(report.total_judge_tokens, Some(50));
+        assert_eq!(report.mean_judge_latency_ms, Some(7));
+        // Trial-level total_cost_usd stays agent-reported cost only.
+        assert_eq!(report.total_cost_usd, Some(0.01));
+        let group = &report.groups[0];
+        assert_eq!(group.judge_trials, 1);
+        assert_eq!(group.judge_cost_usd, Some(0.02));
+        assert_eq!(group.judge_tokens, Some(50));
+        assert_eq!(group.mean_judge_latency_ms, Some(7));
+        assert!(report
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("total_judge_cost_usd")));
+        assert!(report.to_markdown().contains("Judge trials"));
+    }
+
+    #[test]
+    fn aggregate_preserves_judge_failure_details_timeouts_and_unknown_usage() {
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let failed = TrialResult::new("t1", "g", 0, false)
+            .with_score(0.3)
+            .with_cost_usd(0.01)
+            .with_source(JudgementSource::ModelJudge {
+                judge: "judge-model".to_string(),
+                version: "v1".to_string(),
+            })
+            .with_judge_latency_ms(5)
+            .with_infra_error("model judge failed: model judge timed out after 5ms");
+        let report = aggregate_reliability(&plan, &[failed]).unwrap();
+        assert_eq!(report.judge_trials, 1);
+        assert_eq!(report.judge_failures, 1);
+        assert_eq!(report.judge_timeouts, 1);
+        assert_eq!(report.judge_errors.len(), 1);
+        assert!(report.judge_errors[0].contains("t1/g#0"));
+        assert!(report.judge_errors[0].contains("timed out"));
+        assert_eq!(report.total_judge_cost_usd, None);
+        assert_eq!(report.total_judge_tokens, None);
+        assert_eq!(report.unknown_judge_cost_trials, 1);
+        assert_eq!(report.unknown_judge_token_trials, 1);
+        assert_eq!(report.mean_judge_latency_ms, Some(5));
+        assert!(report
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("model-judge call(s) failed")));
+        assert!(report
+            .caveats
+            .iter()
+            .any(|caveat| caveat.contains("unknown cost")));
+        assert!(report.caveats.iter().any(|caveat| {
+            caveat.contains("invoked then timed out")
+                && caveat.contains("judge usage (cost/tokens) is unknown")
+        }));
+    }
+
+    #[tokio::test]
+    async fn skipped_judge_after_agent_exhausts_deadline_reports_zero_judge_usage() {
+        struct SlowAgent;
+        #[async_trait]
+        impl ReliabilityAgent for SlowAgent {
+            async fn run_trial(&self, _spec: &TrialSpec) -> Result<TrialRunOutput, String> {
+                // Blocking here (without yielding) completes the future after
+                // the trial deadline has already elapsed, so the attempt is
+                // returned to the runner and the judge sees zero remaining
+                // budget deterministically.
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(TrialRunOutput::new(true)
+                    .with_candidate("answer")
+                    .with_cost_usd(0.02))
+            }
+        }
+        struct NeverCalledJudge {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl ReliabilityModelJudge for NeverCalledJudge {
+            fn identity(&self) -> (String, String) {
+                ("never".to_string(), "v1".to_string())
+            }
+            async fn judge(
+                &self,
+                _task: &ReliabilityTask,
+                _candidate: &str,
+            ) -> Result<ModelJudgeOutput, String> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ModelJudgeOutput {
+                    score: 1.0,
+                    rationale: None,
+                    cost_usd: None,
+                    tokens: None,
+                    latency_ms: None,
+                })
+            }
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")
+                .with_resource_limits(TrialResourceLimits::new().with_max_duration_ms(10))],
+            Arc::new(SlowAgent),
+            dir.path(),
+        )
+        .unwrap()
+        .with_model_judge(Arc::new(NeverCalledJudge {
+            calls: Arc::clone(&calls),
+        }));
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let trial = &report.trials[0];
+        assert!(trial
+            .infra_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("exhausted during the agent attempt"));
+        assert_eq!(trial.judge_cost_usd, Some(0.0));
+        assert_eq!(trial.judge_tokens, Some(0));
+        // Because the skipped judge carries zero usage, the aggregate is known.
+        assert_eq!(report.total_judge_cost_usd, Some(0.0));
+        assert_eq!(report.total_judge_tokens, Some(0));
+        assert!(report.caveats.iter().any(|caveat| {
+            caveat.contains("mean_latency_ms and mean_judge_latency_ms include all observed trials")
+        }));
+    }
+
+    #[tokio::test]
+    async fn model_judge_shares_trial_deadline_and_failure_does_not_rerun_agent() {
+        struct SlowJudge;
+        #[async_trait]
+        impl ReliabilityModelJudge for SlowJudge {
+            fn identity(&self) -> (String, String) {
+                ("slow-judge".to_string(), "v1".to_string())
+            }
+            async fn judge(
+                &self,
+                _task: &ReliabilityTask,
+                _candidate: &str,
+            ) -> Result<ModelJudgeOutput, String> {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(ModelJudgeOutput {
+                    score: 1.0,
+                    rationale: None,
+                    cost_usd: None,
+                    tokens: None,
+                    latency_ms: None,
+                })
+            }
+        }
+        struct CountingAgent {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait]
+        impl ReliabilityAgent for CountingAgent {
+            async fn run_trial(&self, _spec: &TrialSpec) -> Result<TrialRunOutput, String> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(TrialRunOutput::new(false)
+                    .with_candidate("good answer")
+                    .with_cost_usd(0.01))
+            }
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plan = ReliabilityPlan::new(1, vec![TaskGroupSpec::new("t1", "g")]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ReliabilityRunner::new(
+            plan,
+            vec![ReliabilityGroupConfig::new("g")
+                .with_resource_limits(TrialResourceLimits::new().with_max_duration_ms(120))],
+            Arc::new(CountingAgent {
+                calls: Arc::clone(&calls),
+            }),
+            dir.path(),
+        )
+        .unwrap()
+        .with_model_judge(Arc::new(SlowJudge));
+        let started = Instant::now();
+        let report = runner
+            .run(&[ReliabilityTask::new("t1", "task")])
+            .await
+            .unwrap();
+        let elapsed_ms = started.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 260,
+            "agent+judge must share the 120ms deadline, elapsed={elapsed_ms}ms"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let trial = &report.trials[0];
+        assert!(trial
+            .infra_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"));
+        assert_eq!(trial.retries, 0);
+        assert!(trial.judge_latency_ms.is_some());
+        assert_eq!(report.judge_failures, 1);
+        assert_eq!(report.judge_timeouts, 1);
+        assert_eq!(report.total_cost_usd, Some(0.01));
     }
 }

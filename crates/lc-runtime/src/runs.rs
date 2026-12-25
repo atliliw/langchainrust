@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,7 +36,8 @@ use lc_schema::Message;
 
 use crate::claims::{ClaimOutcome, ClaimStore, MemoryClaimStore, DEFAULT_CLAIM_TTL_MS};
 use crate::identity::{
-    ownership_from_events, ownership_payload, IdentityConfig, RUN_OWNERSHIP_EVENT,
+    ownership_from_events, ownership_payload, IdentityConfig, IdentityResolution,
+    RUN_OWNERSHIP_ABORTED_EVENT, RUN_OWNERSHIP_EVENT,
 };
 use crate::progress::{progress_from_events, HandoffRecord, TaskProgress};
 use crate::trace::{
@@ -388,6 +390,15 @@ pub struct RunService {
     trusted_actor_header: Option<String>,
     identity: IdentityConfig,
     claims: Arc<dyn ClaimStore>,
+    /// When true, action/input submissions fail unless the configured claim
+    /// store is shared across processes (for example `FileClaimStore`).
+    require_shared_claims: bool,
+    /// Counts completed claim operations; every `claim_prune_interval`
+    /// completions the service prunes old completed claims.
+    claim_ops: AtomicU64,
+    /// 0 disables automatic pruning (hosts can call
+    /// [`RunService::prune_completed_claims`] explicitly).
+    claim_prune_interval: u64,
     /// Test-only barrier between the cancellation check and the runner call.
     #[cfg(test)]
     before_start: Option<BeforeStartHook>,
@@ -441,6 +452,9 @@ impl RunService {
             trusted_actor_header: None,
             identity: IdentityConfig::default(),
             claims: Arc::new(MemoryClaimStore::new()),
+            require_shared_claims: false,
+            claim_ops: AtomicU64::new(0),
+            claim_prune_interval: 256,
             #[cfg(test)]
             before_start: None,
             #[cfg(test)]
@@ -548,9 +562,62 @@ impl RunService {
     }
 
     /// Uses a shared claim store for cross-instance atomic action/input claims.
+    ///
+    /// The default is an in-process [`MemoryClaimStore`], which only protects
+    /// one service instance. Multi-instance deployments sharing a journal must
+    /// configure a shared store (for example [`crate::claims::FileClaimStore`]).
     pub fn with_claim_store(mut self, store: Arc<dyn ClaimStore>) -> Self {
         self.claims = store;
         self
+    }
+
+    /// Requires the configured claim store to be shared across processes.
+    ///
+    /// Enable this in multi-instance deployments to fail fast if a host forgets
+    /// to configure a shared store instead of silently relying on the default
+    /// in-process store.
+    pub fn with_shared_claims_required(mut self, required: bool) -> Self {
+        self.require_shared_claims = required;
+        self
+    }
+
+    /// Whether the configured claim store is shared across processes.
+    pub fn claims_are_shared(&self) -> bool {
+        self.claims.is_shared()
+    }
+
+    fn ensure_shared_claims(&self) -> Result<(), RunError> {
+        if self.require_shared_claims && !self.claims.is_shared() {
+            return Err(RunError::Configuration(
+                "shared claims are required but the configured ClaimStore is process-local"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sets how many completed claim operations trigger automatic pruning of
+    /// completed claims older than the claim TTL. `0` disables automatic
+    /// pruning; hosts can still call [`Self::prune_completed_claims`].
+    pub fn with_claim_prune_interval(mut self, operations: u64) -> Self {
+        self.claim_prune_interval = operations;
+        self
+    }
+
+    /// Removes completed claims older than `older_than_ms` from the configured
+    /// store, returning the number of removed records.
+    pub async fn prune_completed_claims(&self, older_than_ms: u64) -> Result<usize, RunError> {
+        self.claims
+            .prune_completed(older_than_ms)
+            .await
+            .map_err(|error| RunError::Claim(error.to_string()))
+    }
+
+    async fn note_claim_completed(&self) {
+        let count = self.claim_ops.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.claim_prune_interval > 0 && count % self.claim_prune_interval == 0 {
+            let _ = self.claims.prune_completed(DEFAULT_CLAIM_TTL_MS).await;
+        }
     }
 
     /// Returns whether multi-tenant ownership checks are enabled.
@@ -579,14 +646,15 @@ impl RunService {
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<(), RunError> {
-        if !self.identity.multi_tenant {
+        let enforce_ownership = self.identity.multi_tenant || self.identity.is_configured();
+        if !enforce_ownership {
             return Ok(());
         }
-        let Some(principal) = principal else {
+        if self.identity.multi_tenant && principal.is_none() {
             return Err(RunError::Forbidden(
                 "multi-tenant mode requires an authenticated principal".to_string(),
             ));
-        };
+        }
         let events = self.events_raw(run_id).await?;
         let queue = self
             .scheduler
@@ -597,8 +665,18 @@ impl RunService {
             return Err(RunError::NotFound(run_id.to_string()));
         }
         let Some(owner) = ownership_from_events(&events) else {
+            if self.identity.multi_tenant {
+                return Err(RunError::Forbidden(format!(
+                    "run '{run_id}' has no persisted owner; administrator migration required"
+                )));
+            }
+            // Configured single-tenant deployments keep legacy ownerless runs
+            // accessible; owned runs below require the matching principal.
+            return Ok(());
+        };
+        let Some(principal) = principal else {
             return Err(RunError::Forbidden(format!(
-                "run '{run_id}' has no persisted owner; administrator migration required"
+                "run '{run_id}' requires an authenticated principal"
             )));
         };
         if owner.is_owned_by(principal) {
@@ -616,11 +694,69 @@ impl RunService {
         Ok(ownership_from_events(&events))
     }
 
+    /// Returns the persisted principal/owner of a run, when present.
+    ///
+    /// Hosts can use this in per-run governance callbacks (for example to bind
+    /// tool approvals or credentials to the run's tenant/subject).
+    pub async fn principal_for_run(&self, run_id: &str) -> Result<Option<Principal>, RunError> {
+        Ok(self
+            .run_ownership(run_id)
+            .await?
+            .map(|owner| Principal::new(owner.tenant_id, owner.owner)))
+    }
+
     /// Explicit administrator migration for a legacy ownerless run.
+    ///
+    /// Rejects empty tenant/owner values and serializes concurrent migration
+    /// attempts through the shared claim store.
     pub async fn migrate_run_owner(
         &self,
         run_id: &str,
         owner: RunOwnership,
+    ) -> Result<(), RunError> {
+        if owner.tenant_id.trim().is_empty() || owner.owner.trim().is_empty() {
+            return Err(RunError::Configuration(
+                "tenant_id and owner must not be empty".to_string(),
+            ));
+        }
+        self.ensure_shared_claims()?;
+        // Share the create claim with `submit_with_id_as` so a concurrent
+        // initial submission cannot race a legacy owner migration.
+        let claim_key = format!("create:run:{run_id}");
+        let claim_owner = format!("{}:migrate:{run_id}", self.worker);
+        let claim_token = match self
+            .claims
+            .claim(&claim_key, &claim_owner, DEFAULT_CLAIM_TTL_MS)
+            .await
+            .map_err(|error| RunError::Claim(error.to_string()))?
+        {
+            ClaimOutcome::Acquired(record) => Some(record.token),
+            ClaimOutcome::InProgress(_) => {
+                return Err(RunError::InProgress(format!(
+                    "run '{run_id}' owner migration is already in progress"
+                )))
+            }
+            ClaimOutcome::Completed(_) => None,
+        };
+        let result = self.migrate_run_owner_inner(run_id, &owner).await;
+        if let Some(token) = &claim_token {
+            match &result {
+                Ok(()) => {
+                    let _ = self.claims.complete(&claim_key, token, "migrated").await;
+                    self.note_claim_completed().await;
+                }
+                Err(_) => {
+                    let _ = self.claims.release(&claim_key, token).await;
+                }
+            }
+        }
+        result
+    }
+
+    async fn migrate_run_owner_inner(
+        &self,
+        run_id: &str,
+        owner: &RunOwnership,
     ) -> Result<(), RunError> {
         let handle = RunHandle::new(Arc::clone(&self.journal), run_id);
         let events = handle
@@ -636,7 +772,7 @@ impl RunService {
             return Err(RunError::NotFound(run_id.to_string()));
         }
         match ownership_from_events(&events) {
-            Some(existing) if existing == owner => return Ok(()),
+            Some(existing) if &existing == owner => return Ok(()),
             Some(_) => {
                 return Err(RunError::Configuration(format!(
                     "run '{run_id}' already has a different owner"
@@ -645,7 +781,7 @@ impl RunService {
             None => {}
         }
         handle
-            .append_custom(RUN_OWNERSHIP_EVENT, ownership_payload(&owner))
+            .append_custom(RUN_OWNERSHIP_EVENT, ownership_payload(owner))
             .await
             .map(|_| ())
             .map_err(|error| RunError::Journal(error.to_string()))
@@ -875,17 +1011,78 @@ impl RunService {
         context: Option<String>,
         owner: Option<RunOwnership>,
     ) -> Result<(), RunError> {
+        if owner.is_some() {
+            self.ensure_shared_claims()?;
+        }
+        // Serialize "check ownership -> persist ownership -> enqueue" across
+        // service instances. A completed creation claim is still re-checked by
+        // the inner idempotency/ownership logic, so recovery/re-enqueue of an
+        // existing unfinished run keeps working.
+        let claim_key = format!("create:run:{run_id}");
+        let claim_owner = format!("{}:create:{run_id}", self.worker);
+        let mut create_token: Option<String> = None;
+        for attempt in 0..200u32 {
+            match self
+                .claims
+                .claim(&claim_key, &claim_owner, DEFAULT_CLAIM_TTL_MS)
+                .await
+                .map_err(|error| RunError::Claim(error.to_string()))?
+            {
+                ClaimOutcome::Acquired(record) => {
+                    create_token = Some(record.token);
+                    break;
+                }
+                ClaimOutcome::Completed(_) => break,
+                ClaimOutcome::InProgress(_) => {
+                    if attempt == 199 {
+                        return Err(RunError::InProgress(format!(
+                            "run '{run_id}' creation is already in progress"
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        let result = self
+            .enqueue_run_owned_inner(run_id, input, context, owner)
+            .await;
+        if let Some(token) = &create_token {
+            match &result {
+                Ok(()) => {
+                    let _ = self.claims.complete(&claim_key, token, "created").await;
+                    self.note_claim_completed().await;
+                }
+                Err(_) => {
+                    let _ = self.claims.release(&claim_key, token).await;
+                }
+            }
+        }
+        result
+    }
+
+    async fn enqueue_run_owned_inner(
+        &self,
+        run_id: String,
+        input: String,
+        context: Option<String>,
+        owner: Option<RunOwnership>,
+    ) -> Result<(), RunError> {
         if !lc_agents::durable::is_valid_run_id(&run_id) {
             return Err(RunError::Scheduler(format!("invalid run id: {run_id:?}")));
+        }
+        if let Some(owner) = &owner {
+            if owner.tenant_id.trim().is_empty() || owner.owner.trim().is_empty() {
+                return Err(RunError::Configuration(
+                    "tenant_id and owner must not be empty".to_string(),
+                ));
+            }
         }
         let handle = RunHandle::new(Arc::clone(&self.journal), run_id.clone());
         let events = handle
             .events()
             .await
             .map_err(|error| RunError::Journal(error.to_string()))?;
-        // Never overwrite an existing run with a different input. Re-enqueueing
-        // with the same recorded input is allowed after a restart when the
-        // persistent queue entry was lost (recovery / pause intent).
+        // Never overwrite an existing run with a different input.
         if events.iter().any(|event| {
             matches!(
                 event.event,
@@ -896,29 +1093,88 @@ impl RunService {
         }) {
             return Err(RunError::Duplicate(run_id));
         }
-        match events.iter().find_map(|event| match &event.event {
+        let existing_owner = ownership_from_events(&events);
+        // Ownership/abort bookkeeping events alone do not make a run legacy or
+        // stateful; only real journal state blocks a fresh ownership write.
+        let stateful_events = events.iter().any(|event| match &event.event {
+            RunEventKind::Custom { name, .. }
+                if name == RUN_OWNERSHIP_EVENT || name == RUN_OWNERSHIP_ABORTED_EVENT =>
+            {
+                false
+            }
+            _ => true,
+        });
+        match (&existing_owner, &owner) {
+            (Some(existing), Some(requested)) if existing != requested => {
+                return Err(RunError::Forbidden(format!(
+                    "run '{run_id}' is owned by another principal"
+                )));
+            }
+            (None, Some(_)) if stateful_events => {
+                return Err(RunError::Forbidden(format!(
+                    "run '{run_id}' has no persisted owner (legacy); administrator migration required"
+                )));
+            }
+            _ => {}
+        }
+        let started_input = events.iter().find_map(|event| match &event.event {
             RunEventKind::RunStarted { input, .. } => Some(input),
             _ => None,
-        }) {
-            Some(recorded) if recorded == &input => {}
-            _ if events.is_empty() => {}
-            _ => return Err(RunError::Duplicate(run_id)),
+        });
+        if let Some(recorded) = started_input {
+            if recorded != &input {
+                return Err(RunError::Duplicate(run_id));
+            }
         }
-        let inserted = self
-            .scheduler
-            .enqueue_if_absent(RunRequest::new(run_id.clone(), input).with_context(context))
-            .await
-            .map_err(|error| RunError::Scheduler(error.to_string()))?;
-        if !inserted {
-            return Err(RunError::Duplicate(run_id));
-        }
-        if let Some(owner) = owner {
-            // Ownership is part of the durable run record; write it directly
-            // (not subject to payload redaction).
+        // Persist ownership before enqueueing so a crash or queue failure can
+        // never leave a queued run that is unreachable to its owner. Existing
+        // ownership is never rewritten (no last-wins ownership append).
+        let mut wrote_owner = false;
+        if let (Some(owner), None) = (&owner, &existing_owner) {
+            let queue = self
+                .scheduler
+                .status(&run_id)
+                .await
+                .map_err(|error| RunError::Scheduler(error.to_string()))?;
+            if stateful_events || queue.is_some() {
+                return Err(RunError::Forbidden(format!(
+                    "run '{run_id}' has no persisted owner (legacy); administrator migration required"
+                )));
+            }
             handle
-                .append_custom(RUN_OWNERSHIP_EVENT, ownership_payload(&owner))
+                .append_custom(RUN_OWNERSHIP_EVENT, ownership_payload(owner))
                 .await
                 .map_err(|error| RunError::Journal(error.to_string()))?;
+            wrote_owner = true;
+        }
+        let enqueue_result = self
+            .scheduler
+            .enqueue_if_absent(RunRequest::new(run_id.clone(), input).with_context(context))
+            .await;
+        let inserted = match enqueue_result {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                if wrote_owner {
+                    let _ = handle
+                        .append_custom(
+                            RUN_OWNERSHIP_ABORTED_EVENT,
+                            json!({"reason": "enqueue failed"}),
+                        )
+                        .await;
+                }
+                return Err(RunError::Scheduler(error.to_string()));
+            }
+        };
+        if !inserted {
+            if wrote_owner {
+                let _ = handle
+                    .append_custom(
+                        RUN_OWNERSHIP_ABORTED_EVENT,
+                        json!({"reason": "run already enqueued"}),
+                    )
+                    .await;
+            }
+            return Err(RunError::Duplicate(run_id));
         }
         Ok(())
     }
@@ -1031,18 +1287,25 @@ impl RunService {
                 // Persist the intent first. If this process crashes before the
                 // runner observes the request, the next worker sees the intent
                 // and pauses the run instead of continuing it.
-                handle
-                    .append_custom(
+                if self
+                    .append_custom_if_no_terminal(
+                        run_id,
                         "pause_requested",
                         json!({"reason": "pause requested by caller"}),
                     )
-                    .await
-                    .map_err(|error| RunError::Journal(error.to_string()))?;
+                    .await?
+                    .is_none()
+                {
+                    return Err(RunError::Scheduler(format!(
+                        "run '{run_id}' is already terminal"
+                    )));
+                }
                 if !self.runner.request_pause(run_id) {
                     // The runner cannot pause cooperatively: clear the durable
                     // intent so a later worker does not pause the run.
-                    let _ = handle
-                        .append_custom(
+                    let _ = self
+                        .append_custom_if_no_terminal(
+                            run_id,
                             "pause_aborted",
                             json!({"reason": "runner does not support cooperative pause"}),
                         )
@@ -1107,13 +1370,22 @@ impl RunService {
             }
         }
         // Write the intent while the queue is still paused. A worker can only
-        // claim after `resume` returns, so it always sees `RunResumed`.
-        handle
-            .append(RunEventKind::RunResumed {
-                reason: "resumed by caller".to_string(),
-            })
-            .await
-            .map_err(|error| RunError::Journal(error.to_string()))?;
+        // claim after `resume` returns, so it always sees `RunResumed`. Reject
+        // if a terminal event landed concurrently instead of appending after it.
+        if self
+            .append_event_if_no_terminal(
+                run_id,
+                RunEventKind::RunResumed {
+                    reason: "resumed by caller".to_string(),
+                },
+            )
+            .await?
+            .is_none()
+        {
+            return Err(RunError::Scheduler(format!(
+                "run '{run_id}' is already terminal"
+            )));
+        }
         #[cfg(test)]
         if let Some(hook) = &self.before_resume {
             hook(run_id.to_string()).await;
@@ -1709,11 +1981,36 @@ impl RunService {
             .map_err(|error| RunError::Journal(error.to_string()))?;
         let mut recovered = 0;
         for summary in runs {
+            let queue_status = self
+                .scheduler
+                .status(&summary.run_id)
+                .await
+                .map_err(|error| RunError::Scheduler(error.to_string()))?;
             let events = self
                 .journal
                 .events(&summary.run_id)
                 .await
                 .map_err(|error| RunError::Journal(error.to_string()))?;
+            // A queue-level pause must not be turned back into a queued run by
+            // recovery unless the journal already carries a durable resume
+            // intent (the crash window between writing `RunResumed` and
+            // updating the queue). Completed/cancelled entries never resume.
+            let resume_pending = events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.event {
+                    RunEventKind::RunResumed { .. } => Some(true),
+                    RunEventKind::RunPaused { .. } => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if matches!(
+                queue_status,
+                Some(RunRequestStatus::Completed) | Some(RunRequestStatus::Cancelled)
+            ) || (queue_status == Some(RunRequestStatus::Paused) && !resume_pending)
+            {
+                continue;
+            }
             let readiness = lc_agents::durable::readiness_from_events(&events);
             if !readiness.complete {
                 log::warn!(
@@ -1993,59 +2290,79 @@ impl RunService {
             return Ok(None);
         }
         let ownership = ownership_from_events(&events);
-        if extras.owner.is_none() {
-            extras.owner = self
-                .trace_owner
-                .clone()
-                .or_else(|| ownership.as_ref().map(|owner| owner.owner.clone()));
+        // In multi-tenant mode the persisted ownership is authoritative. In
+        // single-tenant mode a configured `trace_owner` is authoritative over
+        // caller-provided extras; only when neither is configured do we fall
+        // back to persisted ownership or caller extras.
+        if self.identity.multi_tenant {
+            extras.owner = ownership.as_ref().map(|owner| owner.owner.clone());
+        } else if let Some(configured) = &self.trace_owner {
+            extras.owner = Some(configured.clone());
+        } else if extras.owner.is_none() {
+            extras.owner = ownership.as_ref().map(|owner| owner.owner.clone());
         }
-        let tenant = ownership.as_ref().map(|owner| owner.tenant_id.as_str());
+        // Fall back to the authenticated principal's tenant for legacy
+        // ownerless runs so records from another tenant are never mixed in.
+        let effective_tenant = ownership
+            .as_ref()
+            .map(|owner| owner.tenant_id.clone())
+            .or_else(|| principal.map(|principal| principal.tenant_id.clone()));
+        let tenant = effective_tenant.as_deref();
         if extras.operations.is_empty() {
             if let Some(store) = &self.operations {
-                let mut operations = store
+                extras.operations = store
                     .list()
                     .await
                     .map_err(|error| RunError::TraceContext(error.to_string()))?;
-                operations.retain(|record| {
-                    record.run_id == run_id && tenant.is_none_or(|tenant| record.tenant == tenant)
-                });
-                extras.operations = operations;
             }
         }
+        // Caller-provided extras are also filtered: a trace can only contain
+        // operations/approvals/evidence belonging to this run and tenant.
+        extras.operations.retain(|record| {
+            record.run_id == run_id && tenant.is_none_or(|tenant| record.tenant == tenant)
+        });
         if extras.approvals.is_empty() {
             if let Some(store) = &self.approvals {
-                let operation_ids: HashSet<&str> = extras
-                    .operations
-                    .iter()
-                    .filter(|record| !record.operation_id.is_empty())
-                    .map(|record| record.operation_id.as_str())
-                    .collect();
-                let mut approvals = store
+                extras.approvals = store
                     .list()
                     .await
                     .map_err(|error| RunError::TraceContext(error.to_string()))?;
-                approvals.retain(|approval| {
-                    (tenant.is_none_or(|tenant| approval.tenant == tenant))
-                        && (approval.run_id.as_deref() == Some(run_id)
-                            || (!approval.operation_id.is_empty()
-                                && operation_ids.contains(approval.operation_id.as_str())))
-                });
-                extras.approvals = approvals;
             }
         }
+        let operation_ids: HashSet<&str> = extras
+            .operations
+            .iter()
+            .filter(|record| !record.operation_id.is_empty())
+            .map(|record| record.operation_id.as_str())
+            .collect();
+        extras.approvals.retain(|approval| {
+            tenant.is_none_or(|tenant| approval.tenant == tenant)
+                && (approval.run_id.as_deref() == Some(run_id)
+                    || (!approval.operation_id.is_empty()
+                        && operation_ids.contains(approval.operation_id.as_str())))
+        });
         extras
             .operations
             .sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
         extras
             .approvals
             .sort_by(|left, right| left.approval_id.cmp(&right.approval_id));
-        if extras.evidence.is_empty() {
-            if let Some(report) = self
+        // Evidence is scoped by tenant+owner. Caller-provided evidence is only
+        // accepted if it matches the report stored under the caller's scope;
+        // it cannot smuggle a report from another scope through TraceExtras.
+        let evidence_scope = evidence_scope(ownership.as_ref(), principal);
+        let mut stored_report = self
+            .evidence
+            .load_scoped(&evidence_scope, run_id)
+            .await
+            .map_err(|error| RunError::Evidence(error.to_string()))?;
+        if !extras.evidence.is_empty() {
+            extras
                 .evidence
-                .load(run_id)
-                .await
-                .map_err(|error| RunError::Evidence(error.to_string()))?
-            {
+                .retain(|report| report.run_id == run_id && stored_report.as_ref() == Some(report));
+        }
+        if extras.evidence.is_empty() {
+            if let Some(report) = stored_report.take() {
                 extras.evidence.push(report);
             }
         }
@@ -2078,14 +2395,51 @@ impl RunService {
         })
     }
 
+    async fn append_event_if_no_terminal(
+        &self,
+        run_id: &str,
+        event: RunEventKind,
+    ) -> Result<Option<RunEvent>, RunError> {
+        let handle =
+            RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
+        let events = handle
+            .events()
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))?;
+        let (root, parent) = match events.first() {
+            Some(first) => (first.root_run_id.clone(), first.parent_run_id.clone()),
+            None => (run_id.to_string(), None),
+        };
+        let kind = self.policy.sanitize(event);
+        let draft = RunEventDraft::new(run_id.to_string(), root, parent, kind);
+        self.journal
+            .append_if_no_terminal(draft)
+            .await
+            .map_err(|error| RunError::Journal(error.to_string()))
+    }
+
+    async fn append_custom_if_no_terminal(
+        &self,
+        run_id: &str,
+        name: &str,
+        payload: serde_json::Value,
+    ) -> Result<Option<RunEvent>, RunError> {
+        self.append_event_if_no_terminal(
+            run_id,
+            RunEventKind::Custom {
+                name: name.to_string(),
+                payload,
+            },
+        )
+        .await
+    }
+
     async fn submit_input_raw(
         &self,
         run_id: &str,
         request_id: Option<&str>,
         value: &str,
     ) -> Result<RunEvent, RunError> {
-        let handle =
-            RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = self.events_raw(run_id).await?;
         let queue = self
             .scheduler
@@ -2104,85 +2458,169 @@ impl RunService {
             )));
         }
         let normalized_request_id = request_id.filter(|value| !value.trim().is_empty());
-        let mut acquired_claim: Option<String> = None;
+        let value_hash = input_value_hash(value);
+        let mut acquired_claim: Option<(String, String)> = None;
         if let Some(request_id) = normalized_request_id {
+            self.ensure_shared_claims()?;
             let claim_key = format!("input:{run_id}:{request_id}");
+            let claim_owner = format!("{}:input:{run_id}:{request_id}", self.worker);
             match self
                 .claims
-                .claim(&claim_key, &self.worker, DEFAULT_CLAIM_TTL_MS)
+                .claim(&claim_key, &claim_owner, DEFAULT_CLAIM_TTL_MS)
                 .await
                 .map_err(|error| RunError::Claim(error.to_string()))?
             {
-                ClaimOutcome::Completed(_) => {
-                    if let Some(existing) = Self::find_input_event(&events, request_id) {
-                        return Ok(existing.clone());
+                ClaimOutcome::Completed(record) => {
+                    // Re-read after claiming: another instance may have written
+                    // the event after our initial snapshot.
+                    if let Some(stored_hash) = claim_result_value_hash(record.result.as_deref()) {
+                        if stored_hash != value_hash {
+                            return Err(RunError::Configuration(format!(
+                                "request id '{request_id}' was already used with a different value"
+                            )));
+                        }
+                    }
+                    let fresh = self.events_raw(run_id).await?;
+                    if let Some(existing) = Self::find_input_event(&fresh, request_id) {
+                        return Self::checked_existing_input(
+                            existing,
+                            request_id,
+                            value,
+                            &value_hash,
+                        );
                     }
                     return Err(RunError::InProgress(format!(
                         "input request '{request_id}' was already processed"
                     )));
                 }
                 ClaimOutcome::InProgress(_) => {
-                    if let Some(existing) = Self::find_input_event(&events, request_id) {
-                        let _ = self
-                            .claims
-                            .complete(&claim_key, &format!("seq:{}", existing.seq))
-                            .await;
-                        return Ok(existing.clone());
+                    let fresh = self.events_raw(run_id).await?;
+                    if let Some(existing) = Self::find_input_event(&fresh, request_id) {
+                        return Self::checked_existing_input(
+                            existing,
+                            request_id,
+                            value,
+                            &value_hash,
+                        );
                     }
                     return Err(RunError::InProgress(format!(
                         "input request '{request_id}' is already being processed"
                     )));
                 }
-                ClaimOutcome::Acquired(_) => acquired_claim = Some(claim_key),
-            }
-            if let Some(existing) = Self::find_input_event(&events, request_id) {
-                if let Some(key) = &acquired_claim {
-                    let _ = self
-                        .claims
-                        .complete(key, &format!("seq:{}", existing.seq))
-                        .await;
-                }
-                return Ok(existing.clone());
-            }
-            let progress = progress_from_events(run_id, &events, queue.as_ref());
-            if let Some(question) = &progress.open_question {
-                if !question.request_id.is_empty() && question.request_id != request_id {
-                    if let Some(key) = &acquired_claim {
-                        let _ = self.claims.release(key, &self.worker).await;
+                ClaimOutcome::Acquired(record) => {
+                    let token = record.token;
+                    let fresh = self.events_raw(run_id).await?;
+                    if matches!(
+                        run_status(&fresh),
+                        RunStatus::Succeeded | RunStatus::Failed | RunStatus::Cancelled
+                    ) {
+                        let _ = self.claims.release(&claim_key, &token).await;
+                        return Err(RunError::Configuration(format!(
+                            "run '{run_id}' is already terminal; input cannot be submitted"
+                        )));
                     }
-                    return Err(RunError::Configuration(format!(
-                        "request id '{request_id}' does not match open question '{}'",
-                        question.request_id
-                    )));
+                    if let Some(existing) = Self::find_input_event(&fresh, request_id) {
+                        if let Err(error) =
+                            Self::checked_existing_input(existing, request_id, value, &value_hash)
+                        {
+                            let _ = self.claims.release(&claim_key, &token).await;
+                            return Err(error);
+                        }
+                        let _ = self
+                            .claims
+                            .complete(
+                                &claim_key,
+                                &token,
+                                &format!("seq:{}:v={value_hash}", existing.seq),
+                            )
+                            .await;
+                        self.note_claim_completed().await;
+                        return Ok(existing.clone());
+                    }
+                    let queue = self
+                        .scheduler
+                        .status(run_id)
+                        .await
+                        .map_err(|error| RunError::Scheduler(error.to_string()))?;
+                    let progress = progress_from_events(run_id, &fresh, queue.as_ref());
+                    if let Some(question) = &progress.open_question {
+                        if !question.request_id.is_empty() && question.request_id != request_id {
+                            let _ = self.claims.release(&claim_key, &token).await;
+                            return Err(RunError::Configuration(format!(
+                                "request id '{request_id}' does not match open question '{}'",
+                                question.request_id
+                            )));
+                        }
+                    }
+                    acquired_claim = Some((claim_key, token));
                 }
             }
         }
-        let appended = handle
-            .append_custom(
+        let appended = self
+            .append_custom_if_no_terminal(
+                run_id,
                 "task_input_provided",
                 json!({
                     "request_id": normalized_request_id.unwrap_or(""),
                     "value": value,
+                    "value_hash": value_hash,
                 }),
             )
             .await;
         match appended {
-            Ok(event) => {
-                if let Some(key) = &acquired_claim {
+            Ok(Some(event)) => {
+                if let Some((key, token)) = &acquired_claim {
                     let _ = self
                         .claims
-                        .complete(key, &format!("seq:{}", event.seq))
+                        .complete(key, token, &format!("seq:{}:v={value_hash}", event.seq))
                         .await;
+                    self.note_claim_completed().await;
                 }
                 Ok(event)
             }
-            Err(error) => {
-                if let Some(key) = &acquired_claim {
-                    let _ = self.claims.release(key, &self.worker).await;
+            Ok(None) => {
+                if let Some((key, token)) = &acquired_claim {
+                    let _ = self.claims.release(key, token).await;
                 }
-                Err(RunError::Journal(error.to_string()))
+                Err(RunError::Configuration(format!(
+                    "run '{run_id}' became terminal before input could be recorded"
+                )))
+            }
+            Err(error) => {
+                if let Some((key, token)) = &acquired_claim {
+                    let _ = self.claims.release(key, token).await;
+                }
+                Err(error)
             }
         }
+    }
+
+    fn checked_existing_input(
+        existing: &RunEvent,
+        request_id: &str,
+        value: &str,
+        value_hash: &str,
+    ) -> Result<RunEvent, RunError> {
+        if let RunEventKind::Custom { payload, .. } = &existing.event {
+            if let Some(recorded_hash) = payload
+                .get("value_hash")
+                .and_then(serde_json::Value::as_str)
+            {
+                if recorded_hash != value_hash {
+                    return Err(RunError::Configuration(format!(
+                        "request id '{request_id}' was already used with a different value"
+                    )));
+                }
+                return Ok(existing.clone());
+            }
+            let recorded_value = payload.get("value").and_then(serde_json::Value::as_str);
+            if recorded_value.is_some_and(|recorded| recorded != value) {
+                return Err(RunError::Configuration(format!(
+                    "request id '{request_id}' was already used with a different value"
+                )));
+            }
+        }
+        Ok(existing.clone())
     }
 
     /// Records a mid-flight answer after ownership authorization.
@@ -2240,8 +2678,12 @@ impl RunService {
     ) -> Result<(), RunError> {
         self.authorize_run(&report.run_id, principal).await?;
         let report = self.sanitize_evidence_report(report.clone());
+        let scope = evidence_scope(
+            self.run_ownership(&report.run_id).await?.as_ref(),
+            principal,
+        );
         self.evidence
-            .save(&report)
+            .save_scoped(&scope, &report)
             .await
             .map_err(|error| RunError::Evidence(error.to_string()))
     }
@@ -2261,8 +2703,9 @@ impl RunService {
         principal: Option<&Principal>,
     ) -> Result<Option<crate::evidence::EvidenceReport>, RunError> {
         self.authorize_run(run_id, principal).await?;
+        let scope = evidence_scope(self.run_ownership(run_id).await?.as_ref(), principal);
         self.evidence
-            .load(run_id)
+            .load_scoped(&scope, run_id)
             .await
             .map_err(|error| RunError::Evidence(error.to_string()))
     }
@@ -2511,6 +2954,35 @@ fn epoch_ms() -> u64 {
 /// Stable non-reversible fingerprint stored with trace action audit records so
 /// duplicate request ids with different values can be rejected after restart
 /// without persisting the submitted value itself.
+fn input_value_hash(value: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn claim_result_value_hash(result: Option<&str>) -> Option<String> {
+    result
+        .and_then(|text| text.rsplit_once(":v="))
+        .map(|(_, hash)| hash.to_string())
+}
+
+fn evidence_scope(ownership: Option<&RunOwnership>, principal: Option<&Principal>) -> String {
+    // Length-prefixed encoding prevents collisions when tenant/owner ids
+    // contain `:` or other separators (e.g. tenant "a:b"+owner "c" vs
+    // tenant "a"+owner "b:c").
+    fn encode(tenant: &str, owner: &str) -> String {
+        format!("{}:{}:{}:{}", tenant.len(), tenant, owner.len(), owner)
+    }
+    match (ownership, principal) {
+        (Some(owner), _) => encode(&owner.tenant_id, &owner.owner),
+        (None, Some(principal)) => encode(&principal.tenant_id, &principal.subject),
+        (None, None) => String::new(),
+    }
+}
+
 fn trace_action_value_hash(value: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in value.trim().as_bytes() {
@@ -2525,6 +2997,22 @@ struct SubmitBody {
     input: String,
     #[serde(default)]
     run_id: Option<String>,
+}
+
+fn request_principal(
+    service: &RunService,
+    headers: &HeaderMap,
+) -> Result<Option<Principal>, RunError> {
+    match service.identity.resolve(headers) {
+        IdentityResolution::Authenticated(principal) => Ok(Some(principal)),
+        IdentityResolution::Anonymous if service.identity.multi_tenant => Err(RunError::Forbidden(
+            "multi-tenant mode requires an authenticated principal".to_string(),
+        )),
+        IdentityResolution::Anonymous => Ok(None),
+        IdentityResolution::Invalid => Err(RunError::Forbidden(
+            "authentication required or invalid credentials".to_string(),
+        )),
+    }
 }
 
 fn run_error_response(error: RunError) -> Response {
@@ -2558,7 +3046,10 @@ async fn submit(
     headers: HeaderMap,
     Json(body): Json<SubmitBody>,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     if service.is_multi_tenant() && principal.is_none() {
         return (
             StatusCode::FORBIDDEN,
@@ -2593,7 +3084,10 @@ async fn show(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.inspect_as(&run_id, principal.as_ref()).await {
         Ok(Some(value)) => (StatusCode::OK, Json(value)).into_response(),
         Ok(None) => (
@@ -2610,7 +3104,10 @@ async fn list_events(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.events_as(&run_id, principal.as_ref()).await {
         Ok(events) => (StatusCode::OK, Json(events)).into_response(),
         Err(error) => run_error_response(error),
@@ -2622,7 +3119,10 @@ async fn show_progress(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.progress_as(&run_id, principal.as_ref()).await {
         Ok(Some(progress)) => (StatusCode::OK, Json(progress)).into_response(),
         Ok(None) => (
@@ -2639,7 +3139,10 @@ async fn show_handoff(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service
         .handoff_as(&run_id, Vec::new(), principal.as_ref())
         .await
@@ -2659,7 +3162,10 @@ async fn show_trace(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.trace_as(&run_id, principal.as_ref()).await {
         Ok(Some(trace)) => (StatusCode::OK, Json(trace)).into_response(),
         Ok(None) => (
@@ -2676,7 +3182,10 @@ async fn show_trace_text(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.trace_as(&run_id, principal.as_ref()).await {
         Ok(Some(trace)) => (
             StatusCode::OK,
@@ -2701,7 +3210,10 @@ async fn show_trace_html(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.trace_as(&run_id, principal.as_ref()).await {
         Ok(Some(trace)) => (
             StatusCode::OK,
@@ -2747,16 +3259,36 @@ fn serialize_claimed_result(action_id: &str, value: &str, result: &TraceActionRe
     .unwrap_or_default()
 }
 
-async fn release_trace_claims(service: &RunService, keys: &[String], owner: &str) {
-    for key in keys {
-        let _ = service.claims.release(key, owner).await;
+type HeldClaim = (String, String);
+
+fn claim_token_for<'a>(claims: &'a [HeldClaim], key: &str) -> &'a str {
+    claims
+        .iter()
+        .find(|(held_key, _)| held_key == key)
+        .map(|(_, token)| token.as_str())
+        .unwrap_or("")
+}
+
+async fn release_trace_claims(service: &RunService, claims: &[HeldClaim]) {
+    for (key, token) in claims {
+        let _ = service.claims.release(key, token).await;
     }
 }
 
-async fn complete_trace_claims(service: &RunService, keys: &[String], result: &str) {
-    for key in keys {
-        let _ = service.claims.complete(key, result).await;
+async fn complete_trace_claims(service: &RunService, claims: &[HeldClaim], result: &str) {
+    for (key, token) in claims {
+        let _ = service.claims.complete(key, token, result).await;
     }
+    service.note_claim_completed().await;
+}
+
+async fn release_trace_claim(service: &RunService, key: &str, token: &str) {
+    let _ = service.claims.release(key, token).await;
+}
+
+async fn complete_trace_claim(service: &RunService, key: &str, token: &str, result: &str) {
+    let _ = service.claims.complete(key, token, result).await;
+    service.note_claim_completed().await;
 }
 
 async fn submit_trace_action(
@@ -2777,7 +3309,10 @@ async fn submit_trace_action(
         channel,
     )
     .with_value(form.value.clone());
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     if let Err(error) = service.authorize_run(&run_id, principal.as_ref()).await {
         return run_error_response(error);
     }
@@ -2793,6 +3328,47 @@ async fn submit_trace_action(
     let log_arc = service.trace_action_log(&run_id).await;
     let mut log = log_arc.lock().await;
 
+    let trace = match service
+        .trace_with_extras_as(&run_id, TraceExtras::default(), principal.as_ref())
+        .await
+    {
+        Ok(Some(trace)) => trace,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "run not found"})),
+            )
+                .into_response();
+        }
+        Err(error) => return run_error_response(error),
+    };
+    let actor = match (&trace.owner, &principal, trusted_actor) {
+        (_, Some(principal), _) => {
+            if trace
+                .owner
+                .as_deref()
+                .is_some_and(|owner| owner != principal.subject)
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "action rejected: unauthorized"})),
+                )
+                    .into_response();
+            }
+            principal.subject.clone()
+        }
+        (Some(owner), None, Some(actor)) if owner == &actor => actor,
+        (None, None, Some(actor)) => actor,
+        (None, None, None) => "http-client".to_string(),
+        _ => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "action rejected: unauthorized"})),
+            )
+                .into_response();
+        }
+    };
+
     // Cross-instance atomic claim for this request id.
     if form.request_id.trim().is_empty() {
         return (
@@ -2801,9 +3377,12 @@ async fn submit_trace_action(
         )
             .into_response();
     }
+    if let Err(error) = service.ensure_shared_claims() {
+        return run_error_response(error);
+    }
     let request_key = format!("trace:req:{run_id}:{}", form.request_id);
     let claim_owner = format!("{}:{}", service.worker, form.request_id);
-    match service
+    let request_token = match service
         .claims
         .claim(&request_key, &claim_owner, DEFAULT_CLAIM_TTL_MS)
         .await
@@ -2840,57 +3419,11 @@ async fn submit_trace_action(
             )
                 .into_response()
         }
-        Ok(ClaimOutcome::Acquired(_)) => {}
+        Ok(ClaimOutcome::Acquired(record)) => record.token,
         Err(error) => return run_error_response(RunError::Claim(error.to_string())),
-    }
-    let mut held_claims = vec![request_key.clone()];
+    };
+    let mut held_claims: Vec<HeldClaim> = vec![(request_key.clone(), request_token)];
 
-    let trace = match service
-        .trace_with_extras_as(&run_id, TraceExtras::default(), principal.as_ref())
-        .await
-    {
-        Ok(Some(trace)) => trace,
-        Ok(None) => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "run not found"})),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
-            return run_error_response(error);
-        }
-    };
-    let actor = match (&trace.owner, &principal, trusted_actor) {
-        (_, Some(principal), _) => {
-            if trace
-                .owner
-                .as_deref()
-                .is_some_and(|owner| owner != principal.subject)
-            {
-                release_trace_claims(&service, &held_claims, &claim_owner).await;
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({"error": "action rejected: unauthorized"})),
-                )
-                    .into_response();
-            }
-            principal.subject.clone()
-        }
-        (Some(owner), None, Some(actor)) if owner == &actor => actor,
-        (None, None, Some(actor)) => actor,
-        (None, None, None) => "http-client".to_string(),
-        _ => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({"error": "action rejected: unauthorized"})),
-            )
-                .into_response();
-        }
-    };
     // The journal is the durable idempotency record across service restarts.
     match service
         .trace_action_result(&run_id, &form.request_id, &form.action_id, &form.value)
@@ -2905,11 +3438,11 @@ async fn submit_trace_action(
         }
         Ok(None) => {}
         Err(RunError::Configuration(error)) => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            release_trace_claims(&service, &held_claims).await;
             return (StatusCode::CONFLICT, Json(json!({"error": error}))).into_response();
         }
         Err(error) => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            release_trace_claims(&service, &held_claims).await;
             return run_error_response(error);
         }
     }
@@ -2922,9 +3455,9 @@ async fn submit_trace_action(
         .claim(&version_key, &claim_owner, DEFAULT_CLAIM_TTL_MS)
         .await
     {
-        Ok(ClaimOutcome::Acquired(_)) => held_claims.push(version_key),
+        Ok(ClaimOutcome::Acquired(record)) => held_claims.push((version_key.clone(), record.token)),
         Ok(ClaimOutcome::Completed(_)) => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            release_trace_claims(&service, &held_claims).await;
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"error": "action for this trace version already completed; reload the page"})),
@@ -2932,7 +3465,7 @@ async fn submit_trace_action(
                 .into_response();
         }
         Ok(ClaimOutcome::InProgress(_)) => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            release_trace_claims(&service, &held_claims).await;
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"error": "another action for this trace version is in progress"})),
@@ -2940,7 +3473,7 @@ async fn submit_trace_action(
                 .into_response();
         }
         Err(error) => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            release_trace_claims(&service, &held_claims).await;
             return run_error_response(RunError::Claim(error.to_string()));
         }
     }
@@ -2953,7 +3486,7 @@ async fn submit_trace_action(
     let result = match log.submit(&trace, Some(&actor), request) {
         Ok(result) => result,
         Err(error) => {
-            release_trace_claims(&service, &held_claims, &claim_owner).await;
+            release_trace_claims(&service, &held_claims).await;
             let status = match error {
                 TraceActionError::Unauthorized => StatusCode::FORBIDDEN,
                 TraceActionError::StalePage { .. } => StatusCode::CONFLICT,
@@ -2971,19 +3504,49 @@ async fn submit_trace_action(
     }
     let Some(pending) = pending else {
         log.rollback(&form.request_id);
-        release_trace_claims(&service, &held_claims, &claim_owner).await;
+        release_trace_claims(&service, &held_claims).await;
         return (
             StatusCode::CONFLICT,
             Json(json!({"error": "pending action disappeared before dispatch"})),
         )
             .into_response();
     };
+    // Extend both leases while the side effect is dispatched. Losing either
+    // lease means another instance may take over and apply the action; abort
+    // before any side effect rather than continuing with an expired claim.
+    let request_renewed = service
+        .claims
+        .renew(
+            &request_key,
+            claim_token_for(&held_claims, &request_key),
+            DEFAULT_CLAIM_TTL_MS,
+        )
+        .await
+        .unwrap_or(false);
+    let version_renewed = service
+        .claims
+        .renew(
+            &version_key,
+            claim_token_for(&held_claims, &version_key),
+            DEFAULT_CLAIM_TTL_MS,
+        )
+        .await
+        .unwrap_or(false);
+    if !request_renewed || !version_renewed {
+        log.rollback(&form.request_id);
+        release_trace_claims(&service, &held_claims).await;
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "trace action claim lease was lost before dispatch; reload and retry"})),
+        )
+            .into_response();
+    }
     if let Err(error) = service
         .apply_trace_action(&run_id, &actor, &pending, &form.value)
         .await
     {
         log.rollback(&form.request_id);
-        release_trace_claims(&service, &held_claims, &claim_owner).await;
+        release_trace_claims(&service, &held_claims).await;
         return (
             StatusCode::CONFLICT,
             Json(json!({"error": error.to_string()})),
@@ -2993,7 +3556,28 @@ async fn submit_trace_action(
     let current_version = match service.trace_as(&run_id, principal.as_ref()).await {
         Ok(Some(trace)) => trace.version,
         Ok(None) => result.resulting_version.saturating_sub(1),
-        Err(error) => return run_error_response(error),
+        Err(error) => {
+            // The side effect was already applied. Keep the request claim
+            // completed so a retry is a duplicate, but release the version
+            // claim so other pending actions at the same version are not
+            // blocked forever.
+            let serialized = serialize_claimed_result(&form.action_id, &form.value, &result);
+            complete_trace_claim(
+                &service,
+                &request_key,
+                claim_token_for(&held_claims, &request_key),
+                &serialized,
+            )
+            .await;
+            release_trace_claim(
+                &service,
+                &version_key,
+                claim_token_for(&held_claims, &version_key),
+            )
+            .await;
+            log.rollback(&form.request_id);
+            return run_error_response(error);
+        }
     };
     let resulting_version = current_version.saturating_add(1);
     let record_result = service
@@ -3012,11 +3596,25 @@ async fn submit_trace_action(
         .await;
     let mut result = result;
     if let Err(error) = record_result {
-        // The side effect already happened. Keep the durable claim completed so
-        // a retry is a duplicate instead of re-applying the side effect.
+        // The side effect already happened. Complete the request claim so a
+        // retry is a duplicate, but release the version claim because the
+        // audit failure may leave the trace version unchanged; otherwise every
+        // later action at this version would be blocked permanently.
         result.resulting_version = current_version;
         let serialized = serialize_claimed_result(&form.action_id, &form.value, &result);
-        complete_trace_claims(&service, &held_claims, &serialized).await;
+        complete_trace_claim(
+            &service,
+            &request_key,
+            claim_token_for(&held_claims, &request_key),
+            &serialized,
+        )
+        .await;
+        release_trace_claim(
+            &service,
+            &version_key,
+            claim_token_for(&held_claims, &version_key),
+        )
+        .await;
         log.update_result_version(&form.request_id, current_version);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3046,7 +3644,10 @@ async fn submit_input(
     headers: HeaderMap,
     Json(body): Json<InputBody>,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service
         .submit_input_as(
             &run_id,
@@ -3075,7 +3676,10 @@ async fn show_report(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service
         .evidence_report_as(&run_id, principal.as_ref())
         .await
@@ -3096,7 +3700,10 @@ async fn save_report(
     headers: HeaderMap,
     Json(mut report): Json<crate::evidence::EvidenceReport>,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     if report.run_id.is_empty() {
         report.run_id = run_id.clone();
     }
@@ -3125,7 +3732,10 @@ async fn cancel_run(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.cancel_as(&run_id, principal.as_ref()).await {
         Ok(()) => (
             StatusCode::ACCEPTED,
@@ -3141,7 +3751,10 @@ async fn pause_run(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.pause_as(&run_id, principal.as_ref()).await {
         Ok(()) => (
             StatusCode::ACCEPTED,
@@ -3157,7 +3770,10 @@ async fn resume_run(
     Path(run_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     match service.resume_as(&run_id, principal.as_ref()).await {
         Ok(()) => (
             StatusCode::ACCEPTED,
@@ -3180,7 +3796,10 @@ async fn stream_events(
     Query(params): Query<StreamParams>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = service.resolve_principal(&headers);
+    let principal = match request_principal(&service, &headers) {
+        Ok(principal) => principal,
+        Err(error) => return run_error_response(error),
+    };
     if let Err(error) = service.authorize_run(&run_id, principal.as_ref()).await {
         return run_error_response(error);
     }
@@ -3659,6 +4278,51 @@ mod tests {
             events.last().unwrap().event,
             RunEventKind::RunFinished { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn recover_unfinished_keeps_queue_paused_owned_runs_paused() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        let alice = Principal::new("tenant-a", "alice");
+        let service = RunService::new(
+            Arc::clone(&journal),
+            Arc::clone(&scheduler),
+            Arc::new(EchoRunner),
+        )
+        .with_multi_tenant(true);
+        service
+            .submit_with_id_as(&alice, "paused-owned".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        service
+            .pause_as("paused-owned", Some(&alice))
+            .await
+            .unwrap();
+        assert_eq!(
+            scheduler.status("paused-owned").await.unwrap(),
+            Some(RunRequestStatus::Paused)
+        );
+        // Simulate a restart with a fresh service over the same journal/queue.
+        let restarted = RunService::new(
+            Arc::clone(&journal),
+            Arc::clone(&scheduler),
+            Arc::new(EchoRunner),
+        )
+        .with_multi_tenant(true);
+        assert_eq!(restarted.recover_unfinished().await.unwrap(), 0);
+        assert_eq!(
+            scheduler.status("paused-owned").await.unwrap(),
+            Some(RunRequestStatus::Paused),
+            "recovery must not turn a paused queue entry back into Queued"
+        );
+        assert!(restarted.process_one().await.unwrap().is_none());
+        let progress = restarted
+            .progress_as("paused-owned", Some(&alice))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress.phase, crate::progress::TaskPhase::Paused);
     }
 
     #[tokio::test]
@@ -4464,38 +5128,52 @@ mod tests {
 
     #[tokio::test]
     async fn worker_heartbeats_its_lease() {
-        struct SlowRunner;
+        struct GatedRunner {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
         #[async_trait]
-        impl RunRunner for SlowRunner {
+        impl RunRunner for GatedRunner {
             async fn run(&self, _run_id: &str, _input: &str) -> Result<String, String> {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                self.started.notify_one();
+                self.release.notified().await;
                 Ok("slow".to_string())
             }
         }
 
         let scheduler = Arc::new(InProcessScheduler::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let lease = Duration::from_millis(60);
         let service = Arc::new(
             RunService::new(
                 Arc::new(MemoryRunJournal::new()),
                 scheduler.clone(),
-                Arc::new(SlowRunner),
+                Arc::new(GatedRunner {
+                    started: Arc::clone(&started),
+                    release: Arc::clone(&release),
+                }),
             )
-            .with_lease(Duration::from_millis(60)),
+            .with_lease(lease),
         );
         let run_id = service.submit("x".to_string()).await.unwrap();
         let processing = tokio::spawn({
             let service = Arc::clone(&service);
             async move { service.process_one().await }
         });
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        started.notified().await;
+        // The runner is held open by the gate; wait well past the original
+        // lease so only heartbeats keep the claim alive.
+        tokio::time::sleep(lease * 3).await;
         assert!(
             scheduler
-                .claim("other-worker", Duration::from_millis(60))
+                .claim("other-worker", lease)
                 .await
                 .unwrap()
                 .is_none(),
             "the lease must stay alive while the runner is executing"
         );
+        release.notify_one();
         let processed = processing.await.unwrap().unwrap();
         assert_eq!(processed.as_deref(), Some(run_id.as_str()));
     }
@@ -4619,7 +5297,7 @@ mod tests {
                 tokio::time::Instant::now() < deadline,
                 "the worker did not survive the panic"
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         worker.abort();
     }
@@ -4651,20 +5329,29 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_a_running_run_stops_the_worker() {
-        struct SlowRunner;
+        struct GatedRunner {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
         #[async_trait]
-        impl RunRunner for SlowRunner {
+        impl RunRunner for GatedRunner {
             async fn run(&self, _run_id: &str, _input: &str) -> Result<String, String> {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.started.notify_one();
+                self.release.notified().await;
                 Ok("too late".to_string())
             }
         }
 
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
         let service = Arc::new(
             RunService::new(
                 Arc::new(MemoryRunJournal::new()),
                 Arc::new(InProcessScheduler::new()),
-                Arc::new(SlowRunner),
+                Arc::new(GatedRunner {
+                    started: Arc::clone(&started),
+                    release: Arc::clone(&release),
+                }),
             )
             .with_lease(Duration::from_millis(60)),
         );
@@ -4673,7 +5360,8 @@ mod tests {
             let service = Arc::clone(&service);
             async move { service.process_one().await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Cancel only after the runner has actually started executing.
+        started.notified().await;
         service.cancel(&run_id).await.unwrap();
 
         let result = worker.await.unwrap();
@@ -5572,7 +6260,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(expired.expires_at_ms > 0);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Wait until the real-time lease deadline has passed (polling with a
+        // generous deadline instead of assuming a fixed sleep is enough).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            if now_ms >= expired.expires_at_ms {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "leased run did not expire before deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         let calls = Arc::new(AtomicUsize::new(0));
         let service = RunService::new(
@@ -6475,5 +7179,1273 @@ mod tests {
             })
             .count();
         assert_eq!(inputs, 1);
+    }
+
+    #[tokio::test]
+    async fn ownership_is_persisted_pre_enqueue_and_cannot_be_hijacked() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        let alice = Principal::new("tenant-a", "alice");
+        let bob = Principal::new("tenant-a", "bob");
+        let service = Arc::new(
+            RunService::new(
+                Arc::clone(&journal),
+                Arc::clone(&scheduler),
+                Arc::new(EchoRunner),
+            )
+            .with_multi_tenant(true),
+        );
+        service
+            .submit_with_id_as(&bob, "owned-pre".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        let events = service.events_as("owned-pre", Some(&bob)).await.unwrap();
+        assert!(matches!(
+            &events.first().unwrap().event,
+            RunEventKind::Custom { name, .. } if name == crate::identity::RUN_OWNERSHIP_EVENT
+        ));
+        // Another principal cannot take over the run, even with the same input.
+        let error = service
+            .submit_with_id_as(&alice, "owned-pre".to_string(), "task".to_string())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RunError::Forbidden(_)));
+        // Queue loss + same owner re-enqueue succeeds without a second
+        // ownership event.
+        let restarted = Arc::new(RunService::new(
+            Arc::clone(&journal),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        ));
+        restarted
+            .submit_with_id_as(&bob, "owned-pre".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        let events = restarted.events_as("owned-pre", Some(&bob)).await.unwrap();
+        let ownership_events = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == crate::identity::RUN_OWNERSHIP_EVENT)
+            })
+            .count();
+        assert_eq!(ownership_events, 1);
+        // A legacy single-tenant re-enqueue does not rewrite the owner either.
+        let single = RunService::new(
+            Arc::clone(&journal),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        );
+        single
+            .submit_with_id("owned-pre".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            service.run_ownership("owned-pre").await.unwrap(),
+            Some(bob.ownership())
+        );
+    }
+
+    #[tokio::test]
+    async fn single_tenant_configured_identity_rejects_missing_and_unknown_tokens() {
+        let authed =
+            Arc::new(service().with_principal("tok-alice", Principal::new("tenant-a", "alice")));
+        let app = crate::runs::router(Arc::clone(&authed));
+        for headers in [None, Some("wrong-token")] {
+            let (status, _) = http_call(
+                &app,
+                "POST",
+                "/v1/runs",
+                headers,
+                Some(r#"{"input":"hi","run_id":"single-auth"}"#),
+                "application/json",
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "create as {headers:?}");
+        }
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs",
+            Some("tok-alice"),
+            Some(r#"{"input":"hi","run_id":"single-auth"}"#),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        for path in [
+            "/v1/runs/single-auth",
+            "/v1/runs/single-auth/events",
+            "/v1/runs/single-auth/trace",
+            "/v1/runs/single-auth/report",
+        ] {
+            for headers in [None, Some("wrong-token")] {
+                let (status, _) =
+                    http_call(&app, "GET", path, headers, None, "application/json").await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path} as {headers:?}");
+            }
+        }
+        let (status, _) = http_call(
+            &app,
+            "GET",
+            "/v1/runs/single-auth",
+            Some("tok-alice"),
+            None,
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A configured trusted-header source also rejects missing identity.
+        let trusted = Arc::new(service().with_trusted_identity_headers("x-tenant", "x-subject"));
+        let app = crate::runs::router(trusted);
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs",
+            None,
+            Some(r#"{"input":"hi","run_id":"trusted-auth"}"#),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn single_tenant_configured_identity_enforces_persisted_ownership() {
+        let service = Arc::new(
+            service()
+                .with_principal("tok-alice", Principal::new("tenant-a", "alice"))
+                .with_principal("tok-bob", Principal::new("tenant-a", "bob")),
+        );
+        let app = crate::runs::router(Arc::clone(&service));
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs",
+            Some("tok-alice"),
+            Some(r#"{"input":"hi","run_id":"single-owned"}"#),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let protected = [
+            ("GET", "/v1/runs/single-owned", None),
+            ("GET", "/v1/runs/single-owned/events", None),
+            ("GET", "/v1/runs/single-owned/progress", None),
+            ("GET", "/v1/runs/single-owned/handoff", None),
+            ("GET", "/v1/runs/single-owned/trace", None),
+            ("GET", "/v1/runs/single-owned/report", None),
+            (
+                "POST",
+                "/v1/runs/single-owned/input",
+                Some(r#"{"value":"x"}"#),
+            ),
+            ("POST", "/v1/runs/single-owned/pause", None),
+            ("POST", "/v1/runs/single-owned/resume", None),
+            ("POST", "/v1/runs/single-owned/cancel", None),
+        ];
+        for (method, uri, body) in protected {
+            let (status, _) =
+                http_call(&app, method, uri, Some("tok-bob"), body, "application/json").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} as bob");
+            let (status, _) = http_call(
+                &app,
+                method,
+                uri,
+                Some("tok-alice"),
+                body,
+                "application/json",
+            )
+            .await;
+            assert_ne!(status, StatusCode::FORBIDDEN, "{method} {uri} as alice");
+        }
+        // Report write is also owner-scoped in configured single-tenant mode.
+        let report = crate::evidence::EvidenceReport::assemble(
+            "single-owned",
+            "v1",
+            None,
+            crate::evidence::ExecutionState::Confirmed,
+            None,
+            vec![crate::evidence::EvidenceCheck::passed("c1", "v1", "v1")],
+        );
+        let body = serde_json::to_string(&report).unwrap();
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs/single-owned/report",
+            Some("tok-bob"),
+            Some(&body),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            "/v1/runs/single-owned/report",
+            Some("tok-alice"),
+            Some(&body),
+            "application/json",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Legacy ownerless runs stay reachable in configured single-tenant mode.
+        service
+            .submit_with_id("legacy-ownerless".to_string(), "legacy".to_string())
+            .await
+            .unwrap();
+        for token in ["tok-alice", "tok-bob"] {
+            let (status, _) = http_call(
+                &app,
+                "GET",
+                "/v1/runs/legacy-ownerless",
+                Some(token),
+                None,
+                "application/json",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "legacy read as {token}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_action_aborts_before_dispatch_when_claim_renewal_fails() {
+        use crate::claims::{ClaimError, ClaimOutcome, ClaimRecord, ClaimStore, MemoryClaimStore};
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        struct NoRenewClaims(MemoryClaimStore);
+
+        #[async_trait]
+        impl ClaimStore for NoRenewClaims {
+            async fn claim(
+                &self,
+                key: &str,
+                owner: &str,
+                ttl_ms: u64,
+            ) -> Result<ClaimOutcome, ClaimError> {
+                self.0.claim(key, owner, ttl_ms).await
+            }
+            async fn complete(
+                &self,
+                key: &str,
+                token: &str,
+                result: &str,
+            ) -> Result<(), ClaimError> {
+                self.0.complete(key, token, result).await
+            }
+            async fn renew(&self, key: &str, token: &str, ttl_ms: u64) -> Result<bool, ClaimError> {
+                if key.starts_with("trace:") {
+                    return Ok(false);
+                }
+                self.0.renew(key, token, ttl_ms).await
+            }
+            async fn release(&self, key: &str, token: &str) -> Result<(), ClaimError> {
+                self.0.release(key, token).await
+            }
+            async fn lookup(&self, key: &str) -> Result<Option<ClaimRecord>, ClaimError> {
+                self.0.lookup(key).await
+            }
+        }
+
+        let service =
+            Arc::new(service().with_claim_store(Arc::new(NoRenewClaims(MemoryClaimStore::new()))));
+        let run_id = service.submit("hello".to_string()).await.unwrap();
+        RunHandle::new(service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                serde_json::json!({"request_id": "q-1", "question": "which scope?"}),
+            )
+            .await
+            .unwrap();
+        let before = service.trace(&run_id).await.unwrap().expect("trace");
+        let app = crate::runs::router(Arc::clone(&service));
+        let body = format!(
+            "action_id=answer%3Aq-1&expected_version={}&request_id=req-lost&value=scope+B",
+            before.version
+        );
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/runs/{run_id}/actions"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .header("x-run-actor", "alice")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("claim lease"));
+        let events = service.events(&run_id).await.unwrap();
+        assert!(
+            !events.iter().any(|event| matches!(
+                &event.event,
+                RunEventKind::Custom { name, .. } if name == "task_input_provided"
+            )),
+            "the action must not be applied after losing the claim lease"
+        );
+        // The claims were released so a later authenticated attempt can run.
+        assert!(service
+            .claims
+            .lookup(&format!("trace:req:{run_id}:req-lost"))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn trace_action_replay_requires_actor_before_duplicate_result() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let owned_service = Arc::new(
+            service()
+                .with_principal("tok-alice", Principal::new("tenant-a", "alice"))
+                .with_principal("tok-bob", Principal::new("tenant-a", "bob")),
+        );
+        let alice = Principal::new("tenant-a", "alice");
+        let run_id = "trace-owned".to_string();
+        owned_service
+            .submit_with_id_as(&alice, run_id.clone(), "hi".to_string())
+            .await
+            .unwrap();
+        RunHandle::new(owned_service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                json!({"request_id": "q-1", "question": "scope?"}),
+            )
+            .await
+            .unwrap();
+        let trace = owned_service
+            .trace_with_extras_as(&run_id, TraceExtras::default(), Some(&alice))
+            .await
+            .unwrap()
+            .unwrap();
+        let app = crate::runs::router(Arc::clone(&owned_service));
+        let body = format!(
+            "action_id=answer%3Aq-1&expected_version={}&request_id=req-replay&value=scope+B",
+            trace.version
+        );
+        let call = |token: &'static str| {
+            let app = app.clone();
+            let uri = format!("/v1/runs/{run_id}/actions");
+            let body = body.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("authorization", format!("Bearer {token}"))
+                            .header("content-type", "application/x-www-form-urlencoded")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let text = String::from_utf8(
+                    response
+                        .into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .to_vec(),
+                )
+                .unwrap();
+                (status, text)
+            }
+        };
+        let (status, alice_body) = call("tok-alice").await;
+        assert_eq!(status, StatusCode::OK, "{alice_body}");
+        let (status, bob_body) = call("tok-bob").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{bob_body}");
+        assert!(!bob_body.contains("resulting_version"));
+
+        // Even an ownerless run with a configured trace owner must reject a
+        // different actor before returning a cached duplicate result.
+        let legacy = Arc::new(
+            service()
+                .with_trace_owner("alice")
+                .with_trusted_actor_header("x-run-actor"),
+        );
+        let legacy_run = "trace-legacy".to_string();
+        legacy
+            .submit_with_id(legacy_run.clone(), "hi".to_string())
+            .await
+            .unwrap();
+        RunHandle::new(legacy.journal(), &legacy_run)
+            .append_custom(
+                "task_input_required",
+                json!({"request_id": "q-1", "question": "scope?"}),
+            )
+            .await
+            .unwrap();
+        let trace = legacy.trace(&legacy_run).await.unwrap().unwrap();
+        let app = crate::runs::router(Arc::clone(&legacy));
+        let body = format!(
+            "action_id=answer%3Aq-1&expected_version={}&request_id=req-legacy&value=scope+B",
+            trace.version
+        );
+        let post = |actor: &'static str| {
+            let app = app.clone();
+            let uri = format!("/v1/runs/{legacy_run}/actions");
+            let body = body.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("x-run-actor", actor)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(post("alice").await, StatusCode::OK);
+        // Same request_id from a different actor must be rejected before the
+        // cached claim result is returned.
+        assert_eq!(post("bob").await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn submit_input_with_redactor_is_idempotent_for_same_value() {
+        use lc_agents::durable::{RedactionField, Redactor};
+
+        struct SecretRedactor;
+        impl Redactor for SecretRedactor {
+            fn redact(&self, _field: RedactionField, value: &str) -> String {
+                value.replace("secret", "[REDACTED]")
+            }
+            fn redact_json(
+                &self,
+                field: RedactionField,
+                value: serde_json::Value,
+            ) -> serde_json::Value {
+                match value {
+                    serde_json::Value::String(text) => {
+                        serde_json::Value::String(self.redact(field, &text))
+                    }
+                    serde_json::Value::Array(items) => serde_json::Value::Array(
+                        items
+                            .into_iter()
+                            .map(|item| self.redact_json(field, item))
+                            .collect(),
+                    ),
+                    serde_json::Value::Object(map) => serde_json::Value::Object(
+                        map.into_iter()
+                            .map(|(key, item)| (key, self.redact_json(field, item)))
+                            .collect(),
+                    ),
+                    other => other,
+                }
+            }
+        }
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let service = RunService::new(
+            Arc::clone(&journal),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        )
+        .with_policy(lc_agents::durable::DurablePolicy {
+            redactor: Some(Arc::new(SecretRedactor)),
+            ..Default::default()
+        });
+        let run_id = "redact-input-run";
+        service
+            .submit_with_id(run_id.to_string(), "task".to_string())
+            .await
+            .unwrap();
+        RunHandle::new(service.journal(), run_id)
+            .append_custom(
+                "task_input_required",
+                json!({"request_id": "q-1", "question": "scope?"}),
+            )
+            .await
+            .unwrap();
+        let first = service
+            .submit_input(run_id, Some("q-1"), "secret scope")
+            .await
+            .unwrap();
+        let events = service.events(run_id).await.unwrap();
+        let input = events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.event {
+                RunEventKind::Custom { name, payload } if name == "task_input_provided" => {
+                    Some(payload.clone())
+                }
+                _ => None,
+            })
+            .expect("input event");
+        assert_eq!(input["value"], "[REDACTED] scope");
+        assert!(input["value_hash"].is_string());
+        let second = service
+            .submit_input(run_id, Some("q-1"), "secret scope")
+            .await
+            .unwrap();
+        assert_eq!(second.seq, first.seq);
+        let error = service
+            .submit_input(run_id, Some("q-1"), "other scope")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RunError::Configuration(_)));
+    }
+
+    struct FailOnceScheduler {
+        inner: InProcessScheduler,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl RunScheduler for FailOnceScheduler {
+        async fn enqueue(
+            &self,
+            request: RunRequest,
+        ) -> Result<(), lc_agents::durable::SchedulerError> {
+            self.inner.enqueue(request).await
+        }
+        async fn enqueue_if_absent(
+            &self,
+            request: RunRequest,
+        ) -> Result<bool, lc_agents::durable::SchedulerError> {
+            if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(lc_agents::durable::SchedulerError::Backend(
+                    "injected enqueue failure".to_string(),
+                ));
+            }
+            self.inner.enqueue_if_absent(request).await
+        }
+        async fn claim(
+            &self,
+            worker: &str,
+            lease: Duration,
+        ) -> Result<Option<RunRequest>, lc_agents::durable::SchedulerError> {
+            self.inner.claim(worker, lease).await
+        }
+        async fn heartbeat(
+            &self,
+            run_id: &str,
+            worker: &str,
+            fence: u64,
+            lease: Duration,
+        ) -> Result<Option<u64>, lc_agents::durable::SchedulerError> {
+            self.inner.heartbeat(run_id, worker, fence, lease).await
+        }
+        async fn complete(&self, run_id: &str) -> Result<(), lc_agents::durable::SchedulerError> {
+            self.inner.complete(run_id).await
+        }
+        async fn cancel(&self, run_id: &str) -> Result<(), lc_agents::durable::SchedulerError> {
+            self.inner.cancel(run_id).await
+        }
+        async fn status(
+            &self,
+            run_id: &str,
+        ) -> Result<Option<RunRequestStatus>, lc_agents::durable::SchedulerError> {
+            self.inner.status(run_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_failure_aborts_orphan_ownership_and_retry_recovers() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler = Arc::new(FailOnceScheduler {
+            inner: InProcessScheduler::new(),
+            fail: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        let service = RunService::new(Arc::clone(&journal), scheduler, Arc::new(EchoRunner));
+        let alice = Principal::new("tenant-a", "alice");
+        let error = service
+            .submit_with_id_as(&alice, "orphan-run".to_string(), "hi".to_string())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RunError::Scheduler(_)));
+        let events = service.events("orphan-run").await.unwrap();
+        assert!(ownership_from_events(&events).is_none());
+        assert!(events.iter().any(|event| matches!(
+            &event.event,
+            RunEventKind::Custom { name, .. } if name == RUN_OWNERSHIP_ABORTED_EVENT
+        )));
+        // A retry can create the run and persist ownership again.
+        service
+            .submit_with_id_as(&alice, "orphan-run".to_string(), "hi".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            service.run_ownership("orphan-run").await.unwrap(),
+            Some(RunOwnership::new("tenant-a", "alice"))
+        );
+        assert!(service.progress("orphan-run").await.unwrap().is_some());
+    }
+
+    #[test]
+    fn evidence_scope_encoding_does_not_collide_on_colons() {
+        let left = evidence_scope(Some(&RunOwnership::new("a:b", "c")), None);
+        let right = evidence_scope(Some(&RunOwnership::new("a", "b:c")), None);
+        assert_ne!(left, right);
+        let principal_left = evidence_scope(None, Some(&Principal::new("a:b", "c")));
+        let principal_right = evidence_scope(None, Some(&Principal::new("a", "b:c")));
+        assert_ne!(principal_left, principal_right);
+        assert_eq!(evidence_scope(None, None), "");
+    }
+
+    #[tokio::test]
+    async fn evidence_scoped_reports_are_isolated_by_tenant_and_owner() {
+        use crate::evidence::{
+            EvidenceCheck, EvidenceReport, EvidenceReportStore, ExecutionState,
+            MemoryEvidenceReportStore,
+        };
+        let store = Arc::new(MemoryEvidenceReportStore::new());
+        let make = |principal: Principal| {
+            let service = RunService::new(
+                Arc::new(MemoryRunJournal::new()),
+                Arc::new(InProcessScheduler::new()),
+                Arc::new(EchoRunner),
+            )
+            .with_multi_tenant(true)
+            .with_evidence_store(Arc::clone(&store) as Arc<dyn EvidenceReportStore>);
+            let run_id = "same-run".to_string();
+            let service = Arc::new(service);
+            let principal_clone = principal.clone();
+            let service_clone = Arc::clone(&service);
+            async move {
+                service_clone
+                    .submit_with_id_as(&principal_clone, run_id.clone(), "task".to_string())
+                    .await
+                    .unwrap();
+                service
+            }
+        };
+        let alice = Principal::new("tenant-a", "alice");
+        let bob = Principal::new("tenant-a", "bob");
+        let alice_service = make(alice.clone()).await;
+        let bob_service = make(bob.clone()).await;
+        let report_alice = EvidenceReport::assemble(
+            "same-run",
+            "alice-version",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::passed("c1", "v1", "alice-version")],
+        );
+        let report_bob = EvidenceReport::assemble(
+            "same-run",
+            "bob-version",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::passed("c1", "v1", "bob-version")],
+        );
+        alice_service
+            .save_evidence_report_as(&report_alice, Some(&alice))
+            .await
+            .unwrap();
+        bob_service
+            .save_evidence_report_as(&report_bob, Some(&bob))
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_service
+                .evidence_report_as("same-run", Some(&alice))
+                .await
+                .unwrap()
+                .unwrap()
+                .target_version,
+            "alice-version"
+        );
+        assert_eq!(
+            bob_service
+                .evidence_report_as("same-run", Some(&bob))
+                .await
+                .unwrap()
+                .unwrap()
+                .target_version,
+            "bob-version"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_create_same_run_id_with_different_principals_has_one_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        let make = || {
+            Arc::new(
+                RunService::new(
+                    Arc::clone(&journal),
+                    Arc::clone(&scheduler),
+                    Arc::new(EchoRunner),
+                )
+                .with_claim_store(Arc::new(
+                    crate::claims::FileClaimStore::new(dir.path()).unwrap(),
+                )),
+            )
+        };
+        let service_a = make();
+        let service_b = make();
+        let alice = Principal::new("tenant-a", "alice");
+        let bob = Principal::new("tenant-a", "bob");
+        let (first, second) = tokio::join!(
+            service_a.submit_with_id_as(&alice, "race-run".to_string(), "input-a".to_string()),
+            service_b.submit_with_id_as(&bob, "race-run".to_string(), "input-b".to_string())
+        );
+        let successes = [first.is_ok(), second.is_ok()];
+        assert_eq!(successes.iter().filter(|ok| **ok).count(), 1);
+        let winner = if first.is_ok() { &alice } else { &bob };
+        let loser = if first.is_ok() { &bob } else { &alice };
+        let failed = if first.is_ok() { second } else { first };
+        assert!(matches!(failed, Err(RunError::Forbidden(_))));
+        let events = service_a.events_raw("race-run").await.unwrap();
+        let ownership_events = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == crate::identity::RUN_OWNERSHIP_EVENT)
+            })
+            .count();
+        assert_eq!(ownership_events, 1);
+        assert_eq!(
+            service_a.run_ownership("race-run").await.unwrap(),
+            Some(winner.ownership())
+        );
+        assert!(scheduler.status("race-run").await.unwrap().is_some());
+        assert!(service_a
+            .run_ownership("race-run")
+            .await
+            .unwrap()
+            .is_some_and(|owner| !owner.is_owned_by(loser)));
+    }
+
+    #[tokio::test]
+    async fn submit_input_rejects_reused_request_id_with_different_value() {
+        let service = service();
+        let run_id = service.submit("task".to_string()).await.unwrap();
+        RunHandle::new(service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                json!({"request_id":"q-1","question":"scope?"}),
+            )
+            .await
+            .unwrap();
+        service
+            .submit_input(&run_id, Some("q-1"), "scope A")
+            .await
+            .unwrap();
+        let error = service
+            .submit_input(&run_id, Some("q-1"), "scope B")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RunError::Configuration(_)),
+            "unexpected error: {error}"
+        );
+        assert!(error.to_string().contains("different value"));
+        // Same value remains idempotent and does not append a second event.
+        service
+            .submit_input(&run_id, Some("q-1"), "scope A")
+            .await
+            .unwrap();
+        let events = service.events(&run_id).await.unwrap();
+        let inputs = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.event, RunEventKind::Custom { name, .. } if name == "task_input_provided")
+            })
+            .count();
+        assert_eq!(inputs, 1);
+    }
+
+    #[tokio::test]
+    async fn queued_legacy_ownerless_run_cannot_be_claimed_by_principal() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        RunService::new(
+            Arc::clone(&journal),
+            Arc::clone(&scheduler),
+            Arc::new(EchoRunner),
+        )
+        .submit_with_id("legacy-q".to_string(), "legacy".to_string())
+        .await
+        .unwrap();
+        let multi = RunService::new(
+            Arc::clone(&journal),
+            Arc::clone(&scheduler),
+            Arc::new(EchoRunner),
+        )
+        .with_multi_tenant(true);
+        let error = multi
+            .submit_with_id_as(
+                &Principal::new("tenant-a", "alice"),
+                "legacy-q".to_string(),
+                "legacy".to_string(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RunError::Forbidden(_)));
+        assert!(multi.run_ownership("legacy-q").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ownership_only_after_crash_allows_same_owner_to_enqueue() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let alice = Principal::new("tenant-a", "alice");
+        RunHandle::new(Arc::clone(&journal), "pre-owned")
+            .append_custom(
+                crate::identity::RUN_OWNERSHIP_EVENT,
+                crate::identity::ownership_payload(&alice.ownership()),
+            )
+            .await
+            .unwrap();
+        let service = RunService::new(
+            Arc::clone(&journal),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        )
+        .with_multi_tenant(true);
+        service
+            .submit_with_id_as(&alice, "pre-owned".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        let events = service.events_as("pre-owned", Some(&alice)).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(&event.event, RunEventKind::Custom { name, .. } if name == crate::identity::RUN_OWNERSHIP_EVENT)
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_run_owner_validates_and_serializes() {
+        let journal: Arc<dyn RunJournal> = Arc::new(MemoryRunJournal::new());
+        let scheduler: Arc<dyn RunScheduler> = Arc::new(InProcessScheduler::new());
+        RunService::new(
+            Arc::clone(&journal),
+            Arc::clone(&scheduler),
+            Arc::new(EchoRunner),
+        )
+        .submit_with_id("legacy-mig".to_string(), "task".to_string())
+        .await
+        .unwrap();
+        let claims = Arc::new(crate::claims::MemoryClaimStore::new());
+        let service = RunService::new(
+            Arc::clone(&journal),
+            Arc::clone(&scheduler),
+            Arc::new(EchoRunner),
+        )
+        .with_claim_store(claims.clone());
+        let alice = Principal::new("tenant-a", "alice");
+        let bob = Principal::new("tenant-a", "bob");
+        assert!(matches!(
+            service
+                .migrate_run_owner("legacy-mig", RunOwnership::new("", "alice"))
+                .await,
+            Err(RunError::Configuration(_))
+        ));
+        assert!(matches!(
+            service
+                .migrate_run_owner("legacy-mig", RunOwnership::new("tenant-a", " "))
+                .await,
+            Err(RunError::Configuration(_))
+        ));
+        let key = "create:run:legacy-mig";
+        let held = match claims.claim(key, "other", 60_000).await.unwrap() {
+            ClaimOutcome::Acquired(record) => record,
+            other => panic!("expected acquired claim, got {other:?}"),
+        };
+        assert!(matches!(
+            service
+                .migrate_run_owner("legacy-mig", alice.ownership())
+                .await,
+            Err(RunError::InProgress(_))
+        ));
+        claims.release(key, &held.token).await.unwrap();
+        service
+            .migrate_run_owner("legacy-mig", alice.ownership())
+            .await
+            .unwrap();
+        service
+            .migrate_run_owner("legacy-mig", alice.ownership())
+            .await
+            .unwrap();
+        assert!(matches!(
+            service
+                .migrate_run_owner("legacy-mig", bob.ownership())
+                .await,
+            Err(RunError::Configuration(_))
+        ));
+        assert_eq!(
+            service.principal_for_run("legacy-mig").await.unwrap(),
+            Some(alice)
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_trace_owner_comes_from_persisted_ownership() {
+        let alice = Principal::new("tenant-a", "alice");
+        let service = RunService::new(
+            Arc::new(MemoryRunJournal::new()),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        )
+        .with_multi_tenant(true)
+        .with_trace_owner("legacy-static-owner");
+        service
+            .submit_with_id_as(&alice, "mt-trace".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        let trace = service
+            .trace_as("mt-trace", Some(&alice))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trace.owner.as_deref(), Some("alice"));
+        assert_eq!(
+            service.principal_for_run("mt-trace").await.unwrap(),
+            Some(alice)
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_claims_can_be_required_explicitly() {
+        let service = RunService::new(
+            Arc::new(MemoryRunJournal::new()),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        )
+        .with_shared_claims_required(true);
+        assert!(!service.claims_are_shared());
+        let run_id = service.submit("task".to_string()).await.unwrap();
+        // Administrative migration also refuses to run without shared claims.
+        assert!(matches!(
+            service
+                .migrate_run_owner(&run_id, RunOwnership::new("tenant-a", "alice"))
+                .await,
+            Err(RunError::Configuration(_))
+        ));
+        RunHandle::new(service.journal(), &run_id)
+            .append_custom(
+                "task_input_required",
+                json!({"request_id": "q-1", "question": "scope?"}),
+            )
+            .await
+            .unwrap();
+        let error = service
+            .submit_input(&run_id, Some("q-1"), "scope B")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RunError::Configuration(_)));
+        let trace = service.trace(&run_id).await.unwrap().unwrap();
+        let body = format!(
+            "action_id=answer%3Aq-1&expected_version={}&request_id=req-shared&value=scope+B",
+            trace.version
+        );
+        let app = crate::runs::router(Arc::new(service));
+        let (status, _) = http_call(
+            &app,
+            "POST",
+            &format!("/v1/runs/{run_id}/actions"),
+            None,
+            Some(&body),
+            "application/x-www-form-urlencoded",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn trace_extras_filtered_by_run_and_tenant() {
+        use crate::evidence::{EvidenceReport, ExecutionState};
+        use crate::operations::{
+            MemoryRemoteOperationStore, RemoteOperationRecord, RemoteOperationState,
+            RemoteOperationStore,
+        };
+
+        let operations: Arc<dyn RemoteOperationStore> = Arc::new(MemoryRemoteOperationStore::new());
+        let record = |operation_id: &str, run_id: &str, tenant: &str| RemoteOperationRecord {
+            operation_id: operation_id.to_string(),
+            tenant: tenant.to_string(),
+            service: "svc".to_string(),
+            run_id: run_id.to_string(),
+            params_hash: "h".to_string(),
+            verification: Default::default(),
+            handle: None,
+            state: RemoteOperationState::Unknown,
+            owner_id: None,
+            owner_fence: 0,
+            revision: 0,
+            observation: None,
+            error: Some("unknown".to_string()),
+            first_attempt_at_ms: 1,
+            cancel_requested_at_ms: None,
+            related_operation_id: None,
+            updated_at_ms: 1,
+        };
+        for item in [
+            record("op-own", "run-filter", "tenant-a"),
+            record("op-other-run", "other-run", "tenant-a"),
+            record("op-other-tenant", "run-filter", "tenant-b"),
+        ] {
+            operations.create(item).await.unwrap();
+        }
+        let service = RunService::new(
+            Arc::new(MemoryRunJournal::new()),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        )
+        .with_operation_store(operations);
+        service
+            .submit_with_id_as(
+                &Principal::new("tenant-a", "alice"),
+                "run-filter".to_string(),
+                "task".to_string(),
+            )
+            .await
+            .unwrap();
+        // Default trace loads only this run/tenant from the stores.
+        let trace = service
+            .trace_with_extras("run-filter", TraceExtras::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(trace.conclusion.is_none());
+        let operation_entries: Vec<_> = trace
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == crate::trace::TraceEntryKind::Operation)
+            .collect();
+        assert_eq!(operation_entries.len(), 1);
+        assert!(operation_entries[0].summary.contains("op-own"));
+        assert!(trace
+            .pending_actions
+            .iter()
+            .any(|action| action.action_id == "operation:op-own"));
+        assert!(!trace
+            .pending_actions
+            .iter()
+            .any(|action| action.action_id == "operation:op-other-run"));
+        assert!(!trace
+            .pending_actions
+            .iter()
+            .any(|action| action.action_id == "operation:op-other-tenant"));
+
+        // Caller-provided extras are filtered too: cross-run/tenant records
+        // never enter the trace.
+        let spoofed = TraceExtras {
+            owner: None,
+            operations: vec![record("op-spoof", "other-run", "tenant-b")],
+            approvals: Vec::new(),
+            evidence: vec![EvidenceReport::assemble(
+                "other-run",
+                "v1",
+                None,
+                ExecutionState::Confirmed,
+                None,
+                Vec::new(),
+            )],
+            max_text_bytes: 512,
+        };
+        let trace = service
+            .trace_with_extras("run-filter", spoofed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(trace.conclusion.is_none());
+        assert!(trace
+            .entries
+            .iter()
+            .all(|entry| entry.kind != crate::trace::TraceEntryKind::Operation));
+        assert!(!trace
+            .pending_actions
+            .iter()
+            .any(|action| action.action_id == "operation:op-spoof"));
+    }
+
+    #[tokio::test]
+    async fn trace_extras_reject_foreign_evidence_scope_and_mixed_legacy_tenants() {
+        use crate::evidence::{
+            CheckStatus, EvidenceCheck, EvidenceReport, EvidenceReportStore, ExecutionState,
+            MemoryEvidenceReportStore,
+        };
+        use crate::governance::{ApprovalSnapshot, ApprovalState};
+        use crate::operations::{
+            MemoryRemoteOperationStore, RemoteOperationRecord, RemoteOperationState,
+        };
+
+        let alice = Principal::new("tenant-a", "alice");
+        let evidence_store: Arc<dyn EvidenceReportStore> =
+            Arc::new(MemoryEvidenceReportStore::new());
+        let service = Arc::new(
+            RunService::new(
+                Arc::new(MemoryRunJournal::new()),
+                Arc::new(InProcessScheduler::new()),
+                Arc::new(EchoRunner),
+            )
+            .with_multi_tenant(true)
+            .with_evidence_store(Arc::clone(&evidence_store)),
+        );
+        service
+            .submit_with_id_as(&alice, "ev-run".to_string(), "task".to_string())
+            .await
+            .unwrap();
+        let check = |id: &str| EvidenceCheck {
+            check_id: id.to_string(),
+            verifier_version: "v1".to_string(),
+            required: true,
+            status: CheckStatus::Passed,
+            reason: None,
+            evidence_refs: Vec::new(),
+            target_version: "v1".to_string(),
+            artifact_digest: None,
+        };
+        let stored = EvidenceReport::assemble(
+            "ev-run",
+            "v1",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![check("check")],
+        );
+        let scope = evidence_scope(Some(&alice.ownership()), None);
+        evidence_store.save_scoped(&scope, &stored).await.unwrap();
+        let fake = EvidenceReport::assemble(
+            "ev-run",
+            "v1",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![check("check"), check("forged")],
+        );
+        let trace = service
+            .trace_with_extras_as(
+                "ev-run",
+                TraceExtras {
+                    evidence: vec![fake],
+                    ..TraceExtras::default()
+                },
+                Some(&alice),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        // Forged evidence is dropped (verified report is still loaded from the store).
+        let evidence_entries: Vec<_> = trace
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == crate::trace::TraceEntryKind::Evidence)
+            .collect();
+        assert_eq!(evidence_entries.len(), 1);
+        assert!(evidence_entries[0].summary.contains("(1 checks)"));
+        let trace = service
+            .trace_with_extras_as(
+                "ev-run",
+                TraceExtras {
+                    evidence: vec![stored],
+                    ..TraceExtras::default()
+                },
+                Some(&alice),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let evidence_entries: Vec<_> = trace
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == crate::trace::TraceEntryKind::Evidence)
+            .collect();
+        assert_eq!(evidence_entries.len(), 1);
+        assert!(evidence_entries[0].summary.contains("(1 checks)"));
+
+        // Legacy ownerless run: with a principal tenant, records from another
+        // tenant must not leak into the trace extras.
+        let legacy = RunService::new(
+            Arc::new(MemoryRunJournal::new()),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        )
+        .with_operation_store(Arc::new(MemoryRemoteOperationStore::new()));
+        let run_id = legacy.submit("legacy".to_string()).await.unwrap();
+        let now = epoch_ms();
+        let make_op = |op: &str, tenant: &str| RemoteOperationRecord {
+            operation_id: op.to_string(),
+            tenant: tenant.to_string(),
+            service: "remote".to_string(),
+            run_id: run_id.clone(),
+            params_hash: "hash".to_string(),
+            verification: Default::default(),
+            handle: None,
+            state: RemoteOperationState::Unknown,
+            owner_id: None,
+            owner_fence: 0,
+            revision: 0,
+            observation: None,
+            error: None,
+            first_attempt_at_ms: now,
+            cancel_requested_at_ms: None,
+            related_operation_id: None,
+            updated_at_ms: now,
+        };
+        let make_approval = |id: &str, tenant: &str| ApprovalSnapshot {
+            approval_id: id.to_string(),
+            tenant: tenant.to_string(),
+            subject: "alice".to_string(),
+            run_id: Some(run_id.clone()),
+            action: "publish".to_string(),
+            params_hash: "hash".to_string(),
+            resource_id: "report".to_string(),
+            resource_version: "v1".to_string(),
+            policy_version: "p1".to_string(),
+            operation_id: format!("op-{id}"),
+            expires_at_ms: now + 60_000,
+            state: ApprovalState::Pending,
+            verdict: None,
+            decided_by: None,
+            consumed_by_operation_id: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            revision: 0,
+        };
+        let trace = legacy
+            .trace_with_extras_as(
+                &run_id,
+                TraceExtras {
+                    operations: vec![
+                        make_op("op-own", "tenant-a"),
+                        make_op("op-foreign", "tenant-b"),
+                    ],
+                    approvals: vec![
+                        make_approval("own", "tenant-a"),
+                        make_approval("foreign", "tenant-b"),
+                    ],
+                    ..TraceExtras::default()
+                },
+                Some(&alice),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let summaries: Vec<_> = trace.entries.iter().map(|entry| &entry.summary).collect();
+        assert!(summaries.iter().any(|summary| summary.contains("op-own")));
+        assert!(!summaries
+            .iter()
+            .any(|summary| summary.contains("op-foreign")));
+        assert!(summaries.iter().any(|summary| summary.contains("own")));
+        assert!(!summaries.iter().any(|summary| summary.contains("foreign")));
     }
 }

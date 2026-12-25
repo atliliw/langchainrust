@@ -24,7 +24,9 @@ use super::types::{
     BuiltinTool, ResponsesApiResponse, ResponsesConfig, ResponsesContentPart, ResponsesError,
     ResponsesOutputItem, ResponsesStreamEvent,
 };
-use crate::provider_http::{provider_api_client, provider_request_options, provider_sse_client};
+use crate::provider_http::{
+    provider_api_client, provider_request_options, provider_sse_client, resolve_provider_api_key,
+};
 use lc_core::http::HttpClient;
 
 // ---------------------------------------------------------------------------
@@ -73,9 +75,17 @@ impl ResponsesModel {
     /// # Errors
     /// Returns an error when the configured API key is empty (fail-fast before
     /// the wire instead of a silent 401).
-    fn request_options(&self) -> Result<lc_core::http::RequestOptions, ResponsesError> {
-        provider_request_options(true, self.config.api_key.expose_secret(), &[])
-            .map_err(ResponsesError::Api)
+    pub(crate) async fn request_options(
+        &self,
+    ) -> Result<lc_core::http::RequestOptions, ResponsesError> {
+        let key = resolve_provider_api_key(
+            self.config.credential_resolver.as_ref(),
+            "openai",
+            &self.config.api_key,
+        )
+        .await
+        .map_err(ResponsesError::Api)?;
+        provider_request_options(true, key.expose_secret(), &[]).map_err(ResponsesError::Api)
     }
 
     /// Maps a unified-layer error onto the Responses error enum while keeping
@@ -401,7 +411,7 @@ impl ResponsesModel {
         // POST pre-dispatch-only retry semantics live in lc_core::http.
         let response = self
             .http_api
-            .post_json_with(&url, &body, self.request_options()?)
+            .post_json_with(&url, &body, self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 
@@ -578,7 +588,7 @@ impl ResponsesModel {
         // the response head arrives the stream runs without reconnecting.
         let byte_stream = self
             .http_sse
-            .open_sse(&url, Some(&body), self.request_options()?)
+            .open_sse(&url, Some(&body), self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 

@@ -103,6 +103,8 @@ pub struct GeminiConfig {
     pub capability_enforcement: CapabilityEnforcement,
     /// Optional observer for capability decisions.
     pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
+    /// Request-time credential resolver (0.37.0 F04).
+    pub credential_resolver: Option<Arc<dyn crate::credential_auth::CredentialResolver>>,
 }
 
 impl std::fmt::Debug for GeminiConfig {
@@ -129,6 +131,10 @@ impl std::fmt::Debug for GeminiConfig {
                 "capability_observer",
                 &self.capability_observer.as_ref().map(|_| "<observer>"),
             )
+            .field(
+                "credential_resolver",
+                &self.credential_resolver.as_ref().map(|_| "<resolver>"),
+            )
             .finish()
     }
 }
@@ -153,6 +159,7 @@ impl Default for GeminiConfig {
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
             capability_observer: None,
+            credential_resolver: None,
         }
     }
 }
@@ -206,6 +213,15 @@ impl GeminiConfig {
         {
             self.capabilities = Some(capabilities);
         }
+        self
+    }
+
+    /// Attaches a request-time credential resolver (0.37.0 F04).
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: Arc<dyn crate::credential_auth::CredentialResolver>,
+    ) -> Self {
+        self.credential_resolver = Some(resolver);
         self
     }
 
@@ -330,20 +346,29 @@ impl GeminiChat {
         }
     }
 
-    /// Per-request auth header (`x-goog-api-key`).
-    fn request_options(&self) -> Result<RequestOptions, GeminiError> {
-        crate::provider_http::ensure_provider_api_key(
-            self.config.api_key.expose_secret(),
-            "GEMINI_API_KEY",
+    /// Per-request auth header (`x-goog-api-key`). A configured credential
+    /// resolver is called at request time; an empty resolved/static key fails
+    /// fast before the wire instead of sending a keyless request.
+    pub(crate) async fn request_options(&self) -> Result<RequestOptions, GeminiError> {
+        let key = crate::provider_http::resolve_provider_api_key(
+            self.config.credential_resolver.as_ref(),
+            "gemini",
+            &self.config.api_key,
         )
-        .map_err(GeminiError::from)?;
-        let key = reqwest::header::HeaderValue::from_str(self.config.api_key.expose_secret())
-            .map_err(|e| {
-                GeminiError::ApiError(format!("invalid GEMINI_API_KEY header value: {e}"))
-            })?;
+        .await
+        .map_err(GeminiError::Config)?;
+        if key.is_empty() {
+            return Err(GeminiError::Config(
+                "cannot authenticate: GEMINI_API_KEY is empty; set it or configure a credential resolver"
+                    .to_string(),
+            ));
+        }
+        let header = reqwest::header::HeaderValue::from_str(key.expose_secret()).map_err(|e| {
+            GeminiError::ApiError(format!("invalid GEMINI_API_KEY header value: {e}"))
+        })?;
         Ok(RequestOptions::new().header(
             reqwest::header::HeaderName::from_static("x-goog-api-key"),
-            key,
+            header,
         ))
     }
 
@@ -759,12 +784,6 @@ impl GeminiChat {
         messages: Vec<Message>,
         ttl_seconds: u64,
     ) -> Result<String, GeminiError> {
-        crate::provider_http::ensure_provider_api_key(
-            self.config.api_key.expose_secret(),
-            "GEMINI_API_KEY",
-        )
-        .map_err(GeminiError::from)?;
-
         let (contents, system_text) = self.build_contents(messages);
         let mut body = json!({
             "model": format!("models/{}", self.config.model),
@@ -778,7 +797,7 @@ impl GeminiChat {
         let url = format!("{}/cachedContents", self.config.base_url);
         let response = self
             .http_api
-            .post_json_with(&url, &body, self.request_options()?)
+            .post_json_with(&url, &body, self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 
@@ -1039,15 +1058,6 @@ impl GeminiChat {
         messages: Vec<Message>,
         decision: Option<CapabilityDecision>,
     ) -> Result<LLMResult, GeminiError> {
-        // §4: fail fast on an empty key (covers manual `Config::new("")` /
-        // post-construction mutation) instead of shipping a keyless
-        // `x-goog-api-key` header that 401s over the wire — mirrors the
-        // OpenAI-family fail-fast in `provider_request_options`.
-        crate::provider_http::ensure_provider_api_key(
-            self.config.api_key.expose_secret(),
-            "GEMINI_API_KEY",
-        )
-        .map_err(GeminiError::from)?;
         let url = format!(
             "{}/models/{}:generateContent",
             self.config.base_url, self.config.model
@@ -1073,7 +1083,7 @@ impl GeminiChat {
         // request (at-most-once billing).
         let response = self
             .http_api
-            .post_json_with(&url, &request_body, self.request_options()?)
+            .post_json_with(&url, &request_body, self.request_options().await?)
             .await
             .map_err(Self::map_http_error)?;
 
@@ -1106,7 +1116,7 @@ impl GeminiChat {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, GeminiError>> + Send>>, GeminiError>
     {
         // §4: fail fast on an empty key, mirroring the non-streaming path.
-        let opts = self.request_options()?;
+        let opts = self.request_options().await?;
         // 0.25.0: the documented SSE media selector is `alt=sse`. The older
         // `alt=event-stream` value is not the public contract and some Gemini
         // endpoints answer it with the non-SSE JSON array framing, which the

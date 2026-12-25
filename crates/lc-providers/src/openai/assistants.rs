@@ -423,6 +423,23 @@ impl OpenAIAssistant {
         Ok(())
     }
 
+    pub(crate) async fn resolve_auth(config: &OpenAIConfig) -> Result<String, AssistantError> {
+        let key = crate::provider_http::resolve_provider_api_key(
+            config.credential_resolver.as_ref(),
+            "openai",
+            &config.api_key,
+        )
+        .await
+        .map_err(AssistantError::Api)?;
+        if key.is_empty() {
+            return Err(AssistantError::Api(
+                "cannot authenticate: OpenAI API key is empty and no credential resolver returned one"
+                    .to_string(),
+            ));
+        }
+        Ok(format!("Bearer {}", key.expose_secret()))
+    }
+
     async fn post(
         client: &reqwest::Client,
         config: &OpenAIConfig,
@@ -430,13 +447,11 @@ impl OpenAIAssistant {
         body: Value,
         request_timeout: Duration,
     ) -> Result<Value, AssistantError> {
+        let auth = Self::resolve_auth(config).await?;
         let resp = client
             .post(url)
             .timeout(request_timeout)
-            .header(
-                "Authorization",
-                format!("Bearer {}", config.api_key.expose_secret()),
-            )
+            .header("Authorization", auth)
             .header("OpenAI-Beta", "assistants=v2")
             .json(&body)
             .send()
@@ -451,13 +466,11 @@ impl OpenAIAssistant {
         url: &str,
         request_timeout: Duration,
     ) -> Result<Value, AssistantError> {
+        let auth = Self::resolve_auth(config).await?;
         let resp = client
             .get(url)
             .timeout(request_timeout)
-            .header(
-                "Authorization",
-                format!("Bearer {}", config.api_key.expose_secret()),
-            )
+            .header("Authorization", auth)
             .header("OpenAI-Beta", "assistants=v2")
             .send()
             .await
@@ -601,5 +614,22 @@ mod tests {
 
         let e = AssistantError::Timeout;
         assert!(e.to_string().contains("timeout"));
+    }
+    #[tokio::test]
+    async fn assistant_auth_uses_credential_resolver_at_request_time() {
+        struct Resolver;
+        #[async_trait::async_trait]
+        impl crate::credential_auth::CredentialResolver for Resolver {
+            async fn resolve(&self, service: &str) -> Result<lc_core::SensitiveString, String> {
+                assert_eq!(service, "openai");
+                Ok(lc_core::SensitiveString::new("resolved-assistant-secret"))
+            }
+        }
+        let config = OpenAIConfig::new("").with_credential_resolver(Arc::new(Resolver));
+        let auth = OpenAIAssistant::resolve_auth(&config).await.unwrap();
+        assert_eq!(auth, "Bearer resolved-assistant-secret");
+        let empty = OpenAIConfig::new("");
+        let error = OpenAIAssistant::resolve_auth(&empty).await.unwrap_err();
+        assert!(error.to_string().contains("cannot authenticate"), "{error}");
     }
 }

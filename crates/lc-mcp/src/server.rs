@@ -83,6 +83,9 @@ pub struct MCPServer {
     /// naked". `initialize` is not exempt: the stateless track has no
     /// session, so every request is authenticated.
     auth_validator: Option<Arc<dyn TokenValidator>>,
+    /// Principal used for opaque/static bearer tokens that carry no JWT claims.
+    /// Hosts serving multiple tenants must configure this per server instance.
+    opaque_principal: Option<lc_core::Principal>,
     /// Optional resource provider (S10): once registered, enables `resources/list` / `resources/read`.
     resources: Option<Arc<dyn ResourceProvider>>,
     /// Optional prompt provider (S10): once registered, enables `prompts/list` / `prompts/get`.
@@ -95,6 +98,9 @@ pub struct MCPServer {
     /// SEP-2640 Skills extension (v0.31): a directory of skill documents shipped
     /// alongside the server. When non-empty, enables `skills/list` / `skills/get`.
     skills: SkillsDirectory,
+    /// When true, `skills/list` / `skills/get` require an authenticated
+    /// principal (returns an authorization error to anonymous callers).
+    skills_require_principal: bool,
     /// 0.27.0 T1: optional resource-subscription registry. Once attached via
     /// [`Self::with_subscription_registry`], it enables `resources/subscribe` /
     /// `resources/unsubscribe` and lets the server push
@@ -218,6 +224,24 @@ fn principal_from_claims(claims: &Claims) -> Option<lc_core::Principal> {
     Some(lc_core::Principal::new(tenant_id, claims.sub.clone()))
 }
 
+/// Parses an HTTP `Authorization: Bearer <token>` value.
+///
+/// The scheme is case-insensitive (RFC 9110) and any amount of whitespace may
+/// separate the scheme from the token. Extra trailing tokens are rejected so
+/// malformed headers cannot smuggle ambiguous credentials.
+pub(crate) fn parse_bearer_token(value: &str) -> Option<&str> {
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = parts.next()?;
+    if token.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(token)
+}
+
 impl MCPServer {
     /// Creates an empty server
     pub fn new() -> Self {
@@ -226,10 +250,12 @@ impl MCPServer {
             server_name: "langchainrust-mcp-server".to_string(),
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             auth_validator: None,
+            opaque_principal: None,
             resources: None,
             prompts: None,
             tasks: None,
             skills: SkillsDirectory::default(),
+            skills_require_principal: false,
             completion: None,
             sampling_handler: None,
             elicitation_handler: None,
@@ -252,15 +278,64 @@ impl MCPServer {
     /// Register one skill for the SEP-2640 Skills extension. Skills are
     /// shipped via `skills/list` / `skills/get` when the directory is non-empty.
     pub fn with_skill(mut self, skill: McpSkill) -> Self {
-        self.skills.add(skill);
+        if let Err(error) = self.skills.add_checked(skill) {
+            log::warn!(target: "lc_mcp::server", "skill registration ignored: {error}");
+        }
         self
+    }
+
+    /// Fallible variant of [`Self::with_skill`] that returns the validation or
+    /// capacity error instead of skipping an invalid skill.
+    pub fn try_with_skill(mut self, skill: McpSkill) -> Result<Self, String> {
+        self.skills.add_checked(skill)?;
+        Ok(self)
     }
 
     /// Register many skills at once.
     pub fn with_skills<I: IntoIterator<Item = McpSkill>>(mut self, skills: I) -> Self {
         for skill in skills {
-            self.skills.add(skill);
+            if let Err(error) = self.skills.add_checked(skill) {
+                log::warn!(target: "lc_mcp::server", "skill registration ignored: {error}");
+            }
         }
+        self
+    }
+
+    /// Fallible variant of [`Self::with_skills`].
+    pub fn try_with_skills<I: IntoIterator<Item = McpSkill>>(
+        mut self,
+        skills: I,
+    ) -> Result<Self, String> {
+        for skill in skills {
+            self.skills.add_checked(skill)?;
+        }
+        Ok(self)
+    }
+
+    /// Register a skill visible only to principals in `tenant`. Invalid skills
+    /// or capacity overflow are logged and skipped; use
+    /// [`Self::try_with_skill_for_tenant`] to observe the error.
+    pub fn with_skill_for_tenant(mut self, tenant: impl Into<String>, skill: McpSkill) -> Self {
+        if let Err(error) = self.skills.add_checked_for_tenant(tenant, skill) {
+            log::warn!(target: "lc_mcp::server", "tenant skill registration ignored: {error}");
+        }
+        self
+    }
+
+    /// Fallible variant of [`Self::with_skill_for_tenant`] that returns the
+    /// validation or capacity error instead of skipping the skill.
+    pub fn try_with_skill_for_tenant(
+        mut self,
+        tenant: impl Into<String>,
+        skill: McpSkill,
+    ) -> Result<Self, String> {
+        self.skills.add_checked_for_tenant(tenant, skill)?;
+        Ok(self)
+    }
+
+    /// Require an authenticated principal for `skills/list` / `skills/get`.
+    pub fn with_skills_require_principal(mut self, require: bool) -> Self {
+        self.skills_require_principal = require;
         self
     }
 
@@ -279,6 +354,20 @@ impl MCPServer {
     /// any non-loopback binding (see the deployment guide).
     pub fn with_token_validator(mut self, validator: Arc<dyn TokenValidator>) -> Self {
         self.auth_validator = Some(validator);
+        self
+    }
+
+    /// Maps validated claims to the shared principal, falling back to the
+    /// configured opaque/static token principal when claims carry no identity.
+    pub(crate) fn principal_from_claims(&self, claims: &Claims) -> Option<lc_core::Principal> {
+        principal_from_claims(claims).or_else(|| self.opaque_principal.clone())
+    }
+
+    /// Configures the principal assigned to opaque/static bearer tokens
+    /// (used when the validator returns [`Claims::opaque`]). Required for
+    /// multi-tenant task providers behind a static token.
+    pub fn with_opaque_principal(mut self, principal: lc_core::Principal) -> Self {
+        self.opaque_principal = Some(principal);
         self
     }
 
@@ -638,14 +727,20 @@ impl MCPServer {
             RESOURCES_SUBSCRIBE => self.handle_resource_subscription(session, req, true),
             RESOURCES_UNSUBSCRIBE => self.handle_resource_subscription(session, req, false),
             // S10 five client→server primitives: registered → correct structure, unregistered → method_not_found.
-            "resources/list" => self.handle_resources_list(req).await,
-            "resources/read" => self.handle_resources_read(req).await,
+            "resources/list" => {
+                let caller = TaskCallContext::new(principal.clone(), session.map(str::to_string));
+                self.handle_resources_list(req, &caller).await
+            }
+            "resources/read" => {
+                let caller = TaskCallContext::new(principal.clone(), session.map(str::to_string));
+                self.handle_resources_read(req, &caller).await
+            }
             "prompts/list" => self.handle_prompts_list(req).await,
             "prompts/get" => self.handle_prompts_get(req).await,
             "completion/complete" => self.handle_completion_complete(req).await,
             // SEP-2640 Skills extension: enabled when skills are registered.
-            "skills/list" => self.handle_skills_list(req),
-            "skills/get" => self.handle_skills_get(req),
+            "skills/list" => self.handle_skills_list(req, principal.as_ref()),
+            "skills/get" => self.handle_skills_get(req, principal.as_ref()),
             "tasks/get" => {
                 let caller = TaskCallContext::new(principal.clone(), session.map(str::to_string));
                 self.handle_tasks_get(req, &caller).await
@@ -662,10 +757,53 @@ impl MCPServer {
         }
     }
 
+    /// Validates caller identity / provider tenant-context support for
+    /// `resources/list|read` before any resource data is exposed.
+    ///
+    /// - Authentication configured but the token carried no verified
+    ///   principal (opaque token without `with_opaque_principal`): reject with
+    ///   an explicit configuration hint instead of serving anonymously.
+    /// - `skills_require_principal` requires a principal for resource reads.
+    /// - An authenticated principal against a legacy provider that does not
+    ///   declare tenant-context support is rejected rather than silently
+    ///   bypassing tenant isolation.
+    fn ensure_resource_context(
+        &self,
+        provider: &dyn ResourceProvider,
+        caller: &TaskCallContext,
+    ) -> Result<(), MCPError> {
+        if self.auth_validator.is_some() && caller.principal.is_none() {
+            return Err(MCPError::new(
+                -32001,
+                "authenticated token carries no principal; configure with_opaque_principal",
+            ));
+        }
+        if self.skills_require_principal && caller.principal.is_none() {
+            return Err(MCPError::new(
+                -32001,
+                "resources require an authenticated principal",
+            ));
+        }
+        if caller.principal.is_some() && !provider.supports_tenant_context() {
+            return Err(MCPError::new(
+                -32001,
+                "resource provider does not support authenticated tenant context",
+            ));
+        }
+        Ok(())
+    }
+
     /// `resources/list`: lists the registered resources (cursor-paginated).
-    async fn handle_resources_list(&self, req: MCPRequest) -> MCPResponse {
+    async fn handle_resources_list(
+        &self,
+        req: MCPRequest,
+        caller: &TaskCallContext,
+    ) -> MCPResponse {
         match &self.resources {
             Some(provider) => {
+                if let Err(error) = self.ensure_resource_context(provider.as_ref(), caller) {
+                    return Self::error_response(req.id, error);
+                }
                 // Read the optional `cursor` param so a client paging through
                 // results can continue from its previous `nextCursor` (#79).
                 let params = req.params.clone().unwrap_or(Value::Null);
@@ -673,7 +811,10 @@ impl MCPServer {
                     .get("cursor")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                match provider.list_resources_page(cursor).await {
+                match provider
+                    .list_resources_page_with_context(cursor, caller)
+                    .await
+                {
                     Ok(result) => {
                         let result = serde_json::to_value(result).unwrap_or(Value::Null);
                         Self::ok_response(req.id, cacheable_result(result))
@@ -686,11 +827,18 @@ impl MCPServer {
     }
 
     /// `resources/read`: reads a resource's content by URI.
-    async fn handle_resources_read(&self, req: MCPRequest) -> MCPResponse {
+    async fn handle_resources_read(
+        &self,
+        req: MCPRequest,
+        caller: &TaskCallContext,
+    ) -> MCPResponse {
         let provider = match &self.resources {
             Some(p) => p,
             None => return Self::method_not_found_response(req.id),
         };
+        if let Err(error) = self.ensure_resource_context(provider.as_ref(), caller) {
+            return Self::error_response(req.id, error);
+        }
         let params = req.params.clone().unwrap_or(Value::Null);
         let uri = match params.get("uri").and_then(Value::as_str) {
             Some(u) => u.to_string(),
@@ -698,7 +846,7 @@ impl MCPServer {
                 return Self::invalid_params_response(req.id, "missing uri parameter");
             }
         };
-        match provider.read_resource(&uri).await {
+        match provider.read_resource_with_context(&uri, caller).await {
             Ok(contents) => {
                 let result =
                     serde_json::to_value(ReadResourceResult { contents }).unwrap_or(Value::Null);
@@ -708,21 +856,57 @@ impl MCPServer {
         }
     }
 
+    fn skills_tenant<'a>(
+        &self,
+        principal: Option<&'a lc_core::Principal>,
+    ) -> Result<Option<&'a str>, MCPError> {
+        match principal {
+            Some(principal) => Ok(Some(principal.tenant_id.as_str())),
+            None if self.skills_require_principal => Err(MCPError::new(
+                -32001,
+                "skills require an authenticated principal",
+            )),
+            None if self.auth_validator.is_some() => Err(MCPError::new(
+                -32001,
+                "authenticated token carries no principal; configure with_opaque_principal",
+            )),
+            None => Ok(None),
+        }
+    }
+
     /// SEP-2640 Skills: `skills/list` -> manifest of available skills. When no
     /// skill is registered the method is unavailable (`method_not_found`).
-    fn handle_skills_list(&self, req: MCPRequest) -> MCPResponse {
+    /// Tenant-scoped skills are visible only to matching authenticated
+    /// principals; server-wide skills remain visible to every caller.
+    fn handle_skills_list(
+        &self,
+        req: MCPRequest,
+        principal: Option<&lc_core::Principal>,
+    ) -> MCPResponse {
         if self.skills.is_empty() {
             return Self::method_not_found_response(req.id);
         }
-        let result = self.skills.list();
+        let tenant = match self.skills_tenant(principal) {
+            Ok(tenant) => tenant,
+            Err(error) => return Self::error_response(req.id, error),
+        };
+        let result = self.skills.list_for(tenant);
         Self::ok_response(req.id, cacheable_result(result))
     }
 
     /// SEP-2640 Skills: `skills/get` -> full body of one skill by `name`.
-    fn handle_skills_get(&self, req: MCPRequest) -> MCPResponse {
+    fn handle_skills_get(
+        &self,
+        req: MCPRequest,
+        principal: Option<&lc_core::Principal>,
+    ) -> MCPResponse {
         if self.skills.is_empty() {
             return Self::method_not_found_response(req.id);
         }
+        let tenant = match self.skills_tenant(principal) {
+            Ok(tenant) => tenant,
+            Err(error) => return Self::error_response(req.id, error),
+        };
         let name = req
             .params
             .as_ref()
@@ -736,7 +920,7 @@ impl MCPServer {
                 MCPError::new(-32602, "skills/get requires a `name` parameter"),
             );
         }
-        match self.skills.get(&name) {
+        match self.skills.get_for(tenant, &name) {
             Some(content) => Self::ok_response(req.id, complete_result(content)),
             None => Self::error_response(
                 req.id,
@@ -817,17 +1001,42 @@ impl MCPServer {
     }
 
     /// `tasks/get` (T3 Tasks extension): polls a durable task handle by id.
+    /// Rejects authenticated task requests when the registered provider does
+    /// not implement context-aware tenant checks.
+    fn ensure_task_context_supported(
+        &self,
+        provider: &dyn TaskProvider,
+        caller: &TaskCallContext,
+    ) -> Result<(), MCPError> {
+        if self.auth_validator.is_some() && caller.principal.is_none() {
+            return Err(MCPError::new(
+                -32001,
+                "authenticated token carries no principal; configure with_opaque_principal",
+            ));
+        }
+        if caller.principal.is_some() && !provider.supports_tenant_context() {
+            return Err(MCPError::new(
+                403,
+                "task provider does not support authenticated tenant context",
+            ));
+        }
+        Ok(())
+    }
+
     async fn handle_tasks_get(&self, req: MCPRequest, caller: &TaskCallContext) -> MCPResponse {
         let provider = match &self.tasks {
             Some(p) => p,
             None => return Self::method_not_found_response(req.id),
         };
+        if let Err(error) = self.ensure_task_context_supported(provider.as_ref(), caller) {
+            return Self::error_response(req.id, error);
+        }
         let params = req.params.clone().unwrap_or(Value::Null);
         let id = match params.get("id").and_then(Value::as_str) {
             Some(i) => i.to_string(),
             None => return Self::invalid_params_response(req.id, "missing id parameter"),
         };
-        match provider.get_task(&id, caller).await {
+        match provider.get_task_with_context(&id, caller).await {
             Ok(result) => {
                 let result = serde_json::to_value(result).unwrap_or(Value::Null);
                 Self::ok_response(req.id, result)
@@ -842,13 +1051,27 @@ impl MCPServer {
             Some(p) => p,
             None => return Self::method_not_found_response(req.id),
         };
+        if let Err(error) = self.ensure_task_context_supported(provider.as_ref(), caller) {
+            return Self::error_response(req.id, error);
+        }
         let params = req.params.clone().unwrap_or(Value::Null);
         let id = match params.get("id").and_then(Value::as_str) {
             Some(i) => i.to_string(),
             None => return Self::invalid_params_response(req.id, "missing id parameter"),
         };
-        match provider.cancel_task(&id, caller).await {
-            Ok(cancelled) => Self::ok_response(req.id, json!({ "cancelled": cancelled })),
+        match provider.cancel_task_with_context(&id, caller).await {
+            Ok(cancelled) => {
+                let mut result = json!({ "cancelled": cancelled });
+                // 2026-07-28 clients may expect the cancelled task object; when
+                // the provider can still serve it, include it alongside the
+                // legacy boolean so both shapes interoperate.
+                if let Ok(task) = provider.get_task_with_context(&id, caller).await {
+                    if let Ok(value) = serde_json::to_value(task) {
+                        result["task"] = value;
+                    }
+                }
+                Self::ok_response(req.id, result)
+            }
             Err(e) => Self::error_response(req.id, e),
         }
     }
@@ -860,6 +1083,9 @@ impl MCPServer {
             Some(provider) => provider,
             None => return Self::method_not_found_response(req.id),
         };
+        if let Err(error) = self.ensure_task_context_supported(provider.as_ref(), caller) {
+            return Self::error_response(req.id, error);
+        }
         let params = req.params.clone().unwrap_or(Value::Null);
         let update: super::tasks::UpdateTaskParams = match serde_json::from_value(params) {
             Ok(update) => update,
@@ -874,7 +1100,7 @@ impl MCPServer {
             return Self::error_response(req.id, error);
         }
         match provider
-            .update_task_input(&update.id, &update.input_responses, caller)
+            .update_task_input_with_context(&update.id, &update.input_responses, caller)
             .await
         {
             Ok(result) => {
@@ -1265,7 +1491,7 @@ impl MCPServer {
                                 .headers
                                 .iter()
                                 .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                                .and_then(|(_, v)| v.strip_prefix("Bearer "))
+                                .and_then(|(_, v)| parse_bearer_token(v))
                                 .map(str::to_string);
                             let token = match token {
                                 Some(t) => t,
@@ -1280,7 +1506,7 @@ impl MCPServer {
                             };
                             match validator.validate(&token).await {
                                 Ok(claims) => {
-                                    request_principal = principal_from_claims(&claims);
+                                    request_principal = server.principal_from_claims(&claims);
                                 }
                                 Err(_) => {
                                     let _ = sock
@@ -1999,11 +2225,7 @@ mod tests {
     struct MockTasks;
     #[async_trait::async_trait]
     impl TaskProvider for MockTasks {
-        async fn get_task(
-            &self,
-            id: &str,
-            _caller: &TaskCallContext,
-        ) -> Result<TaskResponse, MCPError> {
+        async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError> {
             if id != "t-1" {
                 return Err(MCPError::invalid_params(format!("unknown task: {id}")));
             }
@@ -2028,7 +2250,7 @@ mod tests {
                 extensions: None,
             })
         }
-        async fn cancel_task(&self, id: &str, _caller: &TaskCallContext) -> Result<bool, MCPError> {
+        async fn cancel_task(&self, id: &str) -> Result<bool, MCPError> {
             if id != "t-1" {
                 return Err(MCPError::invalid_params(format!("unknown task: {id}")));
             }
@@ -2038,7 +2260,6 @@ mod tests {
             &self,
             id: &str,
             responses: &[crate::tasks::TaskInputResponse],
-            _caller: &TaskCallContext,
         ) -> Result<TaskResponse, MCPError> {
             if id != "t-1" {
                 return Err(MCPError::invalid_params(format!("unknown task: {id}")));
@@ -2046,7 +2267,7 @@ mod tests {
             if responses.is_empty() {
                 return Err(MCPError::invalid_params("missing inputResponses"));
             }
-            self.get_task(id, _caller).await
+            self.get_task(id).await
         }
     }
 
@@ -2843,6 +3064,35 @@ mod tests {
         }
     }
 
+    async fn wait_for_cancellation(server: &MCPServer, session: Option<&str>, id: u64) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let key = (session.map(str::to_string), JsonRpcId::Number(id));
+        loop {
+            if server.cancellations.lock().await.contains_key(&key) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancellation entry {key:?} was not registered within 5s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    async fn wait_for_cancellation_count(server: &MCPServer, expected: usize) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if server.cancellations.lock().await.len() >= expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected {expected} cancellation entries within 5s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
     /// B8 cancellation propagation: send `tools/call` for a hanging tool, then
     /// `notifications/cancelled` for its id — the in-flight run is aborted and
     /// the response carries the "cancelled by client" outcome.
@@ -2859,8 +3109,8 @@ mod tests {
         let server_in_task = server.clone();
         let in_flight = tokio::spawn(async move { server_in_task.handle_request(req).await });
 
-        // Give the request a moment to register its Notify in the table.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Wait until the request registers its Notify in the table (bounded).
+        wait_for_cancellation(&server, None, 42).await;
         server
             .handle_notification("notifications/cancelled", Some(json!({"requestId": 42})))
             .await;
@@ -2903,8 +3153,8 @@ mod tests {
             tokio::spawn(async move { sb.handle_request_scoped(Some("sess-b"), req_b).await }),
         );
 
-        // Let both register their Notify under their (session, id) keys.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Wait until both register their Notify under their (session, id) keys.
+        wait_for_cancellation_count(&server, 2).await;
         assert_eq!(
             server.cancellations.lock().await.len(),
             2,
@@ -3197,11 +3447,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_task_provider_without_context_still_compiles_and_runs() {
+        struct LegacyTasks;
+        #[async_trait::async_trait]
+        impl TaskProvider for LegacyTasks {
+            async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError> {
+                if id != "t-1" {
+                    return Err(MCPError::invalid_params("unknown task"));
+                }
+                Ok(TaskResponse {
+                    id: "t-1".to_string(),
+                    title: "legacy".to_string(),
+                    status: TaskStatus {
+                        state: TaskState::Completed,
+                        reason: None,
+                        input_requests: Vec::new(),
+                        extensions: None,
+                    },
+                    kind: "task".to_string(),
+                    shipping_label: ShippingLabel {
+                        method: "tasks/get".to_string(),
+                        protocol_version: MCP_VERSION.to_string(),
+                    },
+                    last_updated: None,
+                    restorable: false,
+                    runner_choice: None,
+                    scheduled_for_time: None,
+                    extensions: None,
+                })
+            }
+            async fn cancel_task(&self, id: &str) -> Result<bool, MCPError> {
+                Ok(id == "t-1")
+            }
+            async fn update_task_input(
+                &self,
+                id: &str,
+                responses: &[crate::tasks::TaskInputResponse],
+            ) -> Result<TaskResponse, MCPError> {
+                if responses.is_empty() {
+                    return Err(MCPError::invalid_params("missing inputResponses"));
+                }
+                self.get_task(id).await
+            }
+        }
+        let server = MCPServer::new().with_task_provider(Arc::new(LegacyTasks));
+        let get = server
+            .handle_request(MCPRequest::new(1, "tasks/get", Some(json!({"id": "t-1"}))))
+            .await;
+        assert!(!get.is_error(), "tasks/get: {:?}", get.error);
+        let cancel = server
+            .handle_request(MCPRequest::new(
+                2,
+                "tasks/cancel",
+                Some(json!({"id": "t-1"})),
+            ))
+            .await;
+        assert!(!cancel.is_error(), "tasks/cancel: {:?}", cancel.error);
+        // Legacy providers still work without an authenticated principal.
+        let update = server
+            .handle_request(MCPRequest::new(
+                3,
+                "tasks/update",
+                Some(json!({
+                    "id": "t-1",
+                    "inputResponses": [{"request_id": "q1", "value": "x"}]
+                })),
+            ))
+            .await;
+        assert!(!update.is_error(), "tasks/update: {:?}", update.error);
+
+        // An authenticated caller must not silently bypass tenant isolation on
+        // a provider that only implements the legacy context-free methods.
+        let rejected = server
+            .handle_request_with_context(
+                Some("sess-1"),
+                Some(lc_core::Principal::new("tenant-a", "alice")),
+                MCPRequest::new(4, "tasks/get", Some(json!({"id": "t-1"}))),
+            )
+            .await;
+        assert!(
+            rejected.is_error(),
+            "legacy provider must reject authenticated context"
+        );
+        assert_eq!(rejected.error.unwrap().code, 403);
+    }
+
+    #[tokio::test]
     async fn task_handlers_pass_verified_principal_and_enforce_tenant() {
         struct TenantTasks;
         #[async_trait::async_trait]
         impl TaskProvider for TenantTasks {
-            async fn get_task(
+            fn supports_tenant_context(&self) -> bool {
+                true
+            }
+            async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError> {
+                let _ = id;
+                Err(MCPError::method_not_found())
+            }
+            async fn get_task_with_context(
                 &self,
                 id: &str,
                 caller: &TaskCallContext,
@@ -3230,7 +3573,11 @@ mod tests {
                     extensions: None,
                 })
             }
-            async fn cancel_task(
+            async fn cancel_task(&self, id: &str) -> Result<bool, MCPError> {
+                let _ = id;
+                Err(MCPError::method_not_found())
+            }
+            async fn cancel_task_with_context(
                 &self,
                 id: &str,
                 caller: &TaskCallContext,
@@ -3244,12 +3591,20 @@ mod tests {
                 &self,
                 id: &str,
                 _responses: &[crate::tasks::TaskInputResponse],
+            ) -> Result<TaskResponse, MCPError> {
+                let _ = id;
+                Err(MCPError::method_not_found())
+            }
+            async fn update_task_input_with_context(
+                &self,
+                id: &str,
+                _responses: &[crate::tasks::TaskInputResponse],
                 caller: &TaskCallContext,
             ) -> Result<TaskResponse, MCPError> {
                 if caller.tenant_id() != Some("tenant-a") || id != "t-1" {
                     return Err(MCPError::new(403, "forbidden task access"));
                 }
-                self.get_task(id, caller).await
+                self.get_task_with_context(id, caller).await
             }
         }
 
@@ -3311,5 +3666,388 @@ mod tests {
         assert_eq!(principal.tenant_id, "tenant-a");
         assert_eq!(principal.subject, "alice");
         assert!(principal_from_claims(&Claims::opaque()).is_none());
+        let fallback = lc_core::Principal::new("tenant-s", "service-account");
+        let server = MCPServer::new().with_opaque_principal(fallback.clone());
+        assert_eq!(
+            server.principal_from_claims(&Claims::opaque()),
+            Some(fallback)
+        );
+        assert_eq!(
+            server.principal_from_claims(&claims).unwrap().subject,
+            "alice"
+        );
+    }
+    #[test]
+    fn try_with_skill_for_tenant_reports_registration_errors() {
+        let valid = MCPServer::new()
+            .try_with_skill_for_tenant("tenant-a", McpSkill::new("ok", "desc", "body"));
+        assert!(valid.is_ok());
+        let invalid = MCPServer::new()
+            .try_with_skill_for_tenant("tenant-a", McpSkill::new("bad/name", "desc", "body"));
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn try_with_skill_reports_registration_errors() {
+        let valid = MCPServer::new().try_with_skill(McpSkill::new("ok", "desc", "body"));
+        assert!(valid.is_ok());
+        let invalid = MCPServer::new().try_with_skill(McpSkill::new("bad/name", "desc", "body"));
+        assert!(invalid.is_err());
+        let invalid_batch = MCPServer::new().try_with_skills([
+            McpSkill::new("ok", "desc", "body"),
+            McpSkill::new("../escape", "desc", "body"),
+        ]);
+        assert!(invalid_batch.is_err());
+        // The infallible builder keeps working for valid skills.
+        let mut server = MCPServer::new().with_skill(McpSkill::new("ok", "desc", "body"));
+        let list = server.handle_skills_list(MCPRequest::new(1, "skills/list", None), None);
+        assert!(!list.is_error());
+        // Invalid skills are skipped and never exposed.
+        server = server.with_skill(McpSkill::new("bad/name", "desc", "body"));
+        let list = server.handle_skills_list(MCPRequest::new(2, "skills/list", None), None);
+        let text = serde_json::to_string(&list.result).unwrap_or_default();
+        assert!(!text.contains("bad/name"));
+    }
+
+    #[tokio::test]
+    async fn skills_are_scoped_by_tenant_and_require_principal_when_configured() {
+        let server = MCPServer::new()
+            .with_skill(McpSkill::new("shared", "shared skill", "# shared"))
+            .with_skill_for_tenant(
+                "tenant-a",
+                McpSkill::new("secret-a", "tenant a skill", "# tenant a"),
+            )
+            .with_skill_for_tenant(
+                "tenant-b",
+                McpSkill::new("secret-b", "tenant b skill", "# tenant b"),
+            );
+        let alice = lc_core::Principal::new("tenant-a", "alice");
+        let bob = lc_core::Principal::new("tenant-b", "bob");
+
+        let list_a = server
+            .handle_request_with_context(
+                None,
+                Some(alice.clone()),
+                MCPRequest::new(1, "skills/list", None),
+            )
+            .await;
+        assert!(!list_a.is_error());
+        let names: Vec<String> = list_a.result.unwrap()["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str().map(str::to_string))
+            .collect();
+        assert!(names.contains(&"shared".to_string()));
+        assert!(names.contains(&"secret-a".to_string()));
+        assert!(!names.contains(&"secret-b".to_string()));
+
+        // Anonymous sees only server-wide skills, never tenant-scoped ones.
+        let anon = server
+            .handle_request(MCPRequest::new(2, "skills/list", None))
+            .await;
+        let anon_names: Vec<String> = anon.result.unwrap()["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(anon_names, vec!["shared".to_string()]);
+
+        // Cross-tenant get returns unknown; own tenant succeeds.
+        let denied = server
+            .handle_request_with_context(
+                None,
+                Some(bob.clone()),
+                MCPRequest::new(3, "skills/get", Some(json!({"name": "secret-a"}))),
+            )
+            .await;
+        assert!(denied.is_error());
+        let allowed = server
+            .handle_request_with_context(
+                None,
+                Some(alice.clone()),
+                MCPRequest::new(4, "skills/get", Some(json!({"name": "secret-a"}))),
+            )
+            .await;
+        assert!(!allowed.is_error());
+
+        // Strict mode rejects anonymous callers entirely.
+        let strict = MCPServer::new()
+            .with_skill(McpSkill::new("shared", "shared", "# shared"))
+            .with_skills_require_principal(true);
+        let rejected = strict
+            .handle_request(MCPRequest::new(5, "skills/list", None))
+            .await;
+        assert!(rejected.is_error());
+        let ok = strict
+            .handle_request_with_context(None, Some(alice), MCPRequest::new(6, "skills/list", None))
+            .await;
+        assert!(!ok.is_error());
+    }
+
+    #[tokio::test]
+    async fn skill_resource_paths_reject_absolute_and_traversal_segments() {
+        for bad in [
+            "/etc/passwd",
+            "\\server\\share",
+            "a\\b",
+            "./a",
+            "a/./b",
+            "a/../b",
+            "C:foo",
+            "",
+        ] {
+            let mut skill = McpSkill::new("bad", "bad path", "# bad");
+            skill
+                .resources
+                .push(crate::skills::SkillResourceDescriptor::new(bad));
+            assert!(
+                skill.validate().is_err(),
+                "resource path {bad:?} must be rejected"
+            );
+        }
+        let mut good = McpSkill::new("good", "good path", "# good");
+        good.resources
+            .push(crate::skills::SkillResourceDescriptor::new(
+                "assets/guide.md",
+            ));
+        assert!(good.validate().is_ok());
+    }
+    #[test]
+    fn parse_bearer_token_is_scheme_case_insensitive_and_strict_on_token_count() {
+        assert_eq!(parse_bearer_token("Bearer tok"), Some("tok"));
+        assert_eq!(parse_bearer_token("bearer tok"), Some("tok"));
+        assert_eq!(parse_bearer_token("BEARER\ttok"), Some("tok"));
+        assert_eq!(parse_bearer_token("  bEaReR   tok  "), Some("tok"));
+        assert_eq!(parse_bearer_token("Basic tok"), None);
+        assert_eq!(parse_bearer_token("Bearer"), None);
+        assert_eq!(parse_bearer_token("Bearer a b"), None);
+        assert_eq!(parse_bearer_token(""), None);
+    }
+
+    #[tokio::test]
+    async fn authenticated_callers_are_rejected_by_legacy_resource_providers() {
+        let server = MCPServer::new().with_resource_provider(Arc::new(MockResources));
+        let alice = lc_core::Principal::new("tenant-a", "alice");
+
+        // Unauthenticated legacy usage keeps working.
+        let legacy = server
+            .handle_request(MCPRequest::new(1, "resources/list", None))
+            .await;
+        assert!(!legacy.is_error(), "legacy list: {:?}", legacy.error);
+
+        // An authenticated principal must not silently bypass tenant isolation
+        // on a provider that only implements the legacy methods.
+        let list = server
+            .handle_request_with_context(
+                None,
+                Some(alice.clone()),
+                MCPRequest::new(2, "resources/list", None),
+            )
+            .await;
+        assert!(list.is_error());
+        assert_eq!(list.error.unwrap().code, -32001);
+
+        let read = server
+            .handle_request_with_context(
+                None,
+                Some(alice),
+                MCPRequest::new(3, "resources/read", Some(json!({"uri": "file:///a.txt"}))),
+            )
+            .await;
+        assert!(read.is_error());
+        assert_eq!(read.error.unwrap().code, -32001);
+
+        // Strict mode rejects anonymous resource reads as well.
+        let strict = MCPServer::new()
+            .with_resource_provider(Arc::new(MockResources))
+            .with_skills_require_principal(true);
+        let anon = strict
+            .handle_request(MCPRequest::new(
+                4,
+                "resources/read",
+                Some(json!({"uri": "file:///a.txt"})),
+            ))
+            .await;
+        assert!(anon.is_error());
+        assert_eq!(anon.error.unwrap().code, -32001);
+    }
+
+    struct TenantResources;
+    #[async_trait::async_trait]
+    impl ResourceProvider for TenantResources {
+        fn supports_tenant_context(&self) -> bool {
+            true
+        }
+        async fn list_resources(&self) -> Result<Vec<Resource>, MCPError> {
+            Ok(Vec::new())
+        }
+        async fn read_resource(&self, _uri: &str) -> Result<Vec<ResourceContent>, MCPError> {
+            Err(MCPError::new(403, "context required"))
+        }
+        async fn list_resources_page_with_context(
+            &self,
+            _cursor: Option<String>,
+            context: &TaskCallContext,
+        ) -> Result<ListResourcesResult, MCPError> {
+            let uri = match context.tenant_id() {
+                Some("tenant-a") => "file:///a.txt",
+                Some("tenant-b") => "file:///b.txt",
+                _ => return Err(MCPError::new(403, "tenant required")),
+            };
+            Ok(ListResourcesResult {
+                resources: vec![Resource {
+                    uri: uri.to_string(),
+                    name: uri.rsplit('/').next().unwrap_or(uri).to_string(),
+                    description: None,
+                    mime_type: Some("text/plain".to_string()),
+                }],
+                next_cursor: None,
+            })
+        }
+        async fn read_resource_with_context(
+            &self,
+            uri: &str,
+            context: &TaskCallContext,
+        ) -> Result<Vec<ResourceContent>, MCPError> {
+            let allowed = match context.tenant_id() {
+                Some("tenant-a") => uri == "file:///a.txt" || uri == "skill://a/readme",
+                Some("tenant-b") => uri == "file:///b.txt" || uri == "skill://b/readme",
+                _ => false,
+            };
+            if !allowed {
+                return Err(MCPError::new(403, "forbidden resource"));
+            }
+            Ok(vec![ResourceContent {
+                uri: uri.to_string(),
+                mime_type: Some("text/plain".to_string()),
+                text: Some("tenant content".to_string()),
+                blob: None,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_aware_resource_provider_filters_lists_and_reads() {
+        let server = MCPServer::new().with_resource_provider(Arc::new(TenantResources));
+        let alice = lc_core::Principal::new("tenant-a", "alice");
+        let bob = lc_core::Principal::new("tenant-b", "bob");
+
+        let list_a = server
+            .handle_request_with_context(
+                None,
+                Some(alice.clone()),
+                MCPRequest::new(1, "resources/list", None),
+            )
+            .await;
+        assert!(!list_a.is_error(), "list_a: {:?}", list_a.error);
+        let uris: Vec<String> = list_a.result.unwrap()["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(uris, vec!["file:///a.txt".to_string()]);
+
+        let list_b = server
+            .handle_request_with_context(
+                None,
+                Some(bob),
+                MCPRequest::new(2, "resources/list", None),
+            )
+            .await;
+        let uris: Vec<String> = list_b.result.unwrap()["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(uris, vec!["file:///b.txt".to_string()]);
+
+        let own = server
+            .handle_request_with_context(
+                None,
+                Some(alice.clone()),
+                MCPRequest::new(3, "resources/read", Some(json!({"uri": "file:///a.txt"}))),
+            )
+            .await;
+        assert!(!own.is_error(), "own read: {:?}", own.error);
+
+        let cross = server
+            .handle_request_with_context(
+                None,
+                Some(alice.clone()),
+                MCPRequest::new(4, "resources/read", Some(json!({"uri": "file:///b.txt"}))),
+            )
+            .await;
+        assert!(cross.is_error());
+        assert_eq!(cross.error.unwrap().code, 403);
+
+        // Anonymous callers cannot read tenant resources.
+        let anon = server
+            .handle_request(MCPRequest::new(
+                5,
+                "resources/read",
+                Some(json!({"uri": "file:///a.txt"})),
+            ))
+            .await;
+        assert!(anon.is_error());
+        assert_eq!(anon.error.unwrap().code, 403);
+    }
+
+    #[tokio::test]
+    async fn opaque_auth_token_without_principal_rejects_resources_tasks_and_skills() {
+        struct SimpleTasks;
+        #[async_trait::async_trait]
+        impl crate::tasks::TaskProvider for SimpleTasks {
+            fn supports_tenant_context(&self) -> bool {
+                true
+            }
+            async fn get_task(&self, _id: &str) -> Result<TaskResponse, MCPError> {
+                Err(MCPError::method_not_found())
+            }
+            async fn cancel_task(&self, _id: &str) -> Result<bool, MCPError> {
+                Err(MCPError::method_not_found())
+            }
+            async fn update_task_input(
+                &self,
+                _id: &str,
+                _responses: &[crate::tasks::TaskInputResponse],
+            ) -> Result<TaskResponse, MCPError> {
+                Err(MCPError::method_not_found())
+            }
+        }
+        let server = MCPServer::new()
+            .with_resource_provider(Arc::new(TenantResources))
+            .with_task_provider(Arc::new(SimpleTasks))
+            .with_skill(McpSkill::new("shared", "shared", "# shared"))
+            .with_token_validator(Arc::new(crate::auth::StaticBearerValidator::new("tok")));
+
+        let resources = server
+            .handle_request_with_context(None, None, MCPRequest::new(1, "resources/list", None))
+            .await;
+        assert!(resources.is_error());
+        assert!(resources
+            .error
+            .unwrap()
+            .message
+            .contains("opaque_principal"));
+
+        let tasks = server
+            .handle_request_with_context(
+                None,
+                None,
+                MCPRequest::new(2, "tasks/get", Some(json!({"id": "t-1"}))),
+            )
+            .await;
+        assert!(tasks.is_error());
+        assert!(tasks.error.unwrap().message.contains("opaque_principal"));
+
+        let skills = server
+            .handle_request_with_context(None, None, MCPRequest::new(3, "skills/list", None))
+            .await;
+        assert!(skills.is_error());
+        assert!(skills.error.unwrap().message.contains("opaque_principal"));
     }
 }

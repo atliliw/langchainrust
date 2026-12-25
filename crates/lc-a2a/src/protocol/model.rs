@@ -326,8 +326,9 @@ impl A2ARequest {
 
     /// Idempotency key for `tasks/send` (P1-6).
     ///
-    /// Checks the metadata `message_id` first, then falls back to a
-    /// top-level `params.messageId` (the A2A wire convention).
+    /// Checks the metadata `message_id` first, then a top-level
+    /// `params.messageId` / `params.message_id`, then the A2A v1 nested
+    /// `params.message.messageId` / `params.message.message_id` convention.
     pub fn message_id(&self) -> Option<&str> {
         if let Some(id) = self
             .metadata
@@ -337,9 +338,21 @@ impl A2ARequest {
         {
             return Some(id);
         }
-        self.params
-            .as_ref()
-            .and_then(|p| p.get("messageId"))
+        let params = self.params.as_ref()?;
+        if let Some(id) = params
+            .get("messageId")
+            .or_else(|| params.get("message_id"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return Some(id);
+        }
+        params
+            .get("message")
+            .and_then(|message| {
+                message
+                    .get("messageId")
+                    .or_else(|| message.get("message_id"))
+            })
             .and_then(serde_json::Value::as_str)
     }
 
@@ -355,10 +368,22 @@ impl A2ARequest {
     }
 
     /// The `taskId` param for continuation requests (P2-2/P2-3).
+    ///
+    /// Accepts a top-level `params.taskId` / `params.task_id` (legacy
+    /// continuation envelope) and falls back to the A2A v1 nested
+    /// `params.message.taskId` / `params.message.task_id` field.
     pub fn task_id(&self) -> Option<&str> {
-        self.params
-            .as_ref()
-            .and_then(|p| p.get("taskId"))
+        let params = self.params.as_ref()?;
+        if let Some(id) = params
+            .get("taskId")
+            .or_else(|| params.get("task_id"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return Some(id);
+        }
+        params
+            .get("message")
+            .and_then(|message| message.get("taskId").or_else(|| message.get("task_id")))
             .and_then(serde_json::Value::as_str)
     }
 }
@@ -492,6 +517,11 @@ pub enum TaskPushNotification {
         /// subscriptions on one connection. Absent rows keep the pre-0.27 wire.
         #[serde(skip_serializing_if = "Option::is_none")]
         context_id: Option<String>,
+        /// Client-chosen subscription id from `tasks/sendSubscribe` `params.id`,
+        /// echoed verbatim so callers can correlate pushes without overloading
+        /// `contextId`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
     },
     /// A chunk of partial (or final) output while the task is `working` or
     /// just completed (A2A v0.3 `TaskArtifactUpdateEvent`).
@@ -505,6 +535,10 @@ pub enum TaskPushNotification {
         /// `StatusUpdate` field of the same name.
         #[serde(skip_serializing_if = "Option::is_none")]
         context_id: Option<String>,
+        /// Client-chosen subscription id; see the `StatusUpdate` field of the
+        /// same name.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
     },
 }
 
@@ -516,6 +550,7 @@ impl TaskPushNotification {
             status,
             error: None,
             context_id: None,
+            subscription_id: None,
         }
     }
 
@@ -530,6 +565,7 @@ impl TaskPushNotification {
             status,
             error: Some(error.into()),
             context_id: None,
+            subscription_id: None,
         }
     }
 
@@ -539,6 +575,7 @@ impl TaskPushNotification {
             id: id.into(),
             artifact,
             context_id: None,
+            subscription_id: None,
         }
     }
 
@@ -558,6 +595,37 @@ impl TaskPushNotification {
             }
         }
         self
+    }
+
+    /// Attach the client-chosen subscription id from `tasks/sendSubscribe`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn with_subscription_id(mut self, subscription_id: impl Into<String>) -> Self {
+        let subscription_id = subscription_id.into();
+        match &mut self {
+            TaskPushNotification::StatusUpdate {
+                subscription_id: slot,
+                ..
+            }
+            | TaskPushNotification::ArtifactUpdate {
+                subscription_id: slot,
+                ..
+            } => {
+                *slot = Some(subscription_id);
+            }
+        }
+        self
+    }
+
+    /// The client-chosen subscription id on this push, if any.
+    pub fn subscription_id(&self) -> Option<&str> {
+        match self {
+            TaskPushNotification::StatusUpdate {
+                subscription_id, ..
+            }
+            | TaskPushNotification::ArtifactUpdate {
+                subscription_id, ..
+            } => subscription_id.as_deref(),
+        }
     }
 
     /// The client-chosen subscription context on this push (V0.27, #94), if any.

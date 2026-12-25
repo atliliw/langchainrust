@@ -19,8 +19,24 @@
 //! (when the skill requests network) network control. A plain local subprocess
 //! is rejected. Credentials are never part of the skill body, approval or
 //! execution command.
+//!
+//! # Feature
+//!
+//! This module requires the `remote-skills` feature (or the `lc` facade's
+//! `mcp` feature). Run its tests with:
+//!
+//! ```text
+//! cargo test -p lc-tools --features remote-skills --lib skills
+//! ```
+//!
+//! The [`StatelessMcpSkillTransport`] adapter additionally needs the optional
+//! `lc-mcp` dependency, which is only enabled by this feature.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use fs4::{FileExt, TryLockError};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -42,6 +58,10 @@ pub const MAX_REMOTE_SKILL_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_REMOTE_SKILL_RESOURCE_BYTES: usize = 1024 * 1024;
 /// Maximum number of resources declared by one remote skill.
 pub const MAX_REMOTE_SKILL_RESOURCES: usize = 128;
+/// Maximum number of skills returned by one `skills/list` manifest.
+pub const MAX_REMOTE_SKILL_MANIFEST_ENTRIES: usize = 256;
+/// Maximum serialized size accepted for a manifest or skill-get response.
+pub const MAX_REMOTE_SKILL_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 const RESOURCE_URI_PREFIX: &str = "skill://";
 
@@ -162,6 +182,10 @@ pub struct RemoteResourcePayload {
 }
 
 /// Transport used by [`RemoteSkillClient`] to talk to a remote skill server.
+///
+/// Transports are responsible for bounding raw response bytes before JSON
+/// parsing. The client additionally rejects oversized `Value` trees via a
+/// bounded size walk before deserializing manifest/body entries.
 #[async_trait]
 pub trait RemoteSkillTransport: Send + Sync {
     /// Calls `skills/list` and returns the raw JSON result.
@@ -177,6 +201,12 @@ pub struct RemoteSkillClient<T: RemoteSkillTransport> {
     transport: T,
     server_id: String,
     draft_version: String,
+    /// First observed digest for legacy resources (which lack server digests),
+    /// so later content changes are still detected.
+    legacy_resource_digests: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// Optional file used to persist legacy resource digests across client
+    /// restarts.
+    legacy_digest_path: Option<PathBuf>,
 }
 
 impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
@@ -186,6 +216,74 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
             transport,
             server_id: server_id.into(),
             draft_version: SKILLS_OVER_MCP_DRAFT_VERSION.to_string(),
+            legacy_resource_digests: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            legacy_digest_path: None,
+        }
+    }
+
+    /// Persists first-seen digests of legacy resources (which lack server
+    /// digests) to `path`, so a rebuilt client still detects content tampering.
+    pub fn with_legacy_digest_persistence(
+        mut self,
+        path: impl Into<PathBuf>,
+    ) -> Result<Self, RemoteSkillError> {
+        let path = path.into();
+        let loaded = match std::fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&bytes)
+                    .map_err(|error| {
+                        RemoteSkillError::Payload(format!(
+                            "legacy digest store '{}': {error}",
+                            path.display()
+                        ))
+                    })?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::collections::BTreeMap::new()
+            }
+            Err(error) => {
+                return Err(RemoteSkillError::Payload(format!(
+                    "legacy digest store '{}': {error}",
+                    path.display()
+                )))
+            }
+        };
+        *self.legacy_resource_digests.get_mut() = loaded;
+        self.legacy_digest_path = Some(path);
+        Ok(self)
+    }
+
+    async fn pin_legacy_digest(&self, key: &str, digest: &str) -> Result<(), RemoteSkillError> {
+        let Some(path) = self.legacy_digest_path.clone() else {
+            let mut pinned = self.legacy_resource_digests.lock().await;
+            return Self::apply_pin(&mut pinned, key, digest);
+        };
+        let current = self.legacy_resource_digests.lock().await.clone();
+        let key = key.to_string();
+        let digest = digest.to_string();
+        let merged = tokio::task::spawn_blocking(move || {
+            pin_legacy_digest_blocking(&path, &key, &digest, &current)
+        })
+        .await
+        .map_err(|error| RemoteSkillError::Payload(format!("legacy digest task: {error}")))??;
+        *self.legacy_resource_digests.lock().await = merged;
+        Ok(())
+    }
+
+    fn apply_pin(
+        pinned: &mut BTreeMap<String, String>,
+        key: &str,
+        digest: &str,
+    ) -> Result<(), RemoteSkillError> {
+        match pinned.get(key) {
+            Some(expected) if expected != digest => Err(RemoteSkillError::ResourceRejected(
+                format!("legacy resource '{key}' changed after first read"),
+            )),
+            Some(_) => Ok(()),
+            None => {
+                pinned.insert(key.to_string(), digest.to_string());
+                Ok(())
+            }
         }
     }
 
@@ -252,6 +350,12 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
             .read_resource(&uri)
             .await
             .map_err(RemoteSkillError::Transport)?;
+        if payload.uri.trim() != uri {
+            return Err(RemoteSkillError::ResourceRejected(format!(
+                "resource '{path}' payload URI '{}' does not match requested URI '{uri}'",
+                payload.uri
+            )));
+        }
         if payload.blob_base64.is_some() && payload.text.is_none() {
             return Err(RemoteSkillError::ResourceRejected(format!(
                 "resource '{path}' is a binary blob; only text resources are supported"
@@ -269,13 +373,26 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
                 bytes.len()
             )));
         }
+        if let Some(declared_size) = resource.size {
+            if bytes.len() as u64 != declared_size {
+                return Err(RemoteSkillError::ResourceRejected(format!(
+                    "resource '{path}' size mismatch: declared {declared_size}, got {}",
+                    bytes.len()
+                )));
+            }
+        }
+        let actual = sha256_hex(&bytes);
         if let Some(expected) = &resource.digest {
-            let actual = sha256_hex(&bytes);
             if expected != &actual {
                 return Err(RemoteSkillError::ResourceRejected(format!(
                     "resource '{path}' digest mismatch: expected {expected}, got {actual}"
                 )));
             }
+        } else {
+            // Legacy resources carry no server digest: pin the first observed
+            // digest (optionally persisted) so later tampering is rejected.
+            let key = format!("{}|{}|{}", self.server_id, skill.name, resource.path);
+            self.pin_legacy_digest(&key, &actual).await?;
         }
         Ok(bytes)
     }
@@ -290,6 +407,16 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         skill: &RemoteSkill,
         approval: &SkillExecutionApproval,
     ) -> Result<(), RemoteSkillError> {
+        self.authorize_execution_current(skill, approval)
+            .await
+            .map(|_| ())
+    }
+
+    async fn authorize_execution_current(
+        &self,
+        skill: &RemoteSkill,
+        approval: &SkillExecutionApproval,
+    ) -> Result<RemoteSkill, RemoteSkillError> {
         if skill.source.server != self.server_id {
             return Err(RemoteSkillError::PermissionDenied(format!(
                 "skill '{}' belongs to another server '{}'",
@@ -300,19 +427,20 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         if current.version != skill.version
             || current.digest != skill.digest
             || current.bundle_digest != skill.bundle_digest
+            || current.permissions != skill.permissions
         {
             return Err(RemoteSkillError::PermissionDenied(
                 "remote skill content changed after approval; re-evaluate authorization"
                     .to_string(),
             ));
         }
-        if approval.digest != current.digest {
+        if approval.digest != current.digest || approval.digest != skill.digest {
             return Err(RemoteSkillError::PermissionDenied(
                 "approval digest does not match the current remote skill content".to_string(),
             ));
         }
         if let Some(expected) = &approval.bundle_digest {
-            if expected != &current.bundle_digest {
+            if expected != &current.bundle_digest || expected != &skill.bundle_digest {
                 return Err(RemoteSkillError::PermissionDenied(
                     "approval bundle digest does not match the current remote skill bundle"
                         .to_string(),
@@ -330,7 +458,15 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
                 "remote skill requires network access that is not authorized".to_string(),
             ));
         }
-        Ok(())
+        // Legacy resources carry no server digest; read/verify them now so an
+        // already-pinned digest is checked (or the first digest is recorded)
+        // before authorization succeeds.
+        for resource in &current.resources {
+            if resource.digest.is_none() {
+                self.read_resource(&current, &resource.path).await?;
+            }
+        }
+        Ok(current)
     }
 
     /// Executes a remote skill command in an environment that declares the
@@ -343,15 +479,28 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         approval: &SkillExecutionApproval,
         command: &EnvironmentCommand,
     ) -> Result<CommandOutput, RemoteSkillError> {
-        self.authorize_execution(skill, approval).await?;
-        verify_script_environment(skill, env.capabilities())?;
-        verify_script_environment(skill, handle.capabilities)?;
+        // Authorize and validate capabilities against the *current* server
+        // definition, not a possibly stale previously-loaded skill object.
+        let current = self.authorize_execution_current(skill, approval).await?;
+        if !current.permissions.scripts {
+            return Err(RemoteSkillError::PermissionDenied(format!(
+                "remote skill '{}' does not declare script execution permission",
+                current.name
+            )));
+        }
+        verify_script_environment(&current, env.capabilities())?;
+        verify_script_environment(&current, handle.capabilities)?;
         env.execute(handle, command)
             .await
             .map_err(|error| RemoteSkillError::Environment(error.to_string()))
     }
 
     fn parse_manifest(&self, raw: &Value) -> Result<Vec<RemoteSkillManifest>, RemoteSkillError> {
+        if json_size_exceeds(raw, MAX_REMOTE_SKILL_RESPONSE_BYTES) {
+            return Err(RemoteSkillError::TooLarge(format!(
+                "skills/list response exceeds limit {MAX_REMOTE_SKILL_RESPONSE_BYTES} bytes"
+            )));
+        }
         let entries = raw
             .get("skills")
             .and_then(Value::as_array)
@@ -361,16 +510,22 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
                     "skills/list response must be an array or contain a 'skills' array".to_string(),
                 )
             })?;
+        if entries.len() > MAX_REMOTE_SKILL_MANIFEST_ENTRIES {
+            return Err(RemoteSkillError::TooLarge(format!(
+                "skills/list returned {} entries (limit {MAX_REMOTE_SKILL_MANIFEST_ENTRIES})",
+                entries.len()
+            )));
+        }
         let mut manifests = Vec::with_capacity(entries.len());
         let mut seen = BTreeSet::new();
         for entry in entries {
             let parsed: RawManifestEntry = serde_json::from_value(entry.clone())
                 .map_err(|error| RemoteSkillError::Payload(format!("manifest entry: {error}")))?;
             let name = parsed.name.trim().to_string();
-            if name.is_empty() {
-                return Err(RemoteSkillError::Payload(
-                    "manifest entry has an empty name".to_string(),
-                ));
+            if !safe_skill_name(&name) {
+                return Err(RemoteSkillError::Payload(format!(
+                    "manifest skill name '{name}' must be a safe identifier"
+                )));
             }
             if !seen.insert(name.clone()) {
                 return Err(RemoteSkillError::Payload(format!(
@@ -383,7 +538,7 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
                 None => None,
             };
             let permissions = parse_permissions(parsed.permissions.as_ref())?;
-            let resources = validate_resources(parsed.resources, legacy)?;
+            let resources = validate_resources(parsed.resources, legacy, &name)?;
             manifests.push(RemoteSkillManifest {
                 source: self.source(),
                 name,
@@ -403,11 +558,16 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         requested_name: &str,
         raw: &Value,
     ) -> Result<RemoteSkill, RemoteSkillError> {
+        if json_size_exceeds(raw, MAX_REMOTE_SKILL_RESPONSE_BYTES) {
+            return Err(RemoteSkillError::TooLarge(format!(
+                "skills/get response for '{requested_name}' exceeds limit {MAX_REMOTE_SKILL_RESPONSE_BYTES} bytes"
+            )));
+        }
         let parsed: RawSkillBody = serde_json::from_value(raw.clone()).map_err(|error| {
             RemoteSkillError::Payload(format!("skills/get for '{requested_name}': {error}"))
         })?;
         let name = parsed.name.trim().to_string();
-        if name.is_empty() || name != requested_name {
+        if !safe_skill_name(&name) || name != requested_name {
             return Err(RemoteSkillError::Payload(format!(
                 "skills/get returned skill '{name}' for requested '{requested_name}'"
             )));
@@ -429,9 +589,10 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
             }
         }
         let permissions = parse_permissions(parsed.permissions.as_ref())?;
-        let resources = validate_resources(parsed.resources, legacy)?;
+        let resources = validate_resources(parsed.resources, legacy, &name)?;
         let version = parsed.version.unwrap_or_else(default_version);
-        let bundle_digest = compute_bundle_digest(&name, &version, &computed_digest, &resources);
+        let bundle_digest =
+            compute_bundle_digest(&name, &version, &computed_digest, &permissions, &resources);
         Ok(RemoteSkill {
             source: self.source(),
             name,
@@ -453,7 +614,10 @@ pub fn verify_script_environment(
     capabilities: EnvironmentCapabilities,
 ) -> Result<(), RemoteSkillError> {
     if !skill.permissions.scripts {
-        return Ok(());
+        return Err(RemoteSkillError::PermissionDenied(format!(
+            "skill '{}' does not declare script execution permission",
+            skill.name
+        )));
     }
     if !capabilities.file_isolation || !capabilities.resource_limits {
         return Err(RemoteSkillError::Environment(
@@ -473,12 +637,15 @@ pub fn verify_script_environment(
 /// Stateless MCP client transport for remote skills.
 ///
 /// Uses `skills/list`, `skills/get` and `resources/read` over the existing
-/// [`lc_mcp::StatelessMcpClient`] transport.
+/// [`lc_mcp::StatelessMcpClient`] transport. Requires the `remote-skills`
+/// feature (which enables the optional `lc-mcp` dependency).
+#[cfg(feature = "remote-skills")]
 pub struct StatelessMcpSkillTransport {
     client: lc_mcp::StatelessMcpClient,
     server_id: String,
 }
 
+#[cfg(feature = "remote-skills")]
 impl StatelessMcpSkillTransport {
     /// Wraps a stateless MCP client with a host-assigned server identity.
     pub fn new(client: lc_mcp::StatelessMcpClient, server_id: impl Into<String>) -> Self {
@@ -494,6 +661,7 @@ impl StatelessMcpSkillTransport {
     }
 }
 
+#[cfg(feature = "remote-skills")]
 #[async_trait]
 impl RemoteSkillTransport for StatelessMcpSkillTransport {
     async fn list_skills(&self) -> Result<Value, String> {
@@ -544,6 +712,36 @@ impl RemoteSkillTransport for StatelessMcpSkillTransport {
                 .map(str::to_string),
         })
     }
+}
+
+fn json_size_exceeds(value: &Value, limit: usize) -> bool {
+    fn walk(value: &Value, total: &mut usize, limit: usize) -> bool {
+        let add = |total: &mut usize, amount: usize| -> bool {
+            *total = total.saturating_add(amount);
+            *total > limit
+        };
+        match value {
+            Value::Null | Value::Bool(_) => add(total, 4),
+            Value::Number(_) => add(total, 16),
+            Value::String(text) => add(total, text.len().saturating_add(2)),
+            Value::Array(items) => {
+                if add(total, 2) {
+                    return true;
+                }
+                items.iter().any(|item| walk(item, total, limit))
+            }
+            Value::Object(map) => {
+                if add(total, 2) {
+                    return true;
+                }
+                map.iter().any(|(key, item)| {
+                    add(total, key.len().saturating_add(3)) || walk(item, total, limit)
+                })
+            }
+        }
+    }
+    let mut total = 0usize;
+    walk(value, &mut total, limit)
 }
 
 #[derive(Debug, Deserialize)]
@@ -646,12 +844,21 @@ fn parse_permissions(value: Option<&Value>) -> Result<SkillPermissions, RemoteSk
     Ok(permissions)
 }
 
+fn safe_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 fn safe_remote_path(path: &str) -> Result<String, RemoteSkillError> {
     let trimmed = path.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('/')
         || trimmed.starts_with('\\')
         || trimmed.contains(':')
+        || trimmed.chars().any(char::is_control)
         || trimmed
             .split(['/', '\\'])
             .any(|component| component.is_empty() || component == ".." || component == ".")
@@ -666,6 +873,7 @@ fn safe_remote_path(path: &str) -> Result<String, RemoteSkillError> {
 fn validate_resources(
     raw: Vec<RawResource>,
     legacy: bool,
+    skill_name: &str,
 ) -> Result<Vec<RemoteSkillResource>, RemoteSkillError> {
     if raw.len() > MAX_REMOTE_SKILL_RESOURCES {
         return Err(RemoteSkillError::TooLarge(format!(
@@ -686,6 +894,15 @@ fn validate_resources(
             if size > MAX_REMOTE_SKILL_RESOURCE_BYTES as u64 {
                 return Err(RemoteSkillError::TooLarge(format!(
                     "resource '{path}' exceeds {MAX_REMOTE_SKILL_RESOURCE_BYTES} bytes"
+                )));
+            }
+        }
+        if let Some(uri) = &resource.uri {
+            let namespace = format!("{RESOURCE_URI_PREFIX}{skill_name}/");
+            let suffix_matches = uri.strip_prefix(&namespace) == Some(path.as_str());
+            if !suffix_matches || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(RemoteSkillError::ResourceRejected(format!(
+                    "resource '{path}' URI must equal '{namespace}{path}'"
                 )));
             }
         }
@@ -714,9 +931,13 @@ fn compute_bundle_digest(
     name: &str,
     version: &str,
     body_digest: &str,
+    permissions: &SkillPermissions,
     resources: &[RemoteSkillResource],
 ) -> String {
-    let mut input = format!("skill\0{name}\0{version}\0{body_digest}\n");
+    let mut input = format!(
+        "skill\0{name}\0{version}\0{body_digest}\nperm\0scripts={}\0network={}\n",
+        permissions.scripts, permissions.network
+    );
     for resource in resources {
         input.push_str("res\0");
         input.push_str(&resource.path);
@@ -727,6 +948,119 @@ fn compute_bundle_digest(
         input.push('\n');
     }
     sha256_hex(input.as_bytes())
+}
+
+/// Blocking helper for legacy digest pinning: acquires a cross-process file
+/// lock, merges the on-disk map (rejecting conflicts instead of overwriting
+/// another process's pins), pins `key`, and atomically rewrites the file.
+fn pin_legacy_digest_blocking(
+    path: &std::path::Path,
+    key: &str,
+    digest: &str,
+    current: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, RemoteSkillError> {
+    let mut pinned = current.clone();
+    let lock_path = path.with_extension("json.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| {
+            RemoteSkillError::Payload(format!(
+                "legacy digest lock '{}': {error}",
+                lock_path.display()
+            ))
+        })?;
+    let started = Instant::now();
+    loop {
+        match FileExt::try_lock(&lock_file) {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {
+                if started.elapsed() > Duration::from_secs(5) {
+                    return Err(RemoteSkillError::Payload(format!(
+                        "timed out acquiring legacy digest lock '{}'",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(RemoteSkillError::Payload(format!(
+                    "legacy digest lock '{}': {error}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
+    let result = (|| -> Result<BTreeMap<String, String>, RemoteSkillError> {
+        if let Ok(bytes) = std::fs::read(path) {
+            let disk: BTreeMap<String, String> =
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    RemoteSkillError::Payload(format!(
+                        "legacy digest store '{}': {error}",
+                        path.display()
+                    ))
+                })?;
+            for (disk_key, disk_digest) in disk {
+                match pinned.get(&disk_key) {
+                    Some(expected) if expected != &disk_digest => {
+                        if disk_key == key {
+                            return Err(RemoteSkillError::ResourceRejected(format!(
+                                "legacy resource '{key}' changed after first read"
+                            )));
+                        }
+                        return Err(RemoteSkillError::ResourceRejected(format!(
+                            "legacy digest conflict for '{disk_key}' between memory and disk"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        pinned.insert(disk_key, disk_digest);
+                    }
+                }
+            }
+        }
+        match pinned.get(key) {
+            Some(expected) if expected != digest => {
+                return Err(RemoteSkillError::ResourceRejected(format!(
+                    "legacy resource '{key}' changed after first read"
+                )));
+            }
+            Some(_) => return Ok(pinned),
+            None => {}
+        }
+        pinned.insert(key.to_string(), digest.to_string());
+        let bytes = serde_json::to_vec_pretty(&pinned).map_err(|error| {
+            RemoteSkillError::Payload(format!("encode legacy digest store: {error}"))
+        })?;
+        let temp = path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let persisted = (|| -> Result<(), std::io::Error> {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if let Err(error) = persisted {
+            return Err(RemoteSkillError::Payload(format!(
+                "legacy digest store '{}': {error}",
+                path.display()
+            )));
+        }
+        Ok(pinned)
+    })();
+    let _ = FileExt::unlock(&lock_file);
+    result
 }
 
 #[cfg(test)]
@@ -1298,5 +1632,522 @@ mod tests {
             client.read_resource(&skill, "blob.bin").await,
             Err(RemoteSkillError::ResourceRejected(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn permissions_change_after_load_blocks_authorization_and_weak_run_script() {
+        struct MutTransport {
+            inner: Arc<FakeTransport>,
+        }
+        #[async_trait]
+        impl RemoteSkillTransport for MutTransport {
+            async fn list_skills(&self) -> Result<Value, String> {
+                self.inner.list_skills().await
+            }
+            async fn get_skill(&self, name: &str) -> Result<Value, String> {
+                self.inner.get_skill(name).await
+            }
+            async fn read_resource(&self, uri: &str) -> Result<RemoteResourcePayload, String> {
+                self.inner.read_resource(uri).await
+            }
+        }
+        let transport = Arc::new(FakeTransport::new());
+        let content = "body";
+        let manifest = serde_json::json!({
+            "name": "p", "version": "1", "digest": body_digest(content),
+            "permissions": {"network": false, "scripts": false}
+        });
+        let body = remote_skill_body(
+            "p",
+            "1",
+            content,
+            serde_json::json!({"permissions": {"network": false, "scripts": false}}),
+        );
+        transport.add_skill(manifest, body);
+        let client = RemoteSkillClient::new(
+            MutTransport {
+                inner: transport.clone(),
+            },
+            "srv",
+        );
+        let skill = client.get_skill("p").await.unwrap();
+        assert!(!skill.permissions.scripts);
+        let approval = SkillExecutionApproval {
+            digest: skill.digest.clone(),
+            scripts_allowed: true,
+            network_allowed: false,
+            bundle_digest: Some(skill.bundle_digest.clone()),
+            sandboxed: true,
+        };
+        // Server silently grants scripts without changing the body digest or
+        // version; the bundle digest (permissions included) must catch it.
+        let elevated_manifest = serde_json::json!({
+            "name": "p", "version": "1", "digest": body_digest(content),
+            "permissions": {"network": false, "scripts": true}
+        });
+        let elevated_body = remote_skill_body(
+            "p",
+            "1",
+            content,
+            serde_json::json!({"permissions": {"network": false, "scripts": true}}),
+        );
+        transport.add_skill(elevated_manifest, elevated_body);
+        assert!(matches!(
+            client.authorize_execution(&skill, &approval).await,
+            Err(RemoteSkillError::PermissionDenied(_))
+        ));
+        let weak = FakeEnv {
+            caps: EnvironmentCapabilities {
+                file_isolation: false,
+                network_control: false,
+                resource_limits: false,
+                snapshots: true,
+            },
+        };
+        assert!(matches!(
+            client
+                .run_script(
+                    &weak,
+                    &handle(weak.caps),
+                    &skill,
+                    &approval,
+                    &EnvironmentCommand::new("bash"),
+                )
+                .await,
+            Err(RemoteSkillError::PermissionDenied(_)) | Err(RemoteSkillError::Environment(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn resource_size_uri_and_legacy_content_changes_are_rejected() {
+        // Declared size mismatch.
+        let transport = FakeTransport::new();
+        let content = "body";
+        let resources = serde_json::json!([{
+            "path": "a.txt", "uri": "skill://a/a.txt",
+            "digest": sha256_hex(b"hello"), "size": 99
+        }]);
+        transport.add_skill(
+            serde_json::json!({"name": "a", "version": "1", "digest": body_digest(content), "resources": resources}),
+            remote_skill_body("a", "1", content, serde_json::json!({"resources": resources})),
+        );
+        transport.add_resource("skill://a/a.txt", "hello");
+        let client = RemoteSkillClient::new(transport, "srv");
+        let skill = client.get_skill("a").await.unwrap();
+        assert!(matches!(
+            client.read_resource(&skill, "a.txt").await,
+            Err(RemoteSkillError::ResourceRejected(_))
+        ));
+
+        // Payload URI mismatch.
+        let transport = FakeTransport::new();
+        let resources = serde_json::json!([{
+            "path": "b.txt", "uri": "skill://b/b.txt",
+            "digest": sha256_hex(b"hello"), "size": 5
+        }]);
+        transport.add_skill(
+            serde_json::json!({"name": "b", "version": "1", "digest": body_digest(content), "resources": resources}),
+            remote_skill_body("b", "1", content, serde_json::json!({"resources": resources})),
+        );
+        transport.resources.lock().unwrap().insert(
+            "skill://b/b.txt".to_string(),
+            RemoteResourcePayload {
+                uri: "skill://wrong/b.txt".to_string(),
+                text: Some("hello".to_string()),
+                blob_base64: None,
+                media_type: None,
+            },
+        );
+        let client = RemoteSkillClient::new(transport, "srv");
+        let skill = client.get_skill("b").await.unwrap();
+        assert!(matches!(
+            client.read_resource(&skill, "b.txt").await,
+            Err(RemoteSkillError::ResourceRejected(_))
+        ));
+
+        // Legacy resource without digest is pinned on first read.
+        let transport = FakeTransport::new();
+        let legacy_manifest = serde_json::json!({
+            "name": "old", "version": "1",
+            "resources": [{"path": "legacy.txt", "uri": "skill://old/legacy.txt"}]
+        });
+        let legacy_body = serde_json::json!({
+            "name": "old", "version": "1", "content": "legacy body",
+            "resources": [{"path": "legacy.txt", "uri": "skill://old/legacy.txt"}]
+        });
+        transport.add_skill(legacy_manifest, legacy_body);
+        transport.add_resource("skill://old/legacy.txt", "v1");
+        let client = RemoteSkillClient::new(transport, "srv");
+        let skill = client.get_skill("old").await.unwrap();
+        assert_eq!(
+            client.read_resource(&skill, "legacy.txt").await.unwrap(),
+            b"v1"
+        );
+        // Re-open the same transport and mutate content; with the client kept
+        // alive the pinned digest must reject the change.
+        let pinned = client.read_resource(&skill, "legacy.txt").await;
+        assert_eq!(pinned.unwrap(), b"v1");
+        // Use a transport we can mutate after first read.
+        struct SharedTransport(Arc<FakeTransport>);
+        #[async_trait]
+        impl RemoteSkillTransport for SharedTransport {
+            async fn list_skills(&self) -> Result<Value, String> {
+                self.0.list_skills().await
+            }
+            async fn get_skill(&self, name: &str) -> Result<Value, String> {
+                self.0.get_skill(name).await
+            }
+            async fn read_resource(&self, uri: &str) -> Result<RemoteResourcePayload, String> {
+                self.0.read_resource(uri).await
+            }
+        }
+        let shared = Arc::new(FakeTransport::new());
+        shared.add_skill(
+            serde_json::json!({
+                "name": "old2", "version": "1",
+                "resources": [{"path": "legacy.txt", "uri": "skill://old2/legacy.txt"}]
+            }),
+            serde_json::json!({
+                "name": "old2", "version": "1", "content": "legacy body",
+                "resources": [{"path": "legacy.txt", "uri": "skill://old2/legacy.txt"}]
+            }),
+        );
+        shared.add_resource("skill://old2/legacy.txt", "v1");
+        let client = RemoteSkillClient::new(SharedTransport(shared.clone()), "srv");
+        let skill = client.get_skill("old2").await.unwrap();
+        assert_eq!(
+            client.read_resource(&skill, "legacy.txt").await.unwrap(),
+            b"v1"
+        );
+        shared.add_resource("skill://old2/legacy.txt", "tampered");
+        assert!(matches!(
+            client.read_resource(&skill, "legacy.txt").await,
+            Err(RemoteSkillError::ResourceRejected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn manifest_entry_limit_is_enforced() {
+        let transport = FakeTransport::new();
+        for index in 0..=MAX_REMOTE_SKILL_MANIFEST_ENTRIES {
+            let name = format!("skill-{index}");
+            transport.add_skill(
+                serde_json::json!({"name": name, "version": "1"}),
+                serde_json::json!({"name": name, "version": "1", "content": "body"}),
+            );
+        }
+        let client = RemoteSkillClient::new(transport, "srv");
+        assert!(matches!(
+            client.list_skills().await,
+            Err(RemoteSkillError::TooLarge(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn text_only_remote_skill_cannot_run_scripts_even_in_strong_environment() {
+        let transport = FakeTransport::new();
+        let content = "text skill";
+        let permissions = serde_json::json!({"network": false, "scripts": false});
+        transport.add_skill(
+            serde_json::json!({
+                "name": "plain",
+                "version": "1",
+                "digest": body_digest(content),
+                "permissions": permissions,
+            }),
+            remote_skill_body(
+                "plain",
+                "1",
+                content,
+                serde_json::json!({"permissions": permissions}),
+            ),
+        );
+        let client = RemoteSkillClient::new(transport, "srv");
+        let skill = client.get_skill("plain").await.unwrap();
+        let approval = SkillExecutionApproval {
+            digest: skill.digest.clone(),
+            scripts_allowed: true,
+            network_allowed: false,
+            bundle_digest: Some(skill.bundle_digest.clone()),
+            sandboxed: true,
+        };
+        let caps = EnvironmentCapabilities {
+            file_isolation: true,
+            network_control: true,
+            resource_limits: true,
+            snapshots: true,
+        };
+        let env = FakeEnv { caps };
+        let error = client
+            .run_script(
+                &env,
+                &handle(caps),
+                &skill,
+                &approval,
+                &EnvironmentCommand::new("sh").arg("-c").arg("echo nope"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RemoteSkillError::PermissionDenied(_)));
+        assert!(verify_script_environment(&skill, caps).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_resource_digest_survives_client_rebuild() {
+        struct SharedTransport(Arc<FakeTransport>);
+        #[async_trait]
+        impl RemoteSkillTransport for SharedTransport {
+            async fn list_skills(&self) -> Result<Value, String> {
+                self.0.list_skills().await
+            }
+            async fn get_skill(&self, name: &str) -> Result<Value, String> {
+                self.0.get_skill(name).await
+            }
+            async fn read_resource(&self, uri: &str) -> Result<RemoteResourcePayload, String> {
+                self.0.read_resource(uri).await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("legacy-digests.json");
+        let shared = Arc::new(FakeTransport::new());
+        shared.add_skill(
+            serde_json::json!({
+                "name": "old3", "version": "1",
+                "resources": [{"path": "legacy.txt", "uri": "skill://old3/legacy.txt"}]
+            }),
+            serde_json::json!({
+                "name": "old3", "version": "1", "content": "legacy body",
+                "resources": [{"path": "legacy.txt", "uri": "skill://old3/legacy.txt"}]
+            }),
+        );
+        shared.add_resource("skill://old3/legacy.txt", "v1");
+        let first = RemoteSkillClient::new(SharedTransport(shared.clone()), "srv")
+            .with_legacy_digest_persistence(&store_path)
+            .unwrap();
+        let skill = first.get_skill("old3").await.unwrap();
+        assert_eq!(
+            first.read_resource(&skill, "legacy.txt").await.unwrap(),
+            b"v1"
+        );
+        assert!(store_path.exists());
+
+        // A rebuilt client with the same persisted store rejects tampering.
+        shared.add_resource("skill://old3/legacy.txt", "tampered");
+        let rebuilt = RemoteSkillClient::new(SharedTransport(shared.clone()), "srv")
+            .with_legacy_digest_persistence(&store_path)
+            .unwrap();
+        let skill = rebuilt.get_skill("old3").await.unwrap();
+        assert!(matches!(
+            rebuilt.read_resource(&skill, "legacy.txt").await,
+            Err(RemoteSkillError::ResourceRejected(_))
+        ));
+        // Authorization also verifies already-pinned legacy resources before
+        // granting execution rights.
+        let approval = SkillExecutionApproval {
+            digest: skill.digest.clone(),
+            scripts_allowed: false,
+            network_allowed: false,
+            bundle_digest: Some(skill.bundle_digest.clone()),
+            sandboxed: false,
+        };
+        assert!(matches!(
+            rebuilt.authorize_execution(&skill, &approval).await,
+            Err(RemoteSkillError::ResourceRejected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn resource_uri_must_stay_in_skill_namespace() {
+        let transport = FakeTransport::new();
+        let content = "body";
+        let resources = serde_json::json!([{
+            "path": "a.txt",
+            "uri": "skill://other/a.txt",
+            "digest": sha256_hex(b"hello"),
+            "size": 5
+        }]);
+        transport.add_skill(
+            serde_json::json!({
+                "name": "ns", "version": "1", "digest": body_digest(content), "resources": resources
+            }),
+            remote_skill_body(
+                "ns",
+                "1",
+                content,
+                serde_json::json!({"resources": resources}),
+            ),
+        );
+        let client = RemoteSkillClient::new(transport, "srv");
+        assert!(matches!(
+            client.get_skill("ns").await,
+            Err(RemoteSkillError::ResourceRejected(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_value_tree_is_rejected_before_deserialization() {
+        let transport = FakeTransport::new();
+        transport.add_skill(
+            serde_json::json!({
+                "name": "huge",
+                "description": "x".repeat(MAX_REMOTE_SKILL_RESPONSE_BYTES + 1),
+                "version": "1"
+            }),
+            serde_json::json!({"name": "huge", "version": "1", "content": "body"}),
+        );
+        let client = RemoteSkillClient::new(transport, "srv");
+        assert!(matches!(
+            client.list_skills().await,
+            Err(RemoteSkillError::TooLarge(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn remote_skill_names_and_uris_reject_traversal() {
+        let transport = FakeTransport::new();
+        transport.add_skill(
+            serde_json::json!({"name": "../evil", "version": "1"}),
+            serde_json::json!({"name": "../evil", "version": "1", "content": "body"}),
+        );
+        let client = RemoteSkillClient::new(transport, "srv");
+        assert!(client.list_skills().await.is_err());
+        assert!(client.get_skill("../evil").await.is_err());
+
+        for bad_name in ["a/b", "a\\b", "a:b", "a b", "a..b", ""] {
+            let transport = FakeTransport::new();
+            transport.add_skill(
+                serde_json::json!({"name": bad_name, "version": "1"}),
+                serde_json::json!({"name": bad_name, "version": "1", "content": "body"}),
+            );
+            let client = RemoteSkillClient::new(transport, "srv");
+            assert!(
+                client.get_skill(bad_name).await.is_err(),
+                "name {bad_name:?}"
+            );
+        }
+
+        for bad_uri in [
+            "skill://reader/../other/a.txt",
+            "skill://reader/a.txt/../x",
+            "skill://reader/./a.txt",
+            "skill://reader/other.txt",
+        ] {
+            let transport = FakeTransport::new();
+            transport.add_skill(
+                serde_json::json!({
+                    "name": "reader", "version": "1",
+                    "resources": [{"path": "a.txt", "uri": bad_uri}]
+                }),
+                serde_json::json!({
+                    "name": "reader", "version": "1", "content": "body",
+                    "resources": [{"path": "a.txt", "uri": bad_uri}]
+                }),
+            );
+            let client = RemoteSkillClient::new(transport, "srv");
+            assert!(
+                matches!(
+                    client.get_skill("reader").await,
+                    Err(RemoteSkillError::ResourceRejected(_))
+                ),
+                "URI {bad_uri:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_skill_paths_reject_cross_platform_traversal_and_drive_paths() {
+        for bad in [
+            "../escape.txt",
+            "..\\escape.txt",
+            "a/../b.txt",
+            "a\\..\\b.txt",
+            "/etc/passwd",
+            "\\etc\\passwd",
+            "C:\\Windows\\system32\\x.dll",
+            "C:foo.txt",
+            "\\\\server\\share\\secret.txt",
+            "a//b.txt",
+            "a\\\\b.txt",
+            "./a.txt",
+            "a/./b.txt",
+            "assets/a\0.txt",
+            "   ",
+        ] {
+            assert!(
+                safe_remote_path(bad).is_err(),
+                "path {bad:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            safe_remote_path("assets/data.txt").unwrap(),
+            "assets/data.txt"
+        );
+        assert_eq!(
+            safe_remote_path("assets\\data.txt").unwrap(),
+            "assets/data.txt"
+        );
+        for bad_name in [
+            "a/b", "a\\b", "a:b", "..", "../evil", "a..b", "a b", "C:name", "a\0b",
+        ] {
+            assert!(
+                !safe_skill_name(bad_name),
+                "name {bad_name:?} must be rejected"
+            );
+        }
+        assert!(safe_skill_name("reader-1_ok"));
+        assert!(!safe_skill_name(""));
+    }
+
+    #[tokio::test]
+    async fn concurrent_legacy_digest_pins_are_merged_under_file_lock() {
+        struct SharedTransport(Arc<FakeTransport>);
+        #[async_trait]
+        impl RemoteSkillTransport for SharedTransport {
+            async fn list_skills(&self) -> Result<Value, String> {
+                self.0.list_skills().await
+            }
+            async fn get_skill(&self, name: &str) -> Result<Value, String> {
+                self.0.get_skill(name).await
+            }
+            async fn read_resource(&self, uri: &str) -> Result<RemoteResourcePayload, String> {
+                self.0.read_resource(uri).await
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("legacy-digests.json");
+        let shared = Arc::new(FakeTransport::new());
+        for name in ["oldA", "oldB"] {
+            let uri = format!("skill://{name}/r.txt");
+            shared.add_skill(
+                serde_json::json!({
+                    "name": name, "version": "1",
+                    "resources": [{"path": "r.txt", "uri": uri}]
+                }),
+                serde_json::json!({
+                    "name": name, "version": "1", "content": "body",
+                    "resources": [{"path": "r.txt", "uri": uri}]
+                }),
+            );
+            shared.add_resource(&uri, "content");
+        }
+        let a = RemoteSkillClient::new(SharedTransport(shared.clone()), "srv")
+            .with_legacy_digest_persistence(&store_path)
+            .unwrap();
+        let b = RemoteSkillClient::new(SharedTransport(shared.clone()), "srv")
+            .with_legacy_digest_persistence(&store_path)
+            .unwrap();
+        let skill_a = a.get_skill("oldA").await.unwrap();
+        let skill_b = b.get_skill("oldB").await.unwrap();
+        let (ra, rb) = tokio::join!(
+            a.read_resource(&skill_a, "r.txt"),
+            b.read_resource(&skill_b, "r.txt"),
+        );
+        ra.unwrap();
+        rb.unwrap();
+        let stored: BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+        assert!(stored.contains_key("srv|oldA|r.txt"));
+        assert!(stored.contains_key("srv|oldB|r.txt"));
+        assert_eq!(stored.len(), 2);
     }
 }

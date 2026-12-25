@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use tokio::sync::Mutex;
 
 /// Result of one business check.
@@ -321,6 +322,9 @@ pub enum EvidenceStoreError {
     /// Run id is not safe for use as a file name.
     #[error("invalid run id for evidence report: {0}")]
     InvalidRunId(String),
+    /// The store does not implement the requested scoped operation.
+    #[error("evidence store does not support scoped access: {0}")]
+    Unsupported(String),
 }
 
 /// Durable storage for the latest evidence report per run.
@@ -330,12 +334,48 @@ pub trait EvidenceReportStore: Send + Sync {
     async fn save(&self, report: &EvidenceReport) -> Result<(), EvidenceStoreError>;
     /// Loads the report for `run_id`.
     async fn load(&self, run_id: &str) -> Result<Option<EvidenceReport>, EvidenceStoreError>;
+    /// Saves a report scoped to a tenant/owner.
+    ///
+    /// Stores that support multi-tenant isolation must override this method.
+    /// For the empty scope (legacy single-tenant/ownerless runs), the default
+    /// forwards to the unscoped [`Self::save`] so older stores keep working.
+    /// Any non-empty scope fails closed instead of silently sharing the
+    /// unscoped key.
+    async fn save_scoped(
+        &self,
+        scope: &str,
+        report: &EvidenceReport,
+    ) -> Result<(), EvidenceStoreError> {
+        if scope.is_empty() {
+            return self.save(report).await;
+        }
+        Err(EvidenceStoreError::Unsupported(
+            "store must implement save_scoped for non-empty scoped evidence writes; unscoped stores only support the legacy empty scope".to_string(),
+        ))
+    }
+    /// Loads a report scoped to a tenant/owner.
+    ///
+    /// Stores that support multi-tenant isolation must override this method.
+    /// For the empty scope (legacy single-tenant/ownerless runs), the default
+    /// forwards to the unscoped [`Self::load`]; a non-empty scope fails closed.
+    async fn load_scoped(
+        &self,
+        scope: &str,
+        run_id: &str,
+    ) -> Result<Option<EvidenceReport>, EvidenceStoreError> {
+        if scope.is_empty() {
+            return self.load(run_id).await;
+        }
+        Err(EvidenceStoreError::Unsupported(
+            "store must implement load_scoped for non-empty scoped evidence reads; unscoped stores only support the legacy empty scope".to_string(),
+        ))
+    }
 }
 
 /// Process-local evidence report store.
 #[derive(Debug, Default)]
 pub struct MemoryEvidenceReportStore {
-    reports: Mutex<BTreeMap<String, EvidenceReport>>,
+    reports: Mutex<BTreeMap<(String, String), EvidenceReport>>,
 }
 
 impl MemoryEvidenceReportStore {
@@ -348,17 +388,47 @@ impl MemoryEvidenceReportStore {
 #[async_trait]
 impl EvidenceReportStore for MemoryEvidenceReportStore {
     async fn save(&self, report: &EvidenceReport) -> Result<(), EvidenceStoreError> {
+        self.save_scoped("", report).await
+    }
+
+    async fn load(&self, run_id: &str) -> Result<Option<EvidenceReport>, EvidenceStoreError> {
+        self.load_scoped("", run_id).await
+    }
+
+    async fn save_scoped(
+        &self,
+        scope: &str,
+        report: &EvidenceReport,
+    ) -> Result<(), EvidenceStoreError> {
         let report = report.clone().reclassified();
         self.reports
             .lock()
             .await
-            .insert(report.run_id.clone(), report);
+            .insert((scope.to_string(), report.run_id.clone()), report);
         Ok(())
     }
 
-    async fn load(&self, run_id: &str) -> Result<Option<EvidenceReport>, EvidenceStoreError> {
-        Ok(self.reports.lock().await.get(run_id).cloned())
+    async fn load_scoped(
+        &self,
+        scope: &str,
+        run_id: &str,
+    ) -> Result<Option<EvidenceReport>, EvidenceStoreError> {
+        Ok(self
+            .reports
+            .lock()
+            .await
+            .get(&(scope.to_string(), run_id.to_string()))
+            .cloned())
     }
+}
+
+/// Envelope persisted for scoped report files so a hand-placed or mismatched
+/// file cannot be read under the wrong tenant/owner scope. Legacy unscoped
+/// files keep the raw [`EvidenceReport`] JSON shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScopedEvidenceFile {
+    scope: String,
+    report: EvidenceReport,
 }
 
 /// File-backed evidence report store (one JSON file per run).
@@ -385,7 +455,7 @@ impl FileEvidenceReportStore {
         &self.dir
     }
 
-    fn path_for(&self, run_id: &str) -> Result<PathBuf, EvidenceStoreError> {
+    fn path_for_scoped(&self, scope: &str, run_id: &str) -> Result<PathBuf, EvidenceStoreError> {
         if run_id.is_empty()
             || !run_id
                 .chars()
@@ -394,28 +464,58 @@ impl FileEvidenceReportStore {
         {
             return Err(EvidenceStoreError::InvalidRunId(run_id.to_string()));
         }
-        Ok(self.dir.join(format!("{run_id}.json")))
+        if scope.is_empty() {
+            Ok(self.dir.join(format!("{run_id}.json")))
+        } else {
+            // SHA-256 of the full scope; avoids FNV-64 collisions and keeps
+            // arbitrary tenant/owner ids out of the file name.
+            let digest = sha2::Sha256::digest(scope.as_bytes());
+            use std::fmt::Write as _;
+            let mut hex = String::with_capacity(64);
+            for byte in digest {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            Ok(self.dir.join(format!("{hex}-{run_id}.json")))
+        }
     }
 }
 
 #[async_trait]
 impl EvidenceReportStore for FileEvidenceReportStore {
     async fn save(&self, report: &EvidenceReport) -> Result<(), EvidenceStoreError> {
+        self.save_scoped("", report).await
+    }
+
+    async fn load(&self, run_id: &str) -> Result<Option<EvidenceReport>, EvidenceStoreError> {
+        self.load_scoped("", run_id).await
+    }
+
+    async fn save_scoped(
+        &self,
+        scope: &str,
+        report: &EvidenceReport,
+    ) -> Result<(), EvidenceStoreError> {
         let _guard = self.lock.lock().await;
         let report = report.clone().reclassified();
-        let path = self.path_for(&report.run_id)?;
-        let json = serde_json::to_vec_pretty(&report)
-            .map_err(|error| EvidenceStoreError::Store(error.to_string()))?;
+        let run_id = report.run_id.clone();
+        let path = self.path_for_scoped(scope, &run_id)?;
+        let json = if scope.is_empty() {
+            serde_json::to_vec_pretty(&report)
+                .map_err(|error| EvidenceStoreError::Store(error.to_string()))?
+        } else {
+            serde_json::to_vec_pretty(&ScopedEvidenceFile {
+                scope: scope.to_string(),
+                report,
+            })
+            .map_err(|error| EvidenceStoreError::Store(error.to_string()))?
+        };
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let temp = self.dir.join(format!(
-            ".{}.{}.{}.tmp",
-            std::process::id(),
-            report.run_id,
-            stamp
-        ));
+        let temp = self
+            .dir
+            .join(format!(".{}.{}.{}.tmp", std::process::id(), run_id, stamp));
         std::fs::write(&temp, json)
             .map_err(|error| EvidenceStoreError::Store(format!("{}: {error}", temp.display())))?;
         std::fs::rename(&temp, &path)
@@ -423,13 +523,32 @@ impl EvidenceReportStore for FileEvidenceReportStore {
         Ok(())
     }
 
-    async fn load(&self, run_id: &str) -> Result<Option<EvidenceReport>, EvidenceStoreError> {
+    async fn load_scoped(
+        &self,
+        scope: &str,
+        run_id: &str,
+    ) -> Result<Option<EvidenceReport>, EvidenceStoreError> {
         let _guard = self.lock.lock().await;
-        let path = self.path_for(run_id)?;
+        let path = self.path_for_scoped(scope, run_id)?;
         match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|error| EvidenceStoreError::Store(error.to_string())),
+            Ok(bytes) => {
+                if scope.is_empty() {
+                    // Legacy unscoped files are the raw report JSON.
+                    serde_json::from_slice::<EvidenceReport>(&bytes)
+                        .map(Some)
+                        .map_err(|error| EvidenceStoreError::Store(error.to_string()))
+                } else {
+                    let file: ScopedEvidenceFile = serde_json::from_slice(&bytes)
+                        .map_err(|error| EvidenceStoreError::Store(error.to_string()))?;
+                    if file.scope != scope {
+                        return Err(EvidenceStoreError::Store(format!(
+                            "evidence report scope mismatch for '{}': file scope does not match the requested scope",
+                            path.display()
+                        )));
+                    }
+                    Ok(Some(file.report))
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(EvidenceStoreError::Store(format!(
                 "{}: {error}",
@@ -685,5 +804,183 @@ mod tests {
 
         let shared: std::sync::Arc<dyn EvidenceReportStore> = std::sync::Arc::new(store);
         assert!(shared.load("run-1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn scoped_reports_do_not_overwrite_across_tenants() {
+        let report_a = EvidenceReport::assemble(
+            "same-run",
+            "v1",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::passed("a", "v1", "v1")],
+        );
+        let report_b = EvidenceReport::assemble(
+            "same-run",
+            "v2",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::failed("b", "v1", "v2", "wrong")],
+        );
+        let memory = MemoryEvidenceReportStore::new();
+        memory.save_scoped("tenant-a", &report_a).await.unwrap();
+        memory.save_scoped("tenant-b", &report_b).await.unwrap();
+        assert_eq!(
+            memory.load_scoped("tenant-a", "same-run").await.unwrap(),
+            Some(report_a.clone())
+        );
+        assert_eq!(
+            memory.load_scoped("tenant-b", "same-run").await.unwrap(),
+            Some(report_b.clone())
+        );
+        assert_eq!(memory.load("same-run").await.unwrap(), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = FileEvidenceReportStore::new(dir.path()).unwrap();
+        files.save_scoped("tenant-a", &report_a).await.unwrap();
+        files.save_scoped("tenant-b", &report_b).await.unwrap();
+        assert_eq!(
+            files.load_scoped("tenant-a", "same-run").await.unwrap(),
+            Some(report_a)
+        );
+        assert_eq!(
+            files.load_scoped("tenant-b", "same-run").await.unwrap(),
+            Some(report_b)
+        );
+        assert_eq!(files.load("same-run").await.unwrap(), None);
+    }
+
+    struct UnscopedOnlyStore;
+
+    #[async_trait]
+    impl EvidenceReportStore for UnscopedOnlyStore {
+        async fn save(&self, _report: &EvidenceReport) -> Result<(), EvidenceStoreError> {
+            Ok(())
+        }
+        async fn load(&self, _run_id: &str) -> Result<Option<EvidenceReport>, EvidenceStoreError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_store_without_scoped_support_fails_closed() {
+        let report = EvidenceReport::assemble(
+            "run-1",
+            "v1",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::passed("c1", "v1", "v1")],
+        );
+        let store: std::sync::Arc<dyn EvidenceReportStore> = std::sync::Arc::new(UnscopedOnlyStore);
+        assert!(store.save(&report).await.is_ok());
+        // Non-empty scopes still fail closed for stores without scoped support.
+        let save_error = store.save_scoped("tenant-a", &report).await.unwrap_err();
+        assert!(matches!(save_error, EvidenceStoreError::Unsupported(_)));
+        let load_error = store.load_scoped("tenant-a", "run-1").await.unwrap_err();
+        assert!(matches!(load_error, EvidenceStoreError::Unsupported(_)));
+        // The legacy empty scope (single-tenant/ownerless runs) stays
+        // compatible and forwards to the unscoped methods.
+        assert!(store.save_scoped("", &report).await.is_ok());
+        assert_eq!(store.load_scoped("", "run-1").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn file_store_scopes_with_separators_use_distinct_strong_hashes() {
+        let report_a = EvidenceReport::assemble(
+            "same-run",
+            "v1",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::passed("a", "v1", "v1")],
+        );
+        let report_b = EvidenceReport::assemble(
+            "same-run",
+            "v2",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::passed("b", "v1", "v2")],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileEvidenceReportStore::new(dir.path()).unwrap();
+        let scope_a = "a:b:1:c"; // tenant "a:b", owner "c" (length-prefixed encoding)
+        let scope_b = "a:3:b:c"; // tenant "a", owner "b:c"
+        store.save_scoped(scope_a, &report_a).await.unwrap();
+        store.save_scoped(scope_b, &report_b).await.unwrap();
+        assert_eq!(
+            store
+                .load_scoped(scope_a, "same-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .target_version,
+            "v1"
+        );
+        assert_eq!(
+            store
+                .load_scoped(scope_b, "same-run")
+                .await
+                .unwrap()
+                .unwrap()
+                .target_version,
+            "v2"
+        );
+        let json_files = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    == Some("json")
+            })
+            .count();
+        assert_eq!(json_files, 2, "distinct scopes must not share one file");
+    }
+
+    #[tokio::test]
+    async fn scoped_file_report_verifies_scope_and_legacy_raw_json_is_readable() {
+        let report = EvidenceReport::assemble(
+            "run-1",
+            "v1",
+            None,
+            ExecutionState::Confirmed,
+            None,
+            vec![EvidenceCheck::passed("c1", "v1", "v1")],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileEvidenceReportStore::new(dir.path()).unwrap();
+        // Saved scoped files carry the scope in the JSON envelope.
+        store.save_scoped("tenant-a", &report).await.unwrap();
+        let scoped_path = store.path_for_scoped("tenant-a", "run-1").unwrap();
+        let raw = std::fs::read_to_string(&scoped_path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["scope"].as_str(), Some("tenant-a"));
+
+        // Hand-placing a file with a different scope at tenant-a's path is
+        // rejected instead of being returned to tenant-a.
+        let wrong = serde_json::to_vec_pretty(&ScopedEvidenceFile {
+            scope: "tenant-b".to_string(),
+            report: report.clone(),
+        })
+        .unwrap();
+        std::fs::write(&scoped_path, wrong).unwrap();
+        let error = store.load_scoped("tenant-a", "run-1").await.unwrap_err();
+        assert!(error.to_string().contains("scope mismatch"));
+
+        // Legacy unscoped raw report JSON (no envelope) remains readable.
+        let legacy_path = store.path_for_scoped("", "legacy-run").unwrap();
+        std::fs::write(&legacy_path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+        assert_eq!(store.load("legacy-run").await.unwrap(), Some(report));
+        assert_eq!(
+            store.load_scoped("", "legacy-run").await.unwrap().is_some(),
+            true
+        );
     }
 }

@@ -311,6 +311,7 @@ impl AgentExecutor {
                             .resume_pending_actions(
                                 &pending,
                                 root_run,
+                                last_iteration,
                                 &mut intermediate_steps,
                                 metrics,
                                 &mut applied_tool_calls,
@@ -331,6 +332,7 @@ impl AgentExecutor {
                 self.resume_pending_actions(
                     &pending_actions,
                     root_run,
+                    start_iteration,
                     &mut intermediate_steps,
                     metrics,
                     &mut applied_tool_calls,
@@ -744,6 +746,7 @@ impl AgentExecutor {
         &self,
         actions: &[AgentAction],
         root_run: &RunTree,
+        iteration: usize,
         steps: &mut Vec<AgentStep>,
         metrics: &mut AgentMetrics,
         applied: &mut Vec<String>,
@@ -777,7 +780,7 @@ impl AgentExecutor {
                 .collect();
         }
 
-        for action in pending.drain(..) {
+        for (action_index, action) in pending.drain(..).enumerate() {
             if action.tool == crate::react::agent::PARSE_ERROR_TOOL {
                 let observation = match &action.tool_input {
                     ToolInput::String { value } => value.clone(),
@@ -812,7 +815,7 @@ impl AgentExecutor {
                 return Err(error);
             }
             let (observation, executed) = match self
-                .execute_tool_inner(&action, root_run, None, None)
+                .execute_tool_inner(&action, root_run, None, None, iteration, action_index)
                 .await
             {
                 Ok(pair) => pair,
@@ -1190,7 +1193,14 @@ impl AgentExecutor {
                     }
 
                     let (observation, executed, tool_outcome) = match self
-                        .execute_tool_inner(&action, root_run, resume_ctx.as_ref(), None)
+                        .execute_tool_inner(
+                            &action,
+                            root_run,
+                            resume_ctx.as_ref(),
+                            None,
+                            iteration,
+                            0,
+                        )
                         .await
                     {
                         Ok(pair) => (pair.0, pair.1, crate::durable::ToolOutcome::Ok),
@@ -1316,6 +1326,7 @@ impl AgentExecutor {
                             self.budget.as_ref(),
                             loop_start,
                             metrics.tool_calls,
+                            iteration,
                         )
                         .await?;
 
@@ -1399,8 +1410,9 @@ impl AgentExecutor {
         budget: Option<&BudgetConfig>,
         loop_start: Instant,
         base_tool_calls: usize,
+        iteration: usize,
     ) -> Result<(Vec<String>, usize), AgentError> {
-        let gate = ToolGate::from_executor(self);
+        let gate = ToolGate::from_executor(self).with_iteration(iteration);
         gate.execute_many(actions, root_run, budget, loop_start, base_tool_calls)
             .await
     }
@@ -1424,8 +1436,12 @@ impl AgentExecutor {
         root_run: &RunTree,
         resume_ctx: Option<&ResumeCtx<'_>>,
         pre_decided: Option<ApprovalDecision>,
+        iteration: usize,
+        action_index: usize,
     ) -> Result<(String, bool), AgentError> {
-        let gate = ToolGate::from_executor(self);
+        let gate = ToolGate::from_executor(self)
+            .with_iteration(iteration)
+            .with_action_index(action_index);
         let outcome = gate
             .execute_one(action, root_run, resume_ctx, pre_decided)
             .await?;

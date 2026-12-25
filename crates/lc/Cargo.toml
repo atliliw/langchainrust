@@ -90,7 +90,7 @@ hallucination-spans = ["lc-rag/hallucination-spans", "lc-agents/hallucination-sp
 # v0.31.0: extended surfaces are opt-in. The default build is the five main
 # paths exposed by `langchainrust::prelude` (agents, rag, sessions,
 # evaluation, tools). Enable `full` for every extended surface at once.
-mcp = ["dep:lc-mcp"]
+mcp = ["dep:lc-mcp", "lc-tools/remote-skills"]
 a2a = ["dep:lc-a2a", "chains"]
 # Enables the A2A HTTP server (`A2AServer::serve_on`) by forwarding lc-a2a's
 # `axum` feature; opt-in so consumers that only use the A2A client/payload types

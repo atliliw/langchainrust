@@ -53,6 +53,10 @@ struct Session {
     /// Set once the client sends `notifications/initialized`.
     initialized: bool,
     born: Instant,
+    /// Principal that created this session (when authentication is enabled).
+    /// Requests carrying the same session id with a different principal are
+    /// rejected so two authenticated tenants cannot share session state.
+    principal: Option<lc_core::Principal>,
 }
 
 /// Shared state behind the accept loop.
@@ -131,21 +135,30 @@ async fn handle_connection(
     // Authenticate before content negotiation (same validator as the
     // stateless track): unauthenticated callers must get the challenge, not a
     // 406 caused by their HTTP stack's default `Accept: */*`.
+    let mut request_principal: Option<lc_core::Principal> = None;
     if let Some(validator) = state.server.token_validator() {
-        let token = header("authorization").and_then(|v| v.strip_prefix("Bearer "));
-        let authorized = match token {
-            Some(t) => validator.validate(t).await.is_ok(),
-            None => false,
+        let token = header("authorization").and_then(crate::server::parse_bearer_token);
+        let claims = match token {
+            Some(t) => match validator.validate(t).await {
+                Ok(claims) => Some(claims),
+                Err(_) => None,
+            },
+            None => None,
         };
-        if !authorized {
-            return write_plain(
-                sock,
-                401,
-                "Unauthorized",
-                &[("WWW-Authenticate", r#"Bearer realm="langchainrust-mcp""#)],
-                b"",
-            )
-            .await;
+        match claims {
+            Some(claims) => {
+                request_principal = state.server.principal_from_claims(&claims);
+            }
+            None => {
+                return write_plain(
+                    sock,
+                    401,
+                    "Unauthorized",
+                    &[("WWW-Authenticate", r#"Bearer realm="langchainrust-mcp""#)],
+                    b"",
+                )
+                .await;
+            }
         }
     }
 
@@ -203,7 +216,7 @@ async fn handle_connection(
 
     // Notifications (no id) → 202 Accepted.
     if message.get("id").is_none() {
-        let session_id = match require_session(state, given_session) {
+        let session_id = match require_session(state, given_session, request_principal.as_ref()) {
             Ok(id) => id,
             Err(status) => return write_plain(sock, status.0, status.1, &[], b"").await,
         };
@@ -246,12 +259,15 @@ async fn handle_connection(
             Ok(pair) => pair,
             Err(()) => return write_plain(sock, 400, "Bad Request", &[], b"invalid request").await,
         };
-        let response = state.server.handle_request(typed_request).await;
+        let response = state
+            .server
+            .handle_request_with_context(None, request_principal.clone(), typed_request)
+            .await;
         if response.error.is_some() {
             let envelope = envelope_with_id(&id_value, &response);
             return write_envelope(sock, 400, sse_only, None, &envelope).await;
         }
-        let session_id = match insert_session(state) {
+        let session_id = match insert_session(state, request_principal.clone()) {
             Ok(id) => id,
             // P0-6 (H7): session table at capacity — fail closed instead of
             // letting an initialize flood grow memory unboundedly.
@@ -282,7 +298,7 @@ async fn handle_connection(
     }
 
     // Ordinary request: needs a live, initialized session.
-    let session_id = match require_session(state, given_session) {
+    let session_id = match require_session(state, given_session, request_principal.as_ref()) {
         Ok(id) => id,
         Err(status) => return write_plain(sock, status.0, status.1, &[], b"").await,
     };
@@ -307,7 +323,7 @@ async fn handle_connection(
     // id collisions from cancelling the wrong in-flight tool call.
     let response = state
         .server
-        .handle_request_scoped(Some(&session_id), typed_request)
+        .handle_request_with_context(Some(&session_id), request_principal, typed_request)
         .await;
     let envelope = envelope_with_id(&id_value, &response);
     write_envelope(
@@ -394,6 +410,7 @@ fn content_type_is_json(value: &str) -> bool {
 fn require_session(
     state: &Arc<StreamableState>,
     given: Option<String>,
+    principal: Option<&lc_core::Principal>,
 ) -> Result<String, (u16, &'static str)> {
     let session_id = given.ok_or((400u16, "Bad Request"))?;
     let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -402,12 +419,18 @@ fn require_session(
     }
     // Liveness touch (born doubles as last-seen; TTL sweep only needs a bound).
     if let Some(session) = sessions.get_mut(&session_id) {
+        if session.principal.as_ref() != principal {
+            return Err((403, "Forbidden"));
+        }
         session.born = Instant::now();
     }
     Ok(session_id)
 }
 
-fn insert_session(state: &Arc<StreamableState>) -> Result<String, ()> {
+fn insert_session(
+    state: &Arc<StreamableState>,
+    principal: Option<lc_core::Principal>,
+) -> Result<String, ()> {
     let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
     // Opportunistic TTL sweep (age bound).
     let now = Instant::now();
@@ -439,6 +462,7 @@ fn insert_session(state: &Arc<StreamableState>) -> Result<String, ()> {
         Session {
             initialized: false,
             born: now,
+            principal,
         },
     );
     Ok(id)
@@ -709,13 +733,13 @@ mod tests {
         });
         for _ in 0..MAX_SESSIONS {
             assert!(
-                insert_session(&state).is_ok(),
+                insert_session(&state, None).is_ok(),
                 "room must exist for each session up to the ceiling"
             );
         }
         assert_eq!(state.sessions.lock().unwrap().len(), MAX_SESSIONS);
         assert!(
-            insert_session(&state).is_err(),
+            insert_session(&state, None).is_err(),
             "a session past the ceiling must be rejected"
         );
         // Rejecting must not have evicted any existing session.
@@ -735,8 +759,8 @@ mod tests {
             server,
             sessions: Mutex::new(HashMap::new()),
         });
-        let sess_a = insert_session(&state).expect("session a");
-        let sess_b = insert_session(&state).expect("session b");
+        let sess_a = insert_session(&state, None).expect("session a");
+        let sess_b = insert_session(&state, None).expect("session b");
         subs.subscribe("file:///a.txt", &sess_a).unwrap();
         subs.subscribe("file:///a.txt", &sess_b).unwrap();
         assert!(subs.is_subscribed("file:///a.txt", &sess_a));
@@ -748,7 +772,7 @@ mod tests {
                 s.born = Instant::now() - SESSION_TTL - Duration::from_secs(1);
             }
         }
-        let _sess_c = insert_session(&state).expect("session c triggers the sweep");
+        let _sess_c = insert_session(&state, None).expect("session c triggers the sweep");
 
         // The swept session's subscription is gone; the live one's remains.
         assert!(
@@ -856,5 +880,183 @@ mod tests {
         // Ordinary (non-initialize) response: no negotiated version → header absent.
         let ordinary = buffer_response(None).await;
         assert!(!ordinary.contains("MCP-Protocol-Version"), "{ordinary}");
+    }
+    #[tokio::test]
+    async fn streamable_http_auth_threads_principal_to_task_provider() {
+        use crate::auth::{Claims, TokenValidator};
+        use crate::protocol::{MCPError, MCP_VERSION};
+        use crate::tasks::{
+            ShippingLabel, TaskCallContext, TaskProvider, TaskResponse, TaskState, TaskStatus,
+        };
+        use std::sync::Mutex as StdMutex;
+
+        struct JwtValidator;
+        #[async_trait::async_trait]
+        impl TokenValidator for JwtValidator {
+            async fn validate(&self, token: &str) -> Result<Claims, String> {
+                if token == "good" {
+                    Ok(Claims {
+                        sub: "alice".to_string(),
+                        iss: "tenant-a".to_string(),
+                        exp: 9_999_999_999,
+                        aud: None,
+                        nbf: None,
+                    })
+                } else if token == "good-b" {
+                    Ok(Claims {
+                        sub: "bob".to_string(),
+                        iss: "tenant-b".to_string(),
+                        exp: 9_999_999_999,
+                        aud: None,
+                        nbf: None,
+                    })
+                } else {
+                    Err("bad token".to_string())
+                }
+            }
+        }
+        struct RecordingTasks {
+            seen: Arc<StdMutex<Vec<Option<lc_core::Principal>>>>,
+        }
+        #[async_trait::async_trait]
+        impl TaskProvider for RecordingTasks {
+            fn supports_tenant_context(&self) -> bool {
+                true
+            }
+            async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError> {
+                let _ = id;
+                Err(MCPError::method_not_found())
+            }
+            async fn get_task_with_context(
+                &self,
+                id: &str,
+                caller: &TaskCallContext,
+            ) -> Result<TaskResponse, MCPError> {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(caller.principal.clone());
+                if caller.tenant_id() != Some("tenant-a") || id != "t-1" {
+                    return Err(MCPError::new(403, "forbidden"));
+                }
+                Ok(TaskResponse {
+                    id: "t-1".to_string(),
+                    title: "tenant task".to_string(),
+                    status: TaskStatus {
+                        state: TaskState::Completed,
+                        reason: None,
+                        input_requests: Vec::new(),
+                        extensions: None,
+                    },
+                    kind: "task".to_string(),
+                    shipping_label: ShippingLabel {
+                        method: "tasks/get".to_string(),
+                        protocol_version: MCP_VERSION.to_string(),
+                    },
+                    last_updated: None,
+                    restorable: false,
+                    runner_choice: None,
+                    scheduled_for_time: None,
+                    extensions: None,
+                })
+            }
+        }
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let server = Arc::new(
+            crate::MCPServer::new()
+                .with_token_validator(Arc::new(JwtValidator))
+                .with_task_provider(Arc::new(RecordingTasks {
+                    seen: Arc::clone(&seen),
+                })),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = server.serve_streamable_http(listener);
+        let http = reqwest::Client::new();
+
+        // Unauthenticated initialize is rejected.
+        let unauthorized = http
+            .post(&endpoint)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), 401);
+
+        let init = http
+            .post(&endpoint)
+            .header("Authorization", "Bearer good")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": crate::MCP_VERSION_STATELESS, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init.status(), 200);
+        let session = init
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .to_string();
+        let _ = init.json::<Value>().await.unwrap();
+
+        let note = http
+            .post(&endpoint)
+            .header("Authorization", "Bearer good")
+            .header("Mcp-Session-Id", &session)
+            .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(note.status(), 202);
+
+        let get = http
+            .post(&endpoint)
+            .header("Authorization", "Bearer good")
+            .header("Mcp-Session-Id", &session)
+            .json(
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tasks/get", "params": {"id": "t-1"}}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get.status(), 200);
+        let body: Value = get.json().await.unwrap();
+        assert!(body.get("error").is_none(), "tasks/get failed: {body}");
+        assert_eq!(body["result"]["id"], "t-1");
+        let recorded = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            Some(lc_core::Principal::new("tenant-a", "alice"))
+        );
+
+        // Another authenticated principal reusing the session id is rejected.
+        let stolen = http
+            .post(&endpoint)
+            .header("Authorization", "Bearer good-b")
+            .header("Mcp-Session-Id", &session)
+            .json(
+                &json!({"jsonrpc": "2.0", "id": 3, "method": "tasks/get", "params": {"id": "t-1"}}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stolen.status(), 403);
+        // The original principal can still use its session.
+        let still_ok = http
+            .post(&endpoint)
+            .header("Authorization", "Bearer good")
+            .header("Mcp-Session-Id", &session)
+            .json(
+                &json!({"jsonrpc": "2.0", "id": 4, "method": "tasks/get", "params": {"id": "t-1"}}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(still_ok.status(), 200);
     }
 }

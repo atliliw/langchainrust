@@ -162,22 +162,36 @@ pub(crate) fn is_input_required(e: &ChainError) -> bool {
 
 /// Whether a chain error indicates missing/expired authentication credentials
 /// so the task should move to `auth-required` instead of `failed`.
+///
+/// Structured errors are checked first: an [`crate::AuthError`] anywhere in
+/// the error source chain always means `auth-required`. Only when no structured
+/// marker is present do we fall back to explicit phrase matching, avoiding
+/// false positives such as a business error mentioning "downstream returned
+/// 401/authentication failed" or a bare "401".
 pub(crate) fn is_auth_required(e: &ChainError) -> bool {
     if is_input_required(e) {
         return false;
     }
+    let mut source = std::error::Error::source(e);
+    while let Some(error) = source {
+        if error.downcast_ref::<crate::AuthError>().is_some() {
+            return true;
+        }
+        source = error.source();
+    }
     let text = e.to_string().to_ascii_lowercase();
     [
-        "authentication",
+        "authentication required",
         "auth required",
         "auth-required",
-        "unauthorized",
-        "invalid token",
-        "missing token",
+        "invalid authentication token",
+        "missing authentication",
+        "missing bearer token",
+        "bearer token required",
         "missing credential",
         "credentials required",
-        "bearer token",
-        "401",
+        "missing api key",
+        "api key required",
     ]
     .iter()
     .any(|needle| text.contains(needle))

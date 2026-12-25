@@ -71,7 +71,7 @@ impl TaskState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskInputRequest {
     /// Stable request id used to match the later response.
-    #[serde(alias = "requestId")]
+    #[serde(rename = "requestId", alias = "request_id")]
     pub request_id: String,
     /// Human-readable prompt.
     pub prompt: String,
@@ -84,7 +84,7 @@ pub struct TaskInputRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskInputResponse {
     /// Request id being answered.
-    #[serde(alias = "requestId")]
+    #[serde(rename = "requestId", alias = "request_id")]
     pub request_id: String,
     /// Answer value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,29 +188,39 @@ impl TaskCallResult {
             });
         }
         // Legacy shape: an object with an id AND an explicit nested
-        // `status.state` (or `task.status.state`). A plain synchronous result
-        // that merely happens to contain an `id` field is not a task handle.
+        // `status.state` (or `task.status.state`). Also accepts a task object
+        // (`taskId`/`id` plus string status or `status.state`) as returned by
+        // modern cancel responses. A plain synchronous result that merely
+        // happens to contain an `id` field is not a task handle.
         let legacy_task = value.get("task");
         let task_id = value
-            .get("id")
+            .get("taskId")
             .and_then(Value::as_str)
+            .or_else(|| value.get("id").and_then(Value::as_str))
             .or_else(|| {
                 legacy_task
-                    .and_then(|task| task.get("id"))
+                    .and_then(|task| task.get("taskId").or_else(|| task.get("id")))
                     .and_then(Value::as_str)
             })?
             .to_string();
-        let status = value
+        // String status is accepted only for an explicit task object
+        // (`taskId` at top level or nested under `task`); a plain result with
+        // `id` + `status: "running"` is not a task handle.
+        let explicit_task_object = value.get("taskId").is_some() || legacy_task.is_some();
+        let status_value = value
             .get("status")
-            .and_then(|status| status.get("state"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                legacy_task
-                    .and_then(|task| task.get("status"))
-                    .and_then(|status| status.get("state"))
-                    .and_then(Value::as_str)
-            })?
-            .to_string();
+            .or_else(|| legacy_task.and_then(|task| task.get("status")));
+        let status = status_value
+            .and_then(|status| {
+                status.get("state").and_then(Value::as_str).or_else(|| {
+                    if explicit_task_object {
+                        status.as_str()
+                    } else {
+                        None
+                    }
+                })
+            })
+            .map(str::to_string)?;
         Some(Self {
             result_type: "task".to_string(),
             task: TaskCallHandle { task_id, status },
@@ -262,6 +272,7 @@ pub struct ShippingLabel {
     /// The method to call to continue (e.g. `tasks/get`).
     pub method: String,
     /// The protocol version the shipping label is valid for.
+    #[serde(rename = "protocolVersion", alias = "protocol_version")]
     pub protocol_version: String,
 }
 
@@ -285,18 +296,34 @@ pub struct TaskResponse {
     #[serde(rename = "type", default = "default_task_kind")]
     pub kind: String,
     /// How the client continues polling — `tasks/get` at the server's version.
+    #[serde(rename = "shippingLabel", alias = "shipping_label")]
     pub shipping_label: ShippingLabel,
     /// When the task's status last changed (RFC 3339).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "lastUpdated",
+        alias = "last_updated",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_updated: Option<String>,
     /// Whether a mid-flight/interrupted task can be resumed.
     #[serde(default)]
     pub restorable: bool,
     /// `auto` = server picks the executor; `interactive` = human assist needed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "runnerChoice",
+        alias = "runner_choice",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub runner_choice: Option<String>,
     /// When the task is scheduled to run, if deferred (RFC 3339).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "scheduledForTime",
+        alias = "scheduled_for_time",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub scheduled_for_time: Option<String>,
     /// Extensions bag carried verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,32 +373,84 @@ impl TaskCallContext {
 /// `method_not_found` (an honest boundary).
 #[async_trait]
 pub trait TaskProvider: Send + Sync {
+    /// Whether this provider enforces the authenticated caller context carried
+    /// by [`TaskCallContext`] (the `*_with_context` methods).
+    ///
+    /// The default is `false` for 0.36 providers that only implement the
+    /// legacy context-free methods. When a caller carries an authenticated
+    /// principal, the server refuses `tasks/get|cancel|update` against a
+    /// provider that does not declare support instead of silently dropping
+    /// tenant isolation. Context-aware providers must override this to return
+    /// `true`.
+    fn supports_tenant_context(&self) -> bool {
+        false
+    }
+
     /// Polls a task by id, returning its current status and shipping label.
-    /// Returns an error when the id is unknown or not owned by the caller.
-    async fn get_task(&self, id: &str, caller: &TaskCallContext) -> Result<TaskResponse, MCPError>;
+    ///
+    /// This legacy entry point has no authenticated caller context. External
+    /// providers built against 0.36 only need to implement this method;
+    /// context-aware providers override [`Self::get_task_with_context`].
+    async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError>;
+
+    /// Context-aware poll used by the server. The default delegates to
+    /// [`Self::get_task`] for backward compatibility; multi-tenant providers
+    /// should override it and reject cross-tenant task ids using `caller`.
+    async fn get_task_with_context(
+        &self,
+        id: &str,
+        caller: &TaskCallContext,
+    ) -> Result<TaskResponse, MCPError> {
+        let _ = caller;
+        self.get_task(id).await
+    }
 
     /// Cancels a task by id. Returns `true` when the task was running/queued
     /// and is now cancelled; `false` when it is already finished.
     ///
     /// Providers that do not support cancellation can leave this default (an
     /// explicit unsupported error) rather than pretending to cancel.
-    async fn cancel_task(&self, id: &str, caller: &TaskCallContext) -> Result<bool, MCPError> {
-        let _ = (id, caller);
+    async fn cancel_task(&self, id: &str) -> Result<bool, MCPError> {
+        let _ = id;
         Err(MCPError::method_not_found())
     }
 
-    /// Applies mid-flight input responses from `tasks/update`.
+    /// Context-aware cancel used by the server. Defaults to the legacy
+    /// [`Self::cancel_task`] method.
+    async fn cancel_task_with_context(
+        &self,
+        id: &str,
+        caller: &TaskCallContext,
+    ) -> Result<bool, MCPError> {
+        let _ = caller;
+        self.cancel_task(id).await
+    }
+
+    /// Applies mid-flight input responses from `tasks/update` (legacy entry
+    /// point without caller context).
     ///
     /// Providers must reject a response whose request id does not belong to the
     /// task/tenant and must make duplicate submissions idempotent so a retried
     /// response does not trigger the side effect twice.
     async fn update_task_input(
         &self,
-        _id: &str,
-        _responses: &[TaskInputResponse],
-        _caller: &TaskCallContext,
+        id: &str,
+        responses: &[TaskInputResponse],
     ) -> Result<TaskResponse, MCPError> {
+        let _ = (id, responses);
         Err(MCPError::method_not_found())
+    }
+
+    /// Context-aware update used by the server. Defaults to the legacy
+    /// [`Self::update_task_input`] method.
+    async fn update_task_input_with_context(
+        &self,
+        id: &str,
+        responses: &[TaskInputResponse],
+        caller: &TaskCallContext,
+    ) -> Result<TaskResponse, MCPError> {
+        let _ = caller;
+        self.update_task_input(id, responses).await
     }
 }
 
@@ -419,7 +498,7 @@ mod tests {
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["type"], "task");
         assert_eq!(json["status"]["state"], "running");
-        assert_eq!(json["shipping_label"]["method"], "tasks/get");
+        assert_eq!(json["shippingLabel"]["method"], "tasks/get");
         let back: TaskResponse = serde_json::from_value(json).unwrap();
         assert_eq!(back.id, "t-1");
     }
@@ -438,7 +517,10 @@ mod tests {
         };
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["state"], "input_required");
-        assert_eq!(json["inputRequests"][0]["request_id"], "q1");
+        assert_eq!(json["inputRequests"][0]["requestId"], "q1");
+        let legacy_input: TaskInputRequest =
+            serde_json::from_value(json!({"request_id": "old", "prompt": "p"})).unwrap();
+        assert_eq!(legacy_input.request_id, "old");
 
         let modern = json!({
             "resultType": "task",

@@ -57,6 +57,8 @@ pub struct QwenConfig {
     pub capability_enforcement: CapabilityEnforcement,
     /// Optional observer for capability decisions.
     pub capability_observer: Option<Arc<dyn CapabilityObserver>>,
+    /// Optional request-time credential resolver (0.37.0 F04).
+    pub credential_resolver: Option<Arc<dyn crate::credential_auth::CredentialResolver>>,
 }
 
 impl std::fmt::Debug for QwenConfig {
@@ -84,6 +86,7 @@ impl Default for QwenConfig {
             capability_policy: CapabilityPolicy::default(),
             capability_enforcement: CapabilityEnforcement::default(),
             capability_observer: None,
+            credential_resolver: None,
         }
     }
 }
@@ -178,6 +181,15 @@ impl QwenConfig {
         self
     }
 
+    /// Attaches a request-time credential resolver for this provider.
+    pub fn with_credential_resolver(
+        mut self,
+        resolver: Arc<dyn crate::credential_auth::CredentialResolver>,
+    ) -> Self {
+        self.credential_resolver = Some(resolver);
+        self
+    }
+
     /// Converts into an OpenAI config (reuses the OpenAI implementation)
     pub fn into_openai_config(self) -> OpenAIConfig {
         OpenAIConfig {
@@ -203,7 +215,7 @@ impl QwenConfig {
             capability_policy: self.capability_policy,
             capability_enforcement: self.capability_enforcement,
             capability_observer: self.capability_observer.clone(),
-            credential_resolver: None,
+            credential_resolver: self.credential_resolver,
             provider_slug: "qwen".to_string(),
         }
     }

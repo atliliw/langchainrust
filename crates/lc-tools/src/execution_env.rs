@@ -18,16 +18,20 @@
 //! listed as pending cleanup; rebuilding or migrating verifies the recorded
 //! workspace manifest and tool-state version before continuing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
+
+const MAX_MANIFEST_FILES: usize = 10_000;
+const MAX_MANIFEST_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Capabilities declared by an execution environment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +309,23 @@ pub enum EnvironmentError {
     /// The session record changed concurrently (revision CAS conflict).
     #[error("environment session conflict: {0}")]
     Conflict(String),
+    /// Manifest or remote payload exceeded configured limits.
+    #[error("environment payload too large: {0}")]
+    PayloadTooLarge(String),
+    /// Another operation currently holds the cross-process session lease.
+    #[error("environment session busy: {0}")]
+    SessionBusy(String),
+}
+
+fn truncate_error_body(bytes: &[u8]) -> String {
+    const MAX_CHARS: usize = 256;
+    let text = String::from_utf8_lossy(bytes);
+    if text.chars().count() <= MAX_CHARS {
+        text.into_owned()
+    } else {
+        let truncated: String = text.chars().take(MAX_CHARS).collect();
+        format!("{truncated}…[truncated]")
+    }
 }
 
 fn now_ms() -> u64 {
@@ -388,7 +409,9 @@ impl LocalExecutionEnvironment {
                 self.root.display()
             )));
         }
-        Ok(workspace)
+        // Return the resolved target so callers do not re-follow a swapped
+        // symlink on the lexical handle path.
+        Ok(target)
     }
 }
 
@@ -454,6 +477,21 @@ fn collect_manifest(workspace: &Path) -> Result<WorkspaceManifest, EnvironmentEr
             if file_type.is_dir() {
                 visit(base, &path, files)?;
             } else if file_type.is_file() {
+                if files.len() >= MAX_MANIFEST_FILES {
+                    return Err(EnvironmentError::PayloadTooLarge(format!(
+                        "workspace has more than {MAX_MANIFEST_FILES} files"
+                    )));
+                }
+                let metadata = entry.metadata().map_err(|error| {
+                    EnvironmentError::Io(format!("{}: {error}", path.display()))
+                })?;
+                if metadata.len() > MAX_MANIFEST_FILE_BYTES {
+                    return Err(EnvironmentError::PayloadTooLarge(format!(
+                        "file '{}' is {} bytes (limit {MAX_MANIFEST_FILE_BYTES})",
+                        path.display(),
+                        metadata.len()
+                    )));
+                }
                 let bytes = std::fs::read(&path).map_err(|error| {
                     EnvironmentError::Io(format!("{}: {error}", path.display()))
                 })?;
@@ -548,7 +586,7 @@ impl ExecutionEnvironment for LocalExecutionEnvironment {
         let workspace = self.checked_workspace_dir(handle)?;
         let started = Instant::now();
         let timeout_ms = command.timeout_ms.unwrap_or(30_000);
-        let child = tokio::process::Command::new(&command.program)
+        let mut child = tokio::process::Command::new(&command.program)
             .args(&command.args)
             .current_dir(&workspace)
             .kill_on_drop(true)
@@ -556,15 +594,53 @@ impl ExecutionEnvironment for LocalExecutionEnvironment {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|error| EnvironmentError::Io(format!("spawn {}: {error}", command.program)))?;
-        let output =
-            tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output())
-                .await
-                .map_err(|_| EnvironmentError::Timeout(timeout_ms))?
-                .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+        let mut stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| EnvironmentError::Io("stdout pipe missing".to_string()))?;
+        let mut stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| EnvironmentError::Io("stderr pipe missing".to_string()))?;
+        let stdout_task = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            stdout_pipe.read_to_end(&mut bytes).await.map(|_| bytes)
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            stderr_pipe.read_to_end(&mut bytes).await.map(|_| bytes)
+        });
+        let status =
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+                Ok(Ok(status)) => status,
+                Ok(Err(error)) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                    return Err(EnvironmentError::Io(error.to_string()));
+                }
+                Err(_) => {
+                    // Kill and reap the child so no process/zombie is left behind.
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                    return Err(EnvironmentError::Timeout(timeout_ms));
+                }
+            };
+        let stdout = stdout_task
+            .await
+            .map_err(|error| EnvironmentError::Io(error.to_string()))?
+            .map_err(|error| EnvironmentError::Io(error.to_string()))?;
+        let stderr = stderr_task
+            .await
+            .map_err(|error| EnvironmentError::Io(error.to_string()))?
+            .map_err(|error| EnvironmentError::Io(error.to_string()))?;
         Ok(CommandOutput {
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            exit_code: status.code().unwrap_or(-1),
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
@@ -827,10 +903,10 @@ impl HttpRemoteEnvironmentTransport {
         }
     }
 
-    async fn decode<T: serde::de::DeserializeOwned>(
-        response: reqwest::Response,
+    async fn read_bounded(
+        mut response: reqwest::Response,
         max_bytes: usize,
-    ) -> Result<T, String> {
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
         let status = response.status();
         if let Some(length) = response.content_length() {
             if length > max_bytes as u64 {
@@ -839,19 +915,30 @@ impl HttpRemoteEnvironmentTransport {
                 ));
             }
         }
-        let bytes = response
-            .bytes()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|error| format!("read response: {error}"))?;
-        if bytes.len() > max_bytes {
-            return Err(format!(
-                "remote response of {} bytes exceeds limit {max_bytes}",
-                bytes.len()
-            ));
+            .map_err(|error| format!("read response: {error}"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!("remote response exceeds limit {max_bytes} bytes"));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8_lossy(&bytes);
+        Ok((status, bytes))
+    }
+
+    async fn decode<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<T, String> {
+        let (status, bytes) = Self::read_bounded(response, max_bytes).await?;
         if !status.is_success() {
-            return Err(format!("remote returned {status}: {body}"));
+            return Err(format!(
+                "remote returned {status}: {}",
+                truncate_error_body(&bytes)
+            ));
         }
         serde_json::from_slice(&bytes).map_err(|error| format!("decode response: {error}"))
     }
@@ -924,10 +1011,12 @@ impl RemoteEnvironmentTransport for HttpRemoteEnvironmentTransport {
             .send()
             .await
             .map_err(|error| error.to_string())?;
-        let status = response.status();
+        let (status, bytes) = Self::read_bounded(response, self.max_response_bytes).await?;
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(format!("remote returned {status}: {body}"));
+            return Err(format!(
+                "remote returned {status}: {}",
+                truncate_error_body(&bytes)
+            ));
         }
         Ok(())
     }
@@ -1011,6 +1100,25 @@ pub struct SessionEvent {
     pub kind: SessionEventKind,
 }
 
+/// Cross-process lease on one session, stored in the session record and
+/// acquired with revision CAS so execute/release/rebuild serialize across
+/// managers and processes sharing the same store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLease {
+    /// Unique owner identity of the manager/process holding the lease.
+    pub owner: String,
+    /// Operation kind (`execute`, `release`, `rebuild`, ...).
+    pub kind: String,
+    /// Acquisition time (Unix ms).
+    pub acquired_at_ms: u64,
+    /// Lease expiry (Unix ms); an expired lease may be taken over.
+    pub expires_at_ms: u64,
+    /// Unique token for this acquisition; renew/release and operation writes
+    /// must present it so a stale holder cannot clobber a reclaimed lease.
+    #[serde(default)]
+    pub token: String,
+}
+
 /// Durable record of one environment session, stored outside the environment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvironmentSession {
@@ -1045,6 +1153,9 @@ pub struct EnvironmentSession {
     /// Optimistic-concurrency revision incremented on every replace.
     #[serde(default)]
     pub revision: u64,
+    /// Cross-process operation lease, when an operation is in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<SessionLease>,
 }
 
 impl EnvironmentSession {
@@ -1060,9 +1171,15 @@ impl EnvironmentSession {
 /// Storage for environment session records outside the environment.
 #[async_trait]
 pub trait EnvironmentSessionStore: Send + Sync {
-    /// Saves (upserts) a session record.
+    /// Upserts a session record. This bypasses revision CAS and is intended
+    /// for administrative/import use and tests; normal updates must use
+    /// [`Self::create`] or [`Self::replace`].
     async fn save(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError>;
     /// Creates a new session record, rejecting an existing id.
+    ///
+    /// The default implementation is a non-atomic get-then-save fallback for
+    /// simple stores; persistent stores should override it with an atomic
+    /// create operation.
     async fn create(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError> {
         if self.get(&session.session_id).await?.is_some() {
             return Err(EnvironmentError::Conflict(format!(
@@ -1338,20 +1455,253 @@ pub struct MigrationCheck {
     pub required_checks: Vec<String>,
 }
 
+struct StoreLeaseGuard {
+    store: Arc<dyn EnvironmentSessionStore>,
+    session_id: String,
+    token: String,
+    armed: bool,
+}
+
+impl Drop for StoreLeaseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let session_id = self.session_id.clone();
+        let token = self.token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                release_lease_record_async(store, &session_id, &token).await;
+            });
+        }
+    }
+}
+
+async fn release_lease_record_async(
+    store: Arc<dyn EnvironmentSessionStore>,
+    session_id: &str,
+    token: &str,
+) {
+    const MAX_ATTEMPTS: usize = 6;
+    for _ in 0..MAX_ATTEMPTS {
+        let Ok(Some(mut session)) = store.get(session_id).await else {
+            return;
+        };
+        if !session
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.token == token)
+        {
+            return;
+        }
+        session.lease = None;
+        let expected = session.revision;
+        session.revision = expected + 1;
+        match store.replace(expected, &session).await {
+            Ok(()) => return,
+            Err(EnvironmentError::Conflict(_)) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
 /// Manages environment sessions and keeps their records outside the environment.
 pub struct EnvironmentManager {
     store: Arc<dyn EnvironmentSessionStore>,
     counter: AtomicU64,
+    /// Unique identity for cross-process session leases.
+    manager_id: String,
+    /// Per-session operation locks (in-process). Persistent metadata uses
+    /// revision CAS plus a store-level [`SessionLease`] for cross-manager /
+    /// cross-process exclusion.
+    session_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    /// Store lease TTL; long operations renew at TTL/3.
+    lease_ttl_ms: u64,
 }
+
+const SESSION_LEASE_TTL_MS: u64 = 300_000;
+const SESSION_LEASE_WAIT_MS: u64 = 12_000;
+const SESSION_LEASE_POLL_MS: u64 = 10;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 impl EnvironmentManager {
     /// Creates a manager over a session store.
     pub fn new(store: Arc<dyn EnvironmentSessionStore>) -> Self {
+        let global = NEXT_SESSION.fetch_add(1, Ordering::SeqCst);
         Self {
             store,
             counter: AtomicU64::new(0),
+            manager_id: format!("mgr-{}-{}-{global}", std::process::id(), now_ns()),
+            session_locks: Mutex::new(HashMap::new()),
+            lease_ttl_ms: SESSION_LEASE_TTL_MS,
+        }
+    }
+
+    /// Overrides the store lease TTL (milliseconds). Primarily useful for
+    /// tests and for hosts that need to tune long-running operations.
+    pub fn with_lease_ttl_ms(mut self, lease_ttl_ms: u64) -> Self {
+        self.lease_ttl_ms = lease_ttl_ms.max(1);
+        self
+    }
+
+    async fn session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.session_locks.lock().await;
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(session_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(session_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn acquire_store_lease(
+        &self,
+        session_id: &str,
+        kind: &str,
+    ) -> Result<String, EnvironmentError> {
+        let started = Instant::now();
+        loop {
+            let owner = self.manager_id.clone();
+            let lease_kind = kind.to_string();
+            let token = format!(
+                "{}:{}:{}",
+                self.manager_id,
+                now_ns(),
+                NEXT_SESSION.fetch_add(1, Ordering::SeqCst)
+            );
+            let lease_token = token.clone();
+            let ttl = self.lease_ttl_ms;
+            let result = self
+                .update_session(session_id, move |session| {
+                    let now = now_ms();
+                    if let Some(lease) = &session.lease {
+                        if lease.expires_at_ms > now && lease.owner != owner {
+                            return Err(EnvironmentError::SessionBusy(format!(
+                                "session '{session_id}' is busy with '{}' (owner {})",
+                                lease.kind, lease.owner
+                            )));
+                        }
+                    }
+                    session.lease = Some(SessionLease {
+                        owner: owner.clone(),
+                        kind: lease_kind.clone(),
+                        acquired_at_ms: now,
+                        expires_at_ms: now.saturating_add(ttl),
+                        token: lease_token.clone(),
+                    });
+                    Ok(())
+                })
+                .await;
+            match result {
+                Ok(_) => return Ok(token),
+                Err(EnvironmentError::SessionBusy(_))
+                    if started.elapsed().as_millis() as u64 <= SESSION_LEASE_WAIT_MS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(SESSION_LEASE_POLL_MS)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn renew_store_lease(
+        &self,
+        session_id: &str,
+        token: &str,
+    ) -> Result<(), EnvironmentError> {
+        let token = token.to_string();
+        let ttl = self.lease_ttl_ms;
+        self.update_session(session_id, move |session| {
+            let Some(lease) = &mut session.lease else {
+                return Err(EnvironmentError::SessionBusy(format!(
+                    "session '{session_id}' lease was lost"
+                )));
+            };
+            if lease.token != token {
+                return Err(EnvironmentError::SessionBusy(format!(
+                    "session '{session_id}' lease was taken over"
+                )));
+            }
+            let now = now_ms();
+            lease.expires_at_ms = now.saturating_add(ttl);
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn release_store_lease(
+        &self,
+        session_id: &str,
+        token: &str,
+    ) -> Result<(), EnvironmentError> {
+        let token = token.to_string();
+        self.update_session(session_id, move |session| {
+            if session
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.token == token)
+            {
+                session.lease = None;
+            }
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Runs `op` while holding the per-session store lease, renewing it at
+    /// TTL/3 and releasing it (or scheduling an async release on cancellation)
+    /// when the future ends or is dropped.
+    async fn with_store_lease<T, F, Fut>(
+        &self,
+        session_id: &str,
+        kind: &str,
+        op: F,
+    ) -> Result<T, EnvironmentError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<T, EnvironmentError>>,
+    {
+        let token = self.acquire_store_lease(session_id, kind).await?;
+        let mut guard = StoreLeaseGuard {
+            store: Arc::clone(&self.store),
+            session_id: session_id.to_string(),
+            token: token.clone(),
+            armed: true,
+        };
+        let future = op(token.clone());
+        tokio::pin!(future);
+        let renew_every = Duration::from_millis((self.lease_ttl_ms / 3).max(5));
+        let mut ticker = tokio::time::interval(renew_every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        let result = loop {
+            tokio::select! {
+                result = &mut future => break result,
+                _ = ticker.tick() => {
+                    if let Err(error) = self.renew_store_lease(session_id, &token).await {
+                        // Losing the lease means another manager may take over;
+                        // stop the operation instead of continuing unguarded.
+                        break Err(error);
+                    }
+                }
+            }
+        };
+        match self.release_store_lease(session_id, &token).await {
+            Ok(()) => {
+                guard.armed = false;
+                result
+            }
+            Err(release_error) => match result {
+                Ok(_) => Err(release_error),
+                Err(operation_error) => Err(EnvironmentError::Store(format!(
+                    "{operation_error}; failed to release session lease: {release_error}"
+                ))),
+            },
         }
     }
 
@@ -1403,6 +1753,34 @@ impl EnvironmentManager {
         Err(EnvironmentError::Conflict(format!(
             "session '{session_id}' update did not converge"
         )))
+    }
+
+    /// Like [`Self::update_session`], but refuses to write unless the session
+    /// still carries the caller's lease token (prevents stale-holder writes
+    /// after a lease was reclaimed).
+    async fn update_session_with_lease<F>(
+        &self,
+        session_id: &str,
+        lease_token: &str,
+        mut f: F,
+    ) -> Result<EnvironmentSession, EnvironmentError>
+    where
+        F: FnMut(&mut EnvironmentSession) -> Result<(), EnvironmentError>,
+    {
+        let token = lease_token.to_string();
+        self.update_session(session_id, move |session| {
+            if !session
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.token == token)
+            {
+                return Err(EnvironmentError::SessionBusy(format!(
+                    "session '{session_id}' lease was lost or taken over"
+                )));
+            }
+            f(session)
+        })
+        .await
     }
 
     async fn check_handle_capabilities(
@@ -1463,6 +1841,7 @@ impl EnvironmentManager {
             created_at_ms: now_ms(),
             updated_at_ms: now_ms(),
             revision: 0,
+            lease: None,
         };
         session.push_event(SessionEventKind::Prepared);
         if let Err(error) = self.store.create(&session).await {
@@ -1478,16 +1857,21 @@ impl EnvironmentManager {
         session_id: &str,
         tool_state_version: impl Into<String>,
     ) -> Result<(), EnvironmentError> {
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
         let version = tool_state_version.into();
-        self.update_session(session_id, |session| {
-            session.tool_state_version = Some(version.clone());
-            session.push_event(SessionEventKind::ToolStateRecorded {
-                version: version.clone(),
-            });
+        self.with_store_lease(session_id, "record_tool_state", |token| async move {
+            self.update_session_with_lease(session_id, &token, move |session| {
+                session.tool_state_version = Some(version.clone());
+                session.push_event(SessionEventKind::ToolStateRecorded {
+                    version: version.clone(),
+                });
+                Ok(())
+            })
+            .await?;
             Ok(())
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Executes a command in the session's environment and refreshes its
@@ -1498,31 +1882,40 @@ impl EnvironmentManager {
         session_id: &str,
         command: &EnvironmentCommand,
     ) -> Result<CommandOutput, EnvironmentError> {
-        let session = self.load(session_id).await?;
-        if session.state != SessionState::Active {
-            return Err(EnvironmentError::SessionNotActive {
-                session_id: session_id.to_string(),
-                state: session.state,
-            });
-        }
-        let output = env.execute(&session.handle, command).await?;
-        let manifest = env.manifest(&session.handle).await?;
-        self.update_session(session_id, |latest| {
-            if latest.state != SessionState::Active {
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
+        self.with_store_lease(session_id, "execute", |token| async move {
+            let session = self.load(session_id).await?;
+            if session.state != SessionState::Active {
                 return Err(EnvironmentError::SessionNotActive {
                     session_id: session_id.to_string(),
-                    state: latest.state,
+                    state: session.state,
                 });
             }
-            latest.push_event(SessionEventKind::Executed {
-                program: command.program.clone(),
-                exit_code: output.exit_code,
-            });
-            latest.workspace_manifest = Some(manifest.clone());
-            Ok(())
+            let output = env.execute(&session.handle, command).await?;
+            // The command already ran; record Executed even if refreshing the
+            // manifest fails so callers do not retry a completed side effect.
+            let manifest = env.manifest(&session.handle).await.ok();
+            self.update_session_with_lease(session_id, &token, |latest| {
+                if latest.state != SessionState::Active {
+                    return Err(EnvironmentError::SessionNotActive {
+                        session_id: session_id.to_string(),
+                        state: latest.state,
+                    });
+                }
+                latest.push_event(SessionEventKind::Executed {
+                    program: command.program.clone(),
+                    exit_code: output.exit_code,
+                });
+                if let Some(manifest) = &manifest {
+                    latest.workspace_manifest = Some(manifest.clone());
+                }
+                Ok(())
+            })
+            .await?;
+            Ok(output)
         })
-        .await?;
-        Ok(output)
+        .await
     }
 
     /// Reconnects to an existing environment and verifies the recorded state.
@@ -1531,89 +1924,99 @@ impl EnvironmentManager {
         env: &dyn ExecutionEnvironment,
         session_id: &str,
     ) -> Result<EnvironmentStatus, EnvironmentError> {
-        let session = self.load(session_id).await?;
-        if matches!(
-            session.state,
-            SessionState::Released | SessionState::CleanupPending
-        ) {
-            return Err(EnvironmentError::SessionNotActive {
-                session_id: session_id.to_string(),
-                state: session.state,
-            });
-        }
-        let status = env.reconnect(&session.handle).await?;
-        if status.state == EnvironmentState::Destroyed {
-            self.update_session(session_id, |latest| {
-                if latest.state != SessionState::Released
-                    && latest.state != SessionState::CleanupPending
-                {
-                    latest.state = SessionState::Destroyed;
-                    latest.push_event(SessionEventKind::Destroyed);
-                }
-                Ok(())
-            })
-            .await?;
-            return Ok(status);
-        }
-        if status.state != EnvironmentState::Ready {
-            return Err(EnvironmentError::StateMismatch(format!(
-                "environment is {:?}",
-                status.state
-            )));
-        }
-        let live = env.manifest(&session.handle).await?;
-        self.update_session(session_id, |latest| {
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
+        self.with_store_lease(session_id, "reconnect", |token| async move {
+            let session = self.load(session_id).await?;
             if matches!(
-                latest.state,
+                session.state,
                 SessionState::Released | SessionState::CleanupPending
             ) {
                 return Err(EnvironmentError::SessionNotActive {
                     session_id: session_id.to_string(),
-                    state: latest.state,
+                    state: session.state,
                 });
             }
-            if let Some(expected) = &latest.workspace_manifest {
-                if !expected.workspace_matches(&live) {
-                    return Err(EnvironmentError::StateMismatch(
-                        "workspace manifest does not match the confirmed snapshot".to_string(),
-                    ));
-                }
+            let status = env.reconnect(&session.handle).await?;
+            if status.state == EnvironmentState::Destroyed {
+                self.update_session_with_lease(session_id, &token, |latest| {
+                    if latest.state != SessionState::Released
+                        && latest.state != SessionState::CleanupPending
+                    {
+                        latest.state = SessionState::Destroyed;
+                        latest.push_event(SessionEventKind::Destroyed);
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Ok(status);
             }
-            if let (Some(recorded), Some(current)) = (
-                latest.tool_state_version.as_deref(),
-                status.tool_state_version.as_deref(),
-            ) {
-                if recorded != current {
-                    return Err(EnvironmentError::StateMismatch(format!(
-                        "tool state version mismatch: recorded '{recorded}', environment '{current}'"
-                    )));
-                }
+            if status.state != EnvironmentState::Ready {
+                return Err(EnvironmentError::StateMismatch(format!(
+                    "environment is {:?}",
+                    status.state
+                )));
             }
-            latest.state = SessionState::Active;
-            latest.push_event(SessionEventKind::Reconnected);
-            Ok(())
+            let live = env.manifest(&session.handle).await?;
+            self.update_session_with_lease(session_id, &token, |latest| {
+                if matches!(
+                    latest.state,
+                    SessionState::Released | SessionState::CleanupPending
+                ) {
+                    return Err(EnvironmentError::SessionNotActive {
+                        session_id: session_id.to_string(),
+                        state: latest.state,
+                    });
+                }
+                if let Some(expected) = &latest.workspace_manifest {
+                    if !expected.workspace_matches(&live) {
+                        return Err(EnvironmentError::StateMismatch(
+                            "workspace manifest does not match the confirmed snapshot".to_string(),
+                        ));
+                    }
+                }
+                if let (Some(recorded), Some(current)) = (
+                    latest.tool_state_version.as_deref(),
+                    status.tool_state_version.as_deref(),
+                ) {
+                    if recorded != current {
+                        return Err(EnvironmentError::StateMismatch(format!(
+                            "tool state version mismatch: recorded '{recorded}', environment '{current}'"
+                        )));
+                    }
+                }
+                latest.state = SessionState::Active;
+                latest.push_event(SessionEventKind::Reconnected);
+                Ok(())
+            })
+            .await?;
+            Ok(status)
         })
-        .await?;
-        Ok(status)
+        .await
     }
 
     /// Marks a session's environment as destroyed (for example after a
     /// timeout or external teardown). History stays readable. A released (or
     /// cleanup-pending) session is never moved back to `Destroyed`.
     pub async fn mark_destroyed(&self, session_id: &str) -> Result<(), EnvironmentError> {
-        self.update_session(session_id, |session| {
-            if matches!(
-                session.state,
-                SessionState::Released | SessionState::CleanupPending | SessionState::Destroyed
-            ) {
-                return Ok(());
-            }
-            session.state = SessionState::Destroyed;
-            session.push_event(SessionEventKind::Destroyed);
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
+        self.with_store_lease(session_id, "mark_destroyed", |token| async move {
+            self.update_session_with_lease(session_id, &token, |session| {
+                if matches!(
+                    session.state,
+                    SessionState::Released | SessionState::CleanupPending | SessionState::Destroyed
+                ) {
+                    return Ok(());
+                }
+                session.state = SessionState::Destroyed;
+                session.push_event(SessionEventKind::Destroyed);
+                Ok(())
+            })
+            .await?;
             Ok(())
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Rebuilds a destroyed environment and resumes only if the new workspace
@@ -1629,118 +2032,148 @@ impl EnvironmentManager {
         env: &dyn ExecutionEnvironment,
         session_id: &str,
     ) -> Result<EnvironmentSession, EnvironmentError> {
-        let session = self.load(session_id).await?;
-        if session.state != SessionState::Destroyed {
-            return Err(EnvironmentError::StateMismatch(format!(
-                "session is {:?}, not destroyed",
-                session.state
-            )));
-        }
-        let Some(expected_manifest) = session.workspace_manifest.clone() else {
-            return Err(EnvironmentError::StateMismatch(
-                "no recorded workspace manifest; cannot verify rebuilt workspace".to_string(),
-            ));
-        };
-        let Some(recorded_tool_state) = session.tool_state_version.clone() else {
-            return Err(EnvironmentError::StateMismatch(
-                "no recorded tool-state version; cannot verify rebuilt tool state".to_string(),
-            ));
-        };
-        let spec =
-            EnvironmentSpec::new(session.spec_name.clone()).with_requirements(session.requirements);
-        let new_handle = env.prepare(&spec).await?;
-        if let Err(error) = self
-            .check_handle_capabilities(env, &new_handle, &session.requirements)
-            .await
-        {
-            return Err(error);
-        }
-        let live_manifest = match env.manifest(&new_handle).await {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                let _ = env.release(&new_handle).await;
-                return Err(error);
-            }
-        };
-        if !expected_manifest.workspace_matches(&live_manifest) {
-            let _ = env.release(&new_handle).await;
-            return Err(EnvironmentError::StateMismatch(
-                "rebuilt workspace manifest does not match the recorded manifest".to_string(),
-            ));
-        }
-        if let Some(current) = live_manifest.tool_state_version.as_deref() {
-            if current != recorded_tool_state {
-                let _ = env.release(&new_handle).await;
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
+        self.with_store_lease(session_id, "rebuild", |token| async move {
+            let session = self.load(session_id).await?;
+            if session.state != SessionState::Destroyed {
                 return Err(EnvironmentError::StateMismatch(format!(
-                    "rebuilt tool state version '{current}' does not match '{recorded_tool_state}'"
+                    "session is {:?}, not destroyed",
+                    session.state
                 )));
             }
-        }
-        let handle_for_update = new_handle.clone();
-        match self
-            .update_session(session_id, |latest| {
-                if latest.state != SessionState::Destroyed {
-                    return Err(EnvironmentError::SessionNotActive {
-                        session_id: session_id.to_string(),
-                        state: latest.state,
-                    });
-                }
-                latest.handle = handle_for_update.clone();
-                latest.state = SessionState::Active;
-                latest.push_event(SessionEventKind::Rebuilt);
-                Ok(())
-            })
-            .await
-        {
-            Ok(updated) => Ok(updated),
-            Err(error) => {
-                let _ = env.release(&new_handle).await;
-                Err(error)
+            let Some(expected_manifest) = session.workspace_manifest.clone() else {
+                return Err(EnvironmentError::StateMismatch(
+                    "no recorded workspace manifest; cannot verify rebuilt workspace".to_string(),
+                ));
+            };
+            let Some(recorded_tool_state) = session.tool_state_version.clone() else {
+                return Err(EnvironmentError::StateMismatch(
+                    "no recorded tool-state version; cannot verify rebuilt tool state".to_string(),
+                ));
+            };
+            let spec = EnvironmentSpec::new(session.spec_name.clone())
+                .with_requirements(session.requirements);
+            let new_handle = env.prepare(&spec).await?;
+            if let Err(error) = self
+                .check_handle_capabilities(env, &new_handle, &session.requirements)
+                .await
+            {
+                return Err(error);
             }
-        }
+            let live_manifest = match env.manifest(&new_handle).await {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    let _ = env.release(&new_handle).await;
+                    return Err(error);
+                }
+            };
+            if !expected_manifest.workspace_matches(&live_manifest) {
+                let _ = env.release(&new_handle).await;
+                return Err(EnvironmentError::StateMismatch(
+                    "rebuilt workspace manifest does not match the recorded manifest".to_string(),
+                ));
+            }
+            if let Some(current) = live_manifest.tool_state_version.as_deref() {
+                if current != recorded_tool_state {
+                    let _ = env.release(&new_handle).await;
+                    return Err(EnvironmentError::StateMismatch(format!(
+                        "rebuilt tool state version '{current}' does not match '{recorded_tool_state}'"
+                    )));
+                }
+            }
+            let handle_for_update = new_handle.clone();
+            match self
+                .update_session_with_lease(session_id, &token, |latest| {
+                    if latest.state != SessionState::Destroyed {
+                        return Err(EnvironmentError::SessionNotActive {
+                            session_id: session_id.to_string(),
+                            state: latest.state,
+                        });
+                    }
+                    latest.handle = handle_for_update.clone();
+                    latest.state = SessionState::Active;
+                    latest.push_event(SessionEventKind::Rebuilt);
+                    Ok(())
+                })
+                .await
+            {
+                Ok(updated) => Ok(updated),
+                Err(error) => {
+                    let _ = env.release(&new_handle).await;
+                    Err(error)
+                }
+            }
+        })
+        .await
     }
 
     /// Releases the session's environment. Idempotent: releasing an already
-    /// released session is a no-op. A failed release leaves the session in
-    /// `CleanupPending` so it is not forgotten.
+    /// released session is a no-op. Before deleting resources the session is
+    /// durably marked `CleanupPending` ("release in progress"), so a crash or
+    /// store failure after deletion leaves a repairable record instead of an
+    /// `Active` session pointing at a deleted environment. A failed release
+    /// keeps `CleanupPending` with the failure detail.
     pub async fn release(
         &self,
         env: &dyn ExecutionEnvironment,
         session_id: &str,
     ) -> Result<(), EnvironmentError> {
-        let session = self.load(session_id).await?;
-        if session.state == SessionState::Released {
-            return Ok(());
-        }
-        let release_result = env.release(&session.handle).await;
-        let detail = release_result.as_ref().err().map(|error| error.to_string());
-        self.update_session(session_id, |latest| {
-            if latest.state == SessionState::Released {
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
+        self.with_store_lease(session_id, "release", |token| async move {
+            let session = self.load(session_id).await?;
+            if session.state == SessionState::Released {
                 return Ok(());
             }
-            match &detail {
-                None => {
-                    latest.state = SessionState::Released;
-                    latest.cleanup_error = None;
-                    latest.push_event(SessionEventKind::Released);
-                }
-                Some(detail) => {
-                    latest.state = SessionState::CleanupPending;
-                    latest.cleanup_error = Some(detail.clone());
-                    latest.push_event(SessionEventKind::ReleaseFailed {
-                        detail: detail.clone(),
-                    });
-                }
+            // Persist the intent before deleting anything; if the final state
+            // write fails the session remains repairable as CleanupPending.
+            let ready = self
+                .update_session_with_lease(session_id, &token, |latest| {
+                    if latest.state == SessionState::Released {
+                        return Ok(());
+                    }
+                    if latest.state != SessionState::CleanupPending {
+                        latest.state = SessionState::CleanupPending;
+                        latest.cleanup_error = Some("release in progress".to_string());
+                    }
+                    Ok(())
+                })
+                .await?;
+            if ready.state == SessionState::Released {
+                return Ok(());
             }
-            Ok(())
+            let release_result = env.release(&ready.handle).await;
+            let detail = release_result.as_ref().err().map(|error| error.to_string());
+            self.update_session_with_lease(session_id, &token, |latest| {
+                if latest.state == SessionState::Released {
+                    return Ok(());
+                }
+                match &detail {
+                    None => {
+                        latest.state = SessionState::Released;
+                        latest.cleanup_error = None;
+                        latest.push_event(SessionEventKind::Released);
+                    }
+                    Some(detail) => {
+                        latest.state = SessionState::CleanupPending;
+                        latest.cleanup_error = Some(detail.clone());
+                        latest.push_event(SessionEventKind::ReleaseFailed {
+                            detail: detail.clone(),
+                        });
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+            match release_result {
+                Ok(()) => Ok(()),
+                Err(_) => Err(EnvironmentError::CleanupPending(
+                    detail.unwrap_or_else(|| "release failed".to_string()),
+                )),
+            }
         })
-        .await?;
-        match release_result {
-            Ok(()) => Ok(()),
-            Err(_) => Err(EnvironmentError::CleanupPending(
-                detail.unwrap_or_else(|| "release failed".to_string()),
-            )),
-        }
+        .await
     }
 
     /// Lists sessions whose cleanup is still pending.
@@ -1771,56 +2204,89 @@ impl EnvironmentManager {
         session_id: &str,
         target_capabilities: &EnvironmentCapabilities,
     ) -> Result<MigrationCheck, EnvironmentError> {
-        let session = self.load(session_id).await?;
-        let mut blockers = Vec::new();
-        for missing in session.requirements.missing(target_capabilities) {
-            blockers.push(format!(
-                "target environment lacks required capability: {missing}"
-            ));
-        }
-        if session.state == SessionState::CleanupPending {
-            blockers.push(format!(
-                "source environment cleanup is pending: {}",
-                session.cleanup_error.as_deref().unwrap_or("unknown error")
-            ));
-        }
-        if session.state == SessionState::Released {
-            blockers.push("source environment has already been released".to_string());
-        }
-        if session.workspace_manifest.is_none() {
-            blockers.push(
-                "workspace manifest is missing; migration cannot verify the workspace".to_string(),
-            );
-        }
-        if session.tool_state_version.is_none() {
-            blockers.push(
-                "tool state version is missing; migration cannot verify tool state".to_string(),
-            );
-        }
-        if session.state == SessionState::Destroyed && !session.handle.capabilities.snapshots {
-            blockers
-                .push("source environment cannot export a snapshot after destruction".to_string());
-        }
-        let migratable = blockers.is_empty();
-        self.update_session(session_id, |latest| {
-            latest.push_event(SessionEventKind::MigrationChecked { migratable });
-            Ok(())
+        let lock = self.session_lock(session_id).await;
+        let _guard = lock.lock().await;
+        self.with_store_lease(session_id, "migration", |token| async move {
+            let mut computed: Option<(bool, Vec<String>)> = None;
+            let compute = |session: &EnvironmentSession| -> (bool, Vec<String>) {
+                let mut blockers = Vec::new();
+                for missing in session.requirements.missing(target_capabilities) {
+                    blockers.push(format!(
+                        "target environment lacks required capability: {missing}"
+                    ));
+                }
+                if session.state == SessionState::CleanupPending {
+                    blockers.push(format!(
+                        "source environment cleanup is pending: {}",
+                        session.cleanup_error.as_deref().unwrap_or("unknown error")
+                    ));
+                }
+                if session.state == SessionState::Released {
+                    blockers.push("source environment has already been released".to_string());
+                }
+                if session.workspace_manifest.is_none() {
+                    blockers.push(
+                        "workspace manifest is missing; migration cannot verify the workspace"
+                            .to_string(),
+                    );
+                }
+                if session.tool_state_version.is_none() {
+                    blockers.push(
+                        "tool state version is missing; migration cannot verify tool state"
+                            .to_string(),
+                    );
+                }
+                if session.state == SessionState::Destroyed
+                    && !session.handle.capabilities.snapshots
+                {
+                    blockers.push(
+                        "source environment cannot export a snapshot after destruction".to_string(),
+                    );
+                }
+                (blockers.is_empty(), blockers)
+            };
+            self.update_session_with_lease(session_id, &token, |latest| {
+                let (migratable, blockers) = compute(latest);
+                latest.push_event(SessionEventKind::MigrationChecked { migratable });
+                computed = Some((migratable, blockers));
+                Ok(())
+            })
+            .await?;
+            let (migratable, blockers) = computed.unwrap_or((false, Vec::new()));
+            Ok(MigrationCheck {
+                migratable,
+                blockers,
+                required_checks: vec![
+                    "workspace manifest matches after migration".to_string(),
+                    "tool state version matches after migration".to_string(),
+                ],
+            })
         })
-        .await?;
-        Ok(MigrationCheck {
-            migratable,
-            blockers,
-            required_checks: vec![
-                "workspace manifest matches after migration".to_string(),
-                "tool state version matches after migration".to_string(),
-            ],
-        })
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Poll `condition` until true, failing after a generous deadline. This
+    /// replaces fixed wall-clock sleeps that made concurrency/lease tests
+    /// timing-sensitive on slow machines.
+    async fn wait_until<F, Fut>(label: &str, mut condition: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if condition().await {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{label} not observed within 5s");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 
     fn echo_command(text: &str) -> EnvironmentCommand {
         if cfg!(windows) {
@@ -2612,6 +3078,699 @@ mod tests {
             .filter(|event| matches!(event.kind, SessionEventKind::ToolStateRecorded { .. }))
             .count();
         assert_eq!(recorded, 3);
-        assert_eq!(history.revision, 3);
+        // Each cross-process lease acquire/release also bumps the revision.
+        assert!(history.revision >= 3);
+    }
+
+    #[tokio::test]
+    async fn release_waits_for_an_active_execute_on_the_same_session() {
+        use tokio::sync::Notify;
+
+        struct SlowEnv {
+            started: Arc<Notify>,
+            finish: Arc<Notify>,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+        #[async_trait]
+        impl ExecutionEnvironment for SlowEnv {
+            fn kind(&self) -> &str {
+                "slow"
+            }
+            fn capabilities(&self) -> EnvironmentCapabilities {
+                EnvironmentCapabilities {
+                    file_isolation: true,
+                    network_control: true,
+                    resource_limits: true,
+                    snapshots: true,
+                }
+            }
+            async fn prepare(
+                &self,
+                _spec: &EnvironmentSpec,
+            ) -> Result<EnvironmentHandle, EnvironmentError> {
+                Ok(EnvironmentHandle {
+                    env_id: "slow-1".to_string(),
+                    kind: "slow".to_string(),
+                    workspace_path: Some("/slow/ws".to_string()),
+                    capabilities: self.capabilities(),
+                })
+            }
+            async fn execute(
+                &self,
+                _handle: &EnvironmentHandle,
+                _command: &EnvironmentCommand,
+            ) -> Result<CommandOutput, EnvironmentError> {
+                self.started.notify_one();
+                self.finish.notified().await;
+                Ok(CommandOutput {
+                    stdout: "done".to_string(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    elapsed_ms: 1,
+                })
+            }
+            async fn status(
+                &self,
+                _handle: &EnvironmentHandle,
+            ) -> Result<EnvironmentStatus, EnvironmentError> {
+                Ok(EnvironmentStatus {
+                    state: EnvironmentState::Ready,
+                    workspace_version: None,
+                    tool_state_version: None,
+                    detail: None,
+                })
+            }
+            async fn reconnect(
+                &self,
+                handle: &EnvironmentHandle,
+            ) -> Result<EnvironmentStatus, EnvironmentError> {
+                self.status(handle).await
+            }
+            async fn release(&self, _handle: &EnvironmentHandle) -> Result<(), EnvironmentError> {
+                self.released
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn manifest(
+                &self,
+                _handle: &EnvironmentHandle,
+            ) -> Result<WorkspaceManifest, EnvironmentError> {
+                Ok(WorkspaceManifest {
+                    workspace_version: "w".to_string(),
+                    files: BTreeMap::new(),
+                    tool_state_version: None,
+                })
+            }
+        }
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let env = Arc::new(SlowEnv {
+            started: started.clone(),
+            finish: finish.clone(),
+            released: released.clone(),
+        });
+        let manager = Arc::new(EnvironmentManager::new(Arc::new(
+            MemoryEnvironmentSessionStore::new(),
+        )));
+        let session = manager
+            .prepare(env.as_ref(), "run-1", EnvironmentSpec::new("slow"))
+            .await
+            .unwrap();
+        let execute_manager = Arc::clone(&manager);
+        let execute_env = Arc::clone(&env);
+        let session_id = session.session_id.clone();
+        let execute = tokio::spawn(async move {
+            execute_manager
+                .execute(
+                    execute_env.as_ref(),
+                    &session_id,
+                    &EnvironmentCommand::new("job"),
+                )
+                .await
+        });
+        started.notified().await;
+        let release_manager = Arc::clone(&manager);
+        let release_env = Arc::clone(&env);
+        let release_session = session.session_id.clone();
+        let release = tokio::spawn(async move {
+            release_manager
+                .release(release_env.as_ref(), &release_session)
+                .await
+        });
+        let mut release = release;
+        // Wait on the spawned release instead of sleeping: while the execute
+        // holds the session, release must not complete within the observation
+        // window.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut release)
+                .await
+                .is_err(),
+            "release must wait for the active execute before completing"
+        );
+        assert!(
+            !released.load(std::sync::atomic::Ordering::SeqCst),
+            "release must not delete the workspace while execute is in flight"
+        );
+        finish.notify_one();
+        assert!(execute.await.unwrap().is_ok());
+        release.await.unwrap().unwrap();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            manager.history(&session.session_id).await.unwrap().state,
+            SessionState::Released
+        );
+    }
+
+    #[tokio::test]
+    async fn two_managers_sharing_file_store_serialize_execute_and_release() {
+        use tokio::sync::Notify;
+
+        struct SlowEnv {
+            started: Arc<Notify>,
+            finish: Arc<Notify>,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+        #[async_trait]
+        impl ExecutionEnvironment for SlowEnv {
+            fn kind(&self) -> &str {
+                "slow"
+            }
+            fn capabilities(&self) -> EnvironmentCapabilities {
+                EnvironmentCapabilities {
+                    file_isolation: true,
+                    network_control: true,
+                    resource_limits: true,
+                    snapshots: true,
+                }
+            }
+            async fn prepare(
+                &self,
+                _spec: &EnvironmentSpec,
+            ) -> Result<EnvironmentHandle, EnvironmentError> {
+                Ok(EnvironmentHandle {
+                    env_id: "slow-shared".to_string(),
+                    kind: "slow".to_string(),
+                    workspace_path: Some("/slow/ws".to_string()),
+                    capabilities: self.capabilities(),
+                })
+            }
+            async fn execute(
+                &self,
+                _handle: &EnvironmentHandle,
+                _command: &EnvironmentCommand,
+            ) -> Result<CommandOutput, EnvironmentError> {
+                self.started.notify_one();
+                self.finish.notified().await;
+                Ok(CommandOutput {
+                    stdout: "done".to_string(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    elapsed_ms: 1,
+                })
+            }
+            async fn status(
+                &self,
+                _handle: &EnvironmentHandle,
+            ) -> Result<EnvironmentStatus, EnvironmentError> {
+                Ok(EnvironmentStatus {
+                    state: EnvironmentState::Ready,
+                    workspace_version: None,
+                    tool_state_version: None,
+                    detail: None,
+                })
+            }
+            async fn reconnect(
+                &self,
+                handle: &EnvironmentHandle,
+            ) -> Result<EnvironmentStatus, EnvironmentError> {
+                self.status(handle).await
+            }
+            async fn release(&self, _handle: &EnvironmentHandle) -> Result<(), EnvironmentError> {
+                self.released
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn manifest(
+                &self,
+                _handle: &EnvironmentHandle,
+            ) -> Result<WorkspaceManifest, EnvironmentError> {
+                Ok(WorkspaceManifest {
+                    workspace_version: "w".to_string(),
+                    files: BTreeMap::new(),
+                    tool_state_version: None,
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let manager_a = Arc::new(EnvironmentManager::new(Arc::new(
+            FileEnvironmentSessionStore::new(dir.path()).unwrap(),
+        )));
+        let manager_b = Arc::new(EnvironmentManager::new(Arc::new(
+            FileEnvironmentSessionStore::new(dir.path()).unwrap(),
+        )));
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let env = Arc::new(SlowEnv {
+            started: Arc::clone(&started),
+            finish: Arc::clone(&finish),
+            released: Arc::clone(&released),
+        });
+        let session = manager_a
+            .prepare(env.as_ref(), "run-1", EnvironmentSpec::new("slow"))
+            .await
+            .unwrap();
+        let session_id = session.session_id.clone();
+        let exec_manager = Arc::clone(&manager_a);
+        let exec_env = Arc::clone(&env);
+        let exec_id = session_id.clone();
+        let exec_task = tokio::spawn(async move {
+            exec_manager
+                .execute(
+                    exec_env.as_ref(),
+                    &exec_id,
+                    &EnvironmentCommand::new("noop"),
+                )
+                .await
+        });
+        started.notified().await;
+        // A second manager sharing the same file store must wait for the
+        // cross-process lease held by the execute operation.
+        let rel_manager = Arc::clone(&manager_b);
+        let rel_env = Arc::clone(&env);
+        let rel_id = session_id.clone();
+        let release_task =
+            tokio::spawn(async move { rel_manager.release(rel_env.as_ref(), &rel_id).await });
+        let mut release_task = release_task;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut release_task)
+                .await
+                .is_err(),
+            "release must wait for the cross-process execute lease"
+        );
+        assert!(!released.load(std::sync::atomic::Ordering::SeqCst));
+        finish.notify_one();
+        assert!(exec_task.await.unwrap().is_ok());
+        assert!(release_task.await.unwrap().is_ok());
+        assert_eq!(
+            manager_b.history(&session_id).await.unwrap().state,
+            SessionState::Released
+        );
+    }
+
+    struct BlockingLeaseEnv {
+        started: Arc<tokio::sync::Notify>,
+        finish: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ExecutionEnvironment for BlockingLeaseEnv {
+        fn kind(&self) -> &str {
+            "blocking-lease"
+        }
+        fn capabilities(&self) -> EnvironmentCapabilities {
+            EnvironmentCapabilities {
+                file_isolation: true,
+                network_control: true,
+                resource_limits: true,
+                snapshots: true,
+            }
+        }
+        async fn prepare(
+            &self,
+            _spec: &EnvironmentSpec,
+        ) -> Result<EnvironmentHandle, EnvironmentError> {
+            Ok(EnvironmentHandle {
+                env_id: "lease-1".to_string(),
+                kind: self.kind().to_string(),
+                workspace_path: Some("/lease/ws".to_string()),
+                capabilities: self.capabilities(),
+            })
+        }
+        async fn execute(
+            &self,
+            _handle: &EnvironmentHandle,
+            _command: &EnvironmentCommand,
+        ) -> Result<CommandOutput, EnvironmentError> {
+            self.started.notify_one();
+            self.finish.notified().await;
+            Ok(CommandOutput {
+                stdout: "done".to_string(),
+                stderr: String::new(),
+                exit_code: 0,
+                elapsed_ms: 1,
+            })
+        }
+        async fn status(
+            &self,
+            _handle: &EnvironmentHandle,
+        ) -> Result<EnvironmentStatus, EnvironmentError> {
+            Ok(EnvironmentStatus {
+                state: EnvironmentState::Ready,
+                workspace_version: None,
+                tool_state_version: None,
+                detail: None,
+            })
+        }
+        async fn reconnect(
+            &self,
+            handle: &EnvironmentHandle,
+        ) -> Result<EnvironmentStatus, EnvironmentError> {
+            self.status(handle).await
+        }
+        async fn release(&self, _handle: &EnvironmentHandle) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        async fn manifest(
+            &self,
+            _handle: &EnvironmentHandle,
+        ) -> Result<WorkspaceManifest, EnvironmentError> {
+            Ok(WorkspaceManifest {
+                workspace_version: "w".to_string(),
+                files: BTreeMap::new(),
+                tool_state_version: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn long_execute_renews_lease_beyond_ttl_and_blocks_release_takeover() {
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let env = Arc::new(BlockingLeaseEnv {
+            started: started.clone(),
+            finish: finish.clone(),
+        });
+        let store = Arc::new(MemoryEnvironmentSessionStore::new());
+        let manager_a = Arc::new(EnvironmentManager::new(store.clone()).with_lease_ttl_ms(60));
+        let manager_b = Arc::new(EnvironmentManager::new(store.clone()).with_lease_ttl_ms(60));
+        let session = manager_a
+            .prepare(env.as_ref(), "run-1", EnvironmentSpec::new("lease"))
+            .await
+            .unwrap();
+        let exec_manager = Arc::clone(&manager_a);
+        let exec_env = Arc::clone(&env);
+        let exec_id = session.session_id.clone();
+        let execute = tokio::spawn(async move {
+            exec_manager
+                .execute(exec_env.as_ref(), &exec_id, &EnvironmentCommand::new("job"))
+                .await
+        });
+        started.notified().await;
+        let first = manager_a
+            .history(&session.session_id)
+            .await
+            .unwrap()
+            .lease
+            .unwrap();
+        // Poll until the heartbeat extends the lease past the 60ms TTL while
+        // keeping manager A's token.
+        wait_until("lease heartbeat renewal", || async {
+            manager_a
+                .history(&session.session_id)
+                .await
+                .unwrap()
+                .lease
+                .is_some_and(|lease| lease.expires_at_ms > first.expires_at_ms)
+        })
+        .await;
+        let renewed = manager_a
+            .history(&session.session_id)
+            .await
+            .unwrap()
+            .lease
+            .unwrap();
+        assert_eq!(first.token, renewed.token);
+        assert!(renewed.expires_at_ms > first.expires_at_ms);
+
+        let release_manager = Arc::clone(&manager_b);
+        let release_env = Arc::clone(&env);
+        let release_id = session.session_id.clone();
+        let release = tokio::spawn(async move {
+            release_manager
+                .release(release_env.as_ref(), &release_id)
+                .await
+        });
+        let mut release = release;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut release)
+                .await
+                .is_err(),
+            "release must wait while the renewed lease is active"
+        );
+        finish.notify_one();
+        assert!(execute.await.unwrap().is_ok());
+        release.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_execute_releases_store_lease_for_other_managers() {
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let env = Arc::new(BlockingLeaseEnv {
+            started: started.clone(),
+            finish: finish.clone(),
+        });
+        let store = Arc::new(MemoryEnvironmentSessionStore::new());
+        let manager = Arc::new(EnvironmentManager::new(store.clone()));
+        let session = manager
+            .prepare(env.as_ref(), "run-1", EnvironmentSpec::new("lease"))
+            .await
+            .unwrap();
+        let exec_manager = Arc::clone(&manager);
+        let exec_env = Arc::clone(&env);
+        let exec_id = session.session_id.clone();
+        let execute = tokio::spawn(async move {
+            exec_manager
+                .execute(exec_env.as_ref(), &exec_id, &EnvironmentCommand::new("job"))
+                .await
+        });
+        started.notified().await;
+        execute.abort();
+        let _ = execute.await;
+
+        // The Drop guard schedules an async lease release; wait for it rather
+        // than leaving the default 300s lease behind.
+        wait_until("cancelled execute lease release", || async {
+            manager
+                .history(&session.session_id)
+                .await
+                .unwrap()
+                .lease
+                .is_none()
+        })
+        .await;
+        let other = EnvironmentManager::new(store.clone());
+        finish.notify_one();
+        other
+            .release(env.as_ref(), &session.session_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            other.history(&session.session_id).await.unwrap().state,
+            SessionState::Released
+        );
+    }
+
+    struct FailingStore {
+        inner: Arc<MemoryEnvironmentSessionStore>,
+        fail_nth_replace: std::sync::atomic::AtomicUsize,
+        fail_release_replace: std::sync::atomic::AtomicBool,
+    }
+
+    impl FailingStore {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(MemoryEnvironmentSessionStore::new()),
+                fail_nth_replace: std::sync::atomic::AtomicUsize::new(0),
+                fail_release_replace: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl EnvironmentSessionStore for FailingStore {
+        async fn save(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError> {
+            self.inner.save(session).await
+        }
+        async fn create(&self, session: &EnvironmentSession) -> Result<(), EnvironmentError> {
+            self.inner.create(session).await
+        }
+        async fn replace(
+            &self,
+            expected_revision: u64,
+            session: &EnvironmentSession,
+        ) -> Result<(), EnvironmentError> {
+            let nth = self.fail_nth_replace.load(Ordering::SeqCst);
+            if nth > 0 {
+                let previous = self
+                    .fail_nth_replace
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                        Some(value.saturating_sub(1))
+                    })
+                    .unwrap_or(nth);
+                if previous <= 1 {
+                    self.fail_nth_replace.store(0, Ordering::SeqCst);
+                    return Err(EnvironmentError::Store(
+                        "injected lease replace failure".to_string(),
+                    ));
+                }
+            }
+            if session.lease.is_none() && self.fail_release_replace.swap(false, Ordering::SeqCst) {
+                return Err(EnvironmentError::Store(
+                    "injected release replace failure".to_string(),
+                ));
+            }
+            self.inner.replace(expected_revision, session).await
+        }
+        async fn get(
+            &self,
+            session_id: &str,
+        ) -> Result<Option<EnvironmentSession>, EnvironmentError> {
+            self.inner.get(session_id).await
+        }
+        async fn list(&self) -> Result<Vec<EnvironmentSession>, EnvironmentError> {
+            self.inner.list().await
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_renewal_failure_aborts_operation_and_releases_lease() {
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let env = Arc::new(BlockingLeaseEnv {
+            started: started.clone(),
+            finish: finish.clone(),
+        });
+        let store = Arc::new(FailingStore::new());
+        // First replace is lease acquisition; second replace is the renewal.
+        store
+            .fail_nth_replace
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let manager = Arc::new(EnvironmentManager::new(store.clone()).with_lease_ttl_ms(30));
+        let session = manager
+            .prepare(env.as_ref(), "run-1", EnvironmentSpec::new("lease"))
+            .await
+            .unwrap();
+        let exec_manager = Arc::clone(&manager);
+        let exec_env = Arc::clone(&env);
+        let exec_id = session.session_id.clone();
+        let execute = tokio::spawn(async move {
+            exec_manager
+                .execute(exec_env.as_ref(), &exec_id, &EnvironmentCommand::new("job"))
+                .await
+        });
+        started.notified().await;
+        let result = tokio::time::timeout(Duration::from_secs(2), execute)
+            .await
+            .expect("renewal failure must abort the operation")
+            .unwrap();
+        assert!(
+            matches!(result, Err(EnvironmentError::Store(_))),
+            "expected store error, got {result:?}"
+        );
+        // The failed operation released its lease rather than leaving it behind.
+        let current = manager.history(&session.session_id).await.unwrap();
+        assert!(current.lease.is_none());
+        finish.notify_one();
+    }
+
+    #[tokio::test]
+    async fn lease_release_failure_is_reported_and_retried_by_drop_guard() {
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let env = Arc::new(BlockingLeaseEnv {
+            started: started.clone(),
+            finish: finish.clone(),
+        });
+        // Allow execute to complete immediately.
+        finish.notify_one();
+        let store = Arc::new(FailingStore::new());
+        store
+            .fail_release_replace
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let manager = EnvironmentManager::new(store.clone());
+        let session = manager
+            .prepare(env.as_ref(), "run-1", EnvironmentSpec::new("lease"))
+            .await
+            .unwrap();
+        let result = manager
+            .execute(
+                env.as_ref(),
+                &session.session_id,
+                &EnvironmentCommand::new("job"),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(EnvironmentError::Store(_))),
+            "release failure must be surfaced, got {result:?}"
+        );
+        // The guard's asynchronous Drop retry clears the lease.
+        wait_until("drop guard lease release", || async {
+            manager
+                .history(&session.session_id)
+                .await
+                .unwrap()
+                .lease
+                .is_none()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn local_workspace_validation_rejects_root_escape_and_platform_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("envs");
+        let env = LocalExecutionEnvironment::new(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let inside = root.join("ws1");
+        std::fs::create_dir_all(&inside).unwrap();
+        let handle = |path: &Path| EnvironmentHandle {
+            env_id: "local-check".to_string(),
+            kind: "local".to_string(),
+            workspace_path: Some(path.to_string_lossy().into_owned()),
+            capabilities: env.capabilities(),
+        };
+
+        // The environment root itself is never a valid workspace.
+        assert!(env.checked_workspace_dir(&handle(&root)).is_err());
+        // A dedicated directory inside the root resolves to its canonical path.
+        assert_eq!(
+            env.checked_workspace_dir(&handle(&inside)).unwrap(),
+            resolve_canonical_path(&inside).unwrap()
+        );
+        // Sibling/outside directories and traversal out of the root are rejected.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(env.checked_workspace_dir(&handle(&outside)).is_err());
+        assert!(env
+            .checked_workspace_dir(&handle(&inside.join("..").join("..").join("outside")))
+            .is_err());
+        assert!(env
+            .checked_workspace_dir(&handle(&inside.join("..")))
+            .is_err());
+        assert!(env
+            .checked_workspace_dir(&handle(Path::new("relative/ws")))
+            .is_err());
+        // Mixed separators / Windows drive-relative / UNC paths must never pass.
+        assert!(env
+            .checked_workspace_dir(&handle(Path::new("C:relative")))
+            .is_err());
+        assert!(env
+            .checked_workspace_dir(&handle(Path::new("C:\\Windows\\System32")))
+            .is_err());
+        assert!(env
+            .checked_workspace_dir(&handle(Path::new("\\\\server\\share\\ws")))
+            .is_err());
+
+        #[cfg(windows)]
+        {
+            // A path that only differs by case from the root must not escape it:
+            // either it is rejected or it resolves to a path inside the root.
+            let root_text = root.to_string_lossy().to_string();
+            let upper = root_text.to_uppercase();
+            if upper != root_text {
+                let variant = PathBuf::from(upper).join("ws1");
+                if let Ok(resolved) = env.checked_workspace_dir(&handle(&variant)) {
+                    assert!(resolved.starts_with(resolve_canonical_path(&root).unwrap()));
+                }
+            }
+            // Mixed separator spelling inside the root still resolves inside.
+            let mixed = format!("{root_text}/ws1");
+            assert_eq!(
+                env.checked_workspace_dir(&handle(Path::new(&mixed)))
+                    .unwrap(),
+                resolve_canonical_path(&inside).unwrap()
+            );
+        }
     }
 }

@@ -31,7 +31,8 @@ pub mod hosted_search;
 mod math;
 mod python_filter;
 mod python_repl;
-/// 0.37.0: remote Skills over MCP (draft contract).
+/// 0.37.0: remote Skills over MCP (draft contract; enable `remote-skills`).
+#[cfg(feature = "remote-skills")]
 pub mod remote_skills;
 pub mod s3_write;
 pub mod saas;
@@ -69,11 +70,13 @@ pub use extended::{
 pub use hosted_search::HostedSearchTool;
 pub use math::{MathInput, MathOutput, SimpleMathTool};
 pub use python_repl::{PythonREPLInput, PythonREPLOutput, PythonREPLTool};
+#[cfg(feature = "remote-skills")]
 pub use remote_skills::{
     verify_script_environment, RemoteResourcePayload, RemoteSkill, RemoteSkillClient,
     RemoteSkillError, RemoteSkillManifest, RemoteSkillResource, RemoteSkillSource,
     RemoteSkillTransport, StatelessMcpSkillTransport, MAX_REMOTE_SKILL_BODY_BYTES,
-    MAX_REMOTE_SKILL_RESOURCES, MAX_REMOTE_SKILL_RESOURCE_BYTES, SKILLS_OVER_MCP_DRAFT_VERSION,
+    MAX_REMOTE_SKILL_MANIFEST_ENTRIES, MAX_REMOTE_SKILL_RESOURCES, MAX_REMOTE_SKILL_RESOURCE_BYTES,
+    MAX_REMOTE_SKILL_RESPONSE_BYTES, SKILLS_OVER_MCP_DRAFT_VERSION,
 };
 pub use s3_write::{
     gcs_upload_url, sign_v4, GcsPutInput, GcsPutTool, S3PutInput, S3PutTool, SigV4Request,

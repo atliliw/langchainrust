@@ -84,6 +84,12 @@ pub struct RolePolicy {
     pub fast_mode: bool,
     /// Whether provider prompt caching is requested.
     pub prompt_cache: bool,
+    /// Optional prompt-cache key (bucket identifier).
+    ///
+    /// OpenAI only emits `prompt_cache_key` when a key is configured; requesting
+    /// prompt caching for OpenAI without a key is a recorded fallback (or an
+    /// error when the option is required).
+    pub prompt_cache_key: Option<String>,
     /// Per-request output token cap.
     pub max_output_tokens: Option<u32>,
     /// Options that must be supported; unsupported ones fail the selection.
@@ -111,6 +117,7 @@ impl RolePolicy {
             reasoning_effort: None,
             fast_mode: false,
             prompt_cache: false,
+            prompt_cache_key: None,
             max_output_tokens: None,
             required_options: Vec::new(),
             required_capabilities: Vec::new(),
@@ -139,6 +146,13 @@ impl RolePolicy {
     /// Requests provider prompt caching.
     pub fn with_prompt_cache(mut self, prompt_cache: bool) -> Self {
         self.prompt_cache = prompt_cache;
+        self
+    }
+
+    /// Sets the prompt-cache bucket key (required for OpenAI to emit
+    /// `prompt_cache_key`).
+    pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(key.into());
         self
     }
 
@@ -310,6 +324,10 @@ pub struct RoleSelection {
     pub budget_usd: Option<f64>,
     /// Options the provider accepts and that will be sent.
     pub applied: AppliedOptions,
+    /// Prompt-cache key that will be sent with the accepted prompt cache
+    /// option, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
     /// Optional options that were requested but could not be applied.
     pub fallbacks: Vec<OptionFallback>,
     /// Billing basis recorded with this selection.
@@ -337,6 +355,9 @@ impl RoleSelection {
             "prompt_cache".to_string(),
             self.applied.prompt_cache.to_string(),
         );
+        if let Some(key) = &self.prompt_cache_key {
+            map.insert("prompt_cache_key".to_string(), key.clone());
+        }
         if let Some(max) = self.applied.max_output_tokens {
             map.insert("max_output_tokens".to_string(), max.to_string());
         }
@@ -392,6 +413,9 @@ pub enum RoleSelectionError {
     /// A required option was not actually requested by the policy.
     #[error("required option '{0}' was not requested by the role policy")]
     RequiredOptionNotRequested(String),
+    /// A requested option value is invalid (for example max_output_tokens = 0).
+    #[error("invalid value for request option: {0}")]
+    InvalidOptionValue(String),
     /// An apply helper was called with a selection resolved for another provider.
     #[error("selection provider '{selection_provider}' does not match target provider '{target_provider}'")]
     ProviderMismatch {
@@ -414,7 +438,18 @@ fn provider_supports_reasoning_effort(provider: &str) -> bool {
 fn provider_supports_prompt_cache(provider: &str) -> bool {
     matches!(
         normalize_provider(provider).as_str(),
-        "openai" | "anthropic" | "bedrock"
+        "openai" | "anthropic"
+    )
+}
+
+/// Providers whose framework apply helper actually writes `max_output_tokens`.
+fn provider_supports_max_output(provider: &str) -> bool {
+    // Only providers with a real framework apply helper and request mapping may
+    // report `max_output_tokens` as accepted. Other providers get an explicit
+    // fallback instead of claiming an option the framework cannot apply.
+    matches!(
+        normalize_provider(provider).as_str(),
+        "openai" | "anthropic"
     )
 }
 
@@ -456,6 +491,11 @@ pub fn select_role_model_with_registry(
             policy.budget_usd.unwrap_or_default(),
         ));
     }
+    if policy.max_output_tokens == Some(0) {
+        return Err(RoleSelectionError::InvalidOptionValue(
+            "max_output_tokens must be greater than 0".to_string(),
+        ));
+    }
     let normalized = normalize_provider(&policy.provider);
     let check = registry.check(&normalized, &policy.model, &policy.required_capabilities);
     if let Some(missing) = check.missing.first() {
@@ -484,12 +524,17 @@ pub fn select_role_model_with_registry(
         }
     }
 
+    let provider_is_openai = normalize_provider(&policy.provider) == "openai";
     let supports_reasoning =
         declared && capabilities.reasoning && provider_supports_reasoning_effort(&policy.provider);
-    let supports_prompt_cache =
-        declared && capabilities.prompt_cache && provider_supports_prompt_cache(&policy.provider);
+    // OpenAI only sends `prompt_cache_key` when a key is configured; a keyless
+    // `PromptCache` is a no-op there, so the option is only accepted with a key.
+    let supports_prompt_cache = declared
+        && capabilities.prompt_cache
+        && provider_supports_prompt_cache(&policy.provider)
+        && (!provider_is_openai || policy.prompt_cache_key.is_some());
     let supports_fast_mode = declared && provider_supports_fast_mode(&policy.provider);
-    let supports_max_output = declared;
+    let supports_max_output = declared && provider_supports_max_output(&policy.provider);
 
     let mut applied = AppliedOptions {
         reasoning_effort: None,
@@ -591,9 +636,14 @@ pub fn select_role_model_with_registry(
             "provider '{}' does not declare the prompt_cache capability; prompt_cache is not supported",
             policy.provider
         )
-    } else {
+    } else if !provider_supports_prompt_cache(&policy.provider) {
         format!(
             "provider '{}' has no request mapping implemented for prompt_cache",
+            policy.provider
+        )
+    } else {
+        format!(
+            "provider '{}' only sends prompt_cache_key when a prompt_cache_key is configured; prompt_cache is a no-op without a key",
             policy.provider
         )
     };
@@ -605,15 +655,24 @@ pub fn select_role_model_with_registry(
         "off".to_string(),
         prompt_cache_reason,
     )?;
+    let mut prompt_cache_key = None;
     if policy.prompt_cache && supports_prompt_cache {
         applied.prompt_cache = true;
+        prompt_cache_key = policy.prompt_cache_key.clone();
     }
 
     let max_requested = policy.max_output_tokens.is_some();
-    let max_reason = format!(
-        "provider '{}' has no declared capability contract; max_output_tokens is not supported",
-        policy.provider
-    );
+    let max_reason = if !declared {
+        format!(
+            "provider '{}' has no declared capability contract; max_output_tokens is not supported",
+            policy.provider
+        )
+    } else {
+        format!(
+            "provider '{}' has no framework apply mapping for max_output_tokens",
+            policy.provider
+        )
+    };
     handle(
         RequestOption::MaxOutputTokens,
         max_requested,
@@ -634,6 +693,7 @@ pub fn select_role_model_with_registry(
         model: policy.model.clone(),
         budget_usd: policy.budget_usd,
         applied,
+        prompt_cache_key,
         fallbacks,
         billing: billing.clone(),
     })
@@ -643,8 +703,11 @@ pub fn select_role_model_with_registry(
 ///
 /// Only `applied` values are applied; fallbacks are not injected. The
 /// selection's provider must normalize to `openai`. Existing, stricter host
-/// configuration is preserved: an existing `reasoning_effort`/`prompt_cache`
-/// is kept, and `max_tokens` takes the smaller cap.
+/// configuration is preserved: an existing `reasoning_effort` is kept,
+/// `max_tokens` takes the smaller cap, and an existing `prompt_cache` keeps its
+/// TTL/breakpoint settings while receiving the selection's
+/// `prompt_cache_key` (a keyless host `PromptCache` would be a no-op for
+/// OpenAI even though the selection reports prompt caching as applied).
 pub fn apply_to_openai_config(
     selection: &RoleSelection,
     config: &mut crate::openai::OpenAIConfig,
@@ -668,8 +731,17 @@ pub fn apply_to_openai_config(
                 .map_or(requested, |existing| existing.min(requested)),
         );
     }
-    if selection.applied.prompt_cache && config.prompt_cache.is_none() {
-        config.prompt_cache = Some(lc_core::PromptCache::new());
+    if selection.applied.prompt_cache {
+        if let Some(key) = &selection.prompt_cache_key {
+            // Preserve any host-provided PromptCache settings (TTL, last-message
+            // breakpoint) while ensuring the applied key is actually present:
+            // a keyless host PromptCache would make the OpenAI request a no-op
+            // even though the selection reports prompt_cache as applied.
+            config.prompt_cache = Some(match config.prompt_cache.take() {
+                Some(existing) => existing.with_key(key.clone()),
+                None => lc_core::PromptCache::new().with_key(key.clone()),
+            });
+        }
     }
     Ok(())
 }
@@ -689,12 +761,16 @@ pub fn apply_to_anthropic_config(
         });
     }
     if let Some(max) = selection.applied.max_output_tokens {
-        let requested = max as usize;
-        config.max_tokens = config.max_tokens.min(requested).max(1);
+        config.apply_role_max_tokens(max as usize);
     }
     if selection.applied.prompt_cache {
-        config.prompt_caching = true;
-        if config.prompt_cache.is_none() {
+        // Preserve any explicit host cache decision (including an explicit
+        // disable via `with_prompt_caching(false)`) and existing custom cache.
+        if !config.prompt_caching_explicit
+            && config.prompt_cache.is_none()
+            && config.prompt_cache_ttl.is_none()
+        {
+            config.prompt_caching = true;
             config.prompt_cache = Some(lc_core::PromptCache::new());
         }
     }
@@ -716,6 +792,7 @@ mod tests {
             .with_reasoning_effort(ReasoningEffort::High)
             .with_fast_mode(true)
             .with_prompt_cache(true)
+            .with_prompt_cache_key("role-cache-key")
             .with_max_output_tokens(2048)
             .require_options(&[
                 RequestOption::ReasoningEffort,
@@ -730,6 +807,10 @@ mod tests {
         );
         assert!(!selection.applied.fast_mode);
         assert!(selection.applied.prompt_cache);
+        assert_eq!(
+            selection.prompt_cache_key.as_deref(),
+            Some("role-cache-key")
+        );
         assert_eq!(selection.applied.max_output_tokens, Some(2048));
         // Fast mode has no request mapping and is an explicit optional fallback.
         assert_eq!(selection.fallbacks.len(), 1);
@@ -762,13 +843,17 @@ mod tests {
             .with_reasoning_effort(ReasoningEffort::Medium)
             .with_fast_mode(true)
             .with_prompt_cache(true)
+            .with_prompt_cache_key("openai-key")
             .with_max_output_tokens(1024);
         let selection = select_role_model(&openai_policy, &known_billing()).unwrap();
         let mut openai = crate::openai::OpenAIConfig::new("k");
         apply_to_openai_config(&selection, &mut openai).unwrap();
         assert_eq!(openai.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(openai.max_tokens, Some(1024));
-        assert!(openai.prompt_cache.is_some());
+        assert_eq!(
+            openai.prompt_cache.as_ref().and_then(|cache| cache.key()),
+            Some("openai-key")
+        );
 
         let anthropic_policy = RolePolicy::new("judge", "anthropic", "claude-sonnet")
             .with_reasoning_effort(ReasoningEffort::High)
@@ -816,6 +901,71 @@ mod tests {
         assert_eq!(fast.requested, "on");
         assert_eq!(fast.applied, "off");
         assert!(selection.to_config_map().contains_key("fallback.fast_mode"));
+    }
+
+    #[test]
+    fn openai_prompt_cache_without_key_is_an_explicit_fallback_or_error() {
+        let optional = RolePolicy::new("executor", "openai", "gpt-5").with_prompt_cache(true);
+        let selection = select_role_model(&optional, &known_billing()).unwrap();
+        assert!(!selection.applied.prompt_cache);
+        assert!(selection.prompt_cache_key.is_none());
+        let fallback = selection
+            .fallbacks
+            .iter()
+            .find(|fallback| fallback.option == RequestOption::PromptCache)
+            .expect("missing-key fallback must be recorded");
+        assert_eq!(fallback.requested, "on");
+        assert_eq!(fallback.applied, "off");
+        assert!(fallback.reason.contains("prompt_cache_key"));
+
+        let mut config = crate::openai::OpenAIConfig::new("k");
+        apply_to_openai_config(&selection, &mut config).unwrap();
+        assert!(config.prompt_cache.is_none());
+
+        let required = RolePolicy::new("executor", "openai", "gpt-5")
+            .with_prompt_cache(true)
+            .require_options(&[RequestOption::PromptCache]);
+        let error = select_role_model(&required, &known_billing()).unwrap_err();
+        assert!(matches!(
+            error,
+            RoleSelectionError::UnsupportedRequiredOption { .. }
+        ));
+    }
+
+    #[test]
+    fn apply_to_openai_config_adds_key_to_existing_keyless_prompt_cache() {
+        let policy = RolePolicy::new("executor", "openai", "gpt-5")
+            .with_prompt_cache(true)
+            .with_prompt_cache_key("role-cache-key");
+        let selection = select_role_model(&policy, &known_billing()).unwrap();
+        assert!(selection.applied.prompt_cache);
+        assert_eq!(
+            selection.prompt_cache_key.as_deref(),
+            Some("role-cache-key")
+        );
+
+        // Host already supplied a keyless PromptCache: the applied selection
+        // must not leave OpenAI with a no-op cache request.
+        let mut config = crate::openai::OpenAIConfig::new("k");
+        config.prompt_cache = Some(
+            lc_core::PromptCache::new()
+                .with_ttl("1h")
+                .with_last_message_breakpoint(true),
+        );
+        apply_to_openai_config(&selection, &mut config).unwrap();
+        let cache = config.prompt_cache.expect("prompt cache must stay set");
+        assert_eq!(cache.key(), Some("role-cache-key"));
+        assert_eq!(cache.ttl(), Some("1h"), "host settings must be preserved");
+        assert!(cache.caches_last_message());
+
+        // An existing host key is replaced by the applied role key.
+        let mut config = crate::openai::OpenAIConfig::new("k");
+        config.prompt_cache = Some(lc_core::PromptCache::new().with_key("host-key"));
+        apply_to_openai_config(&selection, &mut config).unwrap();
+        assert_eq!(
+            config.prompt_cache.as_ref().and_then(|cache| cache.key()),
+            Some("role-cache-key")
+        );
     }
 
     #[test]
@@ -881,6 +1031,7 @@ mod tests {
             let policy = RolePolicy::new("executor", alias, "gpt-5")
                 .with_reasoning_effort(ReasoningEffort::High)
                 .with_prompt_cache(true)
+                .with_prompt_cache_key("alias-key")
                 .require_capabilities(&[Capability::Tools]);
             let selection = select_role_model(&policy, &known_billing()).unwrap();
             assert_eq!(
@@ -890,6 +1041,12 @@ mod tests {
             assert!(selection.applied.prompt_cache);
             assert!(selection.fallbacks.is_empty());
         }
+        for alias in ["Anthropic", " anthropic "] {
+            let policy =
+                RolePolicy::new("executor", alias, "claude-sonnet").with_max_output_tokens(128);
+            let selection = select_role_model(&policy, &known_billing()).unwrap();
+            assert_eq!(selection.applied.max_output_tokens, Some(128));
+        }
         for alias in [
             "azure-openai",
             "llama.cpp",
@@ -898,7 +1055,11 @@ mod tests {
         ] {
             let policy = RolePolicy::new("executor", alias, "m").with_max_output_tokens(128);
             let selection = select_role_model(&policy, &known_billing()).unwrap();
-            assert_eq!(selection.applied.max_output_tokens, Some(128));
+            assert_eq!(selection.applied.max_output_tokens, None);
+            assert!(selection.fallbacks.iter().any(|fallback| {
+                fallback.option == RequestOption::MaxOutputTokens
+                    && fallback.reason.contains("no framework apply mapping")
+            }));
         }
         let llama = RolePolicy::new("executor", "llama.cpp", "local")
             .with_reasoning_effort(ReasoningEffort::Low);
@@ -1028,5 +1189,119 @@ mod tests {
         let billing = BillingBasis::catalog("USD", "v1", f64::MAX, f64::MAX, None);
         assert!(billing.is_known());
         assert_eq!(billing.estimate_cost(u64::MAX, u64::MAX, u64::MAX), None);
+    }
+
+    #[test]
+    fn max_output_tokens_zero_is_rejected_and_anthropic_default_cap_is_not_swallowed() {
+        let zero = RolePolicy::new("executor", "openai", "gpt-5").with_max_output_tokens(0);
+        assert!(matches!(
+            select_role_model(&zero, &known_billing()),
+            Err(RoleSelectionError::InvalidOptionValue(_))
+        ));
+
+        // Anthropic default 1024 is a placeholder: a role asking for 2048 gets 2048.
+        let policy =
+            RolePolicy::new("executor", "anthropic", "claude-sonnet").with_max_output_tokens(2048);
+        let selection = select_role_model(&policy, &known_billing()).unwrap();
+        assert_eq!(selection.applied.max_output_tokens, Some(2048));
+        let mut config = crate::providers::AnthropicConfig::new("k");
+        assert_eq!(config.max_tokens, 4096);
+        apply_to_anthropic_config(&selection, &mut config).unwrap();
+        assert_eq!(config.max_tokens, 2048);
+
+        // Explicit host cap below the default stays stricter.
+        let mut stricter = crate::providers::AnthropicConfig::new("k").with_max_tokens(512);
+        apply_to_anthropic_config(&selection, &mut stricter).unwrap();
+        assert_eq!(stricter.max_tokens, 512);
+
+        // Existing custom prompt-cache config is preserved.
+        let cache_policy =
+            RolePolicy::new("executor", "anthropic", "claude-sonnet").with_prompt_cache(true);
+        let selection = select_role_model(&cache_policy, &known_billing()).unwrap();
+        let mut custom = crate::providers::AnthropicConfig::new("k");
+        custom.prompt_cache = Some(lc_core::PromptCache::new().with_key("custom-key"));
+        custom.prompt_caching = false;
+        apply_to_anthropic_config(&selection, &mut custom).unwrap();
+        assert_eq!(
+            custom.prompt_cache.as_ref().and_then(|cache| cache.key()),
+            Some("custom-key")
+        );
+        assert!(!custom.prompt_caching);
+    }
+
+    #[test]
+    fn anthropic_explicit_prompt_cache_disable_and_explicit_4096_cap_are_preserved() {
+        let cache_policy =
+            RolePolicy::new("executor", "anthropic", "claude-sonnet").with_prompt_cache(true);
+        let selection = select_role_model(&cache_policy, &known_billing()).unwrap();
+        let mut explicitly_disabled =
+            crate::providers::AnthropicConfig::new("k").with_prompt_caching(false);
+        apply_to_anthropic_config(&selection, &mut explicitly_disabled).unwrap();
+        assert!(!explicitly_disabled.prompt_caching);
+        assert!(explicitly_disabled.prompt_cache.is_none());
+
+        let max_policy =
+            RolePolicy::new("executor", "anthropic", "claude-sonnet").with_max_output_tokens(8192);
+        let selection = select_role_model(&max_policy, &known_billing()).unwrap();
+        let mut explicit_cap = crate::providers::AnthropicConfig::new("k").with_max_tokens(4096);
+        apply_to_anthropic_config(&selection, &mut explicit_cap).unwrap();
+        assert_eq!(
+            explicit_cap.max_tokens, 4096,
+            "explicit host 4096 cap must not be treated as the placeholder default"
+        );
+        let mut placeholder = crate::providers::AnthropicConfig::new("k");
+        apply_to_anthropic_config(&selection, &mut placeholder).unwrap();
+        assert_eq!(placeholder.max_tokens, 8192);
+    }
+
+    #[test]
+    fn bedrock_prompt_cache_and_unmapped_max_output_report_fallbacks() {
+        let bedrock =
+            RolePolicy::new("judge", "bedrock", "anthropic.claude").with_prompt_cache(true);
+        let selection = select_role_model(&bedrock, &known_billing()).unwrap();
+        assert!(selection.fallbacks.iter().any(|fallback| {
+            fallback.option == RequestOption::PromptCache
+                && fallback
+                    .reason
+                    .contains("does not declare the prompt_cache capability")
+        }));
+
+        let unknown = RolePolicy::new("judge", "unknown-provider", "m").with_max_output_tokens(512);
+        let selection = select_role_model(&unknown, &known_billing()).unwrap();
+        assert!(selection.applied.max_output_tokens.is_none());
+        assert!(selection.fallbacks.iter().any(|fallback| {
+            fallback.option == RequestOption::MaxOutputTokens
+                && fallback.reason.contains("no declared capability contract")
+        }));
+    }
+    #[test]
+    fn anthropic_cross_role_max_tokens_preserves_host_cap_across_reapply() {
+        let policy = |role: &str, max: u32| {
+            RolePolicy::new(role, "anthropic", "claude-sonnet").with_max_output_tokens(max)
+        };
+        let mut config = crate::providers::AnthropicConfig::new("k").with_max_tokens(8192);
+        let role_a = select_role_model(&policy("a", 2048), &known_billing()).unwrap();
+        apply_to_anthropic_config(&role_a, &mut config).unwrap();
+        assert_eq!(config.max_tokens, 2048);
+        assert!(config.max_tokens_role_applied);
+
+        // Role B may widen beyond role A's tighter cap, up to the host cap.
+        let role_b = select_role_model(&policy("b", 4096), &known_billing()).unwrap();
+        apply_to_anthropic_config(&role_b, &mut config).unwrap();
+        assert_eq!(config.max_tokens, 4096);
+
+        // Role C cannot exceed the explicit host cap.
+        let role_c = select_role_model(&policy("c", 20000), &known_billing()).unwrap();
+        apply_to_anthropic_config(&role_c, &mut config).unwrap();
+        assert_eq!(config.max_tokens, 8192);
+
+        // Default placeholder is not a host cap: roles may adjust freely.
+        let mut defaulted = crate::providers::AnthropicConfig::new("k");
+        let tight = select_role_model(&policy("a", 1024), &known_billing()).unwrap();
+        apply_to_anthropic_config(&tight, &mut defaulted).unwrap();
+        assert_eq!(defaulted.max_tokens, 1024);
+        let wide = select_role_model(&policy("b", 4096), &known_billing()).unwrap();
+        apply_to_anthropic_config(&wide, &mut defaulted).unwrap();
+        assert_eq!(defaulted.max_tokens, 4096);
     }
 }

@@ -7608,7 +7608,7 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   host proxy header; the default ignores client-supplied `x-run-actor`).
   File-backed approval/operation/MCP-task stores use OS advisory locks for
   cross-process CAS instead of age-based lock stealing.
-- **Identity, ownership & cross-instance claims (decisions #1/#7)**: trusted
+- **Identity, ownership & cross-instance claims (decisions #1/#7)**: the facade alias `langchainrust::AuthPrincipal` re-exports `lc_core::Principal` (`langchainrust::Principal` remains the A2A legacy type when `a2a` is enabled). trusted
   authentication maps to `lc_core::Principal`; creating a run persists
   `RunOwnership`. `with_multi_tenant` enforces ownership (403/404) on every
   run/trace/report/input/control/event route; legacy ownerless runs stay
@@ -7642,9 +7642,37 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   `GovernedExecutorConfig` / `RuntimeToolGovernor` to an `AgentExecutor`;
   `ApprovalHandler` still collects decisions while policy and dynamic approvals
   are checked before tool dispatch on invoke, stream, recovery and child agents;
-  recovery without a policy/credential resolver pauses. `CredentialResolver`
-  resolves OpenAI/Anthropic provider secrets at HTTP send time and secrets never
+  recovery without a policy/credential resolver pauses. Governance is
+  **fail-closed**: unclassified tools are denied unless the host declares an
+  explicit `ToolGovernanceRule` (General/FileSystem/Network/Script/SelfModify)
+  or opts into `with_allow_unclassified(true)`; FileSystem rules recursively
+  inspect nested/aliased path fields and deny when no path is found;
+  `server_executed` tools require `with_allow_server_executed(true)` (local
+  checks cannot undo provider-side effects); a configured `PrincipalResolver`
+  returning `None` is fail-closed. `CredentialResolver` resolves provider
+  secrets at HTTP send time for OpenAI chat/Responses/Assistant,
+  OpenAI-compatible, DeepSeek, Mistral, Moonshot, Qwen, Zhipu, Azure, Gemini
+  and Cohere (other providers are explicitly unsupported) and secrets never
   enter prompts, tool arguments or persisted records.
+- **0.37 migration notes**: `ClaimStore::complete/release` take a claim token
+  and add `renew/prune_completed`; `McpTaskCoordinator::{refresh,submit_input,
+  cancel,get}` take a `service` parameter; `EvidenceReportStore::{save_scoped,
+  load_scoped}` fall back to legacy unscoped `save/load` only for the legacy
+  empty scope and return `Unsupported` for any non-empty scope unless the store
+  implements scoped methods; `FileEvidenceReportStore` scoped files use a
+  `{scope, report}` envelope and a `SHA-256(scope)` file-name component while
+  legacy raw report JSON stays readable (the temporary scoped format from
+  `f5a11d4` was never released; 0.37.0 is unreleased, so no migration is
+  needed); `RemoteOperationStore::replace_if_owner` defaults to `Unsupported`
+  (custom stores must implement it); `TaskProvider` keeps the
+  legacy `get_task/cancel_task/update_task_input` signatures and adds
+  context-aware `*_with_context` defaults so 0.36 providers keep compiling; a
+  request carrying an authenticated principal/tenant requires the provider to
+  declare `supports_tenant_context()` (and override the context variants),
+  otherwise the server returns an explicit error instead of falling back to the
+  legacy path — legacy single-tenant calls without a principal keep working.
+  Public provider configs gained optional `credential_resolver`/explicit-limit
+  fields — use `..Default::default()` or builders.
 - **Evidence reports (F05)**: execution, tool and business checks are reported
   separately (`ExecutionState`, `CheckStatus`, `EvidenceConclusion`); tool
   errors, old versions, verifier exceptions and missing required checks are
@@ -7662,10 +7690,20 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   Completed tasks persist artifacts for `tasks/get`/resubscribe; authenticated
   identities map to `Principal` with tenant/owner isolation and admin owner
   migration; `negotiate_for_tenant`, sendSubscribe contextId echo and
-  AuthRequired mapping are covered.
-- **Skills (F08, local)**: `SKILL.md` SHA-256 content digest, declared
-  permissions and explicit execution approval (scripts require isolation; path
-  escapes rejected). Remote Skills over MCP is not implemented yet.
+  AuthRequired mapping are covered; A2A v1 `params.message` nested
+  `messageId`/`taskId`/`contextId` fields are honored as fallbacks for
+  idempotent retries, continuation and context routing.
+- **Skills (F08)**: local full-bundle SHA-256 manifests (SKILL.md plus
+  auxiliary files), strict permissions, re-verification on authorization and
+  path/symlink confinement. Remote Skills over MCP implements draft
+  `sep-2640-2026-07-28-beta`: `skills/list`, `skills/get`, controlled
+  `resources/read`, source/version/digest/permissions and legacy text
+  compatibility; scripts run only in isolated execution environments. Remote
+  Skills live behind the opt-in `lc-tools` feature `remote-skills` (forwarded
+  by the facade `mcp` feature); the default build does not pull the `lc-mcp`
+  dependency stack. MCP `resources/list`/`resources/read` also receive the
+  authenticated principal/tenant context so multi-tenant resource providers can
+  enforce the same isolation as `skills/list|get`.
 - **Replaceable execution environments (F09)**:
   `lc_tools::execution_env::{ExecutionEnvironment, LocalExecutionEnvironment,
   RemoteExecutionEnvironment, EnvironmentManager}` with session records stored
@@ -7693,13 +7731,20 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   provider mapping and is always an explicit fallback/error) and the billing
   basis; `apply_to_openai_config` / `apply_to_anthropic_config` apply only the
   accepted options to provider configs.
+  `SplitReliabilityRunner::run_with_partial` preserves the completed exploration
+  report when the regression split fails (`SplitReliabilityError`). OpenAI
+  prompt caching is reported as applied only when `RolePolicy::with_prompt_cache_key`
+  provides a key (otherwise an explicit fallback or required-option error);
+  Anthropic tracks `max_tokens_host_limit`/`max_tokens_explicit` (direct 500
+  retained, default 4096 raisable, explicit direct 4096 via `with_max_tokens(4096)`).
+
 - **Collaboration template (F12, feature `collaboration`)**: optional
   planner/executor/evaluator loop with atomic versioned file handoffs
   (`FileHandoffStore`), host-tightened plans, SHA-256 artifact digests,
   independent artifact evaluation,
   rework/budget/tool-policy stops, known-value budget checks despite unknown
   steps, and `compare_with_single` with consistent usage accounting for
-  quality/time/cost. Runnable
+  quality/time/cost. Tool-policy checks rely on `ExecutionOutcome.tool_calls` self-reporting; hosts must enforce policy at dispatch (the example demonstrates this boundary). Runnable
   example: `cargo run -p langchainrust --features collaboration --example collaboration_template`.
 
 Keyless walkthrough (simulated results, no provider key):
@@ -7729,8 +7774,10 @@ Optional real-model demo (separate metrics; skipped cleanly without a provider):
 
 ```bash
 # Set OPENAI_API_KEY (or another provider variable); optional budget/prices:
-# LC_DEMO_MAX_TOKENS=2000 LC_DEMO_INPUT_PRICE_PER_M=... LC_DEMO_OUTPUT_PRICE_PER_M=...
+# LC_DEMO_MAX_CALLS=1 LC_DEMO_MAX_TOKENS=2000 LC_DEMO_REQUEST_MAX_TOKENS=256 LC_DEMO_TIMEOUT_MS=30000
+# plus optional LC_DEMO_INPUT_PRICE_PER_M / LC_DEMO_OUTPUT_PRICE_PER_M
 cargo run -p lc-runtime --example long_task_real_model
+# Calls are counted per attempted call; missing provider token usage fails the token-budget check explicitly.
 ```
 
 Real-model demos are optional and reported separately: provide your own
@@ -7740,7 +7787,9 @@ authoritative. Mock example metrics must not be compared with real-model runs.
 - **Known limits/scope**: F03 remote operations remain exposed through public
   APIs/host adapters rather than every AgentExecutor path; F04 requires the
   host to attach `GovernedExecutorConfig` explicitly (off by default for
-  compatibility) and provider credential resolution covers OpenAI/Anthropic;
+  compatibility; unclassified tools are fail-closed) and provider credential
+  resolution covers OpenAI/Responses/Assistant/OpenAI-compatible/DeepSeek/
+  Mistral/Moonshot/Qwen/Zhipu/Azure/Gemini/Cohere;
   F02 external side effects still rely on remote idempotency/verification
   contracts; the F07 official SDK interop test runs only on the 1.100.0
   toolchain; F09 provides an HTTP remote environment adapter contract; F11 fast

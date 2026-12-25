@@ -2801,7 +2801,14 @@ impl AgentExecutor {
                         .map_err(|e| AgentError::Resume(e.to_string()))?;
                 }
                 let (observation, executed) = match self
-                    .execute_tool_inner(&action, &root_run, None, Some(decision))
+                    .execute_tool_inner(
+                        &action,
+                        &root_run,
+                        None,
+                        Some(decision),
+                        pending.iteration,
+                        0,
+                    )
                     .await
                 {
                     Ok(result) => result,

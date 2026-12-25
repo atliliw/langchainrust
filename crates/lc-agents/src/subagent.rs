@@ -45,8 +45,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::executor::{AgentError, AgentExecutor};
+use crate::governance::ToolGovernor;
 use crate::orchestrator::RunContext;
 use lc_core::decision::{content_hash, DecisionEvent, DecisionKind};
+use lc_core::identity::Principal;
 use lc_core::tools::{BaseTool, ToolError};
 
 /// Configuration for one subagent tool.
@@ -151,6 +153,10 @@ pub struct SubagentTool {
     /// Parent workspace used to prove that an "isolated" child is not the
     /// parent directory or a sibling's directory.
     parent_workspace: Option<std::path::PathBuf>,
+    /// Optional parent tool governor inherited by child executors without one.
+    tool_governor: Option<Arc<dyn ToolGovernor>>,
+    /// Optional parent governance principal inherited by child executors.
+    governance_principal: Option<Principal>,
 }
 
 /// Process-wide workspace reservations.
@@ -188,6 +194,8 @@ impl SubagentTool {
             run_context: None,
             durable_parent: None,
             parent_workspace: None,
+            tool_governor: None,
+            governance_principal: None,
         }
     }
 
@@ -227,6 +235,75 @@ impl SubagentTool {
     /// Returns the configured depth cap.
     pub fn max_depth(&self) -> usize {
         self.config.max_depth
+    }
+
+    /// Sets a parent tool governor inherited by child executors. When the tool
+    /// runs inside a governed parent executor the governor/principal are
+    /// inherited automatically via the task-local governance context. If the
+    /// factory already attached a child governor, the parent and child
+    /// governors are combined (both must allow — effective policy intersection),
+    /// so the parent policy cannot be bypassed by a child-specific governor.
+    pub fn with_tool_governor(mut self, governor: Arc<dyn ToolGovernor>) -> Self {
+        self.tool_governor = Some(governor);
+        self
+    }
+
+    /// Sets the authenticated principal inherited by child executors.
+    pub fn with_governance_principal(mut self, principal: Principal) -> Self {
+        self.governance_principal = Some(principal);
+        self
+    }
+
+    /// Sets both parent governor and principal for child inheritance.
+    pub fn with_governance(
+        mut self,
+        governor: Arc<dyn ToolGovernor>,
+        principal: Option<Principal>,
+    ) -> Self {
+        self.tool_governor = Some(governor);
+        if principal.is_some() {
+            self.governance_principal = principal;
+        }
+        self
+    }
+
+    fn inherit_governance(&self, child: Arc<AgentExecutor>) -> Arc<AgentExecutor> {
+        let inherited = crate::governance::current_tool_governance();
+        let parent_governor = self
+            .tool_governor
+            .clone()
+            .or_else(|| inherited.as_ref().map(|(governor, _)| Arc::clone(governor)));
+        let parent_principal = self
+            .governance_principal
+            .clone()
+            .or_else(|| inherited.and_then(|(_, principal)| principal));
+        let combined_governor = match (parent_governor, child.tool_governor.clone()) {
+            (Some(parent), Some(child_gov)) => Some(if Arc::ptr_eq(&parent, &child_gov) {
+                // Same governor inherited twice: do not double-check.
+                child_gov
+            } else {
+                crate::governance::combine_tool_governors(parent, child_gov)
+            }),
+            (Some(parent), None) => Some(parent),
+            (None, _) => None,
+        };
+        let attach_governor = combined_governor.is_some()
+            && !matches!(
+                (&combined_governor, &child.tool_governor),
+                (Some(new), Some(old)) if Arc::ptr_eq(new, old)
+            );
+        let attach_principal = child.governance_principal.is_none() && parent_principal.is_some();
+        if !attach_governor && !attach_principal {
+            return child;
+        }
+        let mut copy = (*child).clone_for_task();
+        if attach_governor {
+            copy.tool_governor = combined_governor;
+        }
+        if attach_principal {
+            copy.governance_principal = parent_principal;
+        }
+        Arc::new(copy)
     }
 }
 
@@ -450,7 +527,7 @@ impl SubagentTool {
         // A fresh executor is built per call: no parent messages, no shared
         // scratchpad. The child only sees `task`.
         let child = match (self.factory)(self.depth + 1) {
-            Ok(child) => child,
+            Ok(child) => self.inherit_governance(child),
             Err(error) => {
                 if let (Some(parent), Some(child)) = (&self.durable_parent, &durable_child) {
                     if let Err(error) = parent
@@ -1308,5 +1385,133 @@ mod tests {
         let tool = SubagentTool::new(SubagentConfig::default(), factory);
         tool.run(json!({"task": "x"}).to_string()).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![1]);
+    }
+    struct AllowGovernor;
+
+    #[async_trait]
+    impl ToolGovernor for AllowGovernor {
+        async fn authorize(
+            &self,
+            _request: &crate::governance::ToolGovernanceRequest,
+        ) -> Result<crate::governance::ToolGovernanceDecision, String> {
+            Ok(crate::governance::ToolGovernanceDecision::Allow)
+        }
+    }
+
+    #[test]
+    fn subagent_inherits_parent_governance_and_preserves_child_governor() {
+        let factory: SubagentFactory =
+            Arc::new(|_| Ok(Arc::new(AgentExecutor::new(Arc::new(EchoAgent), vec![]))));
+        let parent_gov: Arc<dyn ToolGovernor> = Arc::new(AllowGovernor);
+        let tool = SubagentTool::new(SubagentConfig::default(), Arc::clone(&factory))
+            .with_tool_governor(Arc::clone(&parent_gov))
+            .with_governance_principal(Principal::new("tenant-a", "alice"));
+        let child = AgentExecutor::new(Arc::new(EchoAgent), vec![]);
+        let inherited = tool.inherit_governance(Arc::new(child));
+        assert!(inherited.tool_governor.is_some());
+        assert_eq!(
+            inherited
+                .governance_principal
+                .as_ref()
+                .map(|p| p.subject.as_str()),
+            Some("alice")
+        );
+
+        // An explicitly attached child governor (e.g. narrowed via
+        // attach_child) is preserved, while a missing principal is inherited.
+        let mut child_exec = AgentExecutor::new(Arc::new(EchoAgent), vec![]);
+        child_exec.tool_governor = Some(parent_gov);
+        let inherited = tool.inherit_governance(Arc::new(child_exec));
+        assert!(inherited.tool_governor.is_some());
+        assert_eq!(
+            inherited
+                .governance_principal
+                .as_ref()
+                .map(|p| p.subject.as_str()),
+            Some("alice")
+        );
+    }
+    struct DenyGovernor;
+
+    #[async_trait]
+    impl ToolGovernor for DenyGovernor {
+        async fn authorize(
+            &self,
+            _request: &crate::governance::ToolGovernanceRequest,
+        ) -> Result<crate::governance::ToolGovernanceDecision, String> {
+            Ok(crate::governance::ToolGovernanceDecision::Deny {
+                reason: "denied by test".to_string(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_and_child_governors_intersect() {
+        let request = crate::governance::ToolGovernanceRequest {
+            run_id: "run-1".to_string(),
+            tool: "write".to_string(),
+            tool_call_id: "call-1".to_string(),
+            arguments: serde_json::json!({}),
+            resuming: false,
+            principal: None,
+            operation_id: None,
+            iteration: 0,
+            action_index: 0,
+        };
+        let factory: SubagentFactory =
+            Arc::new(|_| Ok(Arc::new(AgentExecutor::new(Arc::new(EchoAgent), vec![]))));
+        let allow: Arc<dyn ToolGovernor> = Arc::new(AllowGovernor);
+        let deny: Arc<dyn ToolGovernor> = Arc::new(DenyGovernor);
+
+        // Parent deny + child allow => deny.
+        let tool = SubagentTool::new(SubagentConfig::default(), factory.clone())
+            .with_tool_governor(Arc::clone(&deny));
+        let mut child = AgentExecutor::new(Arc::new(EchoAgent), vec![]);
+        child.tool_governor = Some(Arc::clone(&allow));
+        let inherited = tool.inherit_governance(Arc::new(child));
+        let decision = inherited
+            .tool_governor
+            .as_ref()
+            .unwrap()
+            .authorize(&request)
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision,
+            crate::governance::ToolGovernanceDecision::Deny { .. }
+        ));
+
+        // Parent allow + child deny => deny (child policy still applies).
+        let tool = SubagentTool::new(SubagentConfig::default(), factory.clone())
+            .with_tool_governor(Arc::clone(&allow));
+        let mut child = AgentExecutor::new(Arc::new(EchoAgent), vec![]);
+        child.tool_governor = Some(Arc::clone(&deny));
+        let inherited = tool.inherit_governance(Arc::new(child));
+        let decision = inherited
+            .tool_governor
+            .as_ref()
+            .unwrap()
+            .authorize(&request)
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision,
+            crate::governance::ToolGovernanceDecision::Deny { .. }
+        ));
+
+        // Parent allow + child allow => allow.
+        let tool = SubagentTool::new(SubagentConfig::default(), factory)
+            .with_tool_governor(Arc::clone(&allow));
+        let mut child = AgentExecutor::new(Arc::new(EchoAgent), vec![]);
+        child.tool_governor = Some(Arc::clone(&allow));
+        let inherited = tool.inherit_governance(Arc::new(child));
+        let decision = inherited
+            .tool_governor
+            .as_ref()
+            .unwrap()
+            .authorize(&request)
+            .await
+            .unwrap();
+        assert_eq!(decision, crate::governance::ToolGovernanceDecision::Allow);
     }
 }

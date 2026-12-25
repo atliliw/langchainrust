@@ -11,12 +11,23 @@
 //!   resource, answers the pending input, confirms the pending approval, and
 //!   verifies duplicate/stale/unauthorized rejections.
 //!
-//! Draft / support boundary: this is an MCP Apps-style resource UI over the
+//! Draft / support boundary: this is a scoped MCP Apps-style resource UI over
+//! newline-delimited stdio JSON-RPC using MCP protocol version `2024-11-05`
+//! (the version advertised in `initialize` and sent by the host) with the
 //! standard `resources/list`, `resources/read`, `tools/list`, `tools/call`
-//! methods. It does not implement a host-specific JavaScript bridge, CSP
-//! sandboxing or postMessage protocol; a real MCP Apps host must render the
-//! `ui://` HTML resource and route form actions back through `trace_action`.
-//! The HTTP page and text entry remain available in `mcp_apps_trace`.
+//! methods. The newer `2026-07-28` stateless HTTP track and Tasks extension are
+//! not exercised by this example. It does not implement a host-specific
+//! JavaScript bridge, CSP sandboxing or postMessage protocol; a real MCP Apps
+//! host must render the `ui://` HTML resource and route form actions back
+//! through `trace_action`. The HTTP page and text entry remain available in
+//! `mcp_apps_trace`.
+//!
+//! Authentication is a local-demo boundary only: the host spawns the server as
+//! a child process and passes a random per-run token through the child's
+//! environment; the server requires that token on resource/tool methods. This
+//! is not a cross-host authentication scheme (same-user processes can inspect
+//! the child environment); production hosts must supply their own transport
+//! authentication and principal mapping.
 //!
 //! Run:
 //! `cargo run -p lc-runtime --example mcp_apps_host`
@@ -37,8 +48,9 @@ use lc_runtime::{
 const RUN_ID: &str = "demo-run-1";
 const UI_URI: &str = "ui://trace-view";
 const TEXT_URI: &str = "trace://run/demo-run-1";
-const ACTOR_ENV: &str = "LC_MCP_APPS_ACTOR";
+const TOKEN_ENV: &str = "LC_MCP_APPS_SERVER_TOKEN";
 const OWNER: &str = "demo";
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct Session {
     view: TraceView,
@@ -111,11 +123,33 @@ fn demo_trace() -> TraceView {
     )
 }
 
-fn actor_from_env() -> String {
-    std::env::var(ACTOR_ENV)
+fn server_token_from_env() -> Option<String> {
+    std::env::var(TOKEN_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| OWNER.to_string())
+}
+
+fn request_token(params: &Value) -> Option<&str> {
+    params
+        .get("sessionToken")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            params
+                .get("_meta")
+                .and_then(|meta| meta.get("sessionToken"))
+                .and_then(Value::as_str)
+        })
+}
+
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG is required for session tokens");
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -123,7 +157,7 @@ fn actor_from_env() -> String {
 // ---------------------------------------------------------------------------
 
 async fn serve_stdio() -> Result<(), Box<dyn std::error::Error>> {
-    let actor = actor_from_env();
+    let server_token = server_token_from_env();
     let session = Arc::new(Mutex::new(Session {
         view: demo_trace(),
         log: TraceActionLog::new(),
@@ -158,7 +192,14 @@ async fn serve_stdio() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let params = request.get("params").cloned().unwrap_or(Value::Null);
-        let response = dispatch(&session, &actor, id.clone(), method, params).await;
+        let response = dispatch(
+            &session,
+            server_token.as_deref(),
+            id.clone(),
+            method,
+            params,
+        )
+        .await;
         out.write_all(format!("{response}\n").as_bytes()).await?;
         out.flush().await?;
     }
@@ -185,11 +226,14 @@ fn tool_text(id: Value, text: String, is_error: bool) -> Value {
 
 async fn dispatch(
     session: &Arc<Mutex<Session>>,
-    actor: &str,
+    server_token: Option<&str>,
     id: Value,
     method: &str,
     params: Value,
 ) -> Value {
+    let authenticated = server_token
+        .zip(request_token(&params))
+        .is_some_and(|(expected, actual)| lc_core::constant_time_eq(expected, actual));
     match method {
         "initialize" => rpc_ok(
             id,
@@ -200,18 +244,23 @@ async fn dispatch(
             }),
         ),
         "ping" => rpc_ok(id, json!({})),
-        "resources/list" => rpc_ok(
-            id,
-            json!({
-                "resources": [
-                    {"uri": UI_URI, "name": "Trace view", "description": "Redacted trace UI", "mimeType": "text/html"},
-                    {"uri": TEXT_URI, "name": "Trace text", "description": "Read-only trace and pending actions", "mimeType": "text/plain"}
-                ]
-            }),
-        ),
+        "resources/list" => {
+            if !authenticated {
+                return rpc_err(id, -32001, "unauthorized: invalid or missing session token");
+            }
+            rpc_ok(
+                id,
+                json!({
+                    "resources": [
+                        {"uri": UI_URI, "name": "Trace view", "description": "Redacted trace UI", "mimeType": "text/html"},
+                        {"uri": TEXT_URI, "name": "Trace text", "description": "Read-only trace and pending actions", "mimeType": "text/plain"}
+                    ]
+                }),
+            )
+        }
         "resources/read" => {
-            if actor != OWNER {
-                return rpc_err(id, -32001, "unauthorized: trace owner mismatch");
+            if !authenticated {
+                return rpc_err(id, -32001, "unauthorized: invalid or missing session token");
             }
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             let guard = session.lock().await;
@@ -225,35 +274,40 @@ async fn dispatch(
                 json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}),
             )
         }
-        "tools/list" => rpc_ok(
-            id,
-            json!({
-                "tools": [
-                    {
-                        "name": "trace_action",
-                        "description": "Submit an answer, approval decision or operation resolution with expected_version and request_id",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "action_id": {"type": "string"},
-                                "expected_version": {"type": "integer"},
-                                "request_id": {"type": "string"},
-                                "value": {"type": "string"},
-                                "channel": {"type": "string", "enum": ["ui", "text", "api"]}
-                            },
-                            "required": ["action_id", "expected_version", "request_id", "value"]
+        "tools/list" => {
+            if !authenticated {
+                return rpc_err(id, -32001, "unauthorized: invalid or missing session token");
+            }
+            rpc_ok(
+                id,
+                json!({
+                    "tools": [
+                        {
+                            "name": "trace_action",
+                            "description": "Submit an answer, approval decision or operation resolution with expected_version and request_id",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "action_id": {"type": "string"},
+                                    "expected_version": {"type": "integer"},
+                                    "request_id": {"type": "string"},
+                                    "value": {"type": "string"},
+                                    "channel": {"type": "string", "enum": ["ui", "text", "api"]}
+                                },
+                                "required": ["action_id", "expected_version", "request_id", "value"]
+                            }
+                        },
+                        {
+                            "name": "trace_text",
+                            "description": "Return the redacted read-only trace and pending actions",
+                            "inputSchema": {"type": "object", "properties": {}}
                         }
-                    },
-                    {
-                        "name": "trace_text",
-                        "description": "Return the redacted read-only trace and pending actions",
-                        "inputSchema": {"type": "object", "properties": {}}
-                    }
-                ]
-            }),
-        ),
+                    ]
+                }),
+            )
+        }
         "tools/call" => {
-            if actor != OWNER {
+            if !authenticated {
                 return tool_text(id, "action rejected: unauthorized".to_string(), true);
             }
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -263,7 +317,7 @@ async fn dispatch(
                     let guard = session.lock().await;
                     tool_text(id, guard.view.render_text(), false)
                 }
-                "trace_action" => call_trace_action(session, actor, id, &arguments).await,
+                "trace_action" => call_trace_action(session, OWNER, id, &arguments).await,
                 other => tool_text(id, format!("unknown tool '{other}'"), true),
             }
         }
@@ -355,47 +409,80 @@ async fn call_trace_action(
 
 struct Client {
     child: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
+    stdin: Option<tokio::process::ChildStdin>,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     next_id: u64,
+    session_token: String,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // `kill_on_drop(true)` reaps the child asynchronously; try_wait covers
+        // the common already-exited case without blocking the runtime.
+        let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
+    }
 }
 
 impl Client {
-    async fn connect(actor: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn connect(
+        server_token: &str,
+        session_token: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let exe = std::env::current_exe()?;
         let mut child = tokio::process::Command::new(exe)
             .arg("--server")
-            .env(ACTOR_ENV, actor)
+            .env(TOKEN_ENV, server_token)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
             .spawn()?;
-        let stdin = child.stdin.take().ok_or("missing child stdin")?;
-        let stdout = child.stdout.take().ok_or("missing child stdout")?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err("missing child stdin".into());
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err("missing child stdout".into());
+        };
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             lines: BufReader::new(stdout).lines(),
             next_id: 1,
+            session_token: session_token.to_string(),
         })
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.stdin
+    async fn write_message(&mut self, message: &Value) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "child stdin is closed".to_string())?;
+        stdin
             .write_all(format!("{message}\n").as_bytes())
             .await
             .map_err(|error| error.to_string())?;
-        self.stdin
-            .flush()
+        stdin.flush().await.map_err(|error| error.to_string())
+    }
+
+    async fn request(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        if !params.is_object() {
+            params = json!({});
+        }
+        if let Some(object) = params.as_object_mut() {
+            object.insert("sessionToken".to_string(), json!(self.session_token));
+        }
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.write_message(&message).await?;
+        let line = tokio::time::timeout(REQUEST_TIMEOUT, self.lines.next_line())
             .await
-            .map_err(|error| error.to_string())?;
-        let line = self
-            .lines
-            .next_line()
-            .await
+            .map_err(|_| format!("MCP request '{method}' timed out"))?
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "server closed stdout".to_string())?;
         let response: Value = serde_json::from_str(&line)
@@ -408,6 +495,11 @@ impl Client {
                 .to_string());
         }
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        let message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        self.write_message(&message).await
     }
 
     async fn call_tool(&mut self, name: &str, arguments: Value) -> Result<(String, bool), String> {
@@ -426,15 +518,11 @@ impl Client {
         Ok((text, is_error))
     }
 
-    async fn close(self) {
-        let Client {
-            mut child,
-            mut stdin,
-            ..
-        } = self;
-        let _ = stdin.shutdown().await;
-        drop(stdin);
-        let _ = child.wait().await;
+    async fn close(mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.shutdown().await;
+        }
+        let _ = self.child.wait().await;
     }
 }
 
@@ -447,14 +535,14 @@ fn parse_version(trace_text: &str) -> u64 {
 }
 
 async fn run_host() -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = Client::connect(OWNER).await?;
+    let token = generate_session_token();
+    let mut client = Client::connect(&token, &token).await?;
     client
         .request("initialize", json!({"protocolVersion": "2024-11-05"}))
         .await?;
     client
-        .request("notifications/initialized", json!({}))
-        .await
-        .ok();
+        .notify("notifications/initialized", json!({}))
+        .await?;
 
     let resources = client.request("resources/list", json!({})).await?;
     let uris: Vec<&str> = resources["resources"]
@@ -554,19 +642,25 @@ async fn run_host() -> Result<(), Box<dyn std::error::Error>> {
     println!("host: input answered, duplicate/stale rejected, approval confirmed");
     client.close().await;
 
-    // Unauthorized host identity (owner mismatch) cannot read or act.
-    let mut intruder = Client::connect("intruder").await?;
+    // Unauthenticated/incorrect token cannot read or act.
+    let mut intruder = Client::connect(&token, "intruder-token").await?;
     intruder
         .request("initialize", json!({"protocolVersion": "2024-11-05"}))
         .await?;
-    let read_error = intruder
-        .request("resources/read", json!({"uri": UI_URI}))
-        .await
-        .expect_err("intruder must not read the trace resource");
-    assert!(
-        read_error.contains("unauthorized"),
-        "unexpected read error: {read_error}"
-    );
+    for (method, params) in [
+        ("resources/list", json!({})),
+        ("resources/read", json!({"uri": UI_URI})),
+        ("tools/list", json!({})),
+    ] {
+        let error = intruder
+            .request(method, params)
+            .await
+            .expect_err("intruder must not list or read trace resources/tools");
+        assert!(
+            error.contains("unauthorized"),
+            "unexpected error for {method}: {error}"
+        );
+    }
     let (action_error, is_error) = intruder
         .call_tool(
             "trace_action",
@@ -580,7 +674,7 @@ async fn run_host() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     assert!(is_error && action_error.contains("unauthorized"));
     intruder.close().await;
-    println!("host: unauthorized host rejected for resource read and action");
+    println!("host: unauthorized session token rejected for resource read and action");
     Ok(())
 }
 
@@ -620,5 +714,14 @@ mod tests {
             .collect();
         assert!(kinds.contains(&TracePendingKind::AnswerInput));
         assert!(kinds.contains(&TracePendingKind::ConfirmApproval));
+    }
+
+    #[test]
+    fn session_tokens_are_256_bit_hex_and_unique() {
+        let first = generate_session_token();
+        let second = generate_session_token();
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(first, second);
     }
 }

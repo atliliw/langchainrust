@@ -6,6 +6,16 @@
 
 use super::*;
 
+/// Response shape for a stored task, echoing the client's `subscriptionId`
+/// whenever the task was created through `tasks/sendSubscribe`.
+fn task_response_with_subscription(stored: &StoredTask) -> Value {
+    let mut result = json!({ "task": stored.task });
+    if let Some(subscription_id) = &stored.subscription_id {
+        result["subscriptionId"] = json!(subscription_id);
+    }
+    result
+}
+
 impl A2AServer {
     /// Handle `tasks/send`: create a new async task (or continue an existing
     /// one) and run the chain in the background.
@@ -33,7 +43,9 @@ impl A2AServer {
         // The reservation makes the check-then-act atomic: only the caller
         // that wins the claim proceeds, so concurrent retries with the same
         // message_id cannot both run the chain.
-        let message_id = req.message_id().map(|s| s.to_string());
+        // Namespace the idempotency key by the caller's tenant/owner so two
+        // unrelated principals can reuse the same client-chosen message_id.
+        let message_id = req.message_id().map(|s| self.scoped_message_id(&caller, s));
         let mut reserved = false;
         if let Some(mid) = &message_id {
             match self.reserve_message_id(mid).await {
@@ -43,7 +55,10 @@ impl A2AServer {
                             if !self.caller_owns(&caller, &stored.task) {
                                 return forbidden(req.id, "caller does not own the existing task");
                             }
-                            return A2AResponse::ok(req.id, json!({ "task": stored.task }));
+                            return A2AResponse::ok(
+                                req.id,
+                                task_response_with_subscription(&stored),
+                            );
                         }
                         // Evicted between reserve and here: forget and treat
                         // this as a fresh send.
@@ -89,6 +104,7 @@ impl A2AServer {
         };
 
         // Fresh task.
+        let message_context_id = message.context_id.clone().filter(|value| !value.is_empty());
         let task_id = uuid::Uuid::new_v4().to_string();
         let mut task = A2ATask::new(task_id.clone(), message);
         // C-A2A-1: the resolved caller identity is authoritative. The boundary
@@ -114,8 +130,10 @@ impl A2AServer {
             .or_else(|| params.get("context_id"))
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        if let Some(context_id) = context_id.or_else(|| subscription_id.clone()) {
+            .map(str::to_string)
+            // A2A v1 clients may place the context id on the message itself.
+            .or(message_context_id);
+        if let Some(context_id) = context_id {
             task = task.with_context_id(context_id);
         }
         let mut stored =
@@ -179,7 +197,13 @@ impl A2AServer {
             drop(in_flight);
         });
 
-        A2AResponse::ok(req.id, json!({ "task": task }))
+        let mut result = json!({ "task": task });
+        if let Some(subscription_id) = &subscription_id {
+            // Echo the client-chosen subscription id explicitly instead of
+            // overloading contextId with it.
+            result["subscriptionId"] = json!(subscription_id);
+        }
+        A2AResponse::ok(req.id, result)
     }
 
     /// Handle `tasks/sendSubscribe`: create a task and acknowledge a streaming
@@ -282,9 +306,19 @@ impl A2AServer {
         // B1: capture the originating skill route before `stored` is moved into
         // the upsert below so the resumed worker resolves the same chain.
         let stored_skill = stored.skill_id.clone();
+        let stored_subscription_id = stored.subscription_id.clone();
+        let incoming_context = message.context_id.clone().filter(|value| !value.is_empty());
         stored.task.push_message(message);
+        // A2A v1 continuations may carry contextId on the message; keep it
+        // when the task does not have one yet.
+        if stored.task.context_id.is_none() {
+            if let Some(context_id) = incoming_context {
+                stored.task.context_id = Some(context_id);
+            }
+        }
         if stored.task.status.can_transition_to(&TaskStatus::Working) {
             stored.task.status = TaskStatus::Working;
+            stored.task.status_message = None;
         }
         stored.touch();
         let task = stored.task.clone();
@@ -307,7 +341,7 @@ impl A2AServer {
                 self.release_resume_id(&message_id).await;
                 return match self.store.get(&task_id).await {
                     Ok(Some(now)) if now.task.status.is_terminal() => {
-                        A2AResponse::ok(req.id, json!({ "task": now.task }))
+                        A2AResponse::ok(req.id, task_response_with_subscription(&now))
                     }
                     Ok(Some(now)) => A2AResponse::from_error_data(
                         req.id,
@@ -351,7 +385,11 @@ impl A2AServer {
             drop(in_flight);
         });
 
-        A2AResponse::ok(req.id, json!({ "task": task }))
+        let mut result = json!({ "task": task });
+        if let Some(subscription_id) = &stored_subscription_id {
+            result["subscriptionId"] = json!(subscription_id);
+        }
+        A2AResponse::ok(req.id, result)
     }
 
     /// Handle `tasks/get`: return a task by ID.
@@ -453,6 +491,7 @@ impl A2AServer {
                     &self.event_bus,
                     task_id,
                     cancelled_task.context_id.as_deref(),
+                    stored.subscription_id.as_deref(),
                     TaskStatus::Cancelled,
                     None,
                 );
@@ -487,13 +526,14 @@ impl A2AServer {
     /// Handle `tasks/resubscribe` (PROTO-02): re-attach to an existing task's
     /// event stream without creating or re-running it.
     ///
-    /// This server pushes task events over the process-wide broadcast bus
-    /// exposed by [`A2AServer::subscribe`] / `subscribe_task`, not per-request
-    /// SSE channels. The method therefore validates the task and ownership and
-    /// returns its current state as the subscription acknowledgement; the HTTP
-    /// layer then follows the bus for that task id. When streaming was not
-    /// enabled (no [`A2AServer::with_streaming`]) there is nothing to
-    /// re-subscribe to, so the method reports `method not found`.
+    /// This server returns a **persisted snapshot** of the task (including
+    /// status, status message/error, `result` and persisted `artifacts`) rather
+    /// than replaying the historical event stream. Lost intermediate events are
+    /// not replayed; the current state and final output are complete. The HTTP
+    /// SSE/WebSocket layer exposes the live broadcast bus (`A2AServer::subscribe`
+    /// / `subscribe_task`) for subsequent events. When streaming was not
+    /// enabled (no [`A2AServer::with_streaming`]) this method reports
+    /// `method not found`.
     pub(crate) async fn handle_tasks_resubscribe(
         &self,
         req: A2ARequest,
@@ -745,11 +785,29 @@ impl A2AServer {
         // cross-tenant overwrite TOCTOU where a concurrent writer could slip
         // its task between a separate ownership check and the upsert
         // (0.22.0 audit fix).
+        if let Ok(Some(existing)) = self.store.get(&task_id).await {
+            if !existing.task.status.is_terminal() {
+                cancellations.write().await.remove(&task_id);
+                return A2AResponse::from_error_data(
+                    req.id,
+                    A2AErrorData::new(
+                        -32002,
+                        format!(
+                            "workflow task '{task_id}' is still {} and cannot be overwritten",
+                            existing.task.status
+                        ),
+                    ),
+                );
+            }
+        }
         match self.store.upsert_claimed(&task_id, stored).await {
             Ok(true) => {}
             Ok(false) => {
                 cancellations.write().await.remove(&task_id);
-                return forbidden(req.id, "caller does not own the existing task");
+                return forbidden(
+                    req.id,
+                    "caller does not own the existing task or it is still active",
+                );
             }
             Err(_) => {
                 cancellations.write().await.remove(&task_id);
@@ -763,6 +821,7 @@ impl A2AServer {
             &self.event_bus,
             &task_id,
             task.context_id.as_deref(),
+            None,
             TaskStatus::Working,
             None,
         );

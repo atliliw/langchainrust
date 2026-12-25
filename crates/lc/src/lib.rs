@@ -412,10 +412,11 @@ pub use evaluation::{
     ModelJudgeOutput, OverallCost, PairedSignificance, PairwiseEvaluator, PairwiseJudge, Predictor,
     Price, PriceBook, RagEvaluator, RegexMatch, Regression, ReliabilityAgent, ReliabilityError,
     ReliabilityGroupConfig, ReliabilityModelJudge, ReliabilityPlan, ReliabilityRunner,
-    ReliabilityTask, Report, ReportComparison, Score, SplitReliabilityPlan, SplitReliabilityReport,
-    SplitReliabilityRunner, SplitTask, StringDistance, TaskGroupSpec, ToolExpectation, Trajectory,
-    TrajectoryEvaluator, TrajectoryScore, TrajectoryStep, TrialReliabilityReport,
-    TrialResourceLimits, TrialResult, TrialRunOutput, TrialSpec, Verdict, VerifierModelJudge,
+    ReliabilityTask, Report, ReportComparison, Score, SplitReliabilityError, SplitReliabilityPlan,
+    SplitReliabilityReport, SplitReliabilityRunner, SplitTask, StringDistance, TaskGroupSpec,
+    ToolExpectation, Trajectory, TrajectoryEvaluator, TrajectoryScore, TrajectoryStep,
+    TrialReliabilityReport, TrialResourceLimits, TrialResult, TrialRunOutput, TrialSpec, Verdict,
+    VerifierModelJudge,
 };
 #[cfg(feature = "guardrails")]
 pub use guardrails::{
@@ -434,6 +435,9 @@ pub use language_models::{
 };
 #[cfg(feature = "bedrock")]
 pub use language_models::{BedrockChat, BedrockConfig, BedrockError};
+/// Shared authenticated principal type (0.37.0). Named `AuthPrincipal` on the
+/// facade so it does not collide with the legacy A2A `Principal` re-export.
+pub use lc_core::Principal as AuthPrincipal;
 pub use lc_core::{AgentProgressPhase, ProgressSource, RunOwnership, TaskProgressView};
 pub use lc_providers::{
     apply_to_anthropic_config, apply_to_openai_config, select_role_model,
