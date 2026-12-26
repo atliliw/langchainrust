@@ -2906,10 +2906,16 @@ mod tests {
             .path()
             .join(format!("{}-v1.json", encode_id(&record.id)));
         std::fs::write(&path, b"not json").unwrap();
+        // The store reports the canonical directory, which may expand a Windows
+        // short name or resolve a symlink in the temporary directory.
+        let canonical_path = path.canonicalize().unwrap();
         let error = store.get(&record.id, 1).await.unwrap_err().to_string();
         assert!(error.contains(&record.id), "{error}");
         assert!(error.contains("v1"), "{error}");
-        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(
+            error.contains(&canonical_path.display().to_string()),
+            "{error}"
+        );
     }
 
     #[tokio::test]

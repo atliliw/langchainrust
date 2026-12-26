@@ -297,9 +297,9 @@ impl Skill {
     /// Rejects `..`, absolute paths, symlinks, files over 1 MiB and any content
     /// that no longer matches the bundle manifest recorded at load time.
     ///
-    /// Path checks are best-effort against same-user symlink races (see
-    /// [`read_limited`]); the bundle digest comparison after reading detects
-    /// content substitution before the bytes are returned.
+    /// Path checks provide only best-effort protection against same-user
+    /// symlink races. After reading the file, this method verifies its digest
+    /// against the bundle manifest before returning the bytes.
     pub fn read_resource(&self, relative: &str) -> Result<Vec<u8>, SkillError> {
         let normalized = safe_relative_path(relative)?;
         let root = self.dir.canonicalize()?;
@@ -723,19 +723,31 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn skill_resources_reject_symlink_escape() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("secret.txt"), "nope").unwrap();
         write_skill(dir.path(), "res", "resources", "body");
-        std::os::unix::fs::symlink(
-            outside.path().join("secret.txt"),
-            dir.path().join("link.txt"),
-        )
-        .unwrap();
+        // Keep the digest identical so the path check must reject the swap.
+        let resource = dir.path().join("link.txt");
+        let external = outside.path().join("secret.txt");
+        std::fs::write(&resource, "same bytes").unwrap();
+        std::fs::write(&external, "same bytes").unwrap();
         let skill = Skill::load(dir.path()).unwrap();
+        assert_eq!(skill.read_resource("link.txt").unwrap(), b"same bytes");
+        std::fs::remove_file(&resource).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, &resource).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_file(&external, &resource) {
+            // Windows without Developer Mode may require SeCreateSymbolicLinkPrivilege.
+            if error.raw_os_error() == Some(1314) {
+                eprintln!("Cannot create a symlink without the Windows privilege");
+                return;
+            }
+            panic!("failed to create test symlink: {error}");
+        }
         assert!(matches!(
             skill.read_resource("link.txt"),
             Err(SkillError::ResourcePath(_))

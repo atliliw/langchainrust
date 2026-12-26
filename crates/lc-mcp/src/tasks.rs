@@ -32,12 +32,12 @@ pub enum TaskState {
     /// The task failed; a `reason` may accompany it.
     #[serde(rename = "failed")]
     Failed,
-    /// The task is waiting for additional input from the client.
-    #[serde(rename = "input_required")]
-    InputRequired,
     /// The task was cancelled before completion.
     #[serde(rename = "cancelled")]
     Cancelled,
+    /// The task is waiting for additional input from the client.
+    #[serde(rename = "input_required")]
+    InputRequired,
 }
 
 impl TaskState {
@@ -461,6 +461,12 @@ mod tests {
 
     #[test]
     fn task_state_wire_values() {
+        // Append new states after the variants shipped in 0.36.
+        assert_eq!(TaskState::Cancelled as usize, 4);
+        assert_eq!(
+            serde_json::to_value(TaskState::InputRequired).unwrap(),
+            Value::String("input_required".into())
+        );
         assert_eq!(
             serde_json::to_value(TaskState::Queued).unwrap(),
             Value::String("queued".into())

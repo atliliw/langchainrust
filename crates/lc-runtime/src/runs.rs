@@ -206,7 +206,7 @@ impl<B: ChatBackend + 'static> RunRunner for BackendRunner<B> {
     }
 }
 
-/// A factory that builds an [`AgentExecutor`] for a given durable run id.
+/// A factory that builds an [`lc_agents::AgentExecutor`] for a given durable run id.
 ///
 /// The factory owns the journal, checkpointer and tool set. It should pass the
 /// received `run_id` to `with_durable_run_id` (and use it as the checkpoint
@@ -215,7 +215,7 @@ impl<B: ChatBackend + 'static> RunRunner for BackendRunner<B> {
 pub type AgentExecutorFactory =
     Arc<dyn Fn(&str) -> Result<Arc<lc_agents::AgentExecutor>, String> + Send + Sync>;
 
-/// Adapts an [`AgentExecutor`] into a [`RunRunner`].
+/// Adapts an [`lc_agents::AgentExecutor`] into a [`RunRunner`].
 ///
 /// Unlike [`BackendRunner`], this drives the full agent loop and lets the
 /// executor's journal/checkpoint recovery reuse completed work after a crash.
@@ -1096,13 +1096,12 @@ impl RunService {
         let existing_owner = ownership_from_events(&events);
         // Ownership/abort bookkeeping events alone do not make a run legacy or
         // stateful; only real journal state blocks a fresh ownership write.
-        let stateful_events = events.iter().any(|event| match &event.event {
-            RunEventKind::Custom { name, .. }
-                if name == RUN_OWNERSHIP_EVENT || name == RUN_OWNERSHIP_ABORTED_EVENT =>
-            {
-                false
-            }
-            _ => true,
+        let stateful_events = events.iter().any(|event| {
+            !matches!(
+                &event.event,
+                RunEventKind::Custom { name, .. }
+                    if name == RUN_OWNERSHIP_EVENT || name == RUN_OWNERSHIP_ABORTED_EVENT
+            )
         });
         match (&existing_owner, &owner) {
             (Some(existing), requested) if requested.as_ref() != Some(existing) => {

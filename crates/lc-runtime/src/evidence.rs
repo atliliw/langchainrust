@@ -978,9 +978,6 @@ mod tests {
         let legacy_path = store.path_for_scoped("", "legacy-run").unwrap();
         std::fs::write(&legacy_path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
         assert_eq!(store.load("legacy-run").await.unwrap(), Some(report));
-        assert_eq!(
-            store.load_scoped("", "legacy-run").await.unwrap().is_some(),
-            true
-        );
+        assert!(store.load_scoped("", "legacy-run").await.unwrap().is_some());
     }
 }

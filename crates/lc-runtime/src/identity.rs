@@ -115,7 +115,7 @@ impl IdentityConfig {
     /// configured them as trusted.
     pub fn resolve_headers(&self, headers: &HeaderMap) -> Option<Principal> {
         if let Some(authorization) = headers.get("authorization") {
-            let Some(token) = authorization
+            let token = authorization
                 .to_str()
                 .ok()
                 .and_then(|value| {
@@ -124,10 +124,7 @@ impl IdentityConfig {
                         .eq_ignore_ascii_case("bearer")
                         .then_some(token.trim())
                 })
-                .filter(|value| !value.is_empty())
-            else {
-                return None;
-            };
+                .filter(|value| !value.is_empty())?;
             let mut matched: Option<&Principal> = None;
             for (candidate, principal) in &self.principals_by_token {
                 // Compare every entry so unknown-token timing does not depend

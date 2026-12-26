@@ -1,10 +1,10 @@
 //! Host governance adapter for `AgentExecutor` tool dispatch (0.37.0 F04).
 //!
-//! [`GovernedExecutorConfig`] is the explicit host opt-in: it implements
-//! [`lc_agents::ToolGovernor`] by combining the runtime [`ExecutionPolicy`],
-//! [`DynamicApprovals`] and [`CredentialBroker`] and wires itself into an
-//! [`lc_agents::AgentExecutor`] with
-//! [`AgentExecutor::with_tool_governor`]. The existing
+//! A host opts into governance with [`GovernedExecutorConfig::attach`].
+//! It builds a [`RuntimeToolGovernor`] that implements [`lc_agents::ToolGovernor`]
+//! using the configured [`ExecutionPolicy`], [`DynamicApprovals`] and
+//! [`CredentialBroker`], then attaches it to the executor through
+//! [`lc_agents::AgentExecutor::with_tool_governor`]. The existing
 //! [`lc_agents::ApprovalHandler`] keeps collecting human decisions; this layer
 //! re-checks the final tool name/arguments, resource/policy versions, expiry
 //! and credential availability immediately before execution on invoke, stream,
@@ -13,7 +13,7 @@
 //!
 //! When governance is enabled but a resumed run is missing its policy or the
 //! credential resolver required for a call, the governor returns
-//! [`ToolGovernanceDecision::Pause`] so the executor stops with
+//! [`lc_agents::ToolGovernanceDecision::Pause`] so the executor stops with
 //! `AgentError::Resume` instead of executing. Resolved secrets are validated
 //! and dropped; they never enter prompts, tool arguments or persistent records.
 
@@ -268,7 +268,7 @@ pub type PrincipalResolver = Arc<dyn Fn(&str) -> Option<Principal> + Send + Sync
 /// Explicit host opt-in that constructs and attaches the tool governor.
 ///
 /// The existing [`lc_agents::ApprovalHandler`] still collects human decisions;
-/// it does not automatically create [`ApprovalSnapshot`] records. Hosts that
+/// it does not automatically create [`crate::ApprovalSnapshot`] records. Hosts that
 /// also enable dynamic approvals must pre-create/decide the matching snapshot
 /// (bound to action, parameter digest, resource/policy versions and operation
 /// id) in the configured [`ApprovalStore`].
@@ -1891,8 +1891,7 @@ mod tests {
         let error = broker
             .resolve_tool_credential("ref-1", None, "svc", "op-1", "invoke", 1)
             .await
-            .err()
-            .expect("missing principal must be rejected");
+            .expect_err("missing principal must be rejected");
         assert!(
             matches!(error, CredentialError::Rejected(_)),
             "unexpected error: {error:?}"

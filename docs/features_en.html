@@ -523,7 +523,7 @@
     <nav class="sidebar" id="sidebar">
         <div class="sidebar-header">
             <div class="sidebar-logo">LangChain<span style="color: var(--accent-secondary)">Rust</span></div>
-            <div class="sidebar-subtitle">v0.30.0 • Features</div>
+            <div class="sidebar-subtitle">v0.37.0 • Features</div>
         </div>
 
         <div class="sidebar-nav">
@@ -617,6 +617,7 @@
                 <div class="nav-section-title">Chapter 10 · Evaluation, Feedback &amp; Experience</div>
                 <a href="#experience-loop" class="nav-item new">🔁 Experience Loop v0.36.0</a>
                 <a href="#catalog-pricing" class="nav-item new">💲 Catalog Pricing v0.36.0</a>
+                <a href="#long-running-037" class="nav-item new">🧭 Long-running tasks v0.37.0</a>
                 </div>
 
                 <div class="nav-section">
@@ -675,7 +676,7 @@
                         <button class="copy-btn" onclick="copyCode(this)">Copy</button>
                     </div>
                     <pre><code>[dependencies]
-langchainrust = <span class="str">"0.30.0"</span>
+langchainrust = <span class="str">"0.37"</span>
 tokio = { version = <span class="str">"1"</span>, features = [<span class="str">"full"</span>] }</code></pre>
                 </div>
 
@@ -2262,7 +2263,7 @@ assert_eq!(e8b.dimension(), <span class="num">4096</span>);</code></pre>
 <div class="card"><p>A CPU-only local embedding backend built on Candle — no ONNX Runtime needed. Enable the <code>local-candle</code> feature; BERT-family models are supported (masked weighted mean-pooling, L2 normalization, batch size 16).</p></div>
 <div class="code-block">
 <div class="code-header"><span class="code-lang">rust</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
-<pre><code><span class="comment">// Cargo.toml: langchainrust = { version = "0.30.0", features = ["local-candle"] }</span>
+<pre><code><span class="comment">// Cargo.toml: langchainrust = { version = "0.37", features = ["local-candle"] }</span>
 <span class="kw">use</span> langchainrust::embeddings::CandleEmbeddings;
 <span class="kw">use</span> langchainrust::Embeddings;
 
@@ -2678,7 +2679,7 @@ index.add_document(Document::new(<span class="str">"Document content"</span>)).a
                         <span class="code-lang">rust</span>
                         <button class="copy-btn" onclick="copyCode(this)">Copy</button>
                     </div>
-                    <pre><code><span class="comment">// Cargo.toml: langchainrust = { version = "0.30.0", features = ["qdrant-integration"] }</span>
+                    <pre><code><span class="comment">// Cargo.toml: langchainrust = { version = "0.37", features = ["qdrant-integration"] }</span>
 <span class="kw">use</span> langchainrust::vector_stores::{
     FusionMethod, NativeHybridQuery, NativeHybridSearch, QdrantConfig, QdrantVectorStore,
 };
@@ -3337,7 +3338,7 @@ cargo test --test integration_agent_react -- --include-ignored</code></pre>
                         <span class="code-lang">rust</span>
                         <button class="copy-btn" onclick="copyCode(this)">Copy</button>
                     </div>
-                    <pre><code><span class="comment">// Cargo.toml: [dev-dependencies] lc-testkit = "0.24.0"</span>
+                    <pre><code><span class="comment">// Cargo.toml: [dev-dependencies] lc-testkit = "0.37"</span>
 <span class="comment">// Record: one real call, written to a fixture file on success</span>
 <span class="kw">let</span> recorded = RecordingProvider::new(real_llm, <span class="str">"fixtures/llm_chain_f01.jsonl"</span>)?;
 
@@ -3422,7 +3423,7 @@ cargo test --test integration_agent_react -- --include-ignored</code></pre>
                         <span class="code-lang">rust</span>
                         <button class="copy-btn" onclick="copyCode(this)">Copy</button>
                     </div>
-                    <pre><code><span class="comment">// Cargo.toml: langchainrust = { version = "0.30.0", features = ["mongodb-persistence"] }</span>
+                    <pre><code><span class="comment">// Cargo.toml: langchainrust = { version = "0.37", features = ["mongodb-persistence"] }</span>
 <span class="kw">use</span> langchainrust::{MongoChunkedDocumentStore, MongoStoreConfig, ChunkedDocumentStoreTrait};
 
 <span class="kw">let</span> config = MongoStoreConfig::new(
@@ -3451,7 +3452,7 @@ store.create_indexes().await?;
                     </div>
                     <pre><code><span class="kw">use</span> langchainrust::vector_stores::{RedisDocumentStore, RedisStoreConfig, DocumentStore};
 
-<span class="comment">// Cargo.toml: langchainrust = { features = ["redis-storage"] }</span>
+<span class="comment">// Cargo.toml: langchainrust = { version = "0.37", features = ["redis-storage"] }</span>
 <span class="kw">let</span> store = RedisDocumentStore::new(
     RedisStoreConfig::new(<span class="str">"redis://127.0.0.1:6379"</span>)
 ).await?;
@@ -3471,7 +3472,7 @@ store.create_indexes().await?;
                     </div>
                     <pre><code><span class="kw">use</span> langchainrust::vector_stores::{SQLiteDocumentStore, SQLiteStoreConfig, DocumentStore};
 
-<span class="comment">// Cargo.toml: langchainrust = { features = ["sqlite-storage"] }</span>
+<span class="comment">// Cargo.toml: langchainrust = { version = "0.37", features = ["sqlite-storage"] }</span>
 <span class="kw">let</span> store = SQLiteDocumentStore::new(
     SQLiteStoreConfig::new(<span class="str">"./data/store.db"</span>)  <span class="comment">// local SQLite file</span>
 ).await?;
@@ -3594,7 +3595,7 @@ store.add_documents(vec![
 <div class="card"><p><strong>Stop charging mini models at family rates.</strong>The opt-in <code>catalog-pricing</code> feature checks exact OpenAI and Anthropic model ids and documented aliases in the offline <code>llm-prices</code> catalog before the substring table. This fixes collisions such as <code>gpt-4.1-mini</code> being estimated at <code>gpt-4.1</code> prices. Custom deployment names still use the ordered fallback table; without the feature, estimates are unchanged.</p></div>
 <div class="code-block">
     <div class="code-header"><span class="code-lang">toml</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
-<pre><code>langchainrust = { version = <span class="str">"0.36"</span>, features = [<span class="str">"catalog-pricing"</span>] }</code></pre>
+<pre><code>langchainrust = { version = <span class="str">"0.37"</span>, features = [<span class="str">"catalog-pricing"</span>] }</code></pre>
 </div>
 <hr class="divider">
 </section>
@@ -3615,24 +3616,53 @@ F10 layered memory <code>LayeredMemory</code>, offline consolidation, revocation
 F11 <code>aggregate_reliability</code> (<code>pass@k</code>/<code>pass^k</code>), <code>ReliabilityRunner</code> per-attempt isolated repeated trials/two-config comparison/trace and resource-limit traceability, <code>SplitReliabilityRunner::run_with_partial</code> (preserves exploration report when regression fails), and <code>select_role_model</code> + <code>apply_to_openai_config</code>/<code>apply_to_anthropic_config</code> model adaptation/billing basis (OpenAI prompt cache requires <code>with_prompt_cache_key</code> to be applied; Anthropic preserves <code>max_tokens_host_limit</code>);
 F12 opt-in <code>collaboration</code> three-role versioned file handoffs and single-agent comparison, with the runnable <code>collaboration_template</code> example;
 F13 read-only trace <code>/v1/runs/{id}/trace|trace.txt|trace.html</code>, per-run serialized <code>POST /v1/runs/{id}/actions</code> re-validating the fresh version inside the lock, trusted actor binding (<code>with_trace_owner</code> + <code>with_trusted_actor_header</code>), journal-backed cross-restart request-id + value-fingerprint idempotency, <code>TraceActionLog</code> (stale page/duplicate/unauthorized rejection), store-backed trace context, next-sequence versions, hardened redaction (Basic/multi-whitespace/spaced key-value), and the <code>mcp_apps_trace</code> example; file-backed approval/operation/MCP-task stores use OS advisory locks.</p></div>
+<div class="card">
+<p><strong>Answer a pending question</strong></p>
+<ol>
+<li>Read <code>open_question.request_id</code> from <code>GET /v1/runs/{id}/progress</code>. Unnumbered questions get a <code>question-seq-&lt;event sequence&gt;</code> ID. Only the first unnumbered question in a run accepts an omitted ID.</li>
+<li>For <code>q-1</code>, send the JSON body <code>{"request_id":"q-1","value":"scope B"}</code> to <code>POST /v1/runs/{id}/input</code>. A <code>202 input_recorded</code> response confirms the input was recorded. Retry with the original ID and answer even if another question has opened.</li>
+<li>MCP persists an answer digest when claiming the input. An active claim returns <code>McpTaskError::InProgress</code>. A digest mismatch or a legacy answered record without a digest returns <code>McpTaskError::Conflict</code>. Add <code>input_digests: Default::default()</code> to <code>McpTaskBinding</code> literals. Older records load with an empty map.</li>
+</ol>
+</div>
+<div class="card">
+<p><strong>Upgrading from 0.36</strong></p>
+<p>Add <code>context: None</code> to <code>RunRequest</code> literals or use <code>RunRequest::new(run_id, input)</code>. For A2A, replace tuple construction and <code>.0</code> access with <code>Principal::from_owner(owner)</code> and <code>.as_str()</code>. Add <code>.with_tenant_id(tenant)</code> for tenant identity. Exhaustive <code>SkillError</code> matches must handle <code>PermissionDenied</code> and <code>ResourcePath</code>.</p>
+<ul>
+<li><strong>A2A</strong>. Update struct literals for <code>A2ATask.tenant_id</code> and <code>StoredTask.subscription_id</code>. Include <code>subscription_id</code> when constructing <code>TaskPushNotification::StatusUpdate</code> or <code>ArtifactUpdate</code>. Use <code>..</code> in patterns that ignore the subscription.</li>
+<li><strong>MCP</strong>. Handle <code>TaskState::InputRequired</code> and inspect <code>TaskStatus.input_requests</code>. Update <code>SkillDescriptor</code>, <code>McpSkill</code> and <code>SkillBody</code> literals with <code>digest</code>, <code>permissions</code> and <code>resources</code>. The body also needs <code>description</code>.</li>
+<li><strong>Provider configuration</strong>. Prefer constructors over struct literals. Check <code>credential_resolver</code>, <code>OpenAIConfig.fast_mode</code> and Anthropic token and cache settings. Code using <code>catch_unwind</code> must account for <code>ResponsesConfig</code> no longer implementing <code>UnwindSafe</code> or <code>RefUnwindSafe</code>.</li>
+</ul>
+<p><strong>Host integration requirements</strong></p>
+<ul>
+<li>Conditional writes need <code>with_conditional_write</code>, dynamic approval and a trusted <code>with_binding_resolver</code>. Missing version preconditions pause dispatch. The connector must check the version atomically on write.</li>
+<li>Remote scripts require declared script permission, <code>bash scripts/*.sh</code>, approval bound to the bundle digest and a listed script digest. The isolated environment passes verified text directly to <code>/bin/bash</code>.</li>
+<li>The default <code>mcp_apps_host</code> demo tests stdio only. Set <code>LC_MCP_APPS_SERVER_TOKEN</code> when launching <code>mcp_apps_host --server</code> separately. The host supplies <code>params._meta.sessionToken</code> (the example client uses the supported <code>params.sessionToken</code> form) and renders the resource linked by <code>trace_text</code> in a sandboxed iframe. Keep the token outside the iframe.</li>
+</ul>
+</div>
 <div class="code-block">
     <div class="code-header"><span class="code-lang">bash</span></div>
 <pre><code>cargo run -p lc-runtime --example long_running_task
+cargo run -p lc-runtime --example long_task_dual_process
+cargo run -p lc-runtime --example mcp_apps_host
 cargo run -p lc-runtime --example mcp_apps_trace
-curl -s http://127.0.0.1:8098/trace.txt
+# In a second terminal, paste the printed token. Browser users can visit http://127.0.0.1:8098/login
+read -rs -p 'Session token: ' TOKEN
+curl -fsS -H "x-session-token: $TOKEN" http://127.0.0.1:8098/trace.txt
+unset TOKEN
 cargo run -p langchainrust --features collaboration --example collaboration_template
+# Optional paid demo. Only OPENAI_API_KEY and ANTHROPIC_API_KEY are supported.
 cargo run -p lc-runtime --example long_task_real_model</code></pre>
 </div>
 <div class="card"><p><strong>Data locations &amp; cleanup:</strong> <code>long_running_task</code> writes <code>journal/</code>, <code>reports/</code> and <code>handoffs/</code> under the printed temp directory and removes it on exit; <code>--dir</code> creates the temp directory inside an existing directory. Example metrics are simulated and must not be compared with real-model runs; real-model demos require host-owned provider, budget and billing basis.</p></div>
 <div class="card"><p><strong>0.37 decision round (multi-tenant, governance, interop, cross-instance):</strong>
 (1) Identity/ownership: authentication maps to <code>lc_core::Principal</code> (facade alias <code>AuthPrincipal</code>; distinct from the A2A legacy <code>Principal</code>); run creation persists <code>RunOwnership</code>; <code>with_multi_tenant</code> enforces ownership on every run/trace/report/input/control/event route, legacy ownerless runs need admin <code>migrate_run_owner</code>, single-tenant stays compatible.
-(2) F04: hosts explicitly attach <code>GovernedExecutorConfig</code>/<code>RuntimeToolGovernor</code> to <code>AgentExecutor</code>; approval/policy checks run before dispatch on invoke/stream/recovery/child agents, recovery without policy or credential resolver pauses; <code>ApprovalHandler</code> is preserved. Governance is fail-closed: unclassified tools are denied unless an explicit <code>ToolGovernanceRule</code> or <code>with_allow_unclassified(true)</code> is configured; <code>server_executed</code> requires <code>with_allow_server_executed(true)</code>; a resolver returning <code>None</code> never falls back to a static principal; <code>CredentialResolver</code> covers OpenAI chat/Responses/Assistant, OpenAI-compatible, DeepSeek, Mistral, Moonshot, Qwen, Zhipu, Azure, Gemini and Cohere. Migration: <code>ClaimStore::complete/release</code> take tokens, <code>McpTaskCoordinator</code> methods take <code>service</code>, <code>EvidenceReportStore</code> scoped methods fall back to legacy unscoped only for the empty scope and return <code>Unsupported</code> for non-empty scope by default; <code>FileEvidenceReportStore</code> scoped files use a <code>{scope, report}</code> envelope plus <code>SHA-256(scope)</code> file name (legacy raw JSON stays readable; the <code>f5a11d4</code> temporary format was never released, so no migration is needed); <code>RemoteOperationStore::replace_if_owner</code> defaults to <code>Unsupported</code>; <code>TaskProvider</code> keeps legacy signatures with context-aware <code>*_with_context</code> defaults (requests carrying an authenticated principal/tenant require the provider to declare <code>supports_tenant_context()</code>, otherwise the server returns an explicit error; legacy single-tenant providers without a principal stay compatible). A2A v1 <code>params.message</code> nested <code>messageId</code>/<code>taskId</code>/<code>contextId</code> fields act as fallbacks for idempotency, continuation and context routing; MCP <code>resources/list|read</code> also receive authenticated principal/tenant context.
+(2) F04: hosts explicitly attach <code>GovernedExecutorConfig</code>/<code>RuntimeToolGovernor</code> to <code>AgentExecutor</code>; approval/policy checks run before dispatch on invoke/stream/recovery/child agents, recovery without policy or credential resolver pauses; <code>ApprovalHandler</code> is preserved. Governance is fail-closed: unclassified tools are denied unless an explicit <code>ToolGovernanceRule</code> or <code>with_allow_unclassified(true)</code> is configured; <code>server_executed</code> requires <code>with_allow_server_executed(true)</code>; a resolver returning <code>None</code> never falls back to a static principal; <code>CredentialResolver</code> covers OpenAI chat/Responses/Assistant, Anthropic, OpenAI-compatible, DeepSeek, Mistral, Moonshot, Qwen, Zhipu, Azure, Gemini and Cohere. Migration: <code>ClaimStore::complete/release</code> take tokens, <code>McpTaskCoordinator</code> methods take <code>service</code>, <code>EvidenceReportStore</code> scoped methods fall back to legacy unscoped only for the empty scope and return <code>Unsupported</code> for non-empty scope by default; <code>FileEvidenceReportStore</code> scoped files use a <code>{scope, report}</code> envelope plus <code>SHA-256(scope)</code> file name (legacy raw JSON stays readable; the <code>f5a11d4</code> temporary format was never released, so no migration is needed); <code>RemoteOperationStore::replace_if_owner</code> defaults to <code>Unsupported</code>; <code>TaskProvider</code> keeps legacy signatures with context-aware <code>*_with_context</code> defaults (requests carrying an authenticated principal/tenant require the provider to declare <code>supports_tenant_context()</code>, otherwise the server returns an explicit error; legacy single-tenant providers without a principal stay compatible). A2A v1 <code>params.message</code> nested <code>messageId</code>/<code>taskId</code>/<code>contextId</code> fields act as fallbacks for idempotency, continuation and context routing; MCP <code>resources/list|read</code> also receive authenticated principal/tenant context.
 (3) F02: optional <code>remote_task_id</code>, persisted in-flight input/cancel claims, lost-response reconciliation by <code>tasks/get</code>, production <code>HttpMcpTaskClient</code> (2026-07-28) and tenant-isolated task handlers.
 (4) F08: remote Skills over MCP draft <code>sep-2640-2026-07-28-beta</code> with manifest/body/resources/digest/permissions and isolated script authorization; local bundle manifest re-verified on authorization.
 (5) F13: protocol-level MCP Apps stdio example <code>mcp_apps_host</code> (HTTP and text entry preserved); F06: true two-process <code>long_task_dual_process</code> and framework-enforced real-model call/output/timeout budgets.
 (6) F07: persisted A2A artifacts, Principal tenant isolation/migration, contextId echo, AuthRequired; F09/F10 rebuild/revocation/provenance fixes; F11 exploration/regression split, model judge and human calibration, provider alias normalization; F12 budget/usage and tool-policy enforcement (tool-policy checks rely on executor self-reported <code>tool_calls</code>; hosts must enforce at dispatch).
-(7) Cross-instance: <code>ClaimStore</code> (memory/file) atomically claims trace actions and inputs; store-side fence CAS on remote operations rejects stale-owner writes.</p></div>
-<div class="card"><p><strong>Known limits/scope:</strong> F03 remains a public API/host adapter integration; F04 requires explicit host governance configuration (off by default) and provider credential resolution covers OpenAI/Anthropic; F02 external side effects rely on remote idempotency/verification contracts; the F07 official SDK interop test runs only on the 1.100.0 toolchain; F09 provides an HTTP remote environment adapter contract; F11 supports opt-in Fast mode on OpenAI Chat. F13 uses the MCP Apps postMessage bridge with a host-managed sandbox.</p></div>
+(7) Cross-instance: The default <code>MemoryClaimStore</code> protects a single service instance. For trace actions and inputs across processes, share the journal and configure <code>with_claim_store</code> with the same <code>FileClaimStore</code> directory on every instance. Use <code>with_shared_claims_required(true)</code> to reject a process-local store. External side effects still need remote idempotency or verification. Store-side fence CAS on remote operations rejects stale-owner writes.</p></div>
+<div class="card"><p><strong>Known limits/scope:</strong> F03 remains a public API/host adapter integration; F04 requires explicit host governance configuration (off by default) with provider coverage listed under F04 above; F02 external side effects rely on remote idempotency/verification contracts; the F07 official SDK interop test runs only on the 1.100.0 toolchain; F09 provides an HTTP remote environment adapter contract; F11 supports opt-in Fast mode on OpenAI Chat. F13 uses the MCP Apps postMessage bridge with a host-managed sandbox.</p></div>
 <hr class="divider">
 </section>
 
@@ -4006,7 +4036,7 @@ let result = chain.invoke(HashMap::from([
                 <div class="code-block">
                     <pre style="color: var(--primary-text); font-size: 0.85rem;"><code>
 crates/
-├── lc/                  # Facade crate (package name: langchainrust, v0.30.0)
+├── lc/                  # Facade crate (package name: langchainrust, v0.37.0)
 ├── lc-shared/           # Shared types (ToolCall, Document, TextSplitter)
 ├── lc-schema/           # Data structures (Message with multimodal attrs / ToolCall, ImageContent, AudioContent, FileContent)
 ├── lc-core/             # Core abstractions
@@ -4203,7 +4233,7 @@ crates/
                     <a href="../README.md">README</a>
                     <a href="https://docs.rs/langchainrust">API Docs</a>
                 </div>
-                <p class="copyright">LangChainRust v0.30.0 | MIT License</p>
+                <p class="copyright">LangChainRust v0.37.0 | MIT OR Apache-2.0 License</p>
             </footer>
         </div>
     </main>

@@ -139,10 +139,7 @@ async fn handle_connection(
     if let Some(validator) = state.server.token_validator() {
         let token = header("authorization").and_then(crate::server::parse_bearer_token);
         let claims = match token {
-            Some(t) => match validator.validate(t).await {
-                Ok(claims) => Some(claims),
-                Err(_) => None,
-            },
+            Some(t) => validator.validate(t).await.ok(),
             None => None,
         };
         match claims {

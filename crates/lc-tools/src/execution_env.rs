@@ -1488,10 +1488,10 @@ async fn release_lease_record_async(
         let Ok(Some(mut session)) = store.get(session_id).await else {
             return;
         };
-        if !session
+        if session
             .lease
             .as_ref()
-            .is_some_and(|lease| lease.token == token)
+            .is_none_or(|lease| lease.token != token)
         {
             return;
         }
@@ -1769,10 +1769,10 @@ impl EnvironmentManager {
     {
         let token = lease_token.to_string();
         self.update_session(session_id, move |session| {
-            if !session
+            if session
                 .lease
                 .as_ref()
-                .is_some_and(|lease| lease.token == token)
+                .is_none_or(|lease| lease.token != token)
             {
                 return Err(EnvironmentError::SessionBusy(format!(
                     "session '{session_id}' lease was lost or taken over"
@@ -2055,12 +2055,8 @@ impl EnvironmentManager {
             let spec = EnvironmentSpec::new(session.spec_name.clone())
                 .with_requirements(session.requirements);
             let new_handle = env.prepare(&spec).await?;
-            if let Err(error) = self
-                .check_handle_capabilities(env, &new_handle, &session.requirements)
-                .await
-            {
-                return Err(error);
-            }
+            self.check_handle_capabilities(env, &new_handle, &session.requirements)
+                .await?;
             let live_manifest = match env.manifest(&new_handle).await {
                 Ok(manifest) => manifest,
                 Err(error) => {
@@ -3759,7 +3755,7 @@ mod tests {
             let root_text = root.to_string_lossy().to_string();
             let upper = root_text.to_uppercase();
             if upper != root_text {
-                let variant = PathBuf::from(upper).join("ws1");
+                let variant = Path::new(&upper).join("ws1");
                 if let Ok(resolved) = env.checked_workspace_dir(&handle(&variant)) {
                     assert!(resolved.starts_with(resolve_canonical_path(&root).unwrap()));
                 }

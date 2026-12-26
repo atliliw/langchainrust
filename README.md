@@ -13,7 +13,7 @@ retrieval, LangGraph, MCP, A2A, guardrails, and evaluation. The mental model is
 familiar if you have used LangChain; the difference is what happens when a tool
 call is interrupted.
 
-[Quick start](#quick-start) · [Crash safety](#crash-safe-tool-execution) · [Docs](https://atliliw.github.io/langchainrust/) · [Examples](https://atliliw.github.io/langchainrust/examples.html) · [中文使用指南](docs/USAGE.md)
+[Quick start](#quick-start) · [0.37.0 migration notes](docs/USAGE_EN.md#long-running-037) · [Crash safety](#crash-safe-tool-execution) · [Docs](https://atliliw.github.io/langchainrust/) · [Examples](https://atliliw.github.io/langchainrust/examples.html) · [中文使用指南](docs/USAGE.md)
 
 ---
 
@@ -22,7 +22,7 @@ call is interrupted.
 ```toml
 # Cargo.toml
 [dependencies]
-langchainrust = "0.36"
+langchainrust = "0.37"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -310,9 +310,20 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   (`with_multi_tenant`, `with_principal`, trusted identity headers, `_as`
   APIs, `migrate_run_owner`) persists run ownership and enforces it on every
   run/trace/report/input/control/event route; single-tenant ownerless runs stay
-  compatible. Trace actions and inputs take a shared `ClaimStore` atomic claim
-  (memory or file backend) so two service instances sharing a journal execute
-  each request id at most once.
+  compatible. The default `MemoryClaimStore` protects a single service instance.
+  For trace actions and inputs across processes, share the journal and configure
+  `with_claim_store` with the same `FileClaimStore` directory on every instance.
+  Use `with_shared_claims_required(true)` to reject a process-local store.
+  External side effects still need remote idempotency or verification.
+- **Answer retries**: read `open_question.request_id` from `GET /v1/runs/{id}/progress`.
+  For example, send `{"request_id":"q-1","value":"scope B"}` to
+  `POST /v1/runs/{id}/input` for question `q-1`. Keep the ID and value on retry.
+  Progress generates `question-seq-<event sequence>` for unnumbered questions.
+  Only the first unnumbered question in a run accepts an omitted ID.
+  MCP returns `McpTaskError::InProgress` for an active claim and
+  `McpTaskError::Conflict` for a digest mismatch or a legacy answered record
+  without a digest. Add `input_digests: Default::default()` to `McpTaskBinding`
+  literals. Older bindings load with an empty map.
 - **MCP Tasks (F02)**: `McpTaskCoordinator` persists task bindings bound to
   tenant/service/run/step, optional `remote_task_id` and in-flight input/cancel
   claims; input is claimed atomically in the store before the remote
@@ -349,10 +360,18 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   effects, so disable provider builtins when governance is enabled); a configured
   `PrincipalResolver` returning `None` is fail-closed (it never falls back to a
   static principal). `CredentialResolver` resolves provider secrets at HTTP
-  send time for OpenAI chat/Responses/Assistant, OpenAI-compatible, DeepSeek,
+  send time for OpenAI chat/Responses/Assistant, Anthropic, OpenAI-compatible, DeepSeek,
   Mistral, Moonshot, Qwen, Zhipu, Azure, Gemini and Cohere; other providers
   reject configuration or remain explicitly unsupported. Secrets never enter
   prompts, tool arguments or persisted records.
+- **Upgrading from 0.36**. Add `context: None` to `RunRequest` literals or use
+  `RunRequest::new(run_id, input)`. For A2A, replace tuple construction and
+  `.0` access with `Principal::from_owner(owner)` and `.as_str()`. Add
+  `.with_tenant_id(tenant)` for tenant identity. Exhaustive `SkillError`
+  matches must handle `PermissionDenied` and `ResourcePath`.
+- **A2A**. Update struct literals for `A2ATask.tenant_id` and `StoredTask.subscription_id`. Include `subscription_id` when constructing `TaskPushNotification::StatusUpdate` or `ArtifactUpdate`. Use `..` in patterns that ignore the subscription.
+- **MCP**. Handle `TaskState::InputRequired` and inspect `TaskStatus.input_requests`. Update `SkillDescriptor`, `McpSkill` and `SkillBody` literals with `digest`, `permissions` and `resources`. The body also needs `description`.
+- **Provider configuration**. Prefer constructors over struct literals. Check `credential_resolver`, `OpenAIConfig.fast_mode` and Anthropic token and cache settings. Code using `catch_unwind` must account for `ResponsesConfig` no longer implementing `UnwindSafe` or `RefUnwindSafe`.
 - **0.37 migration notes**: `ClaimStore::complete/release` now take a claim
   token and add `renew/prune_completed`; `McpTaskCoordinator::{refresh,
   submit_input, cancel, get}` take a `service` parameter;
@@ -363,8 +382,8 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   stores must implement it instead of silently losing fence checks).
   `FileEvidenceReportStore` scoped files use a `{scope, report}` envelope and a
   `SHA-256(scope)` file-name component; legacy raw report JSON remains readable,
-  and the temporary scoped format from `f5a11d4` was never released (0.37.0 is
-  unreleased) so no migration is required;
+  and the temporary scoped format from `f5a11d4` was never released,
+  so no migration is required;
   `TaskProvider` keeps the legacy `get_task/cancel_task/update_task_input`
   signatures and adds context-aware `*_with_context` defaults, so 0.36
   providers keep compiling; a request carrying an authenticated
@@ -393,16 +412,18 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   context routing. The official
   `a2a-rs` SDK interop test was run with the 1.100.0 toolchain:
   `cargo +1.100.0-x86_64-pc-windows-gnu test -p lc-a2a --features official-sdk --test official_sdk_interop`.
-- Conditional writes require `with_conditional_write` and a trusted
+- Conditional writes require `with_conditional_write`, dynamic approval and a trusted
   `with_binding_resolver`. The connector must atomically check the version
   field when writing. A missing precondition pauses dispatch.
-- Remote script execution accepts only `bash scripts/*.sh` with a signed-off
+- Remote skills must declare script permission. Only `bash scripts/*.sh` is
+  accepted, with an approved
   bundle digest and a listed resource digest. The isolated environment must
   provide `/bin/bash`. It receives the verified text directly.
-- For the trace app, launch `mcp_apps_host --server` with
-  `LC_MCP_APPS_SERVER_TOKEN`. The host attaches `_meta.sessionToken` to stdio
-  requests and renders the resource linked by `trace_text` in a sandboxed
-  iframe. Keep the token outside the iframe.
+- The default `mcp_apps_host` demo tests stdio only. When launching
+  `mcp_apps_host --server` separately, set `LC_MCP_APPS_SERVER_TOKEN`.
+  The host can send `params._meta.sessionToken` or `params.sessionToken`
+  (used by the demo client). Render the resource linked by `trace_text`
+  in a sandboxed iframe and keep the token outside it.
 - **Skills (F08)**: local `SKILL.md` SHA-256 bundle manifests (SKILL.md plus
   auxiliary files), strict permission parsing, execution approval that re-reads
   and verifies the bundle on disk/resources, and path/symlink confinement.
@@ -477,7 +498,10 @@ cargo run -p lc-runtime --example long_running_task
 
 # Read-only trace page + text entry + action form on 127.0.0.1:8098
 cargo run -p lc-runtime --example mcp_apps_trace
-curl -s http://127.0.0.1:8098/trace.txt
+# In a second terminal, paste the printed token. Browser users can visit http://127.0.0.1:8098/login
+read -rs -p 'Session token: ' TOKEN
+curl -fsS -H "x-session-token: $TOKEN" http://127.0.0.1:8098/trace.txt
+unset TOKEN
 
 # Protocol-level MCP Apps (stdio JSON-RPC host/server): trace UI, input, approval
 cargo run -p lc-runtime --example mcp_apps_host
@@ -620,7 +644,7 @@ and chains are always available. Extended surfaces are opt-in:
 
 ```toml
 # Production server with guardrails and OTLP export
-langchainrust = { version = "0.36", features = ["openai-server", "guardrails", "otlp"] }
+langchainrust = { version = "0.37", features = ["openai-server", "guardrails", "otlp"] }
 ```
 
 Rust **1.85+** works for the default feature set. Features that pull `ort`,

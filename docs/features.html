@@ -523,7 +523,7 @@
     <nav class="sidebar" id="sidebar">
         <div class="sidebar-header">
             <div class="sidebar-logo">LangChain<span style="color: var(--accent-secondary)">Rust</span></div>
-            <div class="sidebar-subtitle">v0.30.0 • 功能</div>
+            <div class="sidebar-subtitle">v0.37.0 • 功能</div>
         </div>
 
         <div class="sidebar-nav">
@@ -618,6 +618,7 @@
                 <div class="nav-section-title">第十章 · 评测、反馈与经验闭环</div>
                 <a href="#experience-loop" class="nav-item new">🔁 经验闭环 v0.36.0</a>
                 <a href="#catalog-pricing" class="nav-item new">💲 价格目录 v0.36.0</a>
+                <a href="#long-running-037" class="nav-item new">🧭 长任务、验证与交互 v0.37.0</a>
                 </div>
 
                 <div class="nav-section">
@@ -672,7 +673,7 @@
                 </div>
 
                 <div class="card-grid">
-                    <div class="feature-card"><h3>1.1 安装与环境变量</h3><p>langchainrust = "0.30.0" + tokio；设置 OPENAI_API_KEY / OPENAI_BASE_URL，换 Provider 只换环境变量</p></div>
+                    <div class="feature-card"><h3>1.1 安装与环境变量</h3><p>langchainrust = "0.37" + tokio；设置 OPENAI_API_KEY / OPENAI_BASE_URL，换 Provider 只换环境变量</p></div>
                     <div class="feature-card"><h3>1.2 第一次聊天</h3><p>OpenAIChat + Message::system / Message::human，chat() 返回完整 LLMResult；stream_chat() 边生成边看</p></div>
                     <div class="feature-card"><h3>1.3 提示词模板</h3><p>ChatPromptTemplate 用 {变量名} 占位，invoke 传入 HashMap 填充；变量缺失响亮报错</p></div>
                     <div class="feature-card"><h3>1.4 用 LCEL 组合成链</h3><p>prompt.pipe(llm).pipe(parser) 一条链，invoke / batch / stream / transform 统一</p></div>
@@ -690,7 +691,7 @@
                         <button class="copy-btn" onclick="copyCode(this)">复制</button>
                     </div>
                     <pre><code><span class="kw">[dependencies]</span>
-langchainrust = <span class="str">"0.30.0"</span>
+langchainrust = <span class="str">"0.37"</span>
 tokio = { version = <span class="str">"1"</span>, features = [<span class="str">"full"</span>] }</code></pre>
                 </div>
 
@@ -3427,7 +3428,7 @@ cargo test --test integration_agent_react -- --include-ignored</code></pre>
                         <span class="code-lang">rust</span>
                         <button class="copy-btn" onclick="copyCode(this)">复制</button>
                     </div>
-                    <pre><code><span class="comment">// Cargo.toml: langchainrust = { features = ["mongodb-persistence"] }</span>
+                    <pre><code><span class="comment">// Cargo.toml: langchainrust = { version = "0.37", features = ["mongodb-persistence"] }</span>
 <span class="kw">use</span> langchainrust::{MongoChunkedDocumentStore, MongoStoreConfig, ChunkedDocumentStoreTrait};
 
 <span class="kw">let</span> config = MongoStoreConfig::new(
@@ -3511,7 +3512,7 @@ store.create_indexes().await?;
                     </div>
                     <pre><code><span class="kw">use</span> langchainrust::vector_stores::{RedisDocumentStore, RedisStoreConfig, DocumentStore};
 
-<span class="comment">// Cargo.toml: langchainrust = { features = ["redis-storage"] }</span>
+<span class="comment">// Cargo.toml: langchainrust = { version = "0.37", features = ["redis-storage"] }</span>
 <span class="kw">let</span> store = RedisDocumentStore::new(
     RedisStoreConfig::new(<span class="str">"redis://127.0.0.1:6379"</span>)
 ).await?;
@@ -3531,7 +3532,7 @@ store.create_indexes().await?;
                     </div>
                     <pre><code><span class="kw">use</span> langchainrust::vector_stores::{SQLiteDocumentStore, SQLiteStoreConfig, DocumentStore};
 
-<span class="comment">// Cargo.toml: langchainrust = { features = ["sqlite-storage"] }</span>
+<span class="comment">// Cargo.toml: langchainrust = { version = "0.37", features = ["sqlite-storage"] }</span>
 <span class="kw">let</span> store = SQLiteDocumentStore::new(
     SQLiteStoreConfig::new(<span class="str">"./data/store.db"</span>)  <span class="comment">// local SQLite file</span>
 ).await?;
@@ -3654,7 +3655,7 @@ store.add_documents(vec![
 <div class="card"><p><strong>避免 mini 模型按家族价格计费。</strong>opt-in 的 <code>catalog-pricing</code> 会在子串表之前，用离线的 <code>llm-prices</code> 目录匹配精确的 OpenAI/Anthropic 模型 id 和别名，修复 <code>gpt-4.1-mini</code> 被按 <code>gpt-4.1</code> 计价这类问题。自定义部署名仍走原来的有序回退表；不开启时估算行为不变。</p></div>
 <div class="code-block">
     <div class="code-header"><span class="code-lang">toml</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
-<pre><code>langchainrust = { version = <span class="str">"0.36"</span>, features = [<span class="str">"catalog-pricing"</span>] }</code></pre>
+<pre><code>langchainrust = { version = <span class="str">"0.37"</span>, features = [<span class="str">"catalog-pricing"</span>] }</code></pre>
 </div>
 <hr class="divider">
 </section>
@@ -3675,24 +3676,53 @@ F10 分层记忆 <code>LayeredMemory</code>、离线整理、撤销传播与审�
 F11 <code>aggregate_reliability</code>（<code>pass@k</code>/<code>pass^k</code>）、<code>ReliabilityRunner</code> 每次 attempt 隔离的重复试验/双配置对比/轨迹与资源限制追溯、<code>SplitReliabilityRunner::run_with_partial</code>（回归集失败保留探索集报告）、及 <code>select_role_model</code> + <code>apply_to_openai_config</code>/<code>apply_to_anthropic_config</code> 模型适配/计费依据（OpenAI prompt cache 需 <code>with_prompt_cache_key</code> 才视为 applied；Anthropic 保留 <code>max_tokens_host_limit</code> 宿主上限）；
 F12 opt-in <code>collaboration</code> 三角色版本化文件交接与单 Agent 对照，含可运行示例 <code>collaboration_template</code>；
 F13 只读轨迹 <code>/v1/runs/{id}/trace|trace.txt|trace.html</code>、按 run 串行并锁内重读校验版本的 <code>POST /v1/runs/{id}/actions</code>、受信 actor 绑定（<code>with_trace_owner</code> + <code>with_trusted_actor_header</code>）、基于 journal 的 request id + 值指纹跨重启幂等、<code>TraceActionLog</code>（过期页面/重复提交/越权拒绝）、存储驱动的 trace 上下文、下一序号版本与增强脱敏（Basic/多空白/带空格键值对），以及交互示例 <code>mcp_apps_trace</code>；文件审批/操作/MCP 任务存储使用 OS 建议锁。</p></div>
+<div class="card">
+<p><strong>回答运行中的问题</strong></p>
+<ol>
+<li>用 <code>GET /v1/runs/{id}/progress</code> 读取 <code>open_question.request_id</code>。无编号问题会获得 <code>question-seq-&lt;事件序号&gt;</code>，仅同一运行的首个无编号问题允许省略 ID。</li>
+<li>例如收到 <code>q-1</code> 时，向 <code>POST /v1/runs/{id}/input</code> 提交 JSON <code>{"request_id":"q-1","value":"scope B"}</code>。<code>202 input_recorded</code> 表示已记录输入。重试保留原 ID 和回答，即使已出现新问题。</li>
+<li>MCP 认领输入时持久化回答摘要。认领有效时返回 <code>McpTaskError::InProgress</code>。更改已存摘要对应的回答，或重试缺少摘要的旧版已回答记录，会返回 <code>McpTaskError::Conflict</code>。构造 <code>McpTaskBinding</code> 时补上 <code>input_digests: Default::default()</code>，读取旧数据时默认为空映射。</li>
+</ol>
+</div>
+<div class="card">
+<p><strong>从 0.36 升级</strong></p>
+<p>原先直接构造 <code>RunRequest</code> 的代码需补 <code>context: None</code>，也可改用 <code>RunRequest::new(run_id, input)</code>。A2A 身份改用 <code>Principal::from_owner(owner)</code> 和 <code>.as_str()</code> 代替元组构造与 <code>.0</code>，需要租户时追加 <code>.with_tenant_id(tenant)</code>。穷举匹配 <code>SkillError</code> 时增加 <code>PermissionDenied</code> 和 <code>ResourcePath</code> 分支。</p>
+<ul>
+<li><strong>A2A</strong>　直接构造任务时补充 <code>A2ATask.tenant_id</code> 和 <code>StoredTask.subscription_id</code>。构造 <code>TaskPushNotification::StatusUpdate</code> 或 <code>ArtifactUpdate</code> 时补充 <code>subscription_id</code>，匹配时如不读取订阅信息可用 <code>..</code>。</li>
+<li><strong>MCP</strong>　处理 <code>TaskState::InputRequired</code>，从 <code>TaskStatus.input_requests</code> 读取待答问题。直接构造 <code>SkillDescriptor</code>、<code>McpSkill</code> 和 <code>SkillBody</code> 时补充 <code>digest</code>、<code>permissions</code> 和 <code>resources</code>，正文还需 <code>description</code>。</li>
+<li><strong>模型配置</strong>　建议使用构造函数。直接构造时检查 <code>credential_resolver</code>、<code>OpenAIConfig.fast_mode</code> 和 Anthropic 的令牌与缓存设置。使用 <code>catch_unwind</code> 的代码需注意 <code>ResponsesConfig</code> 不再实现 <code>UnwindSafe</code> 和 <code>RefUnwindSafe</code>。</li>
+</ul>
+<p><strong>宿主接入要求</strong></p>
+<ul>
+<li>条件写入需要 <code>with_conditional_write</code>、动态审批和受信的 <code>with_binding_resolver</code>。缺少版本条件时暂停派发，连接器在写入时原子校验版本。</li>
+<li>远程 Skill 须显式声明脚本权限，命令只接受 <code>bash scripts/*.sh</code>。审批绑定完整包摘要，脚本必须列出资源摘要。隔离环境中的 <code>/bin/bash</code> 直接执行已校验的文本。</li>
+<li><code>mcp_apps_host</code> 默认只验证 stdio。单独启动 <code>mcp_apps_host --server</code> 时设置 <code>LC_MCP_APPS_SERVER_TOKEN</code>。宿主向请求添加 <code>params._meta.sessionToken</code>（示例客户端使用同样受支持的 <code>params.sessionToken</code>），在沙箱 iframe 渲染 <code>trace_text</code> 关联资源，令牌保留在宿主端。</li>
+</ul>
+</div>
 <div class="code-block">
     <div class="code-header"><span class="code-lang">bash</span></div>
 <pre><code>cargo run -p lc-runtime --example long_running_task
+cargo run -p lc-runtime --example long_task_dual_process
+cargo run -p lc-runtime --example mcp_apps_host
 cargo run -p lc-runtime --example mcp_apps_trace
-curl -s http://127.0.0.1:8098/trace.txt
+# 在另一终端中粘贴服务打印的令牌。浏览器可访问 http://127.0.0.1:8098/login
+read -rs -p 'Session token: ' TOKEN
+curl -fsS -H "x-session-token: $TOKEN" http://127.0.0.1:8098/trace.txt
+unset TOKEN
 cargo run -p langchainrust --features collaboration --example collaboration_template
+# 可选真实模型示例仅使用 OPENAI_API_KEY 或 ANTHROPIC_API_KEY，可能产生费用
 cargo run -p lc-runtime --example long_task_real_model</code></pre>
 </div>
 <div class="card"><p><strong>数据位置与清理：</strong> <code>long_running_task</code> 在打印的临时目录下写 <code>journal/</code>、<code>reports/</code>、<code>handoffs/</code>，退出即清理；<code>--dir</code> 可在指定已有目录内创建临时目录。示例结果为模拟结果，不能与真实模型指标直接比较；真实模型需宿主配置 provider、预算与计费依据。</p></div>
 <div class="card"><p><strong>0.37 决策落地（多租户、治理、互操作与跨实例）：</strong>
 ① 身份/归属：认证上下文映射 <code>lc_core::Principal</code>（门面别名为 <code>AuthPrincipal</code>，与 A2A 旧 <code>Principal</code> 区分），创建 run 持久化 <code>RunOwnership</code>；<code>with_multi_tenant</code> 对全部 run/trace/报告/输入/控制/事件接口按归属授权，旧无归属任务需管理员 <code>migrate_run_owner</code>，单租户默认兼容。
-② F04：宿主通过 <code>GovernedExecutorConfig</code>/<code>RuntimeToolGovernor</code> 显式挂到 <code>AgentExecutor</code>，在普通/流式/恢复/子 Agent 派发前统一校验审批/策略，恢复缺策略或凭据解析器则暂停；<code>ApprovalHandler</code> 保留。治理 fail-closed：未分类工具默认拒绝（需显式 <code>ToolGovernanceRule</code> 或 <code>with_allow_unclassified(true)</code>），<code>server_executed</code> 需 <code>with_allow_server_executed(true)</code>，resolver 返回 <code>None</code> 不回退静态 principal；<code>CredentialResolver</code> 覆盖 OpenAI chat/Responses/Assistant、OpenAI-compatible、DeepSeek、Mistral、Moonshot、Qwen、Zhipu、Azure、Gemini、Cohere。迁移：<code>ClaimStore::complete/release</code> 带 token、<code>McpTaskCoordinator</code> 方法带 <code>service</code>、<code>EvidenceReportStore</code> scoped 方法仅空 scope 回退旧 unscoped、非空 scope 默认 <code>Unsupported</code>、<code>FileEvidenceReportStore</code> scoped 文件为 <code>{scope, report}</code> 信封 + <code>SHA-256(scope)</code> 文件名（旧 raw JSON 可读；<code>f5a11d4</code> 临时格式未发布无需迁移）、<code>RemoteOperationStore::replace_if_owner</code> 默认 <code>Unsupported</code>、<code>TaskProvider</code> 保留旧签名并提供 <code>*_with_context</code>（带 principal/tenant 的请求要求 provider 声明 <code>supports_tenant_context()</code>，否则明确报错；无 principal 的旧 provider 单租户兼容）。A2A v1 <code>params.message</code> 内嵌 <code>messageId</code>/<code>taskId</code>/<code>contextId</code> 作为幂等/续跑/上下文回退；MCP <code>resources/list|read</code> 同样接收已认证 principal/tenant 上下文。
+② F04：宿主通过 <code>GovernedExecutorConfig</code>/<code>RuntimeToolGovernor</code> 显式挂到 <code>AgentExecutor</code>，在普通/流式/恢复/子 Agent 派发前统一校验审批/策略，恢复缺策略或凭据解析器则暂停；<code>ApprovalHandler</code> 保留。治理 fail-closed：未分类工具默认拒绝（需显式 <code>ToolGovernanceRule</code> 或 <code>with_allow_unclassified(true)</code>），<code>server_executed</code> 需 <code>with_allow_server_executed(true)</code>，resolver 返回 <code>None</code> 不回退静态 principal；<code>CredentialResolver</code> 覆盖 OpenAI chat/Responses/Assistant、Anthropic、OpenAI-compatible、DeepSeek、Mistral、Moonshot、Qwen、Zhipu、Azure、Gemini、Cohere。迁移：<code>ClaimStore::complete/release</code> 带 token、<code>McpTaskCoordinator</code> 方法带 <code>service</code>、<code>EvidenceReportStore</code> scoped 方法仅空 scope 回退旧 unscoped、非空 scope 默认 <code>Unsupported</code>、<code>FileEvidenceReportStore</code> scoped 文件为 <code>{scope, report}</code> 信封 + <code>SHA-256(scope)</code> 文件名（旧 raw JSON 可读；<code>f5a11d4</code> 临时格式未发布无需迁移）、<code>RemoteOperationStore::replace_if_owner</code> 默认 <code>Unsupported</code>、<code>TaskProvider</code> 保留旧签名并提供 <code>*_with_context</code>（带 principal/tenant 的请求要求 provider 声明 <code>supports_tenant_context()</code>，否则明确报错；无 principal 的旧 provider 单租户兼容）。A2A v1 <code>params.message</code> 内嵌 <code>messageId</code>/<code>taskId</code>/<code>contextId</code> 作为幂等/续跑/上下文回退；MCP <code>resources/list|read</code> 同样接收已认证 principal/tenant 上下文。
 ③ F02：可选 <code>remote_task_id</code>、持久化 in-flight 输入/取消认领、响应丢失先核实、真实 <code>HttpMcpTaskClient</code>（2026-07-28）与租户隔离。
 ④ F08：远程 Skills over MCP 草案 <code>sep-2640-2026-07-28-beta</code> 清单/正文/资源/摘要/权限与脚本隔离授权；本地 bundle 摘要授权重读校验。
 ⑤ F13：协议级 MCP Apps stdio 示例 <code>mcp_apps_host</code>（保留 HTTP/文本入口）；F06：真实双进程 <code>long_task_dual_process</code> 与真实模型强制调用/输出/超时预算。
 ⑥ F07：A2A 产物持久化、Principal 租户隔离与迁移、contextId 回显、AuthRequired；F09/F10 重建/撤销/追溯修复；F11 探索/回归集分离、模型判定与人工校准、别名规范化；F12 预算/费用口径与工具越权校验（<code>tool_calls</code> 依赖执行器自报，宿主需在派发层强制）。
-⑦ 跨实例：<code>ClaimStore</code>（内存/文件）对 trace action 与输入原子认领，远程操作存储端 fence CAS，旧执行者写入被拒。</p></div>
-<div class="card"><p><strong>已知边界/范围：</strong>F03 仍通过公开 API/宿主适配器接入；F04 需宿主显式安装治理配置（默认关闭）且 provider 凭据解析覆盖 OpenAI/Anthropic；F02 外部副作用仍依赖远端幂等/核实契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行；F09 远程环境提供 HTTP 适配器契约；F11 支持在 OpenAI Chat 中显式开启 Fast mode。F13 通过 MCP Apps postMessage 与宿主交互，由宿主提供沙箱。</p></div>
+⑦ 跨实例：默认的 <code>MemoryClaimStore</code> 只保护单个服务实例。多个进程处理轨迹操作和输入时，除共享 journal 外，还需用 <code>with_claim_store</code> 为各实例配置指向同一目录的 <code>FileClaimStore</code>。启用 <code>with_shared_claims_required(true)</code> 可拒绝进程内存储。外部副作用仍需远端幂等或结果核实。远程操作存储端 fence CAS，旧执行者写入被拒。</p></div>
+<div class="card"><p><strong>已知边界/范围：</strong>F03 仍通过公开 API/宿主适配器接入；F04 需宿主显式安装治理配置（默认关闭），凭据解析范围见上文 F04；F02 外部副作用仍依赖远端幂等/核实契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行；F09 远程环境提供 HTTP 适配器契约；F11 支持在 OpenAI Chat 中显式开启 Fast mode。F13 通过 MCP Apps postMessage 与宿主交互，由宿主提供沙箱。</p></div>
 <hr class="divider">
 </section>
 
@@ -4066,7 +4096,7 @@ let result = chain.invoke(HashMap::from([
                 <div class="code-block">
                     <pre style="color: var(--primary-text); font-size: 0.85rem;"><code>
 crates/
-├── lc/                  # Facade crate (package name: langchainrust, v0.30.0)
+├── lc/                  # Facade crate (package name: langchainrust, v0.37.0)
 ├── lc-shared/           # 共享类型 (ToolCall, Document, TextSplitter)
 ├── lc-schema/           # 数据结构 (Message 含多模态附件 / ToolCall, ImageContent, AudioContent, FileContent)
 ├── lc-core/             # 核心抽象
@@ -4263,7 +4293,7 @@ crates/
                     <a href="../README.md">README</a>
                     <a href="https://docs.rs/langchainrust">API 文档</a>
                 </div>
-                <p class="copyright">LangChainRust v0.30.0 | MIT 许可证</p>
+                <p class="copyright">LangChainRust v0.37.0 | MIT OR Apache-2.0 许可证</p>
             </footer>
         </div>
     </main>

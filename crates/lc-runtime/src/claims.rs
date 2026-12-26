@@ -715,6 +715,12 @@ mod tests {
             store.lookup(&key).await.unwrap().unwrap().result.as_deref(),
             Some("ok")
         );
+        // Pruning requires a strictly positive age. Completion and pruning
+        // can occur in the same clock tick on fast filesystems.
+        assert_eq!(store.prune_completed(u64::MAX).await.unwrap(), 0);
+        let (path, mut record) = store.find_slot(&key).unwrap().0.unwrap();
+        record.updated_at_ms = 0;
+        FileClaimStore::write(&path, &record).unwrap();
         assert_eq!(store.prune_completed(0).await.unwrap(), 1);
         assert!(store.lookup(&key).await.unwrap().is_none());
     }

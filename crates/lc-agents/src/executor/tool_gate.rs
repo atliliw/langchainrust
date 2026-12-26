@@ -528,9 +528,7 @@ impl ToolGate {
                 ToolInput::Object { value: v } => v.clone(),
             };
             if let Some(policy) = &self.policy {
-                if let Err(error) = policy.check(&action.tool) {
-                    return Err(error);
-                }
+                policy.check(&action.tool)?;
             }
             if let Some(governor) = &self.tool_governor {
                 let explicit_id = action.tool_call_id.as_deref().filter(|id| !id.is_empty());

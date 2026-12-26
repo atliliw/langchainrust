@@ -1515,10 +1515,10 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
             // Non-terminal: verify fences against the record we are about to
             // CAS from.
             if let Some((request_id, claim_id)) = input_fence {
-                if !binding
+                if binding
                     .in_flight_inputs
                     .get(request_id)
-                    .is_some_and(|claim| claim.claim_id == claim_id)
+                    .is_none_or(|claim| claim.claim_id != claim_id)
                 {
                     return Err(McpTaskError::StaleClaim(format!(
                         "input claim for '{request_id}' was taken over"
@@ -1526,10 +1526,10 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
                 }
             }
             if let Some(claim_id) = cancel_fence {
-                if !binding
+                if binding
                     .cancel_claim
                     .as_ref()
-                    .is_some_and(|claim| claim.claim_id == claim_id)
+                    .is_none_or(|claim| claim.claim_id != claim_id)
                 {
                     return Err(McpTaskError::StaleClaim(
                         "cancel claim was taken over".to_string(),
@@ -1537,10 +1537,10 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
                 }
             }
             if let Some(claim_id) = create_fence {
-                if !binding
+                if binding
                     .create_claim
                     .as_ref()
-                    .is_some_and(|claim| claim.claim_id == claim_id)
+                    .is_none_or(|claim| claim.claim_id != claim_id)
                 {
                     return Err(McpTaskError::StaleClaim(
                         "creation claim was taken over".to_string(),
@@ -2654,7 +2654,7 @@ mod tests {
             coordinator_b.submit_input("task-dupe", "team-a", "checker", "q1", &value),
         );
         assert!(
-            matches!(first, Ok(_)) || matches!(second, Ok(_)),
+            first.is_ok() || second.is_ok(),
             "at least one coordinator must succeed: {first:?} / {second:?}"
         );
         if let Err(error) = &first {
@@ -3005,7 +3005,7 @@ mod tests {
             coordinator_a.cancel("task-cancel-race", "team-a", "checker"),
             coordinator_b.cancel("task-cancel-race", "team-a", "checker"),
         );
-        assert!(matches!(first, Ok(_)) || matches!(second, Ok(_)));
+        assert!(first.is_ok() || second.is_ok());
         if let Err(error) = &first {
             assert!(
                 matches!(error, McpTaskError::InProgress(_)),
@@ -3572,9 +3572,11 @@ mod tests {
         use axum::{Json, Router};
         use std::sync::atomic::AtomicUsize;
 
+        type RecordedCall = (String, String, String, Value);
+
         #[derive(Clone, Default)]
         struct Rec {
-            calls: Arc<Mutex<Vec<(String, String, String, Value)>>>,
+            calls: Arc<Mutex<Vec<RecordedCall>>>,
             target_hits: Arc<AtomicUsize>,
             slow: bool,
             unauthorized: bool,

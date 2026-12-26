@@ -2,6 +2,8 @@
 
 This document provides detailed usage instructions. For a quick overview, see [README.md](../README.md).
 
+For 0.37.0 usage and migration notes, see [10.8 Long-running takeover, verifiable delivery & interaction](#long-running-037).
+
 For 0.36.0's evaluation / feedback / experience loop and the checkpoint
 workspace requirement, see the
 [0.36.0 upgrade guide](../book/src/migration/v0.35-to-v0.36.md).
@@ -230,6 +232,7 @@ the root `Cargo.toml` is the complete workspace membership list.
   - [10.5 From-run regression cases](#105-from-run-regression-cases)
   - [10.6 Checkpoint branches & workspace policy](#106-checkpoint-branches--workspace-policy)
   - [10.7 Exact price catalog](#107-exact-price-catalog)
+  - [10.8 Long-running takeover, verifiable delivery & interaction](#long-running-037) ✨ v0.37.0
 - **Appendix**
   - [附录.1 v0.5.0 New Features](#附录1-v050-new-features--v050)
     - RouterLLM (Model Routing + Fallback)
@@ -261,7 +264,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-langchainrust = "0.36"
+langchainrust = "0.37"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -423,7 +426,7 @@ Key points:
 Enable `hallucination-spans` to have `RAGPipeline::query_with_confidence()` flag low-confidence spans from the token logprobs returned by the answer-generation call itself, with no separate scoring-model call:
 
 ```toml
-langchainrust = { version = "0.36", features = ["hallucination-spans"] }
+langchainrust = { version = "0.37", features = ["hallucination-spans"] }
 ```
 
 ```rust,ignore
@@ -3701,7 +3704,7 @@ let tool = std::sync::Arc::new(search) as std::sync::Arc<dyn langchainrust::Base
 It is an opt-in feature (pulls in tokio-tungstenite):
 
 ```toml
-langchainrust = { version = "0.36", features = ["browser-cdp"] }
+langchainrust = { version = "0.37", features = ["browser-cdp"] }
 ```
 
 ```rust
@@ -4241,7 +4244,7 @@ A CPU-only local embedding backend built on [Candle](https://github.com/huggingf
 
 ```toml
 # Cargo.toml
-langchainrust = { version = "0.36", features = ["local-candle"] }
+langchainrust = { version = "0.37", features = ["local-candle"] }
 ```
 
 ```rust
@@ -4469,7 +4472,7 @@ Persistent vector store using Chroma. Requires a running Chroma service (default
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.36", features = ["chromadb"] }
+langchainrust = { version = "0.37", features = ["chromadb"] }
 ```
 
 ```rust
@@ -4867,7 +4870,7 @@ If you only need the vector leg, the free function (available since v0.23.0) `la
 `UnifiedHybridIndex` fuses with RRF on the client, which requires pulling both candidate lists back into memory. `QdrantVectorStore` (≥ 1.10) can push **multi-branch recall + fusion** down to the server-side Query API — a single network round trip. The capability is detected via the `NativeHybridSearch` trait — stores without it fail explicitly and point you to client-side RRF, never silently degrade.
 
 ```toml
-langchainrust = { version = "0.36", features = ["qdrant-integration"] }
+langchainrust = { version = "0.37", features = ["qdrant-integration"] }
 ```
 
 ```rust
@@ -5729,8 +5732,8 @@ If you don't want to wire an HTTP framework yourself, enable the `axum` feature 
 
 ```toml
 [dependencies]
-langchainrust = "0.36"
-lc-a2a = { version = "0.36", features = ["axum"] }
+langchainrust = "0.37"
+lc-a2a = { version = "0.37", features = ["axum"] }
 ```
 
 ```rust
@@ -5795,7 +5798,7 @@ while let Some(event) = stream.next().await {
 **WebSocket transport (`ws` feature, 0.27.0 #186)**: a second transport alongside SSE. With the `ws` feature on, the server exposes `GET /ws`, sharing the **exact same auth and per-connection filtering** as `/events` — bearer auth, the B7 cross-tenant `notification_visible` guard, and the `?taskId=` restriction all apply identically, and each filtered `TaskPushNotification` is serialized into **one text frame** for that connection. On the client, `connect_ws` / `send_task_streaming_ws` mirror `connect_sse` / `send_task_streaming`, and `A2AWebSocketStream::next()` answers protocol pings to keep an idle subscription alive while skipping pongs and binary frames. The two transports carry identical semantics; pick per deployment (WS suits a long-lived connection that does not want HTTP/SSE buffering):
 
 ```toml
-lc-a2a = { version = "0.36", features = ["ws"] }   # the server also needs the axum feature to serve
+lc-a2a = { version = "0.37", features = ["ws"] }   # the server also needs the axum feature to serve
 ```
 
 ```rust
@@ -5970,7 +5973,7 @@ let task = resilient.send_task(A2AMessage::user("hello")).await?;
 MCP and A2A solve **agent ↔ agent / agent ↔ tool**; many existing applications only speak OpenAI's `/v1/chat/completions`. The `openai-server` feature fills that gap with an axum `Router` backed by any `ChatBackend` (an agent, a chain, or a bare chat model).
 
 ```toml
-langchainrust = { version = "0.36", features = ["openai-server"] }
+langchainrust = { version = "0.37", features = ["openai-server"] }
 ```
 
 ```rust
@@ -6438,7 +6441,7 @@ Converts LLM / Chain / Tool / Retriever start / end / error events into OpenTele
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.36", features = ["opentelemetry"] }
+langchainrust = { version = "0.37", features = ["opentelemetry"] }
 ```
 
 ```rust
@@ -6456,7 +6459,7 @@ Nested spans; export to Jaeger / Tempo / Grafana.
 **One-shot OTLP export pipeline ✨ v0.22.4**: the `opentelemetry` feature carries API-only dependencies (spans are recorded in-process but never actually exported). To ship spans to an OpenTelemetry Collector, enable the `otlp` feature and use the batteries-included pipeline — OTLP over **HTTP/JSON** (reqwest, no native-TLS toolchain needed), a batch processor on the Tokio runtime, globally installed W3C trace-context propagation, and a `service.name` resource:
 
 ```toml
-langchainrust = { version = "0.36", features = ["otlp"] }
+langchainrust = { version = "0.37", features = ["otlp"] }
 ```
 
 ```rust
@@ -6884,7 +6887,7 @@ cargo test
 
 ```toml
 [dev-dependencies]
-lc-testkit = "0.24.0"
+lc-testkit = "0.37"
 ```
 
 ```rust
@@ -6987,7 +6990,7 @@ Workflow (using the document store as an example): first `create_indexes()` buil
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.36", features = ["mongodb-persistence"] }
+langchainrust = { version = "0.37", features = ["mongodb-persistence"] }
 ```
 
 #### 9.1.3 Usage
@@ -7062,14 +7065,14 @@ A one-line memory aid: Redis is "a shared warehouse used by many people", SQLite
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.36", features = ["redis-storage"] }
+langchainrust = { version = "0.37", features = ["redis-storage"] }
 ```
 
 or
 
 ```toml
 [dependencies]
-langchainrust = { version = "0.36", features = ["sqlite-storage"] }
+langchainrust = { version = "0.37", features = ["sqlite-storage"] }
 ```
 
 #### 9.2.3 RedisDocumentStore
@@ -7572,7 +7575,7 @@ exact OpenAI and Anthropic model ids and documented aliases from the offline
 such as `gpt-4.1-mini` being charged at `gpt-4.1` rates:
 
 ```toml
-langchainrust = { version = "0.36", features = ["catalog-pricing"] }
+langchainrust = { version = "0.37", features = ["catalog-pricing"] }
 ```
 
 Custom deployment names still use the ordered fallback table. Without the
@@ -7580,6 +7583,8 @@ feature, the existing price table and estimates are unchanged.
 
 > Full walkthrough and limits: [book/src/experience-loop.md](../book/src/experience-loop.md).
 > Migration: [0.35 → 0.36](../book/src/migration/v0.35-to-v0.36.md).
+
+<a id="long-running-037"></a>
 
 ### 10.8 Long-running takeover, verifiable delivery & interaction (0.37.0)
 
@@ -7592,13 +7597,19 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   (`FileHandoffStore`, `submit_handoff`). Cooperative pause persists a
   `pause_requested` intent before returning, so a restarted worker honors it.
   HTTP: `GET /v1/runs/{id}/progress|handoff`, `POST /v1/runs/{id}/pause|resume|cancel`.
-- **Answer retries**  Send the original `open_question.request_id` on every retry.
-  Progress assigns `question-seq-<event sequence>` to unnumbered questions.
-  Only the first such question in a run accepts an omitted ID for compatibility.
-  MCP stores a canonical answer digest when claiming the input. A changed
-  answer or a legacy answered record with no digest returns `McpTaskError::Conflict`.
-  Initialize `input_digests` in `McpTaskBinding` literals. Older serialized
-  bindings load with an empty map.
+- **Answer a pending question**. Read `open_question.request_id` from
+  `GET /v1/runs/{id}/progress`. For `q-1`, send a `POST /v1/runs/{id}/input`
+  request with `Content-Type: application/json` and the body
+  `{"request_id":"q-1","value":"scope B"}`. HTTP `202` with
+  `status: input_recorded` means the input was recorded. The run may still
+  be active. Retry with the same ID and value even if another question has
+  opened. Progress assigns `question-seq-<event sequence>` to unnumbered
+  questions. Only the first such question in a run accepts an omitted ID.
+- **MCP input retries**. MCP stores an answer digest when claiming the input.
+  Active claims return `McpTaskError::InProgress`. A digest mismatch or a
+  legacy answered record without a digest returns `McpTaskError::Conflict`.
+  Add `input_digests: Default::default()` to `McpTaskBinding` literals.
+  Older bindings load with an empty map.
 - **Input, reports & trace (F05/F06/F13)**: `POST /v1/runs/{id}/input`,
   `GET|POST /v1/runs/{id}/report` (evidence reports, memory or file store) and
   `GET /v1/runs/{id}/trace|trace.txt|trace.html` (redacted read-only timeline;
@@ -7620,10 +7631,11 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   `RunOwnership`. `with_multi_tenant` enforces ownership (403/404) on every
   run/trace/report/input/control/event route; legacy ownerless runs stay
   available in single-tenant mode and need an explicit admin `migrate_run_owner`.
-  `submit_as`/`*_as` APIs and trusted identity headers are provided. A
-  `ClaimStore` (memory or `FileClaimStore`) atomically claims trace actions and
-  inputs across service instances (request id, version and value fingerprint), so
-  the same request executes at most once when two services share a journal.
+  `submit_as`/`*_as` APIs and trusted identity headers are provided. The default `MemoryClaimStore` protects a single service instance.
+  For trace actions and inputs across processes, share the journal and configure
+  `with_claim_store` with the same `FileClaimStore` directory on every instance.
+  Use `with_shared_claims_required(true)` to reject a process-local store.
+  External side effects still need remote idempotency or verification.
   `submit_input` and evidence report persistence apply `DurablePolicy`
   redaction; handoff prompts escape dynamic fields and keep the closing marker.
 - **MCP Tasks (F02)**: `McpTaskCoordinator` persists bindings (tenant/service/
@@ -7657,10 +7669,18 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   `server_executed` tools require `with_allow_server_executed(true)` (local
   checks cannot undo provider-side effects); a configured `PrincipalResolver`
   returning `None` is fail-closed. `CredentialResolver` resolves provider
-  secrets at HTTP send time for OpenAI chat/Responses/Assistant,
+  secrets at HTTP send time for OpenAI chat/Responses/Assistant, Anthropic,
   OpenAI-compatible, DeepSeek, Mistral, Moonshot, Qwen, Zhipu, Azure, Gemini
   and Cohere (other providers are explicitly unsupported) and secrets never
   enter prompts, tool arguments or persisted records.
+- **Upgrading from 0.36**. Add `context: None` to `RunRequest` literals or use
+  `RunRequest::new(run_id, input)`. For A2A, replace tuple construction and
+  `.0` access with `Principal::from_owner(owner)` and `.as_str()`. Add
+  `.with_tenant_id(tenant)` for tenant identity. Exhaustive `SkillError`
+  matches must handle `PermissionDenied` and `ResourcePath`.
+- **A2A**. Update struct literals for `A2ATask.tenant_id` and `StoredTask.subscription_id`. Include `subscription_id` when constructing `TaskPushNotification::StatusUpdate` or `ArtifactUpdate`. Use `..` in patterns that ignore the subscription.
+- **MCP**. Handle `TaskState::InputRequired` and inspect `TaskStatus.input_requests`. Update `SkillDescriptor`, `McpSkill` and `SkillBody` literals with `digest`, `permissions` and `resources`. The body also needs `description`.
+- **Provider configuration**. Prefer constructors over struct literals. Check `credential_resolver`, `OpenAIConfig.fast_mode` and Anthropic token and cache settings. Code using `catch_unwind` must account for `ResponsesConfig` no longer implementing `UnwindSafe` or `RefUnwindSafe`.
 - **0.37 migration notes**: `ClaimStore::complete/release` take a claim token
   and add `renew/prune_completed`; `McpTaskCoordinator::{refresh,submit_input,
   cancel,get}` take a `service` parameter; `EvidenceReportStore::{save_scoped,
@@ -7669,8 +7689,7 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   implements scoped methods; `FileEvidenceReportStore` scoped files use a
   `{scope, report}` envelope and a `SHA-256(scope)` file-name component while
   legacy raw report JSON stays readable (the temporary scoped format from
-  `f5a11d4` was never released; 0.37.0 is unreleased, so no migration is
-  needed); `RemoteOperationStore::replace_if_owner` defaults to `Unsupported`
+  `f5a11d4` was never released and needs no migration); `RemoteOperationStore::replace_if_owner` defaults to `Unsupported`
   (custom stores must implement it); `TaskProvider` keeps the
   legacy `get_task/cancel_task/update_task_input` signatures and adds
   context-aware `*_with_context` defaults so 0.36 providers keep compiling; a
@@ -7700,16 +7719,18 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   AuthRequired mapping are covered; A2A v1 `params.message` nested
   `messageId`/`taskId`/`contextId` fields are honored as fallbacks for
   idempotent retries, continuation and context routing.
-- Conditional writes require `with_conditional_write` and a trusted
+- Conditional writes require `with_conditional_write`, dynamic approval and a trusted
   `with_binding_resolver`. The connector must atomically check the version
   field when writing. A missing precondition pauses dispatch.
-- Remote script execution accepts only `bash scripts/*.sh` with a signed-off
+- Remote skills must declare script permission. Only `bash scripts/*.sh` is
+  accepted, with an approved
   bundle digest and a listed resource digest. The isolated environment must
   provide `/bin/bash`. It receives the verified text directly.
-- For the trace app, launch `mcp_apps_host --server` with
-  `LC_MCP_APPS_SERVER_TOKEN`. The host attaches `_meta.sessionToken` to stdio
-  requests and renders the resource linked by `trace_text` in a sandboxed
-  iframe. Keep the token outside the iframe.
+- The default `mcp_apps_host` demo tests stdio only. When launching
+  `mcp_apps_host --server` separately, set `LC_MCP_APPS_SERVER_TOKEN`.
+  The host can send `params._meta.sessionToken` or `params.sessionToken`
+  (used by the demo client). Render the resource linked by `trace_text`
+  in a sandboxed iframe and keep the token outside it.
 - **Skills (F08)**: local full-bundle SHA-256 manifests (SKILL.md plus
   auxiliary files), strict permissions, re-verification on authorization and
   path/symlink confinement. Remote Skills over MCP implements draft
@@ -7777,7 +7798,10 @@ cargo run -p lc-runtime --example long_running_task
 
 # Read-only trace page + text entry + action form on 127.0.0.1:8098
 cargo run -p lc-runtime --example mcp_apps_trace
-curl -s http://127.0.0.1:8098/trace.txt
+# In a second terminal, paste the printed token. Browser users can visit http://127.0.0.1:8098/login
+read -rs -p 'Session token: ' TOKEN
+curl -fsS -H "x-session-token: $TOKEN" http://127.0.0.1:8098/trace.txt
+unset TOKEN
 
 # Protocol-level MCP Apps (stdio JSON-RPC host/server)
 cargo run -p lc-runtime --example mcp_apps_host
@@ -7793,7 +7817,7 @@ cargo run -p langchainrust --features collaboration --example collaboration_temp
 Optional real-model demo (separate metrics; skipped cleanly without a provider):
 
 ```bash
-# Set OPENAI_API_KEY (or another provider variable); optional budget/prices:
+# Set OPENAI_API_KEY or ANTHROPIC_API_KEY; optional budget/prices:
 # LC_DEMO_MAX_CALLS=1 LC_DEMO_MAX_TOKENS=2000 LC_DEMO_REQUEST_MAX_TOKENS=256 LC_DEMO_TIMEOUT_MS=30000
 # plus optional LC_DEMO_INPUT_PRICE_PER_M / LC_DEMO_OUTPUT_PRICE_PER_M
 cargo run -p lc-runtime --example long_task_real_model
@@ -7808,7 +7832,7 @@ authoritative. Mock example metrics must not be compared with real-model runs.
   APIs/host adapters rather than every AgentExecutor path; F04 requires the
   host to attach `GovernedExecutorConfig` explicitly (off by default for
   compatibility; unclassified tools are fail-closed) and provider credential
-  resolution covers OpenAI/Responses/Assistant/OpenAI-compatible/DeepSeek/
+  resolution covers OpenAI/Responses/Assistant/Anthropic/OpenAI-compatible/DeepSeek/
   Mistral/Moonshot/Qwen/Zhipu/Azure/Gemini/Cohere;
   F02 external side effects still rely on remote idempotency/verification
   contracts; the F07 official SDK interop test runs only on the 1.100.0
@@ -8089,7 +8113,7 @@ Backend capability boundaries (v0.22.4):
 The execution budget is enforced with **wasm fuel** (`timeout_ms × 1000` instructions, at least 1000) instead of a racy wall-clock thread, and exhaustion maps **deterministically** to `SandboxError::Timeout`. Any language other than `Language::Wasm` yields `SandboxError::UnsupportedLanguage`.
 
 ```toml
-lc-tools = { version = "0.36", features = ["sandbox-wasm"] }
+lc-tools = { version = "0.37", features = ["sandbox-wasm"] }
 # The `langchainrust` facade does not forward this feature yet, so enable it on lc-tools;
 # cargo feature unification still lets you import the type from the facade:
 # langchainrust::tools::sandbox::WasmSandbox
