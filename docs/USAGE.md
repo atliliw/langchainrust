@@ -7450,6 +7450,7 @@ langchainrust = { version = "0.36", features = ["catalog-pricing"] }
 - 条件写入需要 `with_conditional_write` 和受信的 `with_binding_resolver`。连接器在写入时原子校验版本，缺少版本条件时暂停派发。
 - 远程脚本只接受 `bash scripts/*.sh`。审批须绑定完整包摘要，脚本须有资源摘要。隔离环境中的 `/bin/bash` 直接执行已校验的文本。
 - 运行 `mcp_apps_host --server` 时设置 `LC_MCP_APPS_SERVER_TOKEN`。宿主在 stdio 请求中附加 `_meta.sessionToken`，在沙箱 iframe 中渲染 `trace_text` 关联的资源。凭据保留在宿主端。
+- **回答重试**　提交时带上进度中 `open_question.request_id` 的原值，重试时沿用原 ID。运行时为无编号问题生成 `question-seq-<事件序号>`。为兼容旧客户端，同一次运行的首个无编号问题仍接受缺省 ID，后续无编号问题需要显式传回 ID。MCP 在认领输入时保存规范化回答摘要。重复提交不同内容或旧版已回答记录缺少摘要时返回 `McpTaskError::Conflict`。直接构造 `McpTaskBinding` 时需初始化 `input_digests`，旧版序列化数据读取时默认使用空映射。
 - **输入、报告与轨迹（F05/F06/F13）**：`POST /v1/runs/{id}/input`、
   `GET|POST /v1/runs/{id}/report`（证据报告，内存或文件存储）、
   `GET /v1/runs/{id}/trace|trace.txt|trace.html`（脱敏只读时间线；HTML 不含脚本与凭据）与 `POST /v1/runs/{id}/actions`（将回答、审批和操作核实分发到已配置存储）。

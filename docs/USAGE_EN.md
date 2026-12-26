@@ -7592,6 +7592,13 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   (`FileHandoffStore`, `submit_handoff`). Cooperative pause persists a
   `pause_requested` intent before returning, so a restarted worker honors it.
   HTTP: `GET /v1/runs/{id}/progress|handoff`, `POST /v1/runs/{id}/pause|resume|cancel`.
+- **Answer retries**  Send the original `open_question.request_id` on every retry.
+  Progress assigns `question-seq-<event sequence>` to unnumbered questions.
+  Only the first such question in a run accepts an omitted ID for compatibility.
+  MCP stores a canonical answer digest when claiming the input. A changed
+  answer or a legacy answered record with no digest returns `McpTaskError::Conflict`.
+  Initialize `input_digests` in `McpTaskBinding` literals. Older serialized
+  bindings load with an empty map.
 - **Input, reports & trace (F05/F06/F13)**: `POST /v1/runs/{id}/input`,
   `GET|POST /v1/runs/{id}/report` (evidence reports, memory or file store) and
   `GET /v1/runs/{id}/trace|trace.txt|trace.html` (redacted read-only timeline;

@@ -2457,31 +2457,54 @@ impl RunService {
                 "run '{run_id}' is already terminal; input cannot be submitted"
             )));
         }
-        // Keep legacy free-form input for runs that never asked a question.
-        // For an unnumbered question, retries share a key even after it closes.
-        let question = events.iter().rev().find_map(|event| match &event.event {
+        let supplied = request_id.filter(|id| !id.trim().is_empty());
+        let value_hash = input_value_hash(value);
+        // A delayed retry belongs to the original question, even after a new
+        // question has opened. Never replace an explicit id with the latest id.
+        if let Some(id) = supplied {
+            if let Some(existing) = Self::find_input_event(&events, id) {
+                return Self::checked_existing_input(existing, id, value, &value_hash);
+            }
+        }
+        let mut questions = events.iter().rev().filter_map(|event| match &event.event {
             RunEventKind::Custom { name, payload }
                 if name == "task_input_required" && payload["question"].is_string() =>
             {
-                Some((event.seq, payload["request_id"].as_str().unwrap_or("")))
+                let id = payload["request_id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty());
+                Some((event.seq, id))
             }
             _ => None,
         });
-        let supplied = request_id.filter(|value| !value.trim().is_empty());
-        let implicit_id;
-        let normalized_request_id = match (question, supplied) {
-            (Some((seq, "")), _) => {
-                implicit_id = format!("question-seq-{seq}");
-                Some(implicit_id.as_str())
+        let current_id;
+        let normalized_request_id = match questions.next() {
+            None => supplied,
+            Some((seq, id)) => {
+                current_id = id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| crate::progress::implicit_question_id(seq));
+                // An id-less answer is unambiguous only for the first legacy
+                // question. Subsequent ones expose their id through progress.
+                let legacy = id.is_none() && !questions.any(|(_, prior)| prior.is_none());
+                if supplied != Some(&current_id) && !(legacy && supplied.is_none()) {
+                    if legacy {
+                        if let Some(existing) = Self::find_input_event(&events, &current_id) {
+                            return Self::checked_existing_input(
+                                existing,
+                                &current_id,
+                                value,
+                                &value_hash,
+                            );
+                        }
+                    }
+                    return Err(RunError::Configuration(format!(
+                        "input must match question '{current_id}'"
+                    )));
+                }
+                Some(current_id.as_str())
             }
-            (Some(_), None) => {
-                return Err(RunError::Configuration(
-                    "a numbered input question requires its request_id".to_string(),
-                ));
-            }
-            _ => supplied,
         };
-        let value_hash = input_value_hash(value);
         let mut acquired_claim: Option<(String, String)> = None;
         if let Some(request_id) = normalized_request_id {
             self.ensure_shared_claims()?;
@@ -2835,21 +2858,10 @@ impl RunService {
         value: &str,
     ) -> Result<(), RunError> {
         match pending.kind {
-            TracePendingKind::AnswerInput => {
-                let request_id = if pending.target_id == "pending" {
-                    let events = self.events_raw(run_id).await?;
-                    let progress = progress_from_events(run_id, &events, None);
-                    progress
-                        .open_question
-                        .is_some_and(|question| question.request_id == "pending")
-                        .then_some("pending")
-                } else {
-                    Some(pending.target_id.as_str())
-                };
-                self.submit_input_raw(run_id, request_id, value)
-                    .await
-                    .map(|_| ())
-            }
+            TracePendingKind::AnswerInput => self
+                .submit_input_raw(run_id, Some(&pending.target_id), value)
+                .await
+                .map(|_| ()),
             TracePendingKind::ConfirmApproval => {
                 self.ensure_run_not_terminal(run_id).await?;
                 let approved = match value {
@@ -4966,6 +4978,75 @@ mod tests {
             events.last().unwrap().event,
             RunEventKind::RunFinished { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn late_retry_does_not_close_the_next_legacy_question() {
+        let service = service();
+        let id = service.submit("job".into()).await.unwrap();
+        let handle = RunHandle::new(service.journal(), &id);
+        handle
+            .append_custom(
+                "task_input_required",
+                json!({"request_id":"q1","question":"first"}),
+            )
+            .await
+            .unwrap();
+        let first = service.submit_input(&id, Some("q1"), "A").await.unwrap();
+        handle
+            .append_custom("task_input_required", json!({"question":"second"}))
+            .await
+            .unwrap();
+        let retry = service.submit_input(&id, Some("q1"), "A").await.unwrap();
+        assert_eq!(first.seq, retry.seq);
+        assert!(service
+            .submit_input(&id, Some("q1"), "changed")
+            .await
+            .is_err());
+        assert!(service
+            .submit_input(&id, Some("unknown"), "A")
+            .await
+            .is_err());
+        let second = service
+            .progress(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .open_question
+            .unwrap();
+        assert_eq!(second.question, "second");
+        service
+            .submit_input(&id, Some(&second.request_id), "B")
+            .await
+            .unwrap();
+        handle
+            .append_custom("task_input_required", json!({"question":"third"}))
+            .await
+            .unwrap();
+        assert!(service.submit_input(&id, None, "B").await.is_err());
+        service
+            .submit_input(&id, Some(&second.request_id), "B")
+            .await
+            .unwrap();
+        let third = service
+            .progress(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .open_question
+            .unwrap();
+        assert_ne!(second.request_id, third.request_id);
+        service
+            .submit_input(&id, Some(&third.request_id), "C")
+            .await
+            .unwrap();
+        assert!(service
+            .progress(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .open_question
+            .is_none());
     }
 
     #[tokio::test]

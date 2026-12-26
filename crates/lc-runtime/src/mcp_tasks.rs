@@ -96,6 +96,10 @@ pub struct McpTaskBinding {
     /// Request ids already successfully submitted (dedupe on retry/restart).
     #[serde(default)]
     pub answered_requests: HashSet<String>,
+    /// Canonical answer digests, committed atomically with input claims.
+    /// Kept after completion so retries can be checked across restarts.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub input_digests: HashMap<String, String>,
     /// Input request claims currently being submitted (keyed by request id).
     #[serde(default)]
     pub in_flight_inputs: HashMap<String, McpInFlightClaim>,
@@ -120,6 +124,18 @@ pub struct McpTaskBinding {
 }
 
 impl McpTaskBinding {
+    fn check_input_digest(&self, id: &str, digest: &str) -> Result<(), McpTaskError> {
+        match self.input_digests.get(id) {
+            Some(saved) if saved != digest => Err(McpTaskError::Conflict(format!(
+                "input '{id}' was submitted with a different value"
+            ))),
+            None if self.answered_requests.contains(id) => Err(McpTaskError::Conflict(format!(
+                "cannot verify a legacy answer for input '{id}'"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Remote id to address in `tasks/get|update|cancel` (falls back to the
     /// local idempotency key for legacy records).
     pub fn remote_id(&self) -> &str {
@@ -631,6 +647,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
             state: McpTaskState::Queued,
             input_requests: Vec::new(),
             answered_requests: HashSet::new(),
+            input_digests: HashMap::new(),
             in_flight_inputs: HashMap::new(),
             cancel_claim: None,
             create_claim: Some(claim.clone()),
@@ -859,8 +876,8 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         }
     }
 
-    /// Sends one input response. A duplicate request id returns the current
-    /// binding without calling `tasks/update` again.
+    /// Retries with the same answer reuse the binding. A changed answer or an
+    /// unverifiable legacy answer returns a conflict without another update.
     ///
     /// Before any remote call this method claims the request id in the shared
     /// store with CAS. Only the winning coordinator may call `tasks/update`;
@@ -877,25 +894,28 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
     ) -> Result<McpTaskBinding, McpTaskError> {
         let _guard = self.operation_lock.lock().await;
         let mut binding = self.owned(task_id, tenant, service).await?;
-        if binding.state.is_terminal() {
-            return Ok(binding);
-        }
-        if binding.answered_requests.contains(request_id) {
-            return Ok(binding);
-        }
+        let digest = lc_agents::governance::arguments_digest(value);
         let now = now_ms();
         let ttl = self.claim_ttl_ms;
+        if binding
+            .in_flight_inputs
+            .get(request_id)
+            .is_some_and(|claim| is_claim_active(claim, now, ttl))
+        {
+            return Err(McpTaskError::InProgress(format!(
+                "input request '{request_id}' is already being submitted"
+            )));
+        }
+        binding.check_input_digest(request_id, &digest)?;
+        if binding.state.is_terminal() || binding.answered_requests.contains(request_id) {
+            return Ok(binding);
+        }
 
         // A claim for this exact request id means a previous attempt was made
         // (or is currently active). Do not let an unrelated historical error
         // (for example a failed cancel or refresh) mark an unsent input as
         // answered.
         if let Some(claim) = binding.in_flight_inputs.get(request_id).cloned() {
-            if is_claim_active(&claim, now, ttl) {
-                return Err(McpTaskError::InProgress(format!(
-                    "input request '{request_id}' is already being submitted"
-                )));
-            }
             let old_claim_id = claim.claim_id.clone();
             match self.client.get_task(&binding).await {
                 Ok(remote) => {
@@ -1033,6 +1053,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         let request_key = request_id.to_string();
         let (claimed, outcome) = self
             .mutate_binding_try(task_id, |current| {
+                current.check_input_digest(&request_key, &digest)?;
                 if current.state.is_terminal() {
                     return Ok(InputClaimOutcome::Terminal);
                 }
@@ -1053,6 +1074,9 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
                 {
                     return Ok(InputClaimOutcome::NotPending);
                 }
+                current
+                    .input_digests
+                    .insert(request_key.clone(), digest.clone());
                 current
                     .in_flight_inputs
                     .insert(request_key.clone(), claim_for_cas.clone());
@@ -2278,6 +2302,20 @@ mod tests {
             .unwrap();
         assert_eq!(answered.state, McpTaskState::Running);
         assert!(answered.answered_requests.contains("q1"));
+        let reopened = McpTaskCoordinator::new(
+            Arc::new(FileMcpTaskStore::new(dir.path()).unwrap()),
+            Arc::clone(&client),
+        );
+        let conflict = reopened
+            .submit_input(
+                "task-1",
+                "team-a",
+                "checker",
+                "q1",
+                &Value::String("different".into()),
+            )
+            .await;
+        assert!(matches!(conflict, Err(McpTaskError::Conflict(_))));
         // Duplicate response (retry or repeat click) is idempotent.
         let duplicate = reopened
             .submit_input(
@@ -2484,6 +2522,16 @@ mod tests {
         assert!(!saved.answered_requests.contains("q1"));
         assert!(saved.error.is_some());
 
+        let changed = coordinator
+            .submit_input(
+                "task-lost",
+                "team-a",
+                "checker",
+                "q1",
+                &Value::String("changed".into()),
+            )
+            .await;
+        assert!(matches!(changed, Err(McpTaskError::Conflict(_))));
         // The remote accepted the input; reconciliation sees it is no longer
         // pending and must not send tasks/update again.
         let reconciled = coordinator
@@ -2831,6 +2879,7 @@ mod tests {
                 state: McpTaskState::Queued,
                 input_requests: Vec::new(),
                 answered_requests: HashSet::new(),
+                input_digests: HashMap::new(),
                 in_flight_inputs: HashMap::new(),
                 cancel_claim: None,
                 create_claim: None,
@@ -3105,6 +3154,7 @@ mod tests {
             state: McpTaskState::Queued,
             input_requests: Vec::new(),
             answered_requests: HashSet::new(),
+            input_digests: HashMap::new(),
             in_flight_inputs: HashMap::new(),
             cancel_claim: None,
             create_claim: None,
@@ -3498,6 +3548,7 @@ mod tests {
             state: McpTaskState::Queued,
             input_requests: Vec::new(),
             answered_requests: HashSet::new(),
+            input_digests: HashMap::new(),
             in_flight_inputs: HashMap::new(),
             cancel_claim: None,
             create_claim: None,
@@ -3628,6 +3679,7 @@ mod tests {
             state: McpTaskState::Running,
             input_requests: Vec::new(),
             answered_requests: HashSet::new(),
+            input_digests: HashMap::new(),
             in_flight_inputs: HashMap::new(),
             cancel_claim: None,
             create_claim: None,
@@ -3957,6 +4009,7 @@ mod tests {
                 state: McpTaskState::Unknown,
                 input_requests: Vec::new(),
                 answered_requests: HashSet::new(),
+                input_digests: HashMap::new(),
                 in_flight_inputs: HashMap::new(),
                 cancel_claim: None,
                 create_claim: None,
@@ -4052,6 +4105,7 @@ mod tests {
             state: McpTaskState::Running,
             input_requests: Vec::new(),
             answered_requests: HashSet::new(),
+            input_digests: HashMap::new(),
             in_flight_inputs: HashMap::new(),
             cancel_claim: None,
             create_claim: None,

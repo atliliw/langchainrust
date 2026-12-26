@@ -102,6 +102,10 @@ pub struct ArtifactRef {
     pub description: Option<String>,
 }
 
+pub(crate) fn implicit_question_id(seq: u64) -> String {
+    format!("question-seq-{seq}")
+}
+
 /// A question the run is waiting on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenQuestion {
@@ -281,6 +285,7 @@ pub fn progress_from_events(
     let mut pending_approvals: BTreeMap<String, PendingApprovalView> = BTreeMap::new();
     let mut artifacts: Vec<ArtifactRef> = Vec::new();
     let mut open_question: Option<OpenQuestion> = None;
+    let mut legacy_question = false;
     let mut open_tools: BTreeMap<String, String> = BTreeMap::new();
     let mut blockers: Vec<String> = Vec::new();
     let mut affected_steps: Vec<String> = Vec::new();
@@ -389,10 +394,12 @@ pub fn progress_from_events(
                         let request_id = payload
                             .get("request_id")
                             .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
+                            .filter(|id| !id.trim().is_empty());
+                        legacy_question = request_id.is_none();
                         open_question = Some(OpenQuestion {
-                            request_id,
+                            request_id: request_id
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| implicit_question_id(event.seq)),
                             question,
                         });
                     }
@@ -406,7 +413,7 @@ pub fn progress_from_events(
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if open_question.as_ref().is_some_and(|question| {
-                        question.request_id.is_empty() || question.request_id == answered
+                        question.request_id == answered || (legacy_question && answered.is_empty())
                     }) {
                         open_question = None;
                     }
