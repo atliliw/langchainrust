@@ -416,7 +416,7 @@ impl ExperienceRuntime {
 
 /// Adapts [`ExperienceRuntime`] to the executor's planning seam.
 ///
-/// Attach it with [`AgentExecutor::with_experience_planner`], replacing the
+/// Attach it with [`lc_agents::AgentExecutor::with_experience_planner`], replacing the
 /// runtime name with the concrete type in scope. The provider is asked once
 /// per planning round; it re-selects and re-verifies Active/in-scope records
 /// each time, so a revocation between rounds takes effect on the next request.

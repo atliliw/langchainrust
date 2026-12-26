@@ -193,21 +193,6 @@ async fn report_detail(
     serde_json::from_str(&text).map(Json).map_err(internal)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::safe_name;
-
-    #[test]
-    fn rejects_path_traversal_in_run_and_report_names() {
-        assert!(!safe_name("../secret"));
-        assert!(!safe_name("a/b"));
-        assert!(!safe_name(".."));
-        assert!(!safe_name(""));
-        assert!(safe_name("run-01.jsonl"));
-        assert!(safe_name("report_1.json"));
-    }
-}
-
 /// Starts the minimal UI on `127.0.0.1:port`.
 pub async fn run(
     dir: PathBuf,
@@ -234,4 +219,19 @@ pub async fn run(
     println!("experience UI: http://127.0.0.1:{port}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_name;
+
+    #[test]
+    fn rejects_path_traversal_in_run_and_report_names() {
+        assert!(!safe_name("../secret"));
+        assert!(!safe_name("a/b"));
+        assert!(!safe_name(".."));
+        assert!(!safe_name(""));
+        assert!(safe_name("run-01.jsonl"));
+        assert!(safe_name("report_1.json"));
+    }
 }

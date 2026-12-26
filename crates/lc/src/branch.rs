@@ -5,7 +5,7 @@
 //! are left unchanged. Branch preparation rebinds supported tools to the
 //! restored workspace before the executor runs.
 //!
-//! External-effect tools must declare [`BaseTool::supports_branch_isolation`]
+//! External-effect tools must declare [`lc_core::tools::BaseTool::supports_branch_isolation`]
 //! and support rebinding to the restored workspace. Branch preparation checks
 //! these requirements. This is not an OS-level sandbox.
 //!

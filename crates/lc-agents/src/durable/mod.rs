@@ -6,11 +6,11 @@
 //!
 //! # Ports, not databases
 //!
-//! The core defines [`RunJournal`](crate::durable::RunJournal) and
-//! [`RunScheduler`](crate::durable::RunScheduler) and ships only
-//! dependency-free backends ([`MemoryRunJournal`](crate::durable::MemoryRunJournal),
-//! [`FileRunJournal`](crate::durable::FileRunJournal),
-//! [`InProcessScheduler`](crate::durable::InProcessScheduler)). Database- or queue-backed
+//! The core defines [`RunJournal`] and
+//! [`RunScheduler`] and ships only
+//! dependency-free backends ([`MemoryRunJournal`],
+//! [`FileRunJournal`],
+//! [`InProcessScheduler`]). Database- or queue-backed
 //! optional adapters; they are not part of the default build.
 //!
 //! # What a journal is *not*

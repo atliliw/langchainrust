@@ -2,12 +2,12 @@
 //! #2 convergence: approval-as-graph-interrupt.
 //!
 //! When an agent runs as a graph, an approval-gated tool is a
-//! [`GraphNode`](lc_langgraph::GraphNode)
+//! [`GraphNode`]
 //! that suspends via the runtime interrupt protocol instead of holding the
 //! approval signal inside the process:
 //!
 //! - **First pass** the node raises
-//!   [`GraphError::InterruptRequest`](lc_langgraph::GraphError::InterruptRequest) whose
+//!   [`GraphError::InterruptRequest`] whose
 //!   payload is the approval context (tool + intended command). The graph
 //!   checkpointer is then the **single persistence** — the separate
 //!   [`crate::resume::ResumeStore`] is *not* used on this path.

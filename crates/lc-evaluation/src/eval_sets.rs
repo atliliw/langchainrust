@@ -102,7 +102,7 @@ pub struct SplitReliabilityError {
     #[source]
     pub error: ReliabilityError,
     /// Exploration report when exploration completed before the failure.
-    pub exploration: Option<TrialReliabilityReport>,
+    pub exploration: Option<Box<TrialReliabilityReport>>,
 }
 
 /// Runs exploration and regression plans separately in isolated workspaces.
@@ -200,18 +200,16 @@ impl SplitReliabilityRunner {
                 error,
                 exploration: None,
             })?;
-        let regression = self
-            .regression
-            .run(&regression_tasks)
-            .await
-            .map_err(|error| SplitReliabilityError {
+        match self.regression.run(&regression_tasks).await {
+            Ok(regression) => Ok(SplitReliabilityReport {
+                exploration,
+                regression,
+            }),
+            Err(error) => Err(SplitReliabilityError {
                 error,
-                exploration: Some(exploration.clone()),
-            })?;
-        Ok(SplitReliabilityReport {
-            exploration,
-            regression,
-        })
+                exploration: Some(Box::new(exploration)),
+            }),
+        }
     }
 
     fn validate_tasks(

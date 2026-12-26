@@ -143,6 +143,7 @@ impl BudgetedBackend {
         Ok(())
     }
 
+    #[allow(deprecated)] // AtomicU64::try_update is unavailable on Rust 1.85.
     fn start_call(&self) -> Result<(), String> {
         self.check_before_call()?;
         self.counters

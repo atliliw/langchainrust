@@ -1507,7 +1507,7 @@ mod tests {
         let mut memory = LayeredMemory::new();
         let run = record("run-1", "project must build with Rust 1.85");
         memory.put_run(run.clone());
-        memory.consolidate("batch-1", &[run.clone()]);
+        memory.consolidate("batch-1", std::slice::from_ref(&run));
         let entry_id = memory.entries().next().unwrap().id.clone();
         memory.activate(&entry_id, "human-review").unwrap();
         assert_eq!(memory.inject(&scope(), "Rust", 512).items.len(), 1);

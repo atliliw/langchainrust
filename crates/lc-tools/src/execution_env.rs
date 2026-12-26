@@ -3584,6 +3584,7 @@ mod tests {
         ) -> Result<(), EnvironmentError> {
             let nth = self.fail_nth_replace.load(Ordering::SeqCst);
             if nth > 0 {
+                #[allow(deprecated)] // AtomicUsize::try_update is unavailable on Rust 1.85.
                 let previous = self
                     .fail_nth_replace
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
