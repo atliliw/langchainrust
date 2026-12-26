@@ -7447,6 +7447,9 @@ langchainrust = { version = "0.36", features = ["catalog-pricing"] }
   （`RunService::progress`、`progress_with_recovery`），支持 `pause` / `resume` /
   `cancel`，协作式 pause 返回前持久化 `pause_requested`，重启后的 worker 会遵守该意图；并提供版本化 `HandoffRecord`（`FileHandoffStore`、`submit_handoff`）。
   HTTP：`GET /v1/runs/{id}/progress|handoff`，`POST /v1/runs/{id}/pause|resume|cancel`。
+- 条件写入需要 `with_conditional_write` 和受信的 `with_binding_resolver`。连接器在写入时原子校验版本，缺少版本条件时暂停派发。
+- 远程脚本只接受 `bash scripts/*.sh`。审批须绑定完整包摘要，脚本须有资源摘要。隔离环境中的 `/bin/bash` 直接执行已校验的文本。
+- 运行 `mcp_apps_host --server` 时设置 `LC_MCP_APPS_SERVER_TOKEN`。宿主在 stdio 请求中附加 `_meta.sessionToken`，在沙箱 iframe 中渲染 `trace_text` 关联的资源。凭据保留在宿主端。
 - **输入、报告与轨迹（F05/F06/F13）**：`POST /v1/runs/{id}/input`、
   `GET|POST /v1/runs/{id}/report`（证据报告，内存或文件存储）、
   `GET /v1/runs/{id}/trace|trace.txt|trace.html`（脱敏只读时间线；HTML 不含脚本与凭据）与 `POST /v1/runs/{id}/actions`（将回答、审批和操作核实分发到已配置存储）。
@@ -7481,7 +7484,7 @@ langchainrust = { version = "0.36", features = ["catalog-pricing"] }
   保留每条 trial 的轨迹引用、配置指纹、资源限制、trial 内重试与基础设施失败；
   `SplitReliabilityRunner::run_with_partial` 在回归集失败时保留已完成的探索集报告（`SplitReliabilityError`）。
   `lc_providers::select_role_model` 解析按角色的选项，必需选项不支持则报错，可选回退记录
-  请求值与实际值（fast mode 当前无 provider 映射，始终作为显式回退/必需报错），并记录计费依据；
+  请求值与实际值（OpenAI Chat 可为支持的模型显式启用 fast mode，发送 `service_tier=fast`。完整构造 `OpenAIConfig` 时补充 `fast_mode: false` 即可保留默认行为），并记录计费依据；
   `apply_to_openai_config` / `apply_to_anthropic_config` 只把已接受选项写入 provider 配置。
   OpenAI prompt cache 仅在 `RolePolicy::with_prompt_cache_key` 提供 key 时视为已应用（否则显式 fallback 或必需报错）；Anthropic 跟踪 `max_tokens_host_limit`/`max_tokens_explicit`（直接字段 500 保留、默认 4096 可提升、直接字段 4096 与默认不可区分，显式请用 `with_max_tokens(4096)`）。
 
@@ -7518,7 +7521,7 @@ cargo run -p lc-runtime --example long_task_real_model
 真实模型演示为可选且分开报告：由宿主自行配置 provider 与预算，以供应商实际计费依据为准；
 模拟示例的指标不能与真实模型运行直接比较。
 
-- **已知边界/范围**：F03 远程操作仍以公开 API/宿主适配器接入，未自动挂到所有 AgentExecutor 路径；F04 需宿主显式安装 `GovernedExecutorConfig`（默认关闭保持兼容，未分类工具 fail-closed），provider 凭据解析覆盖 OpenAI/Responses/Assistant/OpenAI-compatible/DeepSeek/Mistral/Moonshot/Qwen/Zhipu/Azure/Gemini/Cohere；F02 外部副作用仍依赖远端幂等/核实契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行；F09 远程环境只提供 HTTP 适配器契约；F11 fast mode 及无明确报文契约的供应商选项返回不支持或显式降级，其他 provider 选项映射按需扩展；F13 是限定范围的协议级 MCP Apps stdio 示例（不含宿主专属 JS bridge/CSP）。
+- **已知边界/范围**：F03 远程操作仍以公开 API/宿主适配器接入，未自动挂到所有 AgentExecutor 路径；F04 需宿主显式安装 `GovernedExecutorConfig`（默认关闭保持兼容，未分类工具 fail-closed），provider 凭据解析覆盖 OpenAI/Responses/Assistant/OpenAI-compatible/DeepSeek/Mistral/Moonshot/Qwen/Zhipu/Azure/Gemini/Cohere；F02 外部副作用仍依赖远端幂等/核实契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行；F09 远程环境只提供 HTTP 适配器契约；F11 缺少映射的供应商选项返回不支持或显式降级，其他 provider 选项映射按需扩展；F13 是限定范围的协议级 MCP Apps stdio 示例，通过 postMessage 连接宿主，由宿主提供沙箱。
 
 ---
 

@@ -615,6 +615,18 @@ mod tests_response_format {
         assert!(body.get("max_completion_tokens").is_none());
     }
 
+    #[test]
+    fn fast_mode_is_opt_in_for_streaming_and_non_streaming_requests() {
+        for stream in [false, true] {
+            let default = OpenAIChat::new(OpenAIConfig::new("k"))
+                .build_request_body(sample_messages(), stream);
+            assert!(default.get("service_tier").is_none());
+            let fast = OpenAIChat::new(OpenAIConfig::new("k").with_fast_mode(true))
+                .build_request_body(sample_messages(), stream);
+            assert_eq!(fast["service_tier"], "fast");
+        }
+    }
+
     /// 0.27.0 T2: `reasoning_effort` is forwarded verbatim into the body when
     /// configured (o-series / gpt-5 sampling knob).
     #[test]

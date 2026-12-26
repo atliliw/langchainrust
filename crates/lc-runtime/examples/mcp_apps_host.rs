@@ -11,16 +11,9 @@
 //!   resource, answers the pending input, confirms the pending approval, and
 //!   verifies duplicate/stale/unauthorized rejections.
 //!
-//! Draft / support boundary: this is a scoped MCP Apps-style resource UI over
-//! newline-delimited stdio JSON-RPC using MCP protocol version `2024-11-05`
-//! (the version advertised in `initialize` and sent by the host) with the
-//! standard `resources/list`, `resources/read`, `tools/list`, `tools/call`
-//! methods. The newer `2026-07-28` stateless HTTP track and Tasks extension are
-//! not exercised by this example. It does not implement a host-specific
-//! JavaScript bridge, CSP sandboxing or postMessage protocol; a real MCP Apps
-//! host must render the `ui://` HTML resource and route form actions back
-//! through `trace_action`. The HTTP page and text entry remain available in
-//! `mcp_apps_trace`.
+//! The UI uses MCP Apps postMessage (2026-01-26). The parent host owns
+//! authentication and supplies _meta.sessionToken on stdio requests.
+//! Run the HTML in a sandboxed iframe. The default CLI checks stdio only.
 //!
 //! Authentication is a local-demo boundary only: the host spawns the server as
 //! a child process and passes a random per-run token through the child's
@@ -47,6 +40,13 @@ use lc_runtime::{
 
 const RUN_ID: &str = "demo-run-1";
 const UI_URI: &str = "ui://trace-view";
+const UI_MIME: &str = "text/html;profile=mcp-app";
+
+fn app_html(view: &TraceView) -> String {
+    view.render_html()
+        .replace("</body>", include_str!("trace_app.html"))
+}
+
 const TEXT_URI: &str = "trace://run/demo-run-1";
 const TOKEN_ENV: &str = "LC_MCP_APPS_SERVER_TOKEN";
 const OWNER: &str = "demo";
@@ -252,7 +252,7 @@ async fn dispatch(
                 id,
                 json!({
                     "resources": [
-                        {"uri": UI_URI, "name": "Trace view", "description": "Redacted trace UI", "mimeType": "text/html"},
+                        {"uri": UI_URI, "name": "Trace view", "description": "Redacted trace UI", "mimeType": UI_MIME},
                         {"uri": TEXT_URI, "name": "Trace text", "description": "Read-only trace and pending actions", "mimeType": "text/plain"}
                     ]
                 }),
@@ -265,7 +265,7 @@ async fn dispatch(
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             let guard = session.lock().await;
             let (mime, text) = match uri {
-                UI_URI => ("text/html", guard.view.render_html()),
+                UI_URI => (UI_MIME, app_html(&guard.view)),
                 TEXT_URI => ("text/plain", guard.view.render_text()),
                 _ => return rpc_err(id, -32002, format!("unknown resource '{uri}'")),
             };
@@ -299,6 +299,7 @@ async fn dispatch(
                         },
                         {
                             "name": "trace_text",
+                            "_meta": {"ui": {"resourceUri": UI_URI}},
                             "description": "Return the redacted read-only trace and pending actions",
                             "inputSchema": {"type": "object", "properties": {}}
                         }
@@ -555,7 +556,9 @@ async fn run_host() -> Result<(), Box<dyn std::error::Error>> {
         .request("resources/read", json!({"uri": UI_URI}))
         .await?;
     let html = ui["contents"][0]["text"].as_str().unwrap_or_default();
-    assert!(html.contains("mimeType") || html.contains("<html"));
+    assert_eq!(ui["contents"][0]["mimeType"], UI_MIME);
+    assert!(html.contains("ui/initialize"));
+    assert!(html.contains("tools/call"));
     assert!(html.contains("answer:q-1"));
     assert!(html.contains("approval:call-approval"));
     assert!(
@@ -704,7 +707,10 @@ mod tests {
             .collect();
         assert!(actions.contains(&"answer:q-1".to_string()));
         assert!(actions.contains(&"approval:call-approval".to_string()));
-        let html = view.render_html();
+        let html = app_html(&view);
+        assert!(html.contains("ui/initialize"));
+        assert!(html.contains("ui/notifications/initialized"));
+        assert!(html.contains("tools/call"));
         assert!(!html.contains("sk-demo-secret"));
         assert!(html.contains("[REDACTED]"));
         let kinds: Vec<TracePendingKind> = view

@@ -67,6 +67,9 @@ pub struct OpenAIConfig {
     /// family. Accepted values: `"minimal" | "low" | "medium" | "high"`. `None`
     /// omits the field and lets the provider use its default.
     pub reasoning_effort: Option<String>,
+    /// Request Fast processing on supported Chat Completions models. This
+    /// tier can incur additional charges. Defaults to omitting `service_tier`.
+    pub fast_mode: bool,
     /// Request per-token log-probabilities with this many alternatives
     /// (`logprobs: true` + `top_logprobs: n`). Used by logprob-based verifiers;
     /// `None` keeps the request byte-identical to the non-logprob path.
@@ -132,6 +135,7 @@ impl std::fmt::Debug for OpenAIConfig {
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("fast_mode", &self.fast_mode)
             .field("top_p", &self.top_p)
             .field("frequency_penalty", &self.frequency_penalty)
             .field("presence_penalty", &self.presence_penalty)
@@ -164,6 +168,7 @@ impl Default for OpenAIConfig {
             temperature: None,
             max_tokens: None,
             reasoning_effort: None,
+            fast_mode: false,
             top_logprobs: None,
             top_p: None,
             frequency_penalty: None,
@@ -246,6 +251,12 @@ impl OpenAIConfig {
     /// Set max tokens
     pub fn with_max_tokens(mut self, max: usize) -> Self {
         self.max_tokens = Some(max);
+        self
+    }
+
+    /// Opt into OpenAI Fast processing for chat completions.
+    pub fn with_fast_mode(mut self, enabled: bool) -> Self {
+        self.fast_mode = enabled;
         self
     }
 

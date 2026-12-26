@@ -530,6 +530,7 @@ impl OpenAICompatibleConfig {
             temperature: self.temperature,
             max_tokens: self.max_tokens,
             reasoning_effort: None,
+            fast_mode: false,
             top_logprobs: None,
             top_p: self.top_p,
             frequency_penalty: None,

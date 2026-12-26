@@ -453,11 +453,9 @@ fn provider_supports_max_output(provider: &str) -> bool {
     )
 }
 
-/// No provider adapter currently sends a fast/priority serving option. A
-/// requested fast mode is therefore reported as an explicit fallback (or an
-/// error when required), never silently claimed as accepted.
-fn provider_supports_fast_mode(_provider: &str) -> bool {
-    false
+/// OpenAI Chat Completions maps Fast mode to the service tier request field.
+fn provider_supports_fast_mode(provider: &str) -> bool {
+    normalize_provider(provider) == "openai"
 }
 
 /// Resolves a role's model and request options against the built-in provider
@@ -718,6 +716,7 @@ pub fn apply_to_openai_config(
             target_provider: "openai".to_string(),
         });
     }
+    config.fast_mode = selection.applied.fast_mode;
     if let Some(effort) = selection.applied.reasoning_effort {
         if config.reasoning_effort.is_none() {
             config.reasoning_effort = Some(effort.label().to_string());
@@ -786,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_applies_reasoning_and_prompt_cache_and_reports_fast_mode_fallback() {
+    fn openai_applies_reasoning_prompt_cache_and_fast_mode() {
         let policy = RolePolicy::new("executor", "openai", "gpt-5")
             .with_budget_usd(1.5)
             .with_reasoning_effort(ReasoningEffort::High)
@@ -796,6 +795,7 @@ mod tests {
             .with_max_output_tokens(2048)
             .require_options(&[
                 RequestOption::ReasoningEffort,
+                RequestOption::FastMode,
                 RequestOption::PromptCache,
                 RequestOption::MaxOutputTokens,
             ])
@@ -805,29 +805,24 @@ mod tests {
             selection.applied.reasoning_effort,
             Some(ReasoningEffort::High)
         );
-        assert!(!selection.applied.fast_mode);
+        assert!(selection.applied.fast_mode);
         assert!(selection.applied.prompt_cache);
         assert_eq!(
             selection.prompt_cache_key.as_deref(),
             Some("role-cache-key")
         );
         assert_eq!(selection.applied.max_output_tokens, Some(2048));
-        // Fast mode has no request mapping and is an explicit optional fallback.
-        assert_eq!(selection.fallbacks.len(), 1);
-        let fast = &selection.fallbacks[0];
-        assert_eq!(fast.option, RequestOption::FastMode);
-        assert_eq!(fast.requested, "on");
-        assert_eq!(fast.applied, "off");
+        assert!(selection.fallbacks.is_empty());
         let map = selection.to_config_map();
         assert_eq!(map.get("model").map(String::as_str), Some("gpt-5"));
         assert_eq!(
             map.get("reasoning_effort").map(String::as_str),
             Some("high")
         );
-        assert!(map.contains_key("fallback.fast_mode"));
+        assert_eq!(map.get("fast_mode").map(String::as_str), Some("true"));
 
         // Required fast mode is an explicit error instead of a silent downgrade.
-        let required = RolePolicy::new("executor", "openai", "gpt-5")
+        let required = RolePolicy::new("executor", "anthropic", "claude-sonnet")
             .with_fast_mode(true)
             .require_options(&[RequestOption::FastMode]);
         let error = select_role_model(&required, &known_billing()).unwrap_err();
@@ -849,6 +844,7 @@ mod tests {
         let mut openai = crate::openai::OpenAIConfig::new("k");
         apply_to_openai_config(&selection, &mut openai).unwrap();
         assert_eq!(openai.reasoning_effort.as_deref(), Some("medium"));
+        assert!(openai.fast_mode);
         assert_eq!(openai.max_tokens, Some(1024));
         assert_eq!(
             openai.prompt_cache.as_ref().and_then(|cache| cache.key()),
@@ -1142,7 +1138,7 @@ mod tests {
             RoleSelectionError::RequiredOptionNotRequested(_)
         ));
 
-        let strict = RolePolicy::new("executor", "openai", "gpt-5")
+        let strict = RolePolicy::new("executor", "anthropic", "claude-sonnet")
             .with_fast_mode(true)
             .with_option_fallback(false);
         let error = select_role_model(&strict, &known_billing()).unwrap_err();

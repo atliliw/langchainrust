@@ -7693,6 +7693,16 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   AuthRequired mapping are covered; A2A v1 `params.message` nested
   `messageId`/`taskId`/`contextId` fields are honored as fallbacks for
   idempotent retries, continuation and context routing.
+- Conditional writes require `with_conditional_write` and a trusted
+  `with_binding_resolver`. The connector must atomically check the version
+  field when writing. A missing precondition pauses dispatch.
+- Remote script execution accepts only `bash scripts/*.sh` with a signed-off
+  bundle digest and a listed resource digest. The isolated environment must
+  provide `/bin/bash`. It receives the verified text directly.
+- For the trace app, launch `mcp_apps_host --server` with
+  `LC_MCP_APPS_SERVER_TOKEN`. The host attaches `_meta.sessionToken` to stdio
+  requests and renders the resource linked by `trace_text` in a sandboxed
+  iframe. Keep the token outside the iframe.
 - **Skills (F08)**: local full-bundle SHA-256 manifests (SKILL.md plus
   auxiliary files), strict permissions, re-verification on authorization and
   path/symlink confinement. Remote Skills over MCP implements draft
@@ -7727,9 +7737,12 @@ deliver a verifiable result. Modules are additive and opt-in unless noted:
   per-trial trace reference, configuration fingerprint, resource limits,
   in-trial retries and infrastructure failures in `report.trials`.
   `lc_providers::select_role_model` resolves per-role options, errors on
-  unsupported required options, records optional fallbacks (fast mode has no
-  provider mapping and is always an explicit fallback/error) and the billing
-  basis; `apply_to_openai_config` / `apply_to_anthropic_config` apply only the
+  unsupported required options, records optional fallbacks and the billing
+  basis. OpenAI Chat maps opt-in Fast mode to `service_tier=fast` on supported
+  models. Full `OpenAIConfig` struct literals must include `fast_mode: false`
+  to retain the default behavior. Other providers use the configured fallback
+  or return an error for required Fast mode.
+  `apply_to_openai_config` / `apply_to_anthropic_config` apply only the
   accepted options to provider configs.
   `SplitReliabilityRunner::run_with_partial` preserves the completed exploration
   report when the regression split fails (`SplitReliabilityError`). OpenAI
@@ -7792,10 +7805,8 @@ authoritative. Mock example metrics must not be compared with real-model runs.
   Mistral/Moonshot/Qwen/Zhipu/Azure/Gemini/Cohere;
   F02 external side effects still rely on remote idempotency/verification
   contracts; the F07 official SDK interop test runs only on the 1.100.0
-  toolchain; F09 provides an HTTP remote environment adapter contract; F11 fast
-  mode and providers without an explicit wire contract return unsupported or an
-  recorded fallback; F13 is a scoped protocol-level MCP Apps stdio example
-  (without host-specific JS bridge/CSP).
+  toolchain; F09 provides an HTTP remote environment adapter contract; F13 uses the MCP Apps
+  postMessage bridge. The host supplies the sandbox and session metadata.
 
 ---
 

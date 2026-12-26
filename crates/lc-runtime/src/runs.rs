@@ -1105,7 +1105,7 @@ impl RunService {
             _ => true,
         });
         match (&existing_owner, &owner) {
-            (Some(existing), Some(requested)) if existing != requested => {
+            (Some(existing), requested) if requested.as_ref() != Some(existing) => {
                 return Err(RunError::Forbidden(format!(
                     "run '{run_id}' is owned by another principal"
                 )));
@@ -2457,7 +2457,30 @@ impl RunService {
                 "run '{run_id}' is already terminal; input cannot be submitted"
             )));
         }
-        let normalized_request_id = request_id.filter(|value| !value.trim().is_empty());
+        // Keep legacy free-form input for runs that never asked a question.
+        // For an unnumbered question, retries share a key even after it closes.
+        let question = events.iter().rev().find_map(|event| match &event.event {
+            RunEventKind::Custom { name, payload }
+                if name == "task_input_required" && payload["question"].is_string() =>
+            {
+                Some((event.seq, payload["request_id"].as_str().unwrap_or("")))
+            }
+            _ => None,
+        });
+        let supplied = request_id.filter(|value| !value.trim().is_empty());
+        let implicit_id;
+        let normalized_request_id = match (question, supplied) {
+            (Some((seq, "")), _) => {
+                implicit_id = format!("question-seq-{seq}");
+                Some(implicit_id.as_str())
+            }
+            (Some(_), None) => {
+                return Err(RunError::Configuration(
+                    "a numbered input question requires its request_id".to_string(),
+                ));
+            }
+            _ => supplied,
+        };
         let value_hash = input_value_hash(value);
         let mut acquired_claim: Option<(String, String)> = None;
         if let Some(request_id) = normalized_request_id {
@@ -2813,8 +2836,16 @@ impl RunService {
     ) -> Result<(), RunError> {
         match pending.kind {
             TracePendingKind::AnswerInput => {
-                let request_id =
-                    (pending.target_id.as_str() != "pending").then_some(pending.target_id.as_str());
+                let request_id = if pending.target_id == "pending" {
+                    let events = self.events_raw(run_id).await?;
+                    let progress = progress_from_events(run_id, &events, None);
+                    progress
+                        .open_question
+                        .is_some_and(|question| question.request_id == "pending")
+                        .then_some("pending")
+                } else {
+                    Some(pending.target_id.as_str())
+                };
                 self.submit_input_raw(run_id, request_id, value)
                     .await
                     .map(|_| ())
@@ -4935,6 +4966,51 @@ mod tests {
             events.last().unwrap().event,
             RunEventKind::RunFinished { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn input_requires_the_current_question_id_and_deduplicates_legacy_answers() {
+        let service = service();
+        let run_id = service.submit("task".to_string()).await.unwrap();
+        let handle = RunHandle::new(service.journal(), &run_id);
+        handle
+            .append_custom("task_input_required", json!({"question": "scope?"}))
+            .await
+            .unwrap();
+        let first = service.submit_input(&run_id, None, "A").await.unwrap();
+        let retry = service.submit_input(&run_id, Some(" "), "A").await.unwrap();
+        let named_retry = service
+            .submit_input(&run_id, Some("retry"), "A")
+            .await
+            .unwrap();
+        assert_eq!(first.seq, named_retry.seq);
+        assert_eq!(first.seq, retry.seq);
+        handle
+            .append_custom(
+                "task_input_required",
+                json!({"request_id": "q2", "question": "publish?"}),
+            )
+            .await
+            .unwrap();
+        for id in [None, Some(" ")] {
+            assert!(matches!(
+                service.submit_input(&run_id, id, "late").await,
+                Err(RunError::Configuration(_))
+            ));
+        }
+        handle
+            .append_custom(
+                "task_input_provided",
+                json!({"request_id": "", "value": "late"}),
+            )
+            .await
+            .unwrap();
+        let progress = service.progress(&run_id).await.unwrap().unwrap();
+        assert_eq!(progress.open_question.unwrap().request_id, "q2");
+        service
+            .submit_input(&run_id, Some("q2"), "yes")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -7229,16 +7305,18 @@ mod tests {
             })
             .count();
         assert_eq!(ownership_events, 1);
-        // A legacy single-tenant re-enqueue does not rewrite the owner either.
+        // Anonymous legacy requests cannot enqueue work as an existing owner.
         let single = RunService::new(
             Arc::clone(&journal),
             Arc::new(InProcessScheduler::new()),
             Arc::new(EchoRunner),
         );
-        single
-            .submit_with_id("owned-pre".to_string(), "task".to_string())
-            .await
-            .unwrap();
+        assert!(matches!(
+            single
+                .submit_with_id("owned-pre".to_string(), "task".to_string())
+                .await,
+            Err(RunError::Forbidden(_))
+        ));
         assert_eq!(
             service.run_ownership("owned-pre").await.unwrap(),
             Some(bob.ownership())
@@ -7996,6 +8074,29 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, RunError::Forbidden(_)));
         assert!(multi.run_ownership("legacy-q").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn anonymous_submit_cannot_recover_an_owned_run_in_single_tenant_mode() {
+        let alice = Principal::new("tenant-a", "alice");
+        let service = service().with_principal("token", alice.clone());
+        RunHandle::new(service.journal(), "pre-owned")
+            .append_custom(
+                crate::identity::RUN_OWNERSHIP_EVENT,
+                crate::identity::ownership_payload(&alice.ownership()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            service
+                .submit_with_id("pre-owned".into(), "other".into())
+                .await,
+            Err(RunError::Forbidden(_))
+        ));
+        service
+            .submit_with_id_as(&alice, "pre-owned".into(), "original".into())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

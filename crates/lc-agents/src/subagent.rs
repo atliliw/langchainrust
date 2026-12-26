@@ -269,30 +269,32 @@ impl SubagentTool {
 
     fn inherit_governance(&self, child: Arc<AgentExecutor>) -> Arc<AgentExecutor> {
         let inherited = crate::governance::current_tool_governance();
-        let parent_governor = self
-            .tool_governor
-            .clone()
-            .or_else(|| inherited.as_ref().map(|(governor, _)| Arc::clone(governor)));
-        let parent_principal = self
-            .governance_principal
-            .clone()
-            .or_else(|| inherited.and_then(|(_, principal)| principal));
-        let combined_governor = match (parent_governor, child.tool_governor.clone()) {
-            (Some(parent), Some(child_gov)) => Some(if Arc::ptr_eq(&parent, &child_gov) {
-                // Same governor inherited twice: do not double-check.
-                child_gov
-            } else {
-                crate::governance::combine_tool_governors(parent, child_gov)
-            }),
-            (Some(parent), None) => Some(parent),
-            (None, _) => None,
-        };
+        let mut governors = Vec::with_capacity(3);
+        for governor in [
+            inherited.as_ref().map(|(governor, _)| governor),
+            self.tool_governor.as_ref(),
+            child.tool_governor.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !governors.iter().any(|prior| Arc::ptr_eq(prior, governor)) {
+                governors.push(Arc::clone(governor));
+            }
+        }
+        let combined_governor = governors
+            .into_iter()
+            .reduce(crate::governance::combine_tool_governors);
+        let parent_principal = inherited
+            .and_then(|(_, principal)| principal)
+            .or_else(|| self.governance_principal.clone());
         let attach_governor = combined_governor.is_some()
             && !matches!(
                 (&combined_governor, &child.tool_governor),
                 (Some(new), Some(old)) if Arc::ptr_eq(new, old)
             );
-        let attach_principal = child.governance_principal.is_none() && parent_principal.is_some();
+        let attach_principal =
+            parent_principal.is_some() && child.governance_principal != parent_principal;
         if !attach_governor && !attach_principal {
             return child;
         }
@@ -1462,6 +1464,31 @@ mod tests {
             Arc::new(|_| Ok(Arc::new(AgentExecutor::new(Arc::new(EchoAgent), vec![]))));
         let allow: Arc<dyn ToolGovernor> = Arc::new(AllowGovernor);
         let deny: Arc<dyn ToolGovernor> = Arc::new(DenyGovernor);
+
+        // An explicit delegation rule cannot displace the calling executor.
+        let tool = SubagentTool::new(SubagentConfig::default(), factory.clone())
+            .with_governance(Arc::clone(&allow), Some(Principal::new("b", "other")));
+        let child = AgentExecutor::new(Arc::new(EchoAgent), vec![])
+            .with_tool_governor(Arc::clone(&allow))
+            .with_governance_principal(Principal::new("c", "child"));
+        let parent = Principal::new("a", "alice");
+        let inherited = crate::governance::scope_tool_governance(
+            Some(Arc::clone(&deny)),
+            Some(parent.clone()),
+            async { tool.inherit_governance(Arc::new(child)) },
+        )
+        .await;
+        assert_eq!(inherited.governance_principal, Some(parent));
+        assert!(matches!(
+            inherited
+                .tool_governor
+                .as_ref()
+                .unwrap()
+                .authorize(&request)
+                .await
+                .unwrap(),
+            crate::governance::ToolGovernanceDecision::Deny { .. }
+        ));
 
         // Parent deny + child allow => deny.
         let tool = SubagentTool::new(SubagentConfig::default(), factory.clone())

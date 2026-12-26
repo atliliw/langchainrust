@@ -338,6 +338,10 @@ impl OpenAIChat {
             body[key] = json!(max);
         }
 
+        if self.config.fast_mode {
+            body["service_tier"] = json!("fast");
+        }
+
         // 0.27.0 T2: surface the `reasoning_effort` sampling knob (o-series /
         // gpt-5) when configured; omitted entirely otherwise so providers keep
         // their default behavior.

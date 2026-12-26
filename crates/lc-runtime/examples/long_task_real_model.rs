@@ -145,7 +145,17 @@ impl BudgetedBackend {
 
     fn start_call(&self) -> Result<(), String> {
         self.check_before_call()?;
-        self.counters.calls.fetch_add(1, Ordering::SeqCst);
+        self.counters
+            .calls
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |calls| {
+                (calls < self.budget.max_calls).then(|| calls + 1)
+            })
+            .map_err(|calls| {
+                format!(
+                    "call budget exhausted: {calls} >= {}",
+                    self.budget.max_calls
+                )
+            })?;
         Ok(())
     }
 
@@ -578,6 +588,38 @@ mod tests {
             matches!(&last, Some(Err(error)) if error.contains("did not report token usage")),
             "unexpected stream result: {last:?}"
         );
+    }
+
+    #[test]
+    fn concurrent_calls_share_one_reservation() {
+        let backend = BudgetedBackend::new(
+            Arc::new(MockBackend {
+                usage: usage(1, 1),
+                delay: Duration::ZERO,
+                stream_usage: None,
+            }),
+            budget(1, 100, 1000),
+        );
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        backend.start_call().is_ok()
+                    })
+                })
+                .collect();
+            assert_eq!(
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .filter(|ok| *ok)
+                    .count(),
+                1
+            );
+        });
+        assert_eq!(backend.counters.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

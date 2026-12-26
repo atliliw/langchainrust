@@ -406,9 +406,7 @@ pub fn progress_from_events(
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if open_question.as_ref().is_some_and(|question| {
-                        answered.is_empty()
-                            || question.request_id.is_empty()
-                            || question.request_id == answered
+                        question.request_id.is_empty() || question.request_id == answered
                     }) {
                         open_question = None;
                     }

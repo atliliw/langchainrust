@@ -3692,7 +3692,7 @@ cargo run -p lc-runtime --example long_task_real_model</code></pre>
 ⑤ F13：协议级 MCP Apps stdio 示例 <code>mcp_apps_host</code>（保留 HTTP/文本入口）；F06：真实双进程 <code>long_task_dual_process</code> 与真实模型强制调用/输出/超时预算。
 ⑥ F07：A2A 产物持久化、Principal 租户隔离与迁移、contextId 回显、AuthRequired；F09/F10 重建/撤销/追溯修复；F11 探索/回归集分离、模型判定与人工校准、别名规范化；F12 预算/费用口径与工具越权校验（<code>tool_calls</code> 依赖执行器自报，宿主需在派发层强制）。
 ⑦ 跨实例：<code>ClaimStore</code>（内存/文件）对 trace action 与输入原子认领，远程操作存储端 fence CAS，旧执行者写入被拒。</p></div>
-<div class="card"><p><strong>已知边界/范围：</strong>F03 仍通过公开 API/宿主适配器接入；F04 需宿主显式安装治理配置（默认关闭）且 provider 凭据解析覆盖 OpenAI/Anthropic；F02 外部副作用仍依赖远端幂等/核实契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行；F09 远程环境提供 HTTP 适配器契约；F11 fast mode 及无明确报文契约的 provider 返回不支持或显式降级；F13 为限定范围的 stdio 协议示例（不含宿主专属 JS bridge/CSP）。</p></div>
+<div class="card"><p><strong>已知边界/范围：</strong>F03 仍通过公开 API/宿主适配器接入；F04 需宿主显式安装治理配置（默认关闭）且 provider 凭据解析覆盖 OpenAI/Anthropic；F02 外部副作用仍依赖远端幂等/核实契约；F07 官方 SDK 互测仅在 1.100.0 工具链执行；F09 远程环境提供 HTTP 适配器契约；F11 支持在 OpenAI Chat 中显式开启 Fast mode。F13 通过 MCP Apps postMessage 与宿主交互，由宿主提供沙箱。</p></div>
 <hr class="divider">
 </section>
 

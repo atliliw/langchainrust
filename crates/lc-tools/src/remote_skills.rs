@@ -469,8 +469,11 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         Ok(current)
     }
 
-    /// Executes a remote skill command in an environment that declares the
-    /// required isolation capabilities.
+    /// Executes a digest-pinned script from the approved bundle.
+    ///
+    /// Supply `bash` with exactly one argument, a listed `scripts/*.sh` path.
+    /// The isolated environment must provide a trusted `/bin/bash`. It receives
+    /// the verified script text directly, never a workspace file name.
     pub async fn run_script(
         &self,
         env: &dyn ExecutionEnvironment,
@@ -490,7 +493,45 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         }
         verify_script_environment(&current, env.capabilities())?;
         verify_script_environment(&current, handle.capabilities)?;
-        env.execute(handle, command)
+        if approval.bundle_digest.is_none() {
+            return Err(RemoteSkillError::PermissionDenied(
+                "script execution requires an approved bundle digest".into(),
+            ));
+        }
+        let path = match (command.program.as_str(), command.args.as_slice()) {
+            ("bash", [path]) if path.starts_with("scripts/") && path.ends_with(".sh") => path,
+            _ => {
+                return Err(RemoteSkillError::PermissionDenied(
+                    "expected bash with a single scripts/*.sh resource path".into(),
+                ))
+            }
+        };
+        if !current
+            .resources
+            .iter()
+            .any(|resource| resource.path == *path && resource.digest.is_some())
+        {
+            return Err(RemoteSkillError::ResourceRejected(
+                "script must be listed with a content digest in the approved bundle".into(),
+            ));
+        }
+        let script = String::from_utf8(self.read_resource(&current, path).await?)
+            .map_err(|_| RemoteSkillError::ResourceRejected("script requires UTF-8".into()))?;
+        if script.contains('\0') {
+            return Err(RemoteSkillError::ResourceRejected(
+                "script contains NUL".into(),
+            ));
+        }
+        // Privileged mode ignores BASH_ENV, imported functions and shell options.
+        let mut verified = EnvironmentCommand::new("/bin/bash")
+            .arg("--noprofile")
+            .arg("--norc")
+            .arg("-p")
+            .arg("-c")
+            .arg("--")
+            .arg(script);
+        verified.timeout_ms = command.timeout_ms;
+        env.execute(handle, &verified)
             .await
             .map_err(|error| RemoteSkillError::Environment(error.to_string()))
     }
@@ -1496,7 +1537,7 @@ mod tests {
             command: &EnvironmentCommand,
         ) -> Result<CommandOutput, crate::execution_env::EnvironmentError> {
             Ok(CommandOutput {
-                stdout: format!("ran {}", command.program),
+                stdout: format!("ran {} {:?}", command.program, command.args),
                 stderr: String::new(),
                 exit_code: 0,
                 elapsed_ms: 1,
@@ -1590,11 +1631,68 @@ mod tests {
             .run_script(&strong, &handle(strong_caps), &skill, &approval, &command)
             .await
             .unwrap();
-        assert!(output.stdout.contains("ran bash"));
+        assert_eq!(
+            output.stdout,
+            r#"ran /bin/bash ["--noprofile", "--norc", "-p", "-c", "--", "echo v1"]"#
+        );
 
         // Claiming sandboxed on a weak environment cannot bypass capability checks.
         let weak_handle = handle(weak.caps);
         assert!(verify_script_environment(&skill, weak_handle.capabilities).is_err());
+    }
+
+    #[tokio::test]
+    async fn script_execution_rejects_unbound_commands_and_changed_script_bytes() {
+        let transport = FakeTransport::new();
+        add_full_skill(&transport, "echo v1");
+        let client = RemoteSkillClient::new(transport, "srv");
+        let skill = client.get_skill("reader").await.unwrap();
+        let mut approval = SkillExecutionApproval {
+            digest: skill.digest.clone(),
+            scripts_allowed: true,
+            network_allowed: false,
+            bundle_digest: Some(skill.bundle_digest.clone()),
+            sandboxed: true,
+        };
+        let env = FakeEnv {
+            caps: EnvironmentCapabilities {
+                file_isolation: true,
+                network_control: true,
+                resource_limits: true,
+                snapshots: false,
+            },
+        };
+        let handle = handle(env.caps);
+        let valid = EnvironmentCommand::new("bash").arg("scripts/run.sh");
+        for command in [
+            EnvironmentCommand::new("python").arg("scripts/run.sh"),
+            EnvironmentCommand::new("bash")
+                .arg("-c")
+                .arg("echo changed"),
+            EnvironmentCommand::new("bash").arg("scripts/other.sh"),
+            valid.clone().arg("extra"),
+        ] {
+            assert!(client
+                .run_script(&env, &handle, &skill, &approval, &command)
+                .await
+                .is_err());
+        }
+        client
+            .transport
+            .add_resource("skill://reader/scripts/run.sh", "echo v2");
+        assert!(matches!(
+            client
+                .run_script(&env, &handle, &skill, &approval, &valid)
+                .await,
+            Err(RemoteSkillError::ResourceRejected(_))
+        ));
+        approval.bundle_digest = None;
+        assert!(matches!(
+            client
+                .run_script(&env, &handle, &skill, &approval, &valid)
+                .await,
+            Err(RemoteSkillError::PermissionDenied(_))
+        ));
     }
 
     #[tokio::test]

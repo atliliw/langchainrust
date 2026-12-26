@@ -543,7 +543,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         query_error: String,
     ) -> Result<McpTaskBinding, McpTaskError> {
         let task_id = binding.task_id.clone();
-        let (claimed, claim) = match self.claim_create(&task_id).await {
+        let (claimed, claim) = match self.claim_create(&task_id, binding.revision).await {
             Ok(pair) => pair,
             Err(McpTaskError::InProgress(_)) => {
                 return self.wait_for_create_resolution(&task_id).await
@@ -597,9 +597,8 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
     /// Binds and creates a remote task, or resumes the existing binding.
     ///
     /// A binding that already exists for the same tenant/service/run is never
-    /// created again for an active task. A crash window left `Queued` or an
-    /// unverified `Unknown` without a remote id is reconciled with the remote
-    /// (query, then idempotent create retry) instead of staying stuck forever.
+    /// created again for an active task. An ambiguous create is reconciled by
+    /// query only. The host can explicitly retry after verifying the outcome.
     pub async fn start(
         &self,
         task_id: &str,
@@ -615,6 +614,11 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
             return self.resume_existing(existing).await;
         }
         let now = now_ms();
+        let claim = McpInFlightClaim {
+            claim_id: self.next_claim_id(),
+            claimed_at_ms: now,
+            failed: false,
+        };
         let binding = McpTaskBinding {
             task_id: task_id.to_string(),
             remote_task_id: None,
@@ -629,7 +633,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
             answered_requests: HashSet::new(),
             in_flight_inputs: HashMap::new(),
             cancel_claim: None,
-            create_claim: None,
+            create_claim: Some(claim.clone()),
             result: None,
             error: None,
             revision: 0,
@@ -652,7 +656,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
             }
             Err(error) => return Err(error),
         }
-        self.create_with_claim(binding).await
+        self.create_with_claim(binding, claim).await
     }
 
     /// Waits briefly for another coordinator's active creation claim to settle,
@@ -687,6 +691,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
     async fn claim_create(
         &self,
         task_id: &str,
+        expected_revision: u64,
     ) -> Result<(McpTaskBinding, McpInFlightClaim), McpTaskError> {
         let claim = McpInFlightClaim {
             claim_id: self.next_claim_id(),
@@ -697,6 +702,16 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         let ttl = self.claim_ttl_ms;
         let (binding, ()) = self
             .mutate_binding_try(task_id, |current| {
+                // A different coordinator may have finished creation while
+                // the caller was querying the remote or waiting for the CAS.
+                if current.revision != expected_revision
+                    || current.remote_task_id.is_some()
+                    || !matches!(current.state, McpTaskState::Queued | McpTaskState::Unknown)
+                {
+                    return Err(McpTaskError::InProgress(format!(
+                        "task '{task_id}' changed before creation"
+                    )));
+                }
                 if let Some(existing) = &current.create_claim {
                     if is_claim_active(existing, now_ms(), ttl) {
                         return Err(McpTaskError::InProgress(format!(
@@ -713,16 +728,10 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
 
     async fn create_with_claim(
         &self,
-        binding: McpTaskBinding,
+        claimed: McpTaskBinding,
+        claim: McpInFlightClaim,
     ) -> Result<McpTaskBinding, McpTaskError> {
-        let task_id = binding.task_id.clone();
-        let (claimed, claim) = match self.claim_create(&task_id).await {
-            Ok(pair) => pair,
-            Err(McpTaskError::InProgress(_)) => {
-                return self.wait_for_create_resolution(&task_id).await
-            }
-            Err(error) => return Err(error),
-        };
+        let task_id = claimed.task_id.clone();
         let (stop_tx, heartbeat) =
             self.spawn_claim_heartbeat(&task_id, ClaimSlot::Create, &claim.claim_id);
         let create_result = self.client.create_task(&claimed).await;
@@ -779,27 +788,20 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         {
             return self.wait_for_create_resolution(&task_id).await;
         }
-        let needs_creation = binding.state == McpTaskState::Queued
-            || (binding.state == McpTaskState::Unknown && binding.remote_task_id.is_none());
-        if !needs_creation {
+        if binding.remote_task_id.is_some()
+            || !matches!(binding.state, McpTaskState::Queued | McpTaskState::Unknown)
+        {
             return Ok(binding);
         }
         match self.client.get_task(&binding).await {
             Ok(remote) => self.apply_remote(binding, remote).await,
             Err(query_error) => {
-                if binding.state == McpTaskState::Queued {
-                    // Legacy queued binding that never got a create response:
-                    // claim creation and retry once idempotently.
-                    return self.create_after_failed_query(binding, query_error).await;
-                }
-                // Unknown with no remote handle: do not blindly create a
-                // second remote task; keep it unknown for reconciliation.
-                // Hosts can call `retry_create` explicitly after verifying.
+                // Even a queued task may already have been accepted remotely.
                 let message = format!(
                     "create outcome unresolved: remote query failed ({query_error}); waiting for verification"
                 );
                 self.mutate_binding(&task_id, |current| {
-                    if !current.state.is_terminal() {
+                    if current.revision == binding.revision {
                         current.state = McpTaskState::Unknown;
                         current.error = Some(message.clone());
                     }
@@ -1896,10 +1898,11 @@ fn parse_input_requests(value: Option<&Value>) -> Vec<McpInputRequest> {
         .collect()
 }
 
-fn remote_task_from_value(value: &Value) -> Result<McpRemoteTask, String> {
-    if let Some(task) = value.get("task").filter(|task| task.is_object()) {
-        return remote_task_from_value(task);
-    }
+fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
+    let value = envelope
+        .get("task")
+        .filter(|task| task.is_object())
+        .unwrap_or(envelope);
     let remote_task_id = value
         .get("id")
         .or_else(|| value.get("taskId"))
@@ -1922,21 +1925,26 @@ fn remote_task_from_value(value: &Value) -> Result<McpRemoteTask, String> {
             .or_else(|| value.get("inputRequests"))
             .or_else(|| value.get("input_requests")),
     );
+    let raw_result = value
+        .get("result")
+        .or_else(|| envelope.get("result"))
+        .or_else(|| value.get("extensions")?.get("result"))
+        .filter(|result| !result.is_null());
+    let tool_failed = raw_result
+        .and_then(|result| result.get("isError"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let error = status
         .and_then(|status| status.get("reason"))
         .and_then(Value::as_str)
         .or_else(|| value.get("error").and_then(Value::as_str))
-        .map(str::to_string);
-    let result = value
-        .get("result")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            value
-                .get("extensions")
-                .and_then(|extensions| extensions.get("result"))
-                .and_then(Value::as_str)
-        })
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| tool_failed.then(|| "MCP tool returned isError=true".to_string()));
+    // Keep the persisted string schema and preserve all structured evidence.
+    let result = raw_result.map(|result| match result {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    });
     Ok(McpRemoteTask {
         remote_task_id,
         state: parse_mcp_task_state(state_text),
@@ -1972,29 +1980,13 @@ impl McpTaskClient for HttpMcpTaskClient {
             let task = result
                 .get("task")
                 .ok_or_else(|| "task result is missing `task`".to_string())?;
-            let remote_id = task
-                .get("taskId")
+            task.get("taskId")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "task result is missing `task.taskId`".to_string())?
-                .to_string();
-            let status = task
-                .get("status")
+                .ok_or_else(|| "task result is missing `task.taskId`".to_string())?;
+            task.get("status")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "task result is missing string status".to_string())?;
-            let input_requests = parse_input_requests(
-                task.get("inputRequests")
-                    .or_else(|| task.get("input_requests")),
-            );
-            return Ok(McpRemoteTask {
-                remote_task_id: Some(remote_id),
-                state: parse_mcp_task_state(status),
-                input_requests,
-                result: task
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                error: None,
-            });
+            return remote_task_from_value(&result);
         }
         // Legacy provider shape: {id, status: {state}}; a plain synchronous
         // tool result without a task status is rejected.
@@ -2194,6 +2186,55 @@ mod tests {
             state.state = McpTaskState::Cancelled;
             state.input_requests.clear();
             Ok(state.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_remote_handle_survives_query_failure_and_stale_create_claim() {
+        let client = Arc::new(MockClient::new());
+        {
+            let mut remote = client.state.lock().await;
+            remote.remote_task_id = Some("remote-queued".to_string());
+            remote.state = McpTaskState::Queued;
+            remote.input_requests.clear();
+        }
+        let store = Arc::new(MemoryMcpTaskStore::new());
+        let first = McpTaskCoordinator::new(Arc::clone(&store), Arc::clone(&client));
+        let second = McpTaskCoordinator::new(store, Arc::clone(&client));
+        let start = first
+            .start("q", "tenant", "checker", "run", 0)
+            .await
+            .unwrap();
+        client.fail_get.store(true, Ordering::SeqCst);
+        let resumed = second
+            .start("q", "tenant", "checker", "run", 0)
+            .await
+            .unwrap();
+        assert_eq!(resumed.remote_id(), "remote-queued");
+        assert!(second.claim_create("q", start.revision).await.is_err());
+        assert!(second.claim_create("q", 0).await.is_err());
+        assert_eq!(client.creates.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn completed_task_preserves_structured_tool_errors_and_evidence() {
+        for failed in [true, false] {
+            let result = serde_json::json!({
+                "isError": failed,
+                "content": [{"type": "text", "text": "diagnostic"}],
+                "structuredContent": {"report": 42}
+            });
+            let task = serde_json::json!({
+                "taskId": "remote", "status": "completed", "result": result
+            });
+            let wrapped = serde_json::json!({"resultType": "task", "task": task});
+            for response in [&task, &wrapped] {
+                let remote = remote_task_from_value(response).unwrap();
+                assert_eq!(remote.state, McpTaskState::Completed);
+                assert_eq!(remote.error.is_some(), failed);
+                let stored: Value = serde_json::from_str(&remote.result.unwrap()).unwrap();
+                assert_eq!(stored, result);
+            }
         }
     }
 
@@ -2840,6 +2881,12 @@ mod tests {
         let coordinator = McpTaskCoordinator::new(Arc::clone(&store), retry_client);
         let started = coordinator
             .start("task-queued", "team-a", "checker", "run-1", 0)
+            .await
+            .unwrap();
+        assert_eq!(started.state, McpTaskState::Unknown);
+        assert_eq!(inner_client.creates.load(Ordering::SeqCst), 0);
+        let started = coordinator
+            .retry_create("task-queued", "team-a", "checker", "run-1", 0)
             .await
             .unwrap();
         assert_eq!(started.state, McpTaskState::InputRequired);

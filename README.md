@@ -393,6 +393,16 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   context routing. The official
   `a2a-rs` SDK interop test was run with the 1.100.0 toolchain:
   `cargo +1.100.0-x86_64-pc-windows-gnu test -p lc-a2a --features official-sdk --test official_sdk_interop`.
+- Conditional writes require `with_conditional_write` and a trusted
+  `with_binding_resolver`. The connector must atomically check the version
+  field when writing. A missing precondition pauses dispatch.
+- Remote script execution accepts only `bash scripts/*.sh` with a signed-off
+  bundle digest and a listed resource digest. The isolated environment must
+  provide `/bin/bash`. It receives the verified text directly.
+- For the trace app, launch `mcp_apps_host --server` with
+  `LC_MCP_APPS_SERVER_TOKEN`. The host attaches `_meta.sessionToken` to stdio
+  requests and renders the resource linked by `trace_text` in a sandboxed
+  iframe. Keep the token outside the iframe.
 - **Skills (F08)**: local `SKILL.md` SHA-256 bundle manifests (SKILL.md plus
   auxiliary files), strict permission parsing, execution approval that re-reads
   and verifies the bundle on disk/resources, and path/symlink confinement.
@@ -430,9 +440,12 @@ deliver a verifiable result. The modules are additive and opt-in unless noted:
   The facade exports `langchainrust::AuthPrincipal` for `lc_core::Principal`
   (the existing `langchainrust::Principal` is the legacy A2A type).
   `lc_providers::select_role_model` resolves per-role options, errors on
-  unsupported required options, records optional fallbacks (fast mode has no
-  provider mapping and is always an explicit fallback/error) and the billing
-  basis; `select_role_model_with_registry` supports model-level capability
+  unsupported required options, records optional fallbacks and the billing
+  basis. OpenAI Chat maps opt-in Fast mode to `service_tier=fast` on supported
+  models. Full `OpenAIConfig` struct literals must include `fast_mode: false`
+  to retain the default behavior. Other providers use the configured fallback
+  or return an error for required Fast mode.
+  `select_role_model_with_registry` supports model-level capability
   overrides; `apply_to_openai_config` / `apply_to_anthropic_config` validate the
   provider and apply only accepted options. `EvaluationSplit` /
   `SplitReliabilityRunner` keep exploration and regression sets separate

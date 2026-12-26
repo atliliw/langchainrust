@@ -73,6 +73,34 @@ pub enum GovernedToolClass {
     SelfModify,
 }
 
+/// Authoritative binding for the exact target of a final tool dispatch.
+#[derive(Debug, Clone)]
+pub struct LiveApprovalBinding {
+    /// Actual target selected by the connector.
+    pub resource_id: String,
+    /// Current version read from the resource service.
+    pub resource_version: String,
+    /// Current version of the effective policy.
+    pub policy_version: String,
+    /// Name of the final input field the trusted connector atomically compares
+    /// at write time (e.g. an If-Match precondition). Return None for a tool
+    /// that cannot enforce this, including a read followed by a plain write.
+    pub conditional_version_field: Option<String>,
+}
+
+/// Trusted host adapter. Resolve the target from the final request under the
+/// authenticated principal and read live versions on each dispatch, including
+/// retries. Never infer conditional-write support from model-supplied metadata.
+#[async_trait]
+pub trait ApprovalBindingResolver: Send + Sync {
+    /// Returns the current binding, or an error if it cannot be established.
+    async fn resolve(
+        &self,
+        request: &ToolGovernanceRequest,
+        principal: &Principal,
+    ) -> Result<LiveApprovalBinding, String>;
+}
+
 /// Per-tool governance rule.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolGovernanceRule {
@@ -81,6 +109,8 @@ pub struct ToolGovernanceRule {
     /// Require a dynamic approval; the id comes from this rule or the
     /// `approval_id` argument.
     pub require_approval: bool,
+    /// Require a live binding and a connector enforcing atomic version checks.
+    pub require_conditional_write: bool,
     /// Fixed approval id (overrides the `approval_id` argument).
     pub approval_id: Option<String>,
     /// Resource id checked against the approval.
@@ -121,6 +151,13 @@ impl ToolGovernanceRule {
     pub fn with_approval(mut self, approval_id: impl Into<String>) -> Self {
         self.require_approval = true;
         self.approval_id = Some(approval_id.into());
+        self
+    }
+
+    /// Requires dynamic approval plus a host-verified conditional write.
+    pub fn with_conditional_write(mut self) -> Self {
+        self.require_conditional_write = true;
+        self.require_approval = true;
         self
     }
 
@@ -241,6 +278,8 @@ pub struct GovernedExecutorConfig {
     pub policy: Option<ExecutionPolicy>,
     /// Dynamic approval store; required for tools with approval rules.
     pub approvals: Option<Arc<dyn ApprovalStore>>,
+    /// Authoritative source for live approval targets and versions.
+    pub binding_resolver: Option<Arc<dyn ApprovalBindingResolver>>,
     /// Credential broker/source; required for tools with credential rules.
     pub credentials: Option<Arc<dyn ToolCredentialProvider>>,
     /// Per-tool rules.
@@ -337,11 +376,18 @@ impl GovernedExecutorConfig {
         self
     }
 
+    /// Revalidate every dynamic approval against live host state.
+    pub fn with_binding_resolver(mut self, resolver: Arc<dyn ApprovalBindingResolver>) -> Self {
+        self.binding_resolver = Some(resolver);
+        self
+    }
+
     /// Builds the governor.
     pub fn governor(&self) -> Arc<dyn ToolGovernor> {
         Arc::new(RuntimeToolGovernor {
             policy: self.policy.clone(),
             approvals: self.approvals.clone(),
+            binding_resolver: self.binding_resolver.clone(),
             credentials: self.credentials.clone(),
             rules: self.rules.clone(),
             principal: self.principal.clone(),
@@ -381,6 +427,7 @@ impl GovernedExecutorConfig {
 /// Adapter implementing `lc-agents`'s [`ToolGovernor`] over runtime
 /// governance primitives.
 pub struct RuntimeToolGovernor {
+    binding_resolver: Option<Arc<dyn ApprovalBindingResolver>>,
     policy: Option<ExecutionPolicy>,
     approvals: Option<Arc<dyn ApprovalStore>>,
     credentials: Option<Arc<dyn ToolCredentialProvider>>,
@@ -666,7 +713,8 @@ impl ToolGovernor for RuntimeToolGovernor {
         } else {
             None
         };
-        let approval_required = rule.require_approval || approval_id.is_some();
+        let approval_required =
+            rule.require_approval || rule.require_conditional_write || approval_id.is_some();
         if approval_required {
             let Some(approval_id) = approval_id else {
                 return Ok(deny(format!(
@@ -706,7 +754,46 @@ impl ToolGovernor for RuntimeToolGovernor {
                 .clone()
                 .or_else(|| argument_binding("policy_version"))
                 .unwrap_or_default();
-            if resource_id.is_empty() || resource_version.is_empty() || policy_version.is_empty() {
+            let (resource_id, resource_version, policy_version) = match &self.binding_resolver {
+                Some(resolver) => {
+                    let Ok(live) = resolver.resolve(request, principal).await else {
+                        return Ok(pause("live approval binding unavailable".to_string()));
+                    };
+                    if (!resource_id.is_empty() && resource_id != live.resource_id)
+                        || (!resource_version.is_empty()
+                            && resource_version != live.resource_version)
+                        || (!policy_version.is_empty() && policy_version != live.policy_version)
+                    {
+                        return Ok(deny("live approval binding changed".to_string()));
+                    }
+                    if rule.require_conditional_write {
+                        let Some(field) = live
+                            .conditional_version_field
+                            .filter(|f| !f.trim().is_empty())
+                        else {
+                            return Ok(pause(
+                                "connector cannot guarantee a conditional write".to_string(),
+                            ));
+                        };
+                        if request.arguments.get(&field).and_then(Value::as_str)
+                            != Some(live.resource_version.as_str())
+                        {
+                            return Ok(pause("missing or stale write precondition".to_string()));
+                        }
+                    }
+                    (live.resource_id, live.resource_version, live.policy_version)
+                }
+                None if rule.require_conditional_write => {
+                    return Ok(pause(
+                        "conditional write requires a live binding resolver".to_string(),
+                    ));
+                }
+                None => (resource_id, resource_version, policy_version),
+            };
+            if resource_id.trim().is_empty()
+                || resource_version.trim().is_empty()
+                || policy_version.trim().is_empty()
+            {
                 return Ok(pause(format!(
                     "approval rule for tool '{}' must configure non-empty resource_id, resource_version and policy_version",
                     request.tool
@@ -832,6 +919,10 @@ mod tests {
     }
 
     async fn approved_store(approval_id: &str) -> Arc<MemoryApprovalStore> {
+        approved_for(approval_id, expected_params_hash()).await
+    }
+
+    async fn approved_for(approval_id: &str, params_hash: String) -> Arc<MemoryApprovalStore> {
         let store = Arc::new(MemoryApprovalStore::new());
         let approvals = DynamicApprovals::new(Arc::clone(&store));
         let now = now_ms();
@@ -842,7 +933,7 @@ mod tests {
                 subject: "alice".to_string(),
                 run_id: Some("run-fixture".to_string()),
                 action: "write".to_string(),
-                params_hash: expected_params_hash(),
+                params_hash,
                 resource_id: "doc-1".to_string(),
                 resource_version: "v1".to_string(),
                 policy_version: "p1".to_string(),
@@ -941,6 +1032,91 @@ mod tests {
         let stale_governed = executor(Arc::clone(&stale_calls), &stale_config);
         let _ = stale_governed.invoke("do it".to_string()).await.unwrap();
         assert_eq!(stale_calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct TestBinding {
+        version: &'static str,
+        field: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl ApprovalBindingResolver for TestBinding {
+        async fn resolve(
+            &self,
+            _request: &ToolGovernanceRequest,
+            principal: &Principal,
+        ) -> Result<LiveApprovalBinding, String> {
+            assert_eq!(principal.subject, "alice");
+            Ok(LiveApprovalBinding {
+                resource_id: "doc-1".into(),
+                resource_version: self.version.into(),
+                policy_version: "p1".into(),
+                conditional_version_field: self.field.map(str::to_owned),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_binding_blocks_changed_target_and_requires_atomic_connector() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rule = ToolGovernanceRule::default()
+            .with_approval("ap-write")
+            .with_resource_id("doc-1")
+            .with_resource_version("v1")
+            .with_policy_version("p1")
+            .with_conditional_write();
+        let config = GovernedExecutorConfig::new()
+            .with_policy(allowed_policy())
+            .with_approvals(approved_store("ap-write").await)
+            .with_rule("write", rule)
+            .with_principal(Principal::new("tenant-a", "alice"));
+        let changed = config.clone().with_binding_resolver(Arc::new(TestBinding {
+            version: "v2",
+            field: Some("if_match"),
+        }));
+        executor(calls.clone(), &changed)
+            .invoke("write".into())
+            .await
+            .unwrap();
+        for unavailable in [
+            config.clone(),
+            config.clone().with_binding_resolver(Arc::new(TestBinding {
+                version: "v1",
+                field: None,
+            })),
+            config.clone().with_binding_resolver(Arc::new(TestBinding {
+                version: "v1",
+                field: Some("if_match"),
+            })),
+        ] {
+            let result = executor(calls.clone(), &unavailable)
+                .invoke("write".into())
+                .await;
+            assert!(matches!(result, Err(AgentError::Resume(_))));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let request = ToolGovernanceRequest {
+            run_id: "run-fixture".into(),
+            tool: "write".into(),
+            tool_call_id: "call-1".into(),
+            arguments: serde_json::json!({"resource_id": "doc-1", "if_match": "v1"}),
+            principal: None,
+            resuming: true,
+            operation_id: None,
+            iteration: 0,
+            action_index: 0,
+        };
+        let governor = config
+            .with_approvals(approved_for("ap-write", request.arguments_digest()).await)
+            .with_binding_resolver(Arc::new(TestBinding {
+                version: "v1",
+                field: Some("if_match"),
+            }))
+            .governor();
+        assert_eq!(
+            governor.authorize(&request).await.unwrap(),
+            ToolGovernanceDecision::Allow
+        );
     }
 
     struct TwoCallsSameExplicitIdAgent;

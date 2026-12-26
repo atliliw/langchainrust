@@ -66,8 +66,8 @@ pub use governance::{
     DynamicApprovals, ExecutionPolicy, FileApprovalStore, MemoryApprovalStore, ResolvedCredential,
 };
 pub use governance_dispatch::{
-    GovernedExecutorConfig, GovernedToolClass, PrincipalResolver, RuntimeToolGovernor,
-    ToolCredentialProvider, ToolGovernanceRule,
+    ApprovalBindingResolver, GovernedExecutorConfig, GovernedToolClass, LiveApprovalBinding,
+    PrincipalResolver, RuntimeToolGovernor, ToolCredentialProvider, ToolGovernanceRule,
 };
 pub use identity::{IdentityConfig, IdentityResolution, RUN_OWNERSHIP_EVENT};
 pub use lc_core::{Principal, RunOwnership};
