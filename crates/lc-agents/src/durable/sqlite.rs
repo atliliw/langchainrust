@@ -1031,27 +1031,28 @@ mod tests {
             .enqueue(RunRequest::new("r1", "task"))
             .await
             .unwrap();
-        let claimed = scheduler
-            .claim("worker-a", Duration::from_millis(50))
-            .await
-            .unwrap()
-            .unwrap();
+        let lease = Duration::from_secs(300);
+        let claimed = scheduler.claim("worker-a", lease).await.unwrap().unwrap();
         assert_eq!(claimed.run_id, "r1");
-        assert!(scheduler
-            .claim("worker-b", Duration::from_millis(50))
-            .await
-            .unwrap()
-            .is_none());
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(
-            scheduler
-                .claim("worker-b", Duration::from_millis(50))
-                .await
-                .unwrap()
-                .unwrap()
-                .run_id,
-            "r1"
-        );
+        assert!(claimed.expires_at_ms > now_ms());
+        assert!(scheduler.claim("worker-b", lease).await.unwrap().is_none());
+
+        // Expire only the lease we just observed, independent of runner speed.
+        let changed = scheduler
+            .with_connection(|connection| {
+                connection
+                    .execute(
+                        "UPDATE run_queue SET expires_at_ms = 0
+                         WHERE run_id = ?1 AND worker = ?2 AND fence = ?3 AND status = 'leased'",
+                        params![claimed.run_id, "worker-a", claimed.fence as i64],
+                    )
+                    .map_err(scheduler_backend)
+            })
+            .unwrap();
+        assert_eq!(changed, 1);
+        let reclaimed = scheduler.claim("worker-b", lease).await.unwrap().unwrap();
+        assert_eq!(reclaimed.run_id, "r1");
+        assert_eq!(reclaimed.fence, claimed.fence + 1);
         scheduler.complete("r1").await.unwrap();
         assert_eq!(
             scheduler.status("r1").await.unwrap(),
