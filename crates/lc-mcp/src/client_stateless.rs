@@ -188,6 +188,29 @@ impl StatelessMcpClient {
         &self.meta
     }
 
+    /// Send a read-only, negotiated 2026-07-28 Skills extension request with
+    /// per-request metadata under params. Does not replay MRTR instructions.
+    pub async fn read_skill_extension(
+        &self,
+        method: &str,
+        mut params: Value,
+    ) -> Result<Value, MCPError> {
+        if !matches!(method, "skills/list" | "skills/get" | "resources/read") || !params.is_object()
+        {
+            return Err(MCPError::invalid_params(
+                "expected read-only skill extension method",
+            ));
+        }
+        self.check_rate_limit(method).await?;
+        params["_meta"] = serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":self.meta.client_info,
+            "io.modelcontextprotocol/clientCapabilities":{}
+        });
+        let request = MCPRequest::new(self.next_id(), method, Some(params));
+        self.transport.post_jsonrpc(&request).await?.into_result()
+    }
+
     /// Releases the client (connection-manager lifecycle hook). Stateless
     /// track has no persistent connection: this is a no-op that just drops
     /// cached state on the next clone.

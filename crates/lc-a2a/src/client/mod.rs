@@ -39,6 +39,8 @@
 
 // `pub(crate)` so the server can reuse `constant_time_eq` for bearer-token
 // checks (0.22.0 audit fix).
+/// Persistent task bindings for resumable delegation.
+pub mod delegation;
 pub(crate) mod signing;
 mod sse;
 #[cfg(feature = "ws")]
@@ -472,6 +474,7 @@ impl A2AClient {
         let result = resp.into_result().map_err(A2AError::from)?;
         let task: A2ATask = result
             .get("task")
+            .or_else(|| result.get("id").and(result.get("status")).map(|_| &result))
             .ok_or_else(|| A2AError::Parse("Missing 'task' in response".to_string()))
             .and_then(|v| {
                 serde_json::from_value(v.clone())
@@ -532,6 +535,7 @@ impl A2AClient {
         let result = resp.into_result().map_err(A2AError::from)?;
         result
             .get("task")
+            .or_else(|| result.get("id").and(result.get("status")).map(|_| &result))
             .ok_or_else(|| A2AError::Parse("Missing 'task' in response".to_string()))
             .and_then(|v| {
                 serde_json::from_value(v.clone())
@@ -668,6 +672,12 @@ impl A2AClient {
     pub async fn post_request(&self, req: A2ARequest) -> Result<A2AResponse, A2AError> {
         let url = format!("{}/", self.base_url);
         let mut request = self.with_traceparent(self.http.post(&url).json(&req));
+        if matches!(
+            req.method.as_str(),
+            "GetTask" | "CancelTask" | "SendMessage"
+        ) {
+            request = request.header("A2A-Version", "1.0");
+        }
         if let Some(token) = &self.auth_token {
             request = request.bearer_auth(token);
         }

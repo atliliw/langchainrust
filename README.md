@@ -17,6 +17,43 @@ call is interrupted.
 
 ---
 
+## Managed execution (0.38.0 release candidate)
+
+Managed completion evidence and waiting timelines survive restarts. Goal revisions release obsolete timers while preserving manual holds. Reconcile outstanding operations and receipts before resuming dependent work.
+
+[Migration and execution limits](docs/USAGE_EN.md#managed-038) · [中文指南](docs/USAGE.md#managed-038)
+
+Stop legacy workers and back up the database before upgrading. Managed queues
+are isolated in schema 2. A managed MCP database pins the authorized dispatch
+configuration. Unbound preview MCP tasks require manual verification. Custom
+transports need an explicit profile. A2A evidence must be revalidated for old
+checkpoints. Honor branch allocations and send paid calls through the ledger.
+Cancellation permits recording verified outcomes without restarting execution.
+
+The managed queue rotates tenants and bounds early callbacks per source.
+Bind answers to the original question generation and revision. Managed tasks
+can validate recovery context and completion evidence. Inspect committed wakes
+with `RunService::wait_timeline`. Adaptive execution blocks conflicting writes
+until uncertain outcomes are reconciled.
+
+Use tenant-scoped callback IDs and refresh the control view after answering a
+question. Unconfirmed writes require independent verification before completion.
+Run `python scripts/check-managed-consumer.py` with a separate CARGO_TARGET_DIR
+for a local archive smoke test.
+
+Start with the [minimal host](examples/managed_start) or run
+`bash scripts/test-managed.sh` for targeted offline scenarios.
+
+Try the [offline release observer](crates/lc-runtime/examples/release_watch.rs) with
+`cargo run -p lc-runtime --features managed --example release_watch`. It uses a dedicated
+SQLite database and three processes to demonstrate waiting, a revised instruction,
+a lost delivery receipt and a verified recovery. It does not publish anything.
+
+See the [migration guide](docs/USAGE_EN.md#managed-038) for the control API, strict
+MCP wire format, optional A2A and skill adapters, adaptive budgets, experience checks
+and the [order review example](examples/order_review). The host must still enforce
+permissions and reconcile external effects. Local SQLite support assumes a single host.
+
 ## Quick start
 
 ```toml
@@ -570,6 +607,7 @@ Full feature map: [English](docs/features_en.html) · [中文](docs/features.htm
 | [Usage guide](docs/USAGE_EN.md) | Detailed English usage for every component |
 | [中文使用指南](docs/USAGE.md) | Detailed Chinese usage for every component |
 | [API reference](https://docs.rs/langchainrust) | Rust API documentation |
+| [0.38.0 upgrade guide](book/src/migration/v0.37-to-v0.38.md) | Manual and managed queues, MCP authorization, branch budgets and rollback |
 | [0.36.0 upgrade guide](book/src/migration/v0.35-to-v0.36.md) | Evaluation/feedback/experience loop, checkpoint workspace requirement |
 | [0.35.0 upgrade guide](book/src/migration/v0.34-to-v0.35.md) | SQLite operation store, A2A v1 interop, recovery verification |
 | [Examples catalog](book/src/examples.md) | All 77 runnable examples by capability |

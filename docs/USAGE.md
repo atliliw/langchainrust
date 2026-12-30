@@ -2,6 +2,8 @@
 
 本文档提供详细的使用说明。如需快速概览，请参阅 [README.md](../README.md)。
 
+[0.38.0 持续执行与动态决策](#managed-038)
+
 0.37.0 的长任务、交互与升级说明见 [10.8 长任务接手、可核验交付与交互](#long-running-037)。
 
 0.36.0 的评测 / 反馈 / 经验闭环和检查点工作目录要求见
@@ -7441,6 +7443,66 @@ langchainrust = { version = "0.37", features = ["catalog-pricing"] }
 
 > 完整说明与限制：[book/src/experience-loop.md](../book/src/experience-loop.md)。
 > 迁移说明：[0.35 → 0.36](../book/src/migration/v0.35-to-v0.36.md)。
+
+<a id="managed-038"></a>
+
+## 0.38.0 持续执行与动态决策
+
+托管队列自行接管过期租约。recover_unfinished 不会从普通日志重建托管任务。修改目标会结束旧定时或事件等待，保留检查点和人工暂停；未回答的问题仍需处理。
+
+单条命令和等待对象序列化后分别最多 64 KiB 和 1 MiB。合并状态上限为 2 MiB，提交时预留 4 KiB 用于状态转换。等待无效时，有未决操作的任务先进入核实流程。通过 evidence_report_as 和 trace_as 可在重启后按权限读取已提交的验收报告与等待轨迹。最终报告不可覆盖。
+
+A2A 首次绑定必须匹配请求指定的上下文。MCP 迟到的响应不能覆盖已更新的查询间隔和到期时间。自适应计划中，资源变化后用 refresh_approval 发起新审批。写操作使前置结果失效时，先重建依赖并核实原回执，再用 resolve 确认。跨句柄取消会停止本地等待，远端执行结果和费用仍需核对。
+
+单机托管队列优先调度最近最少获得执行机会的租户，同一租户内按入队时间排序。每个运行最多缓存 128 条未过期的待匹配回调，其中每个来源最多 64 条。远端没有给出查询间隔时，MCP 客户端会逐步延长等待并错开查询。恢复后只核对当前状态，不补发错过的每次查询。
+
+升级前停止旧进程并备份 SQLite 文件。第 2 版存储结构将托管工作放进独立队列，首次打开时以事务迁移有明确归属的预览版队列。旧服务仍应使用单独数据库。预览版 MCP 队列缺少执行配置指纹时，框架拒绝自动接续，请先到原服务核实未决操作。
+
+每套 MCP 授权配置独占托管数据库和持久化绑定目录。HTTP 适配器核对租户、服务、地址、协议模式、工具、参数、令牌配置及绑定目录。指纹变化时在派发前拒绝打开。自定义客户端与存储需实现 managed_identity。使用 with_http_client 后，用 with_transport_identity 指定不含密钥的配置版本，权限或路由改变时同步更新。修订目标后，同一业务操作沿用原操作键。SSE 收到匹配的完整帧即可返回。A2A 判定成果归属时忽略注解变化，缺少 artifact_goals_v2 的旧检查点需要重新核实。
+
+JSON null 答复保留为 Some(Value::Null)。Step::recover 允许经过校验且仅包含调度事件的日志后缀。远程取消核实与普通任务领取独立进行。保持运行时存活直到确认远端状态，或重启后继续核实。
+
+使用 execute_wave 时遵守 Branch.budget。收费模型调用通过分支账本派发，回报分支总 token 数时包含这些调用。框架无法提前阻止宿主绕过账本在外部产生的费用。直接调用和导入也受资源冲突约束。取消后用 resolve 补记核实结果，用 terminal_receipts 查询，不会恢复执行。可用 baseline 和 min_samples 指定样本不足时的基线，用 token_margin 检查预留与实耗差额。
+
+
+回答问题时，请使用原问题展示时的 generation、key 和 version，将 version 填入 expected。不要用新问题的版本重新提交旧答案。continue 只解除手动暂停。被覆盖且尚未送达的修改标为 superseded。默认配置重新打开已有归属的任务也要校验身份。同一数据库中，投递 ID 按租户与来源去重，覆盖不同运行。请从当前问题或派发现场读取 generation，重试可能跳号。修订目标会废弃未消费的旧答复和失效信号。托管问答使用 command 和 Action::Answer，旧接口 submit_input 会明确拒绝。多个问题同时等待时可查看 alternate_keys，每次答复后刷新控制视图。
+
+结束时若仍存在未确认的外部操作，运行会暂停核实。查看 verifying 和 unresolved_operations，宿主通过可信渠道向目标系统核实，再逐项调用 RunService::confirm_operation 登记回执并显式继续。回执不能授权重新发送。回答 mcp-verify 只会触发重新核对可信绑定，不能传入远端编号或证明操作成功。确认与取消响应中出现的任务编号必须与原绑定一致。本地取消与远端确认取消分别记录。
+
+接续时可通过 Step::record_model_cost 和 Step::record_ledger 记录费用和独立账本。WaitTimeline::measure_recorded 用 ledger_checked 区分缺少账本与已核实数量。业务结果应检查 RunFinished 或 RunFailed，队列完成只表示调度结束。Step::adaptive_context 将恢复内容绑定到租户和步骤，不授予系统指令优先级。
+
+并发准入包含间接读取。被拒绝的写入结果必须核实。历史回执可独立核对，依赖失效时保留待确认回执，重建输入后以相同摘要再次核实。上下文跳过记录区分范围、过期与步骤不符，不暴露无权访问的来源编号。
+
+发布前可将 CARGO_TARGET_DIR 指向仓库外，使用 Python 3.11.4 以上及已缓存的依赖运行 python scripts/check-managed-consumer.py。该脚本使用本地打包产物构建独立宿主，不验证公开注册表是否已发布。
+
+固定参数的 MCP 任务会在接收前拒绝追加和修改。内置 MCP 服务需注册工具，并由 TaskProvider::accepts_tool 选择异步处理。客户端声明任务能力后，start_tool_with_context 按受信身份、参数和幂等键处理创建，异步失败不会再次同步执行。远端编号返回前发生取消时，工作进程会在绑定后核实并处理，不盲目重发结果未知的取消。A2A 通过 artifact_origins 保留目标变更前的产物来源。恢复远程技能时可用 get_pinned_skill 核对原版本。
+
+实现 ManagedTask::recover_context 并调用 Step::recover，可为普通和流式模型调用校验恢复的产物。通过 completion_evidence 返回证据窗口后，任务完成前会核验证据时效及归属。这两个接口按需启用。使用 RunService::wait_timeline 读取持久化的唤醒时间线，进程内指标只在接续提交后计数。费用和外部操作记录由宿主提供。
+
+使用 PlanExecuteAgent::run_adaptive 驱动有界计划。Model.rate_limit 限制单次运行内的调用速率。写入结果未知时阻止冲突写入，输入变化后使依赖旧结果的产物失效。派发前取消预算预留会释放调用名额。
+
+在 lc-runtime 启用 managed 特性。使用 managed::open 为同一类任务创建专属本机 SQLite 库，实现 ManagedTask::step，启动 RunService::spawn_worker。返回 Next::Wait 可等待计时器、可信事件或人工答复，同时释放工作名额。重启后由工作进程接手。所有实例离线时无法执行。旧版手动暂停仍保留，升级时请分开存放旧队列和新队列。
+
+通过 GET /v1/runs/{id}/control 查看版本、等待条件与近期回执。POST 到同一路径，提交带唯一 id、预期版本 expected 和 action 的命令。支持 append、revise、answer、pause、continue、cancel。命令已接收与执行者已观察分别显示。涉及多个租户时必须启用身份认证并绑定任务所有者。公网入口还应配置鉴权、限流和请求大小限制。
+
+Step::invoke 和 Step::stream 保留已有工具策略，并在派发时检查当前版本。旧版本的在途操作仍要核实。宿主负责审批和资源条件写入。使用 Step::reserve 和 confirm 记录外部操作。遇到 Unknown 先查远端，无法查证时转人工。signed_hint 使用宿主提供的来源密钥验证签名，只唤醒核对，不能提供审批。
+
+managed_mcp::ManagedMcpTask 接入异步 MCP 工具。为每个租户配置可信服务和持久绑定。接入 A2A 和远程技能时由宿主核对远端能力、资源摘要及版本。lc_agents::adaptive_run 提供受限重规划、按步骤选择上下文、受限分支与费用预留。价格、可用模型和目标质量阈值由应用配置。
+
+lc_runtime::quality 用于恢复输入、核对版本化证据和统计等待时间。启用 feedback、experience、regression 后，langchainrust::learning 支持捕获纠正、筛选候选经验和记录使用。宿主提供隔离回放、授权和激活流程。示例只使用本地数据，模拟结果不能证明真实服务可安装、可用或符合性能目标。
+
+MCP 默认使用严格报文，旧服务显式启用 HttpMcpTaskClient::with_legacy_wire()。McpRemoteTask 与 McpTaskBinding 结构体字面量需补 poll_interval_ms、expires_at_ms。A2A 委派使用 lc_a2a::client::delegation。通过 RemoteSkillClient::with_resource_contract 启用按作用域读取并验证资源的模式。 每个数据库默认最多同时保留 16,384 个未结束任务。新库可通过 open_with_capacity 指定上限。数据库应放在 Agent 工作目录之外。本地取消后任务不再派发，工作进程最多发送一次远端取消请求，后续只读核对并单独记录。A2A v1 委派支持文本和结构化数据，暂不支持文件委派。
+
+```json
+{"id":"edit-1","expected":0,"action":{"type":"append","text":"Notify me when the main package appears."}}
+```
+
+```sh
+cargo run --manifest-path examples/managed_start/Cargo.toml
+cargo run -p lc-runtime --features managed --example release_watch
+cargo run --manifest-path examples/order_review/Cargo.toml
+cargo run -p lc-runtime --features managed --example managed_capacity -- 1000 1 5
+```
 
 <a id="long-running-037"></a>
 

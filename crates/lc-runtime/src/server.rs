@@ -58,6 +58,10 @@ impl<B: ChatBackend + 'static> RuntimeState<B> {
 
     /// Mounts the durable run API and worker service.
     pub fn with_runs(mut self, runs: Arc<crate::runs::RunService>) -> Self {
+        #[cfg(feature = "managed")]
+        if let Some(metrics) = runs.managed_metrics() {
+            self.metrics = metrics;
+        }
         self.runs = Some(runs);
         self
     }

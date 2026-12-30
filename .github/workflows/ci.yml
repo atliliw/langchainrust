@@ -14,6 +14,25 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  managed-regressions:
+    name: Managed runtime and packaged consumer
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.85"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUN_PACKAGE_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fetch --locked
+      - run: bash scripts/test-managed.sh
+      - run: cargo clippy --locked -p lc-runtime --features managed --all-targets --no-deps -- -D warnings
+
   # ==================== Format check ====================
   fmt:
     name: Format Check

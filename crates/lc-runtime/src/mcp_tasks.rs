@@ -67,6 +67,12 @@ pub struct McpInFlightClaim {
 /// Durable local binding for one remote MCP task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpTaskBinding {
+    /// Latest minimum delay requested by the remote (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    /// Absolute time after which remote retention cannot be assumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     /// Local task id (also the stable create idempotency key).
     pub task_id: String,
     /// Remote task id returned by the server when it differs from `task_id`.
@@ -146,6 +152,10 @@ impl McpTaskBinding {
 /// Remote task snapshot returned by a client adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpRemoteTask {
+    /// Latest minimum delay requested by the remote (milliseconds).
+    pub poll_interval_ms: Option<u64>,
+    /// Absolute time after which remote retention cannot be assumed.
+    pub expires_at_ms: Option<u64>,
     /// Remote task id returned by the server, when it differs from the local
     /// idempotency key.
     pub remote_task_id: Option<String>,
@@ -166,6 +176,24 @@ pub struct McpRemoteTask {
 /// `binding.remote_id()` (the server-assigned task id when present).
 #[async_trait]
 pub trait McpTaskClient: Send + Sync {
+    /// Stable configuration digest for managed workers. Implementations
+    /// without a durable identity may still use the standalone coordinator.
+    fn managed_identity(&self) -> Option<String> {
+        None
+    }
+    /// Validate an answer before acquiring a durable side-effect claim.
+    fn validate_input(
+        &self,
+        _binding: &McpTaskBinding,
+        _id: &str,
+        _value: &Value,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether a pending answer key proves an earlier update was not processed.
+    fn pending_proves_unsent(&self) -> bool {
+        true
+    }
     /// Creates a remote task; must use `binding.task_id` as the idempotency key.
     async fn create_task(&self, binding: &McpTaskBinding) -> Result<McpRemoteTask, String>;
     /// Polls the remote task.
@@ -217,6 +245,11 @@ pub enum McpTaskError {
 /// Persistence contract for task bindings.
 #[async_trait]
 pub trait McpTaskStore: Send + Sync {
+    /// Stable configuration digest for managed workers. Implementations
+    /// without a durable identity may still use the standalone coordinator.
+    fn managed_identity(&self) -> Option<String> {
+        None
+    }
     /// Loads a binding.
     async fn load(&self, task_id: &str) -> Result<Option<McpTaskBinding>, McpTaskError>;
     /// Creates a binding.
@@ -340,6 +373,15 @@ impl FileMcpTaskStore {
 
 #[async_trait]
 impl McpTaskStore for FileMcpTaskStore {
+    fn managed_identity(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let dir = self.dir.canonicalize().ok()?;
+        Some(format!(
+            "{:x}",
+            Sha256::digest(dir.as_os_str().as_encoded_bytes())
+        ))
+    }
+
     async fn load(&self, task_id: &str) -> Result<Option<McpTaskBinding>, McpTaskError> {
         let _guard = self.lock.lock().await;
         let path = self.path(task_id)?;
@@ -392,12 +434,12 @@ impl McpTaskStore for FileMcpTaskStore {
 /// Coordinates remote MCP tasks with durable local bindings.
 ///
 /// Cross-instance safety comes from store CAS claims (`in_flight_inputs` and
-/// `cancel_claim`) written before any remote side effect; `operation_lock` is
-/// only an in-process fast path.
+/// `cancel_claim`) written before any remote side effect. Per-task locks
+/// serialize local callers without stalling unrelated HTTP operations.
 pub struct McpTaskCoordinator<S: McpTaskStore, C: McpTaskClient> {
     store: Arc<S>,
     client: Arc<C>,
-    operation_lock: Mutex<()>,
+    operation_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     claim_ttl_ms: u64,
     claim_counter: AtomicU64,
 }
@@ -431,15 +473,41 @@ fn is_claim_active(claim: &McpInFlightClaim, now: u64, ttl_ms: u64) -> bool {
 }
 
 impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
+    #[cfg(feature = "managed")]
+    pub(crate) fn managed_identity(&self) -> Option<(String, String)> {
+        Some((
+            self.store.managed_identity()?,
+            self.client.managed_identity()?,
+        ))
+    }
+
     /// Creates a coordinator.
     pub fn new(store: Arc<S>, client: Arc<C>) -> Self {
         Self {
             store,
             client,
-            operation_lock: Mutex::new(()),
+            operation_locks: Mutex::new(HashMap::new()),
             claim_ttl_ms: DEFAULT_CLAIM_TTL_MS,
             claim_counter: AtomicU64::new(0),
         }
+    }
+
+    async fn lock_task(&self, task_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.operation_locks.lock().await;
+            // Prune only when the table would grow. A scan per request
+            // would make a burst of independent starts quadratic.
+            if locks.len() == locks.capacity() {
+                locks.retain(|_, lock| lock.strong_count() != 0);
+            }
+            let slot = locks.entry(task_id.to_owned()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *slot = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
     }
 
     /// Overrides how long an unfinished claim blocks other coordinators before
@@ -536,7 +604,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         run_id: &str,
         step: usize,
     ) -> Result<McpTaskBinding, McpTaskError> {
-        let _guard = self.operation_lock.lock().await;
+        let _guard = self.lock_task(task_id).await;
         let binding = self.owned(task_id, tenant, service).await?;
         let binding = self.check_existing_owner(binding, task_id, tenant, service, run_id, step)?;
         if binding.state.is_terminal() {
@@ -623,7 +691,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         run_id: &str,
         step: usize,
     ) -> Result<McpTaskBinding, McpTaskError> {
-        let _guard = self.operation_lock.lock().await;
+        let _guard = self.lock_task(task_id).await;
         if let Some(existing) = self.store.load(task_id).await? {
             let existing =
                 self.check_existing_owner(existing, task_id, tenant, service, run_id, step)?;
@@ -636,6 +704,8 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
             failed: false,
         };
         let binding = McpTaskBinding {
+            poll_interval_ms: None,
+            expires_at_ms: None,
             task_id: task_id.to_string(),
             remote_task_id: None,
             tenant: tenant.to_string(),
@@ -856,7 +926,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         tenant: &str,
         service: &str,
     ) -> Result<McpTaskBinding, McpTaskError> {
-        let _guard = self.operation_lock.lock().await;
+        let _guard = self.lock_task(task_id).await;
         let binding = self.owned(task_id, tenant, service).await?;
         if binding.state.is_terminal() {
             return Ok(binding);
@@ -864,16 +934,31 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         match self.client.get_task(&binding).await {
             Ok(remote) => self.apply_remote(binding, remote).await,
             Err(message) => {
-                let _ = self
-                    .mutate_binding(task_id, |current| {
-                        if !current.state.is_terminal() {
-                            current.error = Some(message.clone());
-                        }
-                    })
-                    .await?;
-                Err(McpTaskError::Client(message))
+                // A failed, superseded read is not evidence against the
+                // winner. In particular it must not move updated_at_ms.
+                let mut failed = binding;
+                failed.error = Some(message.clone());
+                failed.updated_at_ms = now_ms();
+                match self.store.replace(failed.revision, failed).await {
+                    Ok(()) => Err(McpTaskError::Client(message)),
+                    Err(McpTaskError::Conflict(_)) => self.owned(task_id, tenant, service).await,
+                    Err(error) => Err(error),
+                }
             }
         }
+    }
+
+    /// Validate the supplied answer without allocating a side-effect claim.
+    /// The submission path rechecks against the current stored request.
+    pub fn validate_answer(
+        &self,
+        binding: &McpTaskBinding,
+        id: &str,
+        value: &Value,
+    ) -> Result<(), McpTaskError> {
+        self.client
+            .validate_input(binding, id, value)
+            .map_err(McpTaskError::Client)
     }
 
     /// Retries with the same answer reuse the binding. A changed answer or an
@@ -892,7 +977,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         request_id: &str,
         value: &Value,
     ) -> Result<McpTaskBinding, McpTaskError> {
-        let _guard = self.operation_lock.lock().await;
+        let _guard = self.lock_task(task_id).await;
         let mut binding = self.owned(task_id, tenant, service).await?;
         let digest = lc_agents::governance::arguments_digest(value);
         let now = now_ms();
@@ -979,6 +1064,11 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
                         }
                         return Err(McpTaskError::RequestNotPending(request_id.to_string()));
                     }
+                    if !self.client.pending_proves_unsent() {
+                        return Err(McpTaskError::InProgress(
+                            "previous update remains unconfirmed".into(),
+                        ));
+                    }
                     binding = refreshed;
                 }
                 Err(message) => {
@@ -1050,6 +1140,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
             failed: false,
         };
         let claim_for_cas = claim.clone();
+        self.validate_answer(&binding, request_id, value)?;
         let request_key = request_id.to_string();
         let (claimed, outcome) = self
             .mutate_binding_try(task_id, |current| {
@@ -1153,13 +1244,50 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         tenant: &str,
         service: &str,
     ) -> Result<McpTaskBinding, McpTaskError> {
-        let _guard = self.operation_lock.lock().await;
+        self.cancel_inner(task_id, tenant, service, false).await
+    }
+
+    /// Managed cancellation must never reissue an ambiguous request, even
+    /// for a provider that normally allows retries after its claim expires.
+    #[cfg(feature = "managed")]
+    pub(crate) async fn cancel_once(
+        &self,
+        task_id: &str,
+        tenant: &str,
+        service: &str,
+    ) -> Result<McpTaskBinding, McpTaskError> {
+        self.cancel_inner(task_id, tenant, service, true).await
+    }
+
+    async fn cancel_inner(
+        &self,
+        task_id: &str,
+        tenant: &str,
+        service: &str,
+        once: bool,
+    ) -> Result<McpTaskBinding, McpTaskError> {
+        let _guard = self.lock_task(task_id).await;
         let binding = self.owned(task_id, tenant, service).await?;
         if binding.state.is_terminal() {
             return Ok(binding);
         }
         let ttl = self.claim_ttl_ms;
         if let Some(claim) = binding.cancel_claim.clone() {
+            if once || !self.client.pending_proves_unsent() {
+                if binding
+                    .updated_at_ms
+                    .saturating_add(binding.poll_interval_ms.unwrap_or(0))
+                    > now_ms()
+                {
+                    return Ok(binding);
+                }
+                let remote = self
+                    .client
+                    .get_task(&binding)
+                    .await
+                    .map_err(McpTaskError::Client)?;
+                return self.apply_remote(binding, remote).await;
+            }
             if is_claim_active(&claim, now_ms(), ttl) {
                 return Err(McpTaskError::InProgress(format!(
                     "cancellation for task '{task_id}' is already in progress"
@@ -1221,7 +1349,10 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
                     return Ok(CancelClaimOutcome::Terminal);
                 }
                 if let Some(existing) = &current.cancel_claim {
-                    if is_claim_active(existing, now_ms(), ttl) {
+                    if once
+                        || !self.client.pending_proves_unsent()
+                        || is_claim_active(existing, now_ms(), ttl)
+                    {
                         return Err(McpTaskError::InProgress(format!(
                             "cancellation for task '{task_id}' is already in progress"
                         )));
@@ -1244,7 +1375,7 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         let _ = heartbeat.await;
         match cancel_result {
             Ok(remote) => {
-                self.apply_remote_fenced(pending, remote, None, Some(&claim.claim_id), None)
+                self.apply_remote_fenced(pending, remote, None, Some((&claim.claim_id, once)), None)
                     .await
             }
             Err(message) => {
@@ -1430,13 +1561,24 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
         mut binding: McpTaskBinding,
         mut remote: McpRemoteTask,
         input_fence: Option<(&str, &str)>,
-        cancel_fence: Option<&str>,
+        cancel_fence: Option<(&str, bool)>,
         create_fence: Option<&str>,
     ) -> Result<McpTaskBinding, McpTaskError> {
+        let preserve_cancel = cancel_fence.is_some_and(|(_, once)| once);
+        let cancel_fence = cancel_fence.map(|(id, _)| id);
         let mut attempts = 0usize;
         let mut carried_answered: HashSet<String> = HashSet::new();
         let fenced = input_fence.is_some() || cancel_fence.is_some() || create_fence.is_some();
         loop {
+            // Check every CAS attempt, including responses from custom clients.
+            if create_fence.is_none()
+                && remote
+                    .remote_task_id
+                    .as_deref()
+                    .is_some_and(|id| id != binding.remote_id())
+            {
+                return Err(McpTaskError::Client("remote task identity changed".into()));
+            }
             // If the durable record is already terminal (for example another
             // coordinator refreshed to Completed while our CAS raced), never
             // downgrade it by replaying a stale remote snapshot. Only clear
@@ -1549,6 +1691,8 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
             }
 
             let before_apply = binding.clone();
+            binding.poll_interval_ms = remote.poll_interval_ms.or(binding.poll_interval_ms);
+            binding.expires_at_ms = remote.expires_at_ms.or(binding.expires_at_ms);
             binding.state = remote.state;
             binding.input_requests = remote.input_requests.clone();
             binding.result = remote.result.clone();
@@ -1560,7 +1704,10 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
                 binding.answered_requests.insert(request_id.to_string());
                 binding.in_flight_inputs.remove(request_id);
             }
-            if cancel_fence.is_some() {
+            // An acknowledgment confirms receipt, not cancellation. Keep the
+            // durable intent until terminal evidence for managed cancellation
+            // and eventually consistent peers. Preserve legacy direct retries.
+            if cancel_fence.is_some() && !preserve_cancel && self.client.pending_proves_unsent() {
                 binding.cancel_claim = None;
             }
             if create_fence.is_some() {
@@ -1599,18 +1746,51 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
                         attempts += 1;
                         continue;
                     }
-                    // If the latest record carries the same remote-visible
-                    // fields, the conflict is only from our own claim
-                    // heartbeat renewing `claimed_at_ms` (or another metadata
-                    // touch); reapplying the same snapshot is safe. Any real
-                    // remote change requires a fresh `tasks/get` instead of
-                    // replaying a stale snapshot.
-                    let same_remote_view = latest.state == before_apply.state
-                        && latest.input_requests == before_apply.input_requests
-                        && latest.result == before_apply.result
-                        && latest.error == before_apply.error
-                        && latest.remote_task_id == before_apply.remote_task_id;
-                    if !same_remote_view {
+                    // A stale read must not undo a newer poll floor, TTL or
+                    // Retry-After. Returning the durable winner avoids issuing
+                    // an immediate extra tasks/get during the new interval.
+                    let schedule_changed = latest.poll_interval_ms != before_apply.poll_interval_ms
+                        || latest.expires_at_ms != before_apply.expires_at_ms;
+                    let payload_changed = latest.state != before_apply.state
+                        || latest.input_requests != before_apply.input_requests
+                        || latest.result != before_apply.result
+                        || latest.error != before_apply.error
+                        || latest.remote_task_id != before_apply.remote_task_id;
+                    // Equal visible fields do not prove that no newer
+                    // observation was recorded. A read owns no action claim.
+                    if !fenced && latest.revision != before_apply.revision {
+                        return Ok(latest);
+                    }
+                    if schedule_changed {
+                        // A fenced acknowledgement still has to settle its
+                        // claim. Never restore the schedule it started with.
+                        remote.poll_interval_ms = latest.poll_interval_ms;
+                        remote.expires_at_ms = latest.expires_at_ms;
+                    }
+                    if payload_changed
+                        && create_fence.is_none()
+                        && (schedule_changed
+                            || latest
+                                .error
+                                .as_deref()
+                                .is_some_and(|error| error.starts_with(THROTTLED))
+                            || latest.poll_interval_ms.is_some_and(|ms| {
+                                latest.updated_at_ms.saturating_add(ms) > now_ms()
+                            })
+                            || latest.expires_at_ms.is_some_and(|ms| ms <= now_ms()))
+                    {
+                        // Retain the winning snapshot and settle the matching
+                        // intent on the next CAS. The worker reconciles later.
+                        remote = McpRemoteTask {
+                            remote_task_id: latest.remote_task_id.clone(),
+                            poll_interval_ms: latest.poll_interval_ms,
+                            expires_at_ms: latest.expires_at_ms,
+                            state: latest.state,
+                            input_requests: latest.input_requests.clone(),
+                            result: latest.result.clone(),
+                            error: latest.error.clone(),
+                        };
+                    } else if payload_changed {
                         match self.client.get_task(&latest).await {
                             Ok(fresh) => remote = fresh,
                             Err(error) => {
@@ -1630,7 +1810,6 @@ impl<S: McpTaskStore + 'static, C: McpTaskClient> McpTaskCoordinator<S, C> {
                             }
                         }
                     }
-                    let _ = fenced;
                     binding = latest;
                     attempts += 1;
                 }
@@ -1647,9 +1826,8 @@ const MAX_MCP_TASK_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 ///
 /// It targets a stateless HTTP MCP endpoint (`POST` JSON-RPC 2.0) and:
 /// - creates tasks through a configured tool (`tools/call`), accepting the
-///   2026-07-28 `resultType: "task"` + `task.taskId` shape and the legacy
-///   `id` + `status.state` shape (a normal synchronous tool result is an error,
-///   never mistaken for a task handle);
+///   2026-07-28 task shape or a synchronous tool result. Legacy task
+///   envelopes require explicit opt-in;
 /// - polls `tasks/get`, submits `tasks/update` with `inputResponses`, and calls
 ///   `tasks/cancel`, always addressing the persisted `remote_task_id` when
 ///   present (falling back to the local idempotency key for legacy records);
@@ -1661,8 +1839,10 @@ pub struct HttpMcpTaskClient {
     endpoint: String,
     bearer_token: Option<String>,
     http: reqwest::Client,
+    legacy: bool,
     create_tool: Option<String>,
     create_arguments: Value,
+    transport_identity: Option<String>,
     request_id: AtomicU64,
 }
 
@@ -1680,9 +1860,26 @@ impl HttpMcpTaskClient {
             endpoint: endpoint.into(),
             bearer_token: None,
             http,
+            legacy: false,
             create_tool: None,
             create_arguments: Value::Object(Default::default()),
+            transport_identity: Some("default".into()),
             request_id: AtomicU64::new(0),
+        }
+    }
+
+    /// Select legacy id/array requests explicitly. Never retries a mutation
+    /// under another protocol on a decode error.
+    pub fn with_legacy_wire(mut self) -> Self {
+        self.legacy = true;
+        self
+    }
+
+    fn address(&self, binding: &McpTaskBinding) -> Value {
+        if self.legacy {
+            serde_json::json!({"id": binding.remote_id()})
+        } else {
+            serde_json::json!({"taskId": binding.remote_id()})
         }
     }
 
@@ -1702,6 +1899,16 @@ impl HttpMcpTaskClient {
     /// Overrides the HTTP client (for example to configure timeouts).
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
         self.http = http;
+        self.transport_identity = None;
+        self
+    }
+
+    /// Bind opaque custom transport settings to an authorization profile.
+    /// Call after with_http_client. Change the profile whenever routing,
+    /// identity or default headers change. Never supply a secret here.
+    pub fn with_transport_identity(mut self, profile: impl Into<String>) -> Self {
+        let profile = profile.into();
+        self.transport_identity = (!profile.trim().is_empty()).then(|| format!("custom:{profile}"));
         self
     }
 
@@ -1751,20 +1958,36 @@ impl HttpMcpTaskClient {
     ) -> Result<Value, String> {
         self.validate_endpoint()?;
         let id = self.request_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let body = serde_json::json!({
+        let mut params = params;
+        if !self.legacy {
+            params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({"extensions":{"io.modelcontextprotocol/tasks":{}},"elicitation":{"form":{}}});
+            params["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2026-07-28".into();
+            params["_meta"]["io.modelcontextprotocol/clientInfo"] =
+                self.request_meta(binding)["clientInfo"].clone();
+        }
+        let mut body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
             "_meta": self.request_meta(binding),
         });
+        if !self.legacy {
+            body.as_object_mut().unwrap().remove("_meta");
+        }
         let mut request = self
             .http
             .post(&self.endpoint)
             .header("Content-Type", "application/json")
             .header("Mcp-Method", method)
-            .header("Mcp-Name", "mcp")
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
             .json(&body);
+        if self.legacy {
+            request = request.header("Mcp-Name", "mcp");
+        } else if method == "tools/call" {
+            request = request.header("Mcp-Name", self.create_tool.as_deref().unwrap_or("mcp"));
+        }
         if let Some(token) = &self.bearer_token {
             request = request.bearer_auth(token);
         }
@@ -1773,6 +1996,16 @@ impl HttpMcpTaskClient {
             .await
             .map_err(|error| format!("MCP HTTP request failed: {error}"))?;
         let status = response.status();
+        if matches!(status.as_u16(), 429 | 503) {
+            if let Some(until) = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| retry_deadline(v, now_ms()))
+            {
+                return Err(format!("{THROTTLED}{until}"));
+            }
+        }
         if status.as_u16() == 401 {
             return Err("MCP unauthorized: token rejected by server".to_string());
         }
@@ -1783,6 +2016,10 @@ impl HttpMcpTaskClient {
             .unwrap_or("")
             .to_ascii_lowercase();
         let mut body_bytes = Vec::new();
+        let mut sse = content_type.contains("text/event-stream");
+        let mut rpc = SseRpc::default();
+        let mut start = 0;
+        let mut matched = None;
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| format!("MCP HTTP read failed: {error}"))?;
@@ -1792,20 +2029,39 @@ impl HttpMcpTaskClient {
                 ));
             }
             body_bytes.extend_from_slice(&chunk);
+            if status.is_success() {
+                // Keep accepting peers which omit the SSE content type. Do not
+                // rescan the whole body on each small network read.
+                while body_bytes.get(start).is_some_and(u8::is_ascii_whitespace) {
+                    start += 1;
+                }
+                sse |= body_bytes[start..].starts_with(b"data:");
+                if sse {
+                    matched = rpc.read(&body_bytes, id, self.legacy)?;
+                    if matched.is_some() {
+                        break;
+                    }
+                }
+            }
         }
-        let text = String::from_utf8_lossy(&body_bytes).into_owned();
         if !status.is_success() {
-            let preview: String = text.chars().take(512).collect();
+            let preview: String = String::from_utf8_lossy(&body_bytes)
+                .chars()
+                .take(512)
+                .collect();
             return Err(format!("MCP HTTP {status}: {preview}"));
         }
-        let value = if content_type.contains("text/event-stream")
-            || text.trim_start().starts_with("data:")
-        {
-            parse_sse_rpc_response(&text, id)?
+        let value = if sse {
+            matched.ok_or_else(|| {
+                format!("MCP SSE response did not contain a complete JSON-RPC response for id {id}")
+            })?
         } else {
-            serde_json::from_str::<Value>(&text)
+            serde_json::from_slice::<Value>(&body_bytes)
                 .map_err(|error| format!("MCP response is not JSON: {error}"))?
         };
+        if !self.legacy && (value["jsonrpc"] != "2.0" || value["id"].as_u64() != Some(id)) {
+            return Err("invalid JSON-RPC version or response id".into());
+        }
         if let Some(received_id) = value.get("id") {
             let matches = received_id.as_u64() == Some(id)
                 || received_id.as_str() == Some(id.to_string().as_str());
@@ -1826,54 +2082,79 @@ impl HttpMcpTaskClient {
     }
 }
 
-fn parse_sse_rpc_response(text: &str, expected_id: u64) -> Result<Value, String> {
-    let mut last_error: Option<String> = None;
-    let mut data_lines: Vec<&str> = Vec::new();
-    let mut events: Vec<String> = Vec::new();
-    let flush = |data_lines: &mut Vec<&str>, events: &mut Vec<String>| {
-        if !data_lines.is_empty() {
-            events.push(data_lines.join("\n"));
-            data_lines.clear();
-        }
-    };
-    for raw in text.lines().chain(std::iter::once("")) {
-        let line = raw.trim_end_matches('\r');
-        if line.is_empty() {
-            flush(&mut data_lines, &mut events);
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-        } else if line.starts_with(':')
-            || line.starts_with("id:")
-            || line.starts_with("event:")
-            || line.starts_with("retry:")
-        {
-            continue;
-        } else {
-            // Tolerate a bare JSON line in a mislabelled SSE response.
-            events.push(line.to_string());
-        }
+// The client trait returns String. Keep the local throttle marker distinct
+// from untrusted HTTP bodies and remote JSON-RPC error messages.
+const THROTTLED: &str = "MCP HTTP throttled until ms: ";
+#[cfg(feature = "managed")]
+pub(crate) fn throttle_until(message: &str) -> Option<u64> {
+    message.strip_prefix(THROTTLED)?.parse().ok()
+}
+fn retry_deadline(value: &str, now: u64) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(
+            now.saturating_add(seconds.saturating_mul(1000))
+                .min(i64::MAX as u64),
+        );
     }
-    flush(&mut data_lines, &mut events);
-    for event in events {
-        match serde_json::from_str::<Value>(&event) {
-            Ok(value) => {
-                let matches = value.get("id").is_some_and(|id| {
-                    id.as_u64() == Some(expected_id)
-                        || id.as_str() == Some(expected_id.to_string().as_str())
-                });
-                if matches {
-                    return Ok(value);
+    chrono::DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .timestamp_millis()
+        .try_into()
+        .ok()
+}
+
+// The caller bounds the complete response, including comments and ignored
+// events. Offsets refer to that buffer, so arbitrary UTF-8 and CRLF splits
+// between transport chunks need no reparsing.
+#[derive(Default)]
+struct SseRpc {
+    cursor: usize,
+    start: usize,
+    data: String,
+}
+
+impl SseRpc {
+    fn read(&mut self, bytes: &[u8], id: u64, legacy: bool) -> Result<Option<Value>, String> {
+        while self.cursor < bytes.len() {
+            let end = self.cursor;
+            self.cursor += 1;
+            match bytes[end] {
+                b'\n' if end > 0 && bytes[end - 1] == b'\r' => {
+                    self.start = self.cursor;
+                    continue;
                 }
+                b'\r' | b'\n' => {}
+                _ => continue,
             }
-            Err(error) => last_error = Some(error.to_string()),
+            let line = std::str::from_utf8(&bytes[self.start..end])
+                .map_err(|_| "invalid UTF-8 in MCP SSE response")?;
+            let line = if self.start == 0 {
+                line.trim_start_matches('\u{feff}')
+            } else {
+                line
+            };
+            self.start = self.cursor;
+            if line.is_empty() {
+                if self.data.is_empty() {
+                    continue;
+                }
+                let parsed = serde_json::from_str::<Value>(&self.data);
+                self.data.clear();
+                if let Ok(value) = parsed {
+                    let matches = value["id"].as_u64() == Some(id)
+                        || (legacy && value["id"].as_str() == Some(id.to_string().as_str()));
+                    if matches && (value.get("result").is_some() || value.get("error").is_some()) {
+                        return Ok(Some(value));
+                    }
+                }
+            } else if let Some(data) = line.strip_prefix("data:") {
+                self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
+                self.data.push('\n');
+            }
         }
+        Ok(None)
     }
-    Err(format!(
-        "MCP SSE response did not contain a JSON-RPC response for id {expected_id}{}",
-        last_error.map_or_else(String::new, |error| format!(" ({error})"))
-    ))
 }
 
 fn parse_mcp_task_state(status: &str) -> McpTaskState {
@@ -1892,34 +2173,196 @@ fn parse_mcp_task_state(status: &str) -> McpTaskState {
     }
 }
 
-fn parse_input_requests(value: Option<&Value>) -> Vec<McpInputRequest> {
-    let Some(items) = value.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    items
+fn check_echoed_identity(value: &Value, binding: &McpTaskBinding) -> Result<(), String> {
+    for field in ["taskId", "id"] {
+        if value
+            .get(field)
+            .is_some_and(|v| v.as_str() != Some(binding.remote_id()))
+        {
+            return Err("MCP response belongs to another task".into());
+        }
+    }
+    if value
+        .get("isError")
+        .is_some_and(|flag| flag.as_bool() != Some(false))
+    {
+        return Err("MCP operation returned an error".into());
+    }
+    Ok(())
+}
+
+fn require_ack(value: &Value, binding: &McpTaskBinding) -> Result<(), String> {
+    check_echoed_identity(value, binding)?;
+    if value["resultType"] == "complete"
+        && value.get("status").is_none()
+        && value.get("task").is_none()
+    {
+        Ok(())
+    } else {
+        Err("expected an MCP completion acknowledgement".into())
+    }
+}
+
+fn validate_form_response(binding: &McpTaskBinding, id: &str, value: &Value) -> Result<(), String> {
+    let schema = binding
+        .input_requests
         .iter()
-        .filter_map(|item| {
-            let request_id = item
-                .get("request_id")
-                .or_else(|| item.get("requestId"))
-                .and_then(Value::as_str)?
-                .to_string();
-            let prompt = item
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let schema = item
-                .get("schema")
-                .filter(|schema| !schema.is_null())
-                .cloned();
-            Some(McpInputRequest {
-                request_id,
-                prompt,
-                schema,
+        .find(|q| q.request_id == id)
+        .and_then(|q| q.schema.as_ref())
+        .ok_or("unknown form request")?;
+    if !value
+        .as_object()
+        .is_some_and(|m| m.keys().all(|k| matches!(k.as_str(), "action" | "content")))
+    {
+        return Err("unexpected input response fields".into());
+    }
+    match value["action"].as_str() {
+        Some("decline" | "cancel") if value.get("content").is_none() => return Ok(()),
+        Some("accept") => {}
+        _ => return Err("explicit elicitation action required".into()),
+    }
+    let content = value["content"]
+        .as_object()
+        .ok_or("expected form content")?;
+    let fields = schema["properties"]
+        .as_object()
+        .ok_or("invalid form properties")?;
+    if let Some(required) = schema.get("required") {
+        for key in required.as_array().ok_or("invalid required fields")? {
+            if !content.contains_key(key.as_str().ok_or("invalid field name")?) {
+                return Err("required form field missing".into());
+            }
+        }
+    }
+    for (key, answer) in content {
+        let field = fields.get(key).ok_or("unrequested form field")?;
+        let valid = match field["type"].as_str() {
+            Some("boolean") => answer.is_boolean(),
+            Some("integer") => answer.is_i64() || answer.is_u64(),
+            Some("number") => answer.is_number(),
+            Some("string") => answer.is_string(),
+            _ => false,
+        };
+        if !valid
+            || field
+                .get("enum")
+                .is_some_and(|v| v.as_array().is_none_or(|list| !list.contains(answer)))
+        {
+            return Err("unsupported or invalid elicitation field".into());
+        }
+        if let Some(text) = answer.as_str() {
+            let size = text.chars().count() as u64;
+            if field["minLength"].as_u64().is_some_and(|v| size < v)
+                || field["maxLength"].as_u64().is_some_and(|v| size > v)
+            {
+                return Err("elicitation field length violation".into());
+            }
+        }
+        if let Some(n) = answer.as_f64() {
+            if field["minimum"].as_f64().is_some_and(|v| n < v)
+                || field["maximum"].as_f64().is_some_and(|v| n > v)
+            {
+                return Err("elicitation field range violation".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_input_requests(value: Option<&Value>) -> Result<Vec<McpInputRequest>, String> {
+    let Some(value) = value else {
+        return Ok(vec![]);
+    };
+    if let Some(items) = value.as_array() {
+        return items
+            .iter()
+            .map(|item| {
+                let request_id = item
+                    .get("requestId")
+                    .or_else(|| item.get("request_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or("invalid legacy request id")?
+                    .to_string();
+                Ok(McpInputRequest {
+                    request_id,
+                    prompt: item["prompt"].as_str().unwrap_or_default().into(),
+                    schema: item.get("schema").filter(|v| !v.is_null()).cloned(),
+                })
+            })
+            .collect();
+    }
+    value
+        .as_object()
+        .ok_or("expected keyed inputRequests")?
+        .iter()
+        .map(|(id, item)| {
+            let params = &item["params"];
+            if id.is_empty()
+                || item["method"] != "elicitation/create"
+                || params.get("mode").is_some_and(|m| m != "form")
+            {
+                return Err("unsupported task input method or mode".into());
+            }
+            let schema = &params["requestedSchema"];
+            if schema["type"] != "object" || !schema["properties"].is_object() {
+                return Err("invalid elicitation form schema".into());
+            }
+            Ok(McpInputRequest {
+                request_id: id.clone(),
+                prompt: params["message"]
+                    .as_str()
+                    .ok_or("missing elicitation message")?
+                    .to_string(),
+                schema: Some(schema.clone()),
             })
         })
         .collect()
+}
+
+fn checked_snapshot(
+    result: &Value,
+    binding: &McpTaskBinding,
+    legacy: bool,
+) -> Result<McpRemoteTask, String> {
+    if !legacy
+        && (result.get("taskId").and_then(Value::as_str) != Some(binding.remote_id())
+            || result.get("inputRequests").is_some_and(|v| !v.is_object()))
+    {
+        return Err("invalid taskId or inputRequests in task snapshot".into());
+    }
+    check_echoed_identity(result, binding)?;
+    let remote = remote_task_from_value(result)?;
+    if remote
+        .remote_task_id
+        .as_deref()
+        .is_some_and(|id| id != binding.remote_id())
+    {
+        return Err("remote task identity changed".into());
+    }
+    Ok(remote)
+}
+
+fn acknowledged(binding: &McpTaskBinding, request_id: Option<&str>) -> McpRemoteTask {
+    let input_requests: Vec<_> = binding
+        .input_requests
+        .iter()
+        .filter(|q| Some(q.request_id.as_str()) != request_id)
+        .cloned()
+        .collect();
+    McpRemoteTask {
+        remote_task_id: binding.remote_task_id.clone(),
+        poll_interval_ms: binding.poll_interval_ms,
+        expires_at_ms: binding.expires_at_ms,
+        state: if input_requests.is_empty() {
+            McpTaskState::Running
+        } else {
+            McpTaskState::InputRequired
+        },
+        input_requests,
+        result: None,
+        error: None,
+    }
 }
 
 fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
@@ -1927,9 +2370,13 @@ fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
         .get("task")
         .filter(|task| task.is_object())
         .unwrap_or(envelope);
+    if value.get("taskId").is_some() && value.get("id").is_some() && value["id"] != value["taskId"]
+    {
+        return Err("conflicting remote task ids".into());
+    }
     let remote_task_id = value
-        .get("id")
-        .or_else(|| value.get("taskId"))
+        .get("taskId")
+        .or_else(|| value.get("id"))
         .and_then(Value::as_str)
         .map(str::to_string);
     let status = value.get("status");
@@ -1948,7 +2395,30 @@ fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
             })
             .or_else(|| value.get("inputRequests"))
             .or_else(|| value.get("input_requests")),
-    );
+    )?;
+    if parse_mcp_task_state(state_text) == McpTaskState::InputRequired && input_requests.is_empty()
+    {
+        return Err("input_required without a supported input request".into());
+    }
+    let poll_interval_ms = value
+        .get("pollIntervalMs")
+        .map(|v| v.as_u64().ok_or("invalid pollIntervalMs"))
+        .transpose()?;
+    let expires_at_ms = match value.get("ttlMs") {
+        None | Some(Value::Null) => None,
+        Some(ttl) => {
+            let at = chrono::DateTime::parse_from_rfc3339(
+                value["createdAt"].as_str().ok_or("missing createdAt")?,
+            )
+            .map_err(|_| "invalid createdAt")?
+            .timestamp_millis();
+            Some(
+                u64::try_from(at)
+                    .map_err(|_| "negative createdAt")?
+                    .saturating_add(ttl.as_u64().ok_or("invalid ttlMs")?),
+            )
+        }
+    };
     let raw_result = value
         .get("result")
         .or_else(|| envelope.get("result"))
@@ -1961,8 +2431,8 @@ fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
     let error = status
         .and_then(|status| status.get("reason"))
         .and_then(Value::as_str)
-        .or_else(|| value.get("error").and_then(Value::as_str))
         .map(str::to_string)
+        .or_else(|| value.get("error").map(Value::to_string))
         .or_else(|| tool_failed.then(|| "MCP tool returned isError=true".to_string()));
     // Keep the persisted string schema and preserve all structured evidence.
     let result = raw_result.map(|result| match result {
@@ -1970,6 +2440,8 @@ fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
         other => other.to_string(),
     });
     Ok(McpRemoteTask {
+        poll_interval_ms,
+        expires_at_ms,
         remote_task_id,
         state: parse_mcp_task_state(state_text),
         input_requests,
@@ -1980,6 +2452,36 @@ fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
 
 #[async_trait]
 impl McpTaskClient for HttpMcpTaskClient {
+    fn managed_identity(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let contract = serde_json::to_vec(&(
+            "http-mcp-v1",
+            self.transport_identity.as_deref()?,
+            &self.endpoint,
+            self.legacy,
+            &self.create_tool,
+            &self.create_arguments,
+            &self.bearer_token,
+        ))
+        .ok()?;
+        Some(format!("{:x}", Sha256::digest(contract)))
+    }
+
+    fn validate_input(
+        &self,
+        binding: &McpTaskBinding,
+        id: &str,
+        value: &Value,
+    ) -> Result<(), String> {
+        if self.legacy {
+            Ok(())
+        } else {
+            validate_form_response(binding, id, value)
+        }
+    }
+    fn pending_proves_unsent(&self) -> bool {
+        false
+    }
     async fn create_task(&self, binding: &McpTaskBinding) -> Result<McpRemoteTask, String> {
         let tool = self.create_tool.as_ref().ok_or_else(|| {
             "HttpMcpTaskClient has no create tool configured; call with_create_tool(...)"
@@ -1999,6 +2501,19 @@ impl McpTaskClient for HttpMcpTaskClient {
                 Some(binding),
             )
             .await?;
+        // A failed tool envelope cannot create a live task, even when
+        // structuredContent happens to look like a valid task handle.
+        if result["isError"] == true {
+            return Ok(McpRemoteTask {
+                state: McpTaskState::Failed,
+                remote_task_id: None,
+                poll_interval_ms: None,
+                expires_at_ms: None,
+                input_requests: vec![],
+                result: Some(result.to_string()),
+                error: Some("synchronous tool returned isError=true".into()),
+            });
+        }
         // 2026-07-28: resultType + task.taskId + string status.
         if result.get("resultType").and_then(Value::as_str) == Some("task") {
             let task = result
@@ -2006,11 +2521,48 @@ impl McpTaskClient for HttpMcpTaskClient {
                 .ok_or_else(|| "task result is missing `task`".to_string())?;
             task.get("taskId")
                 .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| "task result is missing `task.taskId`".to_string())?;
             task.get("status")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "task result is missing string status".to_string())?;
+            if !self.legacy && task.get("inputRequests").is_some_and(|v| !v.is_object()) {
+                return Err("inputRequests must be keyed by request id".into());
+            }
             return remote_task_from_value(&result);
+        }
+        // A legacy task handle can be wrapped in a normal tool envelope.
+        // Only explicit compatibility mode interprets this structured payload.
+        if self.legacy && result.get("resultType").is_none() {
+            for candidate in [&result, &result["structuredContent"]] {
+                if candidate
+                    .pointer("/status/state")
+                    .is_some_and(Value::is_string)
+                    && candidate
+                        .get("id")
+                        .or_else(|| candidate.get("taskId"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty())
+                {
+                    return remote_task_from_value(candidate);
+                }
+            }
+        }
+        if result.get("content").is_some_and(Value::is_array)
+            && result.get("resultType").is_none_or(|t| t == "complete")
+        {
+            return Ok(McpRemoteTask {
+                poll_interval_ms: None,
+                expires_at_ms: None,
+                remote_task_id: None,
+                state: McpTaskState::Completed,
+                input_requests: vec![],
+                result: Some(result.to_string()),
+                error: None,
+            });
+        }
+        if !self.legacy {
+            return Err("tools/call returned neither a task nor a synchronous tool result".into());
         }
         // Legacy provider shape: {id, status: {state}}; a plain synchronous
         // tool result without a task status is rejected.
@@ -2039,13 +2591,9 @@ impl McpTaskClient for HttpMcpTaskClient {
 
     async fn get_task(&self, binding: &McpTaskBinding) -> Result<McpRemoteTask, String> {
         let result = self
-            .rpc(
-                "tasks/get",
-                serde_json::json!({ "id": binding.remote_id() }),
-                Some(binding),
-            )
+            .rpc("tasks/get", self.address(binding), Some(binding))
             .await?;
-        remote_task_from_value(&result)
+        checked_snapshot(&result, binding, self.legacy)
     }
 
     async fn update_task_input(
@@ -2054,61 +2602,42 @@ impl McpTaskClient for HttpMcpTaskClient {
         request_id: &str,
         value: &Value,
     ) -> Result<McpRemoteTask, String> {
-        let result = self
-            .rpc(
-                "tasks/update",
-                serde_json::json!({
-                    "id": binding.remote_id(),
-                    "inputResponses": [{
-                        "requestId": request_id,
-                        "value": value,
-                    }],
-                }),
-                Some(binding),
-            )
-            .await?;
-        remote_task_from_value(&result)
+        let mut params = self.address(binding);
+        params["inputResponses"] = if self.legacy {
+            serde_json::json!([{"requestId":request_id,"value":value}])
+        } else {
+            validate_form_response(binding, request_id, value)?;
+            serde_json::json!({(request_id):value})
+        };
+        let result = self.rpc("tasks/update", params, Some(binding)).await?;
+        if !self.legacy {
+            require_ack(&result, binding)?;
+            return Ok(acknowledged(binding, Some(request_id)));
+        }
+        checked_snapshot(&result, binding, true)
     }
 
     async fn cancel_task(&self, binding: &McpTaskBinding) -> Result<McpRemoteTask, String> {
         let result = self
-            .rpc(
-                "tasks/cancel",
-                serde_json::json!({ "id": binding.remote_id() }),
-                Some(binding),
-            )
+            .rpc("tasks/cancel", self.address(binding), Some(binding))
             .await?;
-        // 2026-07-28 may return the Task directly or an older `{cancelled}`.
+        if !self.legacy {
+            require_ack(&result, binding)?;
+            return Ok(acknowledged(binding, None));
+        }
+        check_echoed_identity(&result, binding)?;
+        // Legacy providers can return the updated task or cancellation state.
         let looks_like_task = result.get("task").is_some()
             || result.get("status").is_some()
             || result.get("status").and_then(Value::as_str).is_some()
             || result.get("taskId").is_some()
             || result.get("resultType").and_then(Value::as_str) == Some("task");
         if looks_like_task {
-            if let Ok(remote) = remote_task_from_value(&result) {
-                return Ok(remote);
-            }
+            return checked_snapshot(&result, binding, true);
         }
-        let cancelled = result
-            .get("cancelled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        match self.get_task(binding).await {
-            Ok(remote) => Ok(remote),
-            Err(error) => {
-                if cancelled {
-                    Ok(McpRemoteTask {
-                        remote_task_id: Some(binding.remote_id().to_string()),
-                        state: McpTaskState::Cancelled,
-                        input_requests: Vec::new(),
-                        result: None,
-                        error: None,
-                    })
-                } else {
-                    Err(error)
-                }
-            }
-        }
+        // A boolean acknowledgement is not an independently observed
+        // cancellation. Preserve uncertainty when the status query fails.
+        self.get_task(binding).await
     }
 }
 
@@ -2153,6 +2682,8 @@ mod tests {
                 fail_cancel: std::sync::atomic::AtomicBool::new(false),
                 fail_get: std::sync::atomic::AtomicBool::new(false),
                 state: Mutex::new(McpRemoteTask {
+                    poll_interval_ms: None,
+                    expires_at_ms: None,
                     remote_task_id: None,
                     state: McpTaskState::InputRequired,
                     input_requests: vec![McpInputRequest {
@@ -2868,6 +3399,8 @@ mod tests {
         let now = now_ms();
         store
             .create(McpTaskBinding {
+                poll_interval_ms: None,
+                expires_at_ms: None,
                 task_id: "task-queued".to_string(),
                 remote_task_id: None,
                 tenant: "team-a".to_string(),
@@ -3140,9 +3673,12 @@ mod tests {
         let endpoint = format!("http://{addr}/mcp");
 
         let client = HttpMcpTaskClient::new(endpoint)
+            .with_legacy_wire()
             .with_create_tool("start_task", serde_json::json!({"scope": "A"}));
         let now = now_ms();
         let binding = McpTaskBinding {
+            poll_interval_ms: None,
+            expires_at_ms: None,
             task_id: "local-1".to_string(),
             remote_task_id: None,
             tenant: "team-a".to_string(),
@@ -3184,13 +3720,17 @@ mod tests {
         assert_eq!(cancelled.state, McpTaskState::Cancelled);
 
         let legacy_client = HttpMcpTaskClient::new(format!("http://{addr}/mcp"))
+            .with_legacy_wire()
             .with_create_tool("legacy_task", serde_json::json!({}));
         let legacy = legacy_client.create_task(&binding).await.unwrap();
         assert_eq!(legacy.remote_task_id.as_deref(), Some("legacy-1"));
         assert_eq!(legacy.state, McpTaskState::Running);
         let sync_client = HttpMcpTaskClient::new(format!("http://{addr}/mcp"))
             .with_create_tool("sync_tool", serde_json::json!({}));
-        assert!(sync_client.create_task(&binding).await.is_err());
+        assert_eq!(
+            sync_client.create_task(&binding).await.unwrap().state,
+            McpTaskState::Completed
+        );
 
         let calls = state.calls.lock().await;
         let tool_call = calls
@@ -3210,7 +3750,7 @@ mod tests {
         assert_eq!(
             update_call.1["inputResponses"][0]["requestId"].as_str(),
             Some("q1"),
-            "tasks/update must use the 2026-07-28 camelCase requestId"
+            "legacy tasks/update uses camelCase requestId"
         );
     }
 
@@ -3291,6 +3831,8 @@ mod tests {
             .apply_remote_fenced(
                 old_claimant_view,
                 McpRemoteTask {
+                    poll_interval_ms: None,
+                    expires_at_ms: None,
                     remote_task_id: None,
                     state: McpTaskState::Running,
                     input_requests: Vec::new(),
@@ -3330,6 +3872,8 @@ mod tests {
         impl McpTaskClient for SlowClient {
             async fn create_task(&self, _: &McpTaskBinding) -> Result<McpRemoteTask, String> {
                 Ok(McpRemoteTask {
+                    poll_interval_ms: None,
+                    expires_at_ms: None,
                     remote_task_id: None,
                     state: McpTaskState::InputRequired,
                     input_requests: vec![McpInputRequest {
@@ -3343,6 +3887,8 @@ mod tests {
             }
             async fn get_task(&self, _: &McpTaskBinding) -> Result<McpRemoteTask, String> {
                 Ok(McpRemoteTask {
+                    poll_interval_ms: None,
+                    expires_at_ms: None,
                     remote_task_id: None,
                     state: McpTaskState::InputRequired,
                     input_requests: vec![McpInputRequest {
@@ -3425,6 +3971,8 @@ mod tests {
                 self.creates.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 Ok(McpRemoteTask {
+                    poll_interval_ms: None,
+                    expires_at_ms: None,
                     remote_task_id: Some("remote-1".to_string()),
                     state: McpTaskState::InputRequired,
                     input_requests: Vec::new(),
@@ -3437,6 +3985,8 @@ mod tests {
                     Err("task not found".to_string())
                 } else {
                     Ok(McpRemoteTask {
+                        poll_interval_ms: None,
+                        expires_at_ms: None,
                         remote_task_id: Some("remote-1".to_string()),
                         state: McpTaskState::InputRequired,
                         input_requests: Vec::new(),
@@ -3537,6 +4087,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileMcpTaskStore::new(dir.path()).unwrap();
         let binding = McpTaskBinding {
+            poll_interval_ms: None,
+            expires_at_ms: None,
             task_id: "missing".to_string(),
             remote_task_id: None,
             tenant: "team-a".to_string(),
@@ -3667,9 +4219,13 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         let base = format!("http://{addr}");
-        let client = HttpMcpTaskClient::new(format!("{base}/mcp")).with_bearer_token("tok");
+        let client = HttpMcpTaskClient::new(format!("{base}/mcp"))
+            .with_legacy_wire()
+            .with_bearer_token("tok");
         let now = now_ms();
         let mut binding = McpTaskBinding {
+            poll_interval_ms: None,
+            expires_at_ms: None,
             task_id: "local-9".to_string(),
             remote_task_id: Some("remote-9".to_string()),
             tenant: "team-a".to_string(),
@@ -3762,6 +4318,8 @@ mod tests {
     }
     fn input_required_remote() -> McpRemoteTask {
         McpRemoteTask {
+            poll_interval_ms: None,
+            expires_at_ms: None,
             remote_task_id: None,
             state: McpTaskState::InputRequired,
             input_requests: vec![McpInputRequest {
@@ -3860,6 +4418,8 @@ mod tests {
                 self.started.notify_one();
                 self.release.notified().await;
                 Ok(McpRemoteTask {
+                    poll_interval_ms: None,
+                    expires_at_ms: None,
                     remote_task_id: None,
                     state: McpTaskState::Completed,
                     input_requests: Vec::new(),
@@ -3964,6 +4524,8 @@ mod tests {
             async fn create_task(&self, _: &McpTaskBinding) -> Result<McpRemoteTask, String> {
                 self.creates.fetch_add(1, Ordering::SeqCst);
                 Ok(McpRemoteTask {
+                    poll_interval_ms: None,
+                    expires_at_ms: None,
                     remote_task_id: Some("remote-recovered".to_string()),
                     state: McpTaskState::Running,
                     input_requests: Vec::new(),
@@ -3976,6 +4538,8 @@ mod tests {
                     Err("not visible yet".to_string())
                 } else {
                     Ok(McpRemoteTask {
+                        poll_interval_ms: None,
+                        expires_at_ms: None,
                         remote_task_id: Some("remote-recovered".to_string()),
                         state: McpTaskState::Running,
                         input_requests: Vec::new(),
@@ -4000,6 +4564,8 @@ mod tests {
         let now = now_ms();
         store
             .create(McpTaskBinding {
+                poll_interval_ms: None,
+                expires_at_ms: None,
                 task_id: "unknown-1".to_string(),
                 remote_task_id: None,
                 tenant: "team-a".to_string(),
@@ -4048,11 +4614,82 @@ mod tests {
     #[test]
     fn sse_parser_handles_multiline_data_and_event_ids() {
         let text = ": ping\nid: evt-1\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":7,\"result\":{\"ok\":true}}\n\n";
-        let parsed = parse_sse_rpc_response(text, 7).unwrap();
+        let parsed = SseRpc::default()
+            .read(text.as_bytes(), 7, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(parsed["result"]["ok"], serde_json::json!(true));
         let string_id = "data: {\"jsonrpc\":\"2.0\",\"id\":\"9\",\"result\":{\"v\":1}}\n\n";
-        let parsed = parse_sse_rpc_response(string_id, 9).unwrap();
+        let parsed = SseRpc::default()
+            .read(string_id.as_bytes(), 9, true)
+            .unwrap()
+            .unwrap();
         assert_eq!(parsed["result"]["v"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn sse_frames_survive_byte_splits_and_ignore_unrelated_responses() {
+        let frames = concat!(
+            ": heartbeat\r\n\r\n",
+            "data: {\"id\":7,\"method\":\"ping\"}\r\r",
+            "data: {\"id\":42,\"result\":false}\n\n",
+            "data: {\"id\":\"7\",\"result\":false}\r\n\r\n",
+            "data: {\"id\":7,\r\ndata: \"result\":\"café\"}\r\n\r",
+        )
+        .as_bytes();
+        let mut rpc = SseRpc::default();
+        for n in 0..frames.len() {
+            assert!(rpc.read(&frames[..n], 7, false).unwrap().is_none());
+        }
+        assert_eq!(
+            rpc.read(frames, 7, false).unwrap().unwrap()["result"],
+            "café"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_completes_before_sse_eof_while_another_task_is_locked() {
+        use axum::{body::Body, http::header, routing::post, Json, Router};
+        use futures_util::stream;
+        use std::{convert::Infallible, time::Duration};
+
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = HttpMcpTaskClient::new(format!("http://{}", socket.local_addr().unwrap()))
+            .with_create_tool("check", serde_json::json!({}));
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/",
+                post(|Json(req): Json<Value>| async move {
+                    let reply = serde_json::json!({
+                        "id":req["id"], "jsonrpc":"2.0",
+                        "result":{"resultType":"task","task":{"taskId":"A","status":"working"}}
+                    });
+                    let chunks = stream::iter([
+                        Ok::<_, Infallible>(format!("data: {reply}\n")),
+                        Ok("\n".to_owned()),
+                    ])
+                    .chain(stream::pending());
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(chunks),
+                    )
+                }),
+            );
+            axum::serve(socket, app).await.unwrap();
+        });
+        let coordinator =
+            McpTaskCoordinator::new(Arc::new(MemoryMcpTaskStore::new()), Arc::new(client));
+        let _busy = coordinator.lock_task("busy").await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            coordinator.start("local", "org", "svc", "run", 0),
+        )
+        .await;
+        server.abort();
+        assert_eq!(
+            result.expect("must not wait for EOF").unwrap().remote_id(),
+            "A"
+        );
     }
 
     #[test]
@@ -4094,8 +4731,10 @@ mod tests {
             );
             let _ = sock.write_all(response.as_bytes()).await;
         });
-        let client = HttpMcpTaskClient::new(format!("http://{addr}/mcp"));
+        let client = HttpMcpTaskClient::new(format!("http://{addr}/mcp")).with_legacy_wire();
         let binding = McpTaskBinding {
+            poll_interval_ms: None,
+            expires_at_ms: None,
             task_id: "t".to_string(),
             remote_task_id: None,
             tenant: "team-a".to_string(),
@@ -4155,6 +4794,8 @@ mod tests {
         store.conflict_next_replace.store(true, Ordering::SeqCst);
 
         let remote = McpRemoteTask {
+            poll_interval_ms: None,
+            expires_at_ms: None,
             remote_task_id: None,
             state: McpTaskState::InputRequired,
             input_requests: stale.input_requests.clone(),
@@ -4233,6 +4874,8 @@ mod tests {
         store.replace(latest.revision, latest).await.unwrap();
         store.conflict_next_replace.store(true, Ordering::SeqCst);
         let remote = McpRemoteTask {
+            poll_interval_ms: None,
+            expires_at_ms: None,
             remote_task_id: None,
             state: McpTaskState::Completed,
             input_requests: Vec::new(),
@@ -4250,5 +4893,225 @@ mod tests {
             .get("q1")
             .is_some_and(|claim| claim.failed));
         assert_eq!(saved.state, McpTaskState::Running);
+    }
+}
+
+#[cfg(test)]
+mod response_identity_tests {
+    use super::*;
+    use axum::{routing::post, Json, Router};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn acknowledged_input_settles_without_replacing_a_newer_schedule() {
+        let coordinator = fixture("strict").await;
+        let mut claimed = coordinator
+            .start("k", "org", "svc", "run", 0)
+            .await
+            .unwrap();
+        claimed.in_flight_inputs.insert(
+            "q".into(),
+            McpInFlightClaim {
+                claim_id: "claim".into(),
+                claimed_at_ms: now_ms(),
+                failed: false,
+            },
+        );
+        coordinator
+            .store
+            .replace(claimed.revision, claimed)
+            .await
+            .unwrap();
+        let before = coordinator.get("k", "org", "svc").await.unwrap().unwrap();
+        let ack = acknowledged(&before, Some("q"));
+        let mut fresh = before.clone();
+        fresh.poll_interval_ms = Some(60_000);
+        fresh.expires_at_ms = Some(now_ms() + 3_600_000);
+        let deadline = fresh.expires_at_ms;
+        coordinator
+            .store
+            .replace(fresh.revision, fresh)
+            .await
+            .unwrap();
+        let saved = coordinator
+            .apply_remote_fenced(before, ack, Some(("q", "claim")), None, None)
+            .await
+            .unwrap();
+        assert!(saved.answered_requests.contains("q"));
+        assert!(!saved.in_flight_inputs.contains_key("q"));
+        assert_eq!(saved.poll_interval_ms, Some(60_000));
+        assert_eq!(saved.expires_at_ms, deadline);
+    }
+
+    #[tokio::test]
+    async fn delayed_refresh_cannot_roll_back_a_new_schedule() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+        use tokio::time::{timeout, Duration};
+        // Vary each field independently as well as both at once. The late
+        // response has exactly the same state, task ID and result payload.
+        for (interval, ttl) in [
+            (60_000u64, 3_600_000u64),
+            (60_000, 120_000),
+            (200, 3_600_000),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let early = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let peer = {
+                let calls = calls.clone();
+                let early = early.clone();
+                let release = release.clone();
+                move |Json(req): Json<Value>| {
+                    let calls = calls.clone();
+                    let early = early.clone();
+                    let release = release.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 1 {
+                            early.notify_one();
+                            release.notified().await;
+                        }
+                        let task = json!({
+                            "taskId":"A", "status":"working","createdAt":"2026-12-29T22:00:00Z",
+                            "ttlMs": if n<2 {120_000} else {ttl},
+                            "pollIntervalMs": if n<2 {200} else {interval}
+                        });
+                        let result = if n == 0 {
+                            json!({"resultType":"task","task":task})
+                        } else {
+                            task
+                        };
+                        Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
+                    }
+                }
+            };
+            let server = tokio::spawn(async move {
+                axum::serve(listener, Router::new().route("/", post(peer)))
+                    .await
+                    .unwrap()
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let coord = || {
+                McpTaskCoordinator::new(
+                    Arc::new(FileMcpTaskStore::new(tmp.path()).unwrap()),
+                    Arc::new(HttpMcpTaskClient::new(&url).with_create_tool("check", json!({}))),
+                )
+            };
+            let a = coord();
+            let b = coord();
+            let initial = a.start("k", "org", "svc", "run", 0).await.unwrap();
+            let slow = tokio::spawn(async move { a.refresh("k", "org", "svc").await.unwrap() });
+            timeout(Duration::from_secs(10), early.notified())
+                .await
+                .unwrap();
+            let winner = b.refresh("k", "org", "svc").await.unwrap();
+            release.notify_one();
+            let returned = timeout(Duration::from_secs(10), slow)
+                .await
+                .unwrap()
+                .unwrap();
+            let reopened = coord().get("k", "org", "svc").await.unwrap().unwrap();
+            assert_eq!(winner.poll_interval_ms, Some(interval));
+            assert_eq!(
+                winner.expires_at_ms.unwrap(),
+                initial.expires_at_ms.unwrap() - 120_000 + ttl
+            );
+            for snapshot in [returned, reopened] {
+                assert_eq!(snapshot.revision, winner.revision);
+                assert_eq!(snapshot.poll_interval_ms, winner.poll_interval_ms);
+                assert_eq!(snapshot.expires_at_ms, winner.expires_at_ms);
+                assert_eq!(snapshot.updated_at_ms, winner.updated_at_ms);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            server.abort();
+        }
+    }
+
+    async fn endpoint(Json(r): Json<Value>) -> Json<Value> {
+        let result = match r["method"].as_str().unwrap() {
+            "tools/call" => match r["params"]["name"].as_str().unwrap() {
+                "legacy" => {
+                    json!({"content":[],"structuredContent":{"id":"A","status":{"state":"working"}}})
+                }
+                "error" => {
+                    json!({"content":[],"isError":true,"structuredContent":{"id":"A","status":{"state":"working"}}})
+                }
+                _ => {
+                    json!({"resultType":"task","task":{"taskId":"A","status":"input_required","inputRequests":{"q":{"method":"elicitation/create","params":{"message":"approve?","requestedSchema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}}}})
+                }
+            },
+            "tasks/update" => json!({"resultType":"complete","taskId":"B"}),
+            "tasks/cancel" if r["params"].get("id").is_some() => {
+                json!({"id":"B","status":{"state":"cancelled"}})
+            }
+            "tasks/cancel" => json!({"resultType":"complete","taskId":"B"}),
+            "tasks/get" => json!({"taskId":"A","status":"working"}),
+            _ => panic!("unexpected request"),
+        };
+        Json(json!({"jsonrpc":"2.0","id":r["id"],"result":result}))
+    }
+    async fn fixture(tool: &str) -> McpTaskCoordinator<MemoryMcpTaskStore, HttpMcpTaskClient> {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(socket, Router::new().route("/", post(endpoint)))
+                .await
+                .unwrap()
+        });
+        let client = HttpMcpTaskClient::new(url).with_create_tool(tool, json!({}));
+        let client = if tool == "strict" {
+            client
+        } else {
+            client.with_legacy_wire()
+        };
+        McpTaskCoordinator::new(Arc::new(MemoryMcpTaskStore::new()), Arc::new(client))
+    }
+    #[tokio::test]
+    async fn cancellation_never_retargets_the_binding() {
+        for mode in ["strict", "legacy"] {
+            let c = fixture(mode).await;
+            let original = c.start("k", "org", "svc", "run", 0).await.unwrap();
+            assert_eq!(original.remote_id(), "A");
+            assert!(matches!(
+                c.cancel("k", "org", "svc").await,
+                Err(McpTaskError::Client(_))
+            ));
+            let saved = c.get("k", "org", "svc").await.unwrap().unwrap();
+            assert_eq!(saved.remote_id(), "A");
+            assert_ne!(saved.state, McpTaskState::Cancelled);
+            let refreshed = c.refresh("k", "org", "svc").await.unwrap();
+            assert_eq!(refreshed.remote_id(), "A");
+            assert_eq!(refreshed.state, McpTaskState::Running);
+        }
+    }
+    #[tokio::test]
+    async fn legacy_error_cannot_become_live_handle() {
+        let c = fixture("error").await;
+        let b = c.start("k", "org", "svc", "run", 0).await.unwrap();
+        assert_eq!(b.state, McpTaskState::Failed);
+        assert!(b.remote_task_id.is_none());
+    }
+    #[tokio::test]
+    async fn conflicting_ack_cannot_consume_question() {
+        let c = fixture("strict").await;
+        let b = c.start("k", "org", "svc", "run", 0).await.unwrap();
+        assert_eq!(b.state, McpTaskState::InputRequired);
+        let result = c
+            .submit_input(
+                "k",
+                "org",
+                "svc",
+                "q",
+                &json!({"action":"accept","content":{"ok":true}}),
+            )
+            .await;
+        assert!(matches!(result, Err(McpTaskError::Client(_))));
+        let b = c.get("k", "org", "svc").await.unwrap().unwrap();
+        assert_eq!(b.remote_id(), "A");
+        assert!(b.in_flight_inputs["q"].failed);
+        assert!(!b.answered_requests.contains("q"));
     }
 }

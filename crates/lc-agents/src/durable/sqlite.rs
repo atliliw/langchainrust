@@ -424,15 +424,35 @@ impl RunJournal for SqliteRunJournal {
 #[derive(Debug, Clone)]
 pub struct SqliteRunScheduler {
     path: PathBuf,
+    managed: bool,
 }
 
 impl SqliteRunScheduler {
     /// Opens (or creates) the database and initializes the schema.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, SchedulerError> {
-        let scheduler = Self { path: path.into() };
+        Self::open_queue(path.into(), false)
+    }
+
+    /// Open the private managed queue. Legacy workers only address run_queue.
+    /// The runtime must initialize and validate its managed schema before use.
+    #[doc(hidden)]
+    pub fn new_managed(path: impl Into<PathBuf>) -> Result<Self, SchedulerError> {
+        Self::open_queue(path.into(), true)
+    }
+
+    fn sql(&self, statement: &'static str) -> std::borrow::Cow<'static, str> {
+        if self.managed {
+            statement.replace("run_queue", "managed_run_queue").into()
+        } else {
+            statement.into()
+        }
+    }
+
+    fn open_queue(path: PathBuf, managed: bool) -> Result<Self, SchedulerError> {
+        let scheduler = Self { path, managed };
         scheduler.with_connection(|connection| {
             connection
-                .execute_batch(
+                .execute_batch(&scheduler.sql(
                     "PRAGMA journal_mode=WAL;
                      PRAGMA synchronous=FULL;
                      CREATE TABLE IF NOT EXISTS run_queue (
@@ -448,14 +468,17 @@ impl SqliteRunScheduler {
                      );
                      CREATE INDEX IF NOT EXISTS idx_run_queue_status
                          ON run_queue(status, enqueued_at_ms);",
-                )
+                ))
                 .map_err(scheduler_backend)?;
             // Pre-0.35 databases do not have the fencing column.
             let _ = connection.execute(
-                "ALTER TABLE run_queue ADD COLUMN fence INTEGER NOT NULL DEFAULT 0",
+                &scheduler.sql("ALTER TABLE run_queue ADD COLUMN fence INTEGER NOT NULL DEFAULT 0"),
                 [],
             );
-            let _ = connection.execute("ALTER TABLE run_queue ADD COLUMN context TEXT", []);
+            let _ = connection.execute(
+                &scheduler.sql("ALTER TABLE run_queue ADD COLUMN context TEXT"),
+                [],
+            );
             Ok(())
         })?;
         Ok(scheduler)
@@ -495,9 +518,11 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 connection
                     .execute(
-                        "INSERT OR IGNORE INTO run_queue
+                        &scheduler.sql(
+                            "INSERT OR IGNORE INTO run_queue
                             (run_id, input, agent, enqueued_at_ms, status, fence, context)
                          VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
+                        ),
                         params![
                             request.run_id,
                             request.input,
@@ -511,16 +536,20 @@ impl RunScheduler for SqliteRunScheduler {
                 // Recovery/resume moves a paused row back to the queue.
                 connection
                     .execute(
-                        "UPDATE run_queue SET status = 'queued'
+                        &scheduler.sql(
+                            "UPDATE run_queue SET status = 'queued'
                          WHERE run_id = ?1 AND status = 'paused'",
+                        ),
                         params![request.run_id],
                     )
                     .map_err(scheduler_backend)?;
                 // A fresh in-process queue can be behind a persistent journal.
                 connection
                     .execute(
-                        "UPDATE run_queue SET fence = MAX(fence, ?2)
+                        &scheduler.sql(
+                            "UPDATE run_queue SET fence = MAX(fence, ?2)
                          WHERE run_id = ?1",
+                        ),
                         params![request.run_id, request.fence as i64],
                     )
                     .map_err(scheduler_backend)?;
@@ -535,9 +564,11 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 let changed = connection
                     .execute(
-                        "INSERT OR IGNORE INTO run_queue
+                        &scheduler.sql(
+                            "INSERT OR IGNORE INTO run_queue
                             (run_id, input, agent, enqueued_at_ms, status, fence, context)
                          VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
+                        ),
                         params![
                             request.run_id,
                             request.input,
@@ -566,27 +597,31 @@ impl RunScheduler for SqliteRunScheduler {
                 let transaction = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(scheduler_backend)?;
+                // Managed admission owns the fair-queue view. Its lease
+                // trigger advances the tenant turn in this same transaction.
+                let claim_sql = if scheduler.managed {
+                    "SELECT run_id, input, agent, enqueued_at_ms, fence, context
+                     FROM managed_ready
+                     WHERE status = 'queued' OR (status = 'leased' AND expires_at_ms <= ?1)
+                     ORDER BY last_turn, enqueued_at_ms, position LIMIT 1"
+                } else {
+                    "SELECT run_id, input, agent, enqueued_at_ms, fence, context
+                     FROM run_queue
+                     WHERE status = 'queued' OR (status = 'leased' AND expires_at_ms <= ?1)
+                     ORDER BY enqueued_at_ms ASC LIMIT 1"
+                };
                 let candidate = transaction
-                    .query_row(
-                        "SELECT run_id, input, agent, enqueued_at_ms, fence, context
-                         FROM run_queue
-                         WHERE status = 'queued'
-                            OR (status = 'leased' AND expires_at_ms <= ?1)
-                         ORDER BY enqueued_at_ms ASC
-                         LIMIT 1",
-                        params![now as i64],
-                        |row| {
-                            Ok(RunRequest {
-                                run_id: row.get(0)?,
-                                input: row.get(1)?,
-                                agent: row.get(2)?,
-                                fence: row.get::<_, i64>(4)? as u64,
-                                expires_at_ms: 0,
-                                enqueued_at_ms: row.get::<_, i64>(3)? as u64,
-                                context: row.get(5)?,
-                            })
-                        },
-                    )
+                    .query_row(claim_sql, params![now as i64], |row| {
+                        Ok(RunRequest {
+                            run_id: row.get(0)?,
+                            input: row.get(1)?,
+                            agent: row.get(2)?,
+                            fence: row.get::<_, i64>(4)? as u64,
+                            expires_at_ms: 0,
+                            enqueued_at_ms: row.get::<_, i64>(3)? as u64,
+                            context: row.get(5)?,
+                        })
+                    })
                     .optional()
                     .map_err(scheduler_backend)?;
                 let Some(mut request) = candidate else {
@@ -595,10 +630,12 @@ impl RunScheduler for SqliteRunScheduler {
                 };
                 transaction
                     .execute(
-                        "UPDATE run_queue
+                        &scheduler.sql(
+                            "UPDATE run_queue
                          SET status = 'leased', worker = ?2, expires_at_ms = ?3,
                              fence = fence + 1
                          WHERE run_id = ?1",
+                        ),
                         params![
                             request.run_id,
                             worker,
@@ -630,9 +667,11 @@ impl RunScheduler for SqliteRunScheduler {
                 let renewed = now.saturating_add(lease.as_millis() as u64);
                 let changed = connection
                     .execute(
-                        "UPDATE run_queue SET expires_at_ms = ?5
+                        &scheduler.sql(
+                            "UPDATE run_queue SET expires_at_ms = ?5
                          WHERE run_id = ?1 AND worker = ?2 AND status = 'leased'
                            AND fence = ?3 AND expires_at_ms > ?4",
+                        ),
                         params![run_id, worker, fence as i64, now as i64, renewed as i64],
                     )
                     .map_err(scheduler_backend)?;
@@ -648,8 +687,10 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 let changed = connection
                     .execute(
-                        "UPDATE run_queue SET status = 'completed', worker = NULL,
+                        &scheduler.sql(
+                            "UPDATE run_queue SET status = 'completed', worker = NULL,
                             expires_at_ms = NULL WHERE run_id = ?1",
+                        ),
                         params![run_id],
                     )
                     .map_err(scheduler_backend)?;
@@ -674,17 +715,19 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 let changed = connection
                     .execute(
-                        "UPDATE run_queue SET status = 'completed', worker = NULL,
+                        &scheduler.sql(
+                            "UPDATE run_queue SET status = 'completed', worker = NULL,
                             expires_at_ms = NULL
                          WHERE run_id = ?1 AND status = 'leased' AND worker = ?2
                            AND fence = ?3 AND expires_at_ms > ?4",
+                        ),
                         params![run_id, worker, fence as i64, now_ms() as i64],
                     )
                     .map_err(scheduler_backend)?;
                 if changed == 0 {
                     let current: Option<String> = connection
                         .query_row(
-                            "SELECT status FROM run_queue WHERE run_id = ?1",
+                            &scheduler.sql("SELECT status FROM run_queue WHERE run_id = ?1"),
                             params![run_id],
                             |row| row.get(0),
                         )
@@ -717,17 +760,19 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 let changed = connection
                     .execute(
-                        "UPDATE run_queue SET status = 'paused', worker = NULL,
+                        &scheduler.sql(
+                            "UPDATE run_queue SET status = 'paused', worker = NULL,
                             expires_at_ms = NULL
                          WHERE run_id = ?1 AND status = 'leased' AND worker = ?2
                            AND fence = ?3 AND expires_at_ms > ?4",
+                        ),
                         params![run_id, worker, fence as i64, now_ms() as i64],
                     )
                     .map_err(scheduler_backend)?;
                 if changed == 0 {
                     let current: Option<String> = connection
                         .query_row(
-                            "SELECT status FROM run_queue WHERE run_id = ?1",
+                            &scheduler.sql("SELECT status FROM run_queue WHERE run_id = ?1"),
                             params![run_id],
                             |row| row.get(0),
                         )
@@ -754,15 +799,17 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 let changed = connection
                     .execute(
-                        "UPDATE run_queue SET status = 'paused'
+                        &scheduler.sql(
+                            "UPDATE run_queue SET status = 'paused'
                          WHERE run_id = ?1 AND status = 'queued'",
+                        ),
                         params![run_id],
                     )
                     .map_err(scheduler_backend)?;
                 if changed == 0 {
                     let current: Option<String> = connection
                         .query_row(
-                            "SELECT status FROM run_queue WHERE run_id = ?1",
+                            &scheduler.sql("SELECT status FROM run_queue WHERE run_id = ?1"),
                             params![run_id],
                             |row| row.get(0),
                         )
@@ -794,8 +841,10 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 let changed = connection
                     .execute(
-                        "UPDATE run_queue SET status = 'queued'
+                        &scheduler.sql(
+                            "UPDATE run_queue SET status = 'queued'
                          WHERE run_id = ?1 AND status = 'paused'",
+                        ),
                         params![run_id],
                     )
                     .map_err(scheduler_backend)?;
@@ -814,17 +863,19 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 let changed = connection
                     .execute(
-                        "UPDATE run_queue SET status = 'cancelled', worker = NULL,
+                        &scheduler.sql(
+                            "UPDATE run_queue SET status = 'cancelled', worker = NULL,
                             expires_at_ms = NULL
                          WHERE run_id = ?1
                            AND status NOT IN ('completed', 'cancelled')",
+                        ),
                         params![run_id],
                     )
                     .map_err(scheduler_backend)?;
                 if changed == 0 {
                     let current: Option<String> = connection
                         .query_row(
-                            "SELECT status FROM run_queue WHERE run_id = ?1",
+                            &scheduler.sql("SELECT status FROM run_queue WHERE run_id = ?1"),
                             params![run_id],
                             |row| row.get(0),
                         )
@@ -848,7 +899,9 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 let row = connection
                     .query_row(
-                        "SELECT status, worker, expires_at_ms FROM run_queue WHERE run_id = ?1",
+                        &scheduler.sql(
+                            "SELECT status, worker, expires_at_ms FROM run_queue WHERE run_id = ?1",
+                        ),
                         params![run_id],
                         |row| {
                             Ok((
@@ -882,8 +935,8 @@ impl RunScheduler for SqliteRunScheduler {
             scheduler.with_connection(|connection| {
                 connection
                     .query_row(
-                        "SELECT run_id, input, agent, enqueued_at_ms, fence, expires_at_ms, context
-                         FROM run_queue WHERE run_id = ?1",
+                        &scheduler.sql("SELECT run_id, input, agent, enqueued_at_ms, fence, expires_at_ms, context
+                         FROM run_queue WHERE run_id = ?1"),
                         params![run_id],
                         |row| {
                             Ok(RunRequest {

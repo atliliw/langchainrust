@@ -41,10 +41,15 @@ pub mod governance;
 /// 0.37.0: host tool-dispatch governance adapter (F04).
 pub mod governance_dispatch;
 pub mod identity;
+#[cfg(feature = "managed")]
+pub mod managed;
+#[cfg(feature = "managed")]
+pub mod managed_mcp;
 pub mod mcp_tasks;
 pub mod metrics;
 pub mod operations;
 pub mod progress;
+pub mod quality;
 pub mod runs;
 pub mod server;
 pub mod session;

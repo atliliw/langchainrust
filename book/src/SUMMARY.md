@@ -57,6 +57,7 @@
 # Reference
 
 - [Multimodal](./multimodal.md)
+- [0.38.0 Managed and adaptive workloads](./migration/v0.37-to-v0.38.md)
 - [0.36.0 Upgrade & Operations](./migration/v0.35-to-v0.36.md)
 - [0.35.0 Upgrade & Operations](./migration/v0.34-to-v0.35.md)
 - [0.34.0 Upgrade & Operations](./migration/v0.33-to-v0.34.md)

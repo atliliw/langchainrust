@@ -160,6 +160,10 @@ pub use experience_runtime::{
     ExperienceRuntimeError, ExperienceUsageSink, InjectedExperience, UsageAuditMode,
 };
 
+/// Host-authorized offline screening of feedback against regression cases.
+#[cfg(all(feature = "experience", feature = "feedback", feature = "regression"))]
+pub mod learning;
+
 /// 0.36.0: automatic candidate extraction from feedback (opt-in).
 #[cfg(all(feature = "experience", feature = "feedback"))]
 pub mod experience_candidates;

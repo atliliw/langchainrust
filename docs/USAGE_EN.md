@@ -2,6 +2,8 @@
 
 This document provides detailed usage instructions. For a quick overview, see [README.md](../README.md).
 
+[0.38.0 Managed tasks and adaptive execution](#managed-038)
+
 For 0.37.0 usage and migration notes, see [10.8 Long-running takeover, verifiable delivery & interaction](#long-running-037).
 
 For 0.36.0's evaluation / feedback / experience loop and the checkpoint
@@ -7583,6 +7585,66 @@ feature, the existing price table and estimates are unchanged.
 
 > Full walkthrough and limits: [book/src/experience-loop.md](../book/src/experience-loop.md).
 > Migration: [0.35 → 0.36](../book/src/migration/v0.35-to-v0.36.md).
+
+<a id="managed-038"></a>
+
+## 0.38.0 Managed tasks and adaptive execution
+
+Managed claims reclaim expired leases. recover_unfinished does not rebuild managed work from journal entries. Revising a goal releases the old timer or event wait while preserving the checkpoint and any manual hold. Unanswered prompts still require attention.
+
+Serialized commands and waits are limited to 64 KiB and 1 MiB respectively. Combined state is capped at 2 MiB with 4 KiB reserved for transitions. Invalid waits require reconciliation if operations are pending. After restart, authorized callers can read committed assessments and wait timelines via evidence_report_as and trace_as. Final reports are immutable.
+
+Initial A2A bindings must match an explicitly requested context. Late MCP responses cannot replace updated polling intervals or expiry times. After resource changes, use refresh_approval to request fresh approval. If a write invalidates prerequisites, rebuild dependencies and verify the original receipt before calling resolve. Cross-handle cancellation stops local waiting. Reconcile outstanding remote effects and charges separately.
+
+The local managed queue serves the least recently scheduled tenant first and keeps FIFO order within each tenant. Each run accepts up to 128 unexpired unmatched callbacks, with a limit of 64 per source. Without a remote interval the managed MCP adapter backs off and staggers polls. A late wake checks current state once instead of replaying missed polls.
+
+Stop older workers and back up the SQLite file before upgrading. Schema 2 keeps managed work in a separate queue. The first open migrates identified preview queues atomically. Never point a legacy service at a managed database. A preview MCP queue without a dispatch fingerprint cannot be resumed automatically. Verify outstanding operations at the original service before moving work.
+
+Use one managed database and one durable binding directory per authorized MCP configuration. The HTTP adapter pins tenant, service, endpoint, wire mode, tool, arguments, bearer configuration and binding directory. Reopening with a different fingerprint fails before dispatch. Custom clients and stores must implement managed_identity. After with_http_client, set with_transport_identity to a nonsecret profile version and change it whenever authorization or routing changes. Reuse the same operation key across revisions. SSE replies complete on the matching frame. A2A ignores annotation changes when assigning evidence to goals. Revalidate old checkpoints without artifact_goals_v2.
+
+A JSON null answer is delivered as Some(Value::Null). Step::recover accepts a verified scheduling-only journal suffix. Remote cancellation reconciliation runs independently of normal task claims. Keep the runtime alive until remote cancellation is verified or resume reconciliation after restart.
+
+Respect Branch.budget in execute_wave. Route billable model calls through the branch ledger and report total branch tokens including those calls. A report cannot prevent costs already incurred in external code. Direct calls and imports must respect resource conflicts. After cancellation use resolve to record verified outcomes and terminal_receipts to inspect them. Reconciliation cannot resume work. Set baseline and min_samples for sparse model history and use token_margin to audit reservations.
+
+
+Answer with the generation, key and version displayed with the original question. Send version as expected. Never refresh an old answer against a newer question. Continue only releases a manual hold. A replacement marks unseen edits superseded. Persisted owners require matching principals even after a default reopen. Delivery IDs are unique per tenant and source, including across runs in the same database. Read the generation from the active question or dispatch. Retries can skip numbers. A goal revision supersedes queued answers and invalidates stale signals. Use command with Action::Answer for managed questions. The legacy submit_input API rejects them. For several pending keys, read alternate_keys and use the latest view after each answer.
+
+A terminal return with outstanding sends pauses for verification. Read verifying and unresolved_operations, reconcile the actual destination through a trusted channel, then call RunService::confirm_operation with the verified receipt for each operation and explicitly continue. The receipt cannot authorize a second send. Answering mcp-verify triggers only a trusted binding recheck. It cannot supply a remote identifier or prove success. Task identifiers in acknowledgements and cancellation results must match. Local cancellation and confirmed remote cancellation remain separate.
+
+Use Step::record_model_cost and Step::record_ledger during continuations. WaitTimeline::measure_recorded distinguishes missing accounting from verified counts through ledger_checked. Check RunFinished versus RunFailed for the outcome. Queue completion alone means scheduling has ended. Step::adaptive_context binds restored data to the tenant and step without granting system priority.
+
+Branch admission includes indirect reads. Rejected write artifacts require reconciliation. Historical receipts can be verified independently. If an input was invalidated, retain the pending receipt, rebuild the input and reverify the same digest. Skipped context reports scope, expiry or step mismatch with inaccessible source IDs redacted.
+
+For an isolated prepublication smoke test, set CARGO_TARGET_DIR outside the repository and run python scripts/check-managed-consumer.py with Python 3.11.4+ and cached dependencies. This builds the host from local package archives and does not verify a public registry release.
+
+Fixed MCP tasks reject append and revise before acceptance. On the built-in MCP server, register the tool and opt into asynchronous execution with TaskProvider::accepts_tool. With task capability enabled, start_tool_with_context receives trusted caller context, arguments and an idempotency key. Failed asynchronous creation never falls back to a second synchronous execution. Cancellation can precede remote ID binding. Workers reconcile it after binding and never blindly resend an uncertain cancellation. A2A artifact_origins retains provenance across goal changes. Resume pinned remote skills with get_pinned_skill.
+
+Implement ManagedTask::recover_context with Step::recover to validate restored artifacts for invoke and stream. Return a window from completion_evidence to require fresh evidence before completion. These hooks are optional. RunService::wait_timeline reads durable wake milestones. Process-local metrics count committed continuations once. Hosts supply independent cost and operation records.
+
+Use PlanExecuteAgent::run_adaptive to drive a bounded plan. Configure Model.rate_limit for per-run limits. Uncertain writes block conflicting writers until reconciliation. Changed inputs invalidate dependent results. Budget reservations cancelled before dispatch release their call slot.
+
+Enable the managed feature on lc-runtime. Use managed::open with a dedicated local SQLite database per task type, implement ManagedTask::step and start RunService::spawn_worker. Return Next::Wait for a timer, trusted signal or human answer to free the worker. Another worker can take over after restart. No work runs while all workers are offline. Keep legacy manual queues and managed databases separate during migration.
+
+GET /v1/runs/{id}/control shows revisions, pending conditions and recent receipts. POST to the same path using a unique id, expected revision and action. Supported actions are append, revise, answer, pause, continue and cancel. Acceptance and worker observation are distinct. Enable authenticated ownership for multi-tenant deployments. Protect ingress with authentication, rate limits and request size limits.
+
+Step::invoke and Step::stream retain existing tool policy and check the control revision at dispatch. Reconcile older in-flight operations. Hosts enforce approvals and conditional resource writes. Use Step::reserve and confirm to track operations. On Unknown, query the destination or seek manual review. signed_hint verifies a source key supplied by the host and can only trigger a check, never grant approval.
+
+managed_mcp::ManagedMcpTask adapts asynchronous MCP tools. Configure a trusted service and persistent binding store per tenant. Check remote capabilities, resource digests and versions when using A2A and remote skills. lc_agents::adaptive_run supports bounded replanning, context selection, constrained branches and cost reservations. Applications supply eligible models, prices and quality criteria.
+
+Use lc_runtime::quality for recovery inputs, versioned evidence and wait metrics. With feedback, experience and regression enabled, langchainrust::learning captures corrections, screens candidates and records use. Hosts provide isolated replay, authorization and activation. Offline examples use simulated data and cannot establish real service availability, installability or performance.
+
+MCP uses strict wire handling by default. Opt into HttpMcpTaskClient::with_legacy_wire() for older servers. Add poll_interval_ms and expires_at_ms to McpRemoteTask and McpTaskBinding struct literals. Use lc_a2a::client::delegation for A2A branches and RemoteSkillClient::with_resource_contract for scoped, digest-checked skill resources. The default limit is 16,384 nonterminal runs per database. Choose open_with_capacity to set a different limit on a new database. Store the database outside agent workspaces. Local cancellation is terminal. The worker submits remote cancellation once and records later read-only checks separately. A2A v1 delegation covers text and structured data. File delegation is unsupported.
+
+```json
+{"id":"edit-1","expected":0,"action":{"type":"append","text":"Notify me when the main package appears."}}
+```
+
+```sh
+cargo run --manifest-path examples/managed_start/Cargo.toml
+cargo run -p lc-runtime --features managed --example release_watch
+cargo run --manifest-path examples/order_review/Cargo.toml
+cargo run -p lc-runtime --features managed --example managed_capacity -- 1000 1 5
+```
 
 <a id="long-running-037"></a>
 

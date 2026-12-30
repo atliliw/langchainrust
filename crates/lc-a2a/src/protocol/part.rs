@@ -1,6 +1,32 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+// v1 identifies payloads by their oneof field, without a kind/type tag.
+pub(super) fn untagged_content(part: &Value) -> Result<&'static str, &'static str> {
+    match (
+        part.get("text"),
+        part.get("data"),
+        part.get("url"),
+        part.get("raw"),
+    ) {
+        (Some(Value::String(_)), None, None, None) => Ok("text"),
+        (None, Some(_), None, None) => Ok("data"),
+        _ => Err("ambiguous or unsupported untagged A2A part"),
+    }
+}
+fn artifact_parts<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Part>, D::Error> {
+    Vec::<Value>::deserialize(de)?
+        .into_iter()
+        .map(|mut part| {
+            if part.get("type").is_none() {
+                let tag = untagged_content(&part).map_err(serde::de::Error::custom)?;
+                part["type"] = Value::String(tag.into());
+            }
+            serde_json::from_value(part).map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
 /// A single content element of an A2A message or task artifact (A2A v0.3
 /// `parts` model).
 ///
@@ -198,6 +224,7 @@ pub struct A2AArtifact {
     #[serde(rename = "artifactId")]
     artifact_id: String,
     /// The heterogeneous output content.
+    #[serde(deserialize_with = "artifact_parts")]
     pub parts: Vec<Part>,
     /// Optional annotations (kept on the wire only when present).
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -370,6 +370,10 @@ fn agent_error_outcome(error: lc_agents::AgentError) -> RunOutcome {
 
 /// Journal + scheduler + runner.
 pub struct RunService {
+    #[cfg(feature = "managed")]
+    pub(crate) managed: Option<crate::managed::Store>,
+    #[cfg(feature = "managed")]
+    cancel_worker: Arc<tokio::sync::Mutex<()>>,
     journal: Arc<dyn RunJournal>,
     scheduler: Arc<dyn RunScheduler>,
     runner: Arc<dyn RunRunner>,
@@ -438,6 +442,10 @@ impl RunService {
             }
         }
         Ok(Self {
+            #[cfg(feature = "managed")]
+            managed: None,
+            #[cfg(feature = "managed")]
+            cancel_worker: Default::default(),
             journal,
             scheduler,
             runner,
@@ -482,6 +490,10 @@ impl RunService {
     /// If only one side is configured, the other side writes unprotected data.
     pub fn with_policy(mut self, policy: lc_agents::durable::DurablePolicy) -> Self {
         self.policy = Arc::new(policy);
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            store.set_policy(self.policy.clone());
+        }
         self
     }
 
@@ -637,7 +649,7 @@ impl RunService {
 
     /// Authorizes `principal` for `run_id`.
     ///
-    /// In single-tenant mode this is a no-op for compatibility. In multi-tenant
+    /// Persisted ownership applies in every mode. In multi-tenant
     /// mode a principal is required and must match the run's persisted
     /// ownership; legacy ownerless runs are rejected until an administrator
     /// calls [`Self::migrate_run_owner`].
@@ -646,16 +658,18 @@ impl RunService {
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<(), RunError> {
-        let enforce_ownership = self.identity.multi_tenant || self.identity.is_configured();
-        if !enforce_ownership {
-            return Ok(());
-        }
         if self.identity.multi_tenant && principal.is_none() {
             return Err(RunError::Forbidden(
                 "multi-tenant mode requires an authenticated principal".to_string(),
             ));
         }
         let events = self.events_raw(run_id).await?;
+        if !self.identity.multi_tenant
+            && !self.identity.is_configured()
+            && ownership_from_events(&events).is_none()
+        {
+            return Ok(());
+        }
         let queue = self
             .scheduler
             .status(run_id)
@@ -1195,6 +1209,13 @@ impl RunService {
     }
 
     async fn cancel_inner(&self, run_id: &str) -> Result<(), RunError> {
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            return store
+                .control(run_id, crate::managed::Action::Cancel)
+                .await
+                .map_err(RunError::Scheduler);
+        }
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -1247,6 +1268,13 @@ impl RunService {
     }
 
     async fn pause_inner(&self, run_id: &str) -> Result<(), RunError> {
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            return store
+                .control(run_id, crate::managed::Action::Pause)
+                .await
+                .map_err(RunError::Scheduler);
+        }
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -1337,6 +1365,13 @@ impl RunService {
     }
 
     async fn resume_inner(&self, run_id: &str) -> Result<(), RunError> {
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            return store
+                .control(run_id, crate::managed::Action::Continue)
+                .await
+                .map_err(RunError::Scheduler);
+        }
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -1401,6 +1436,23 @@ impl RunService {
 
     /// Claims and executes at most one queued run.
     pub async fn process_one(&self) -> Result<Option<String>, RunError> {
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            // The database fences each attempt across processes. Limit the
+            // background lane to one in-flight request per service without
+            // holding up normal claims or spawning an unbounded task queue.
+            if store.wake().await.map_err(RunError::Scheduler)? {
+                if let Ok(permit) = self.cancel_worker.clone().try_lock_owned() {
+                    let store = store.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(error) = store.reconcile_one().await {
+                            log::warn!(target: "lc_runtime::runs", "cancellation reconciliation failed: {error}");
+                        }
+                    });
+                }
+            }
+        }
         let Some(request) = self
             .scheduler
             .claim(&self.worker, self.lease)
@@ -1680,12 +1732,24 @@ impl RunService {
                                 ))),
                             };
                             if !matches!(renewal, Ok(Some(_))) {
+                                #[cfg(feature = "managed")]
+                                if let Some(store) = &self.managed {
+                                    if store.committed_by(&run_id, &self.worker, request.fence).await? {
+                                        break run_future.await;
+                                    }
+                                }
                                 return Err(RunError::Scheduler(format!(
                                     "journal claim for run '{run_id}' was lost; stopping"
                                 )));
                             }
                         }
                         Ok(None) => {
+                            #[cfg(feature = "managed")]
+                            if let Some(store) = &self.managed {
+                                if store.committed_by(&run_id, &self.worker, request.fence).await? {
+                                    break run_future.await;
+                                }
+                            }
                             if matches!(
                                 self.scheduler
                                     .status(&run_id)
@@ -1715,6 +1779,12 @@ impl RunService {
                 }
             }
         };
+        // Managed runners commit their journal entry and queue transition together.
+        #[cfg(feature = "managed")]
+        if self.managed.is_some() {
+            result.map_err(RunError::Scheduler)?;
+            return Ok(Some(run_id.clone()));
+        }
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => RunOutcome::Failed { error },
@@ -1972,7 +2042,14 @@ impl RunService {
     ///
     /// Called once when a worker starts: a process that died mid-run leaves a
     /// non-terminal journal entry, and the queue entry may already be gone.
+    /// Managed admission is durable. Claims recover expired leases and the
+    /// wake loop handles due waits. Re-enqueueing a stale journal snapshot
+    /// here could undo a concurrent pause or adopt an unrelated run.
     pub async fn recover_unfinished(&self) -> Result<usize, RunError> {
+        #[cfg(feature = "managed")]
+        if self.managed.is_some() {
+            return Ok(0);
+        }
         let runs = self
             .journal
             .unfinished_runs()
@@ -2349,12 +2426,7 @@ impl RunService {
         // Evidence is scoped by tenant+owner. Caller-provided evidence is only
         // accepted if it matches the report stored under the caller's scope;
         // it cannot smuggle a report from another scope through TraceExtras.
-        let evidence_scope = evidence_scope(ownership.as_ref(), principal);
-        let mut stored_report = self
-            .evidence
-            .load_scoped(&evidence_scope, run_id)
-            .await
-            .map_err(|error| RunError::Evidence(error.to_string()))?;
+        let mut stored_report = self.evidence_report_as(run_id, principal).await?;
         if !extras.evidence.is_empty() {
             extras
                 .evidence
@@ -2365,12 +2437,16 @@ impl RunService {
                 extras.evidence.push(report);
             }
         }
-        Ok(Some(build_trace_with_queue(
-            run_id,
-            &events,
-            queue.as_ref(),
-            &extras,
-        )))
+        let view = build_trace_with_queue(run_id, &events, queue.as_ref(), &extras);
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            return store
+                .trace_with_waits(view)
+                .await
+                .map(Some)
+                .map_err(RunError::TraceContext);
+        }
+        Ok(Some(view))
     }
 
     /// Builds a trace view and fills empty context slices from configured stores.
@@ -2439,6 +2515,10 @@ impl RunService {
         request_id: Option<&str>,
         value: &str,
     ) -> Result<RunEvent, RunError> {
+        #[cfg(feature = "managed")]
+        if self.managed.is_some() {
+            return Err(RunError::Configuration("managed input requires command(Action::Answer) with the original revision, generation and key".into()));
+        }
         let events = self.events_raw(run_id).await?;
         let queue = self
             .scheduler
@@ -2693,12 +2773,12 @@ impl RunService {
         self.submit_input_as(run_id, None, request_id, value).await
     }
 
-    fn sanitize_evidence_report(
-        &self,
+    pub(crate) fn sanitize_evidence_report(
+        policy: &lc_agents::durable::DurablePolicy,
         mut report: crate::evidence::EvidenceReport,
     ) -> crate::evidence::EvidenceReport {
         report = report.reclassified();
-        if let Some(redactor) = self.policy.redactor.as_ref() {
+        if let Some(redactor) = policy.redactor.as_ref() {
             if let Some(error) = report.tool_error.as_mut() {
                 *error = redactor.redact(RedactionField::Error, error);
             }
@@ -2722,7 +2802,20 @@ impl RunService {
         principal: Option<&Principal>,
     ) -> Result<(), RunError> {
         self.authorize_run(&report.run_id, principal).await?;
-        let report = self.sanitize_evidence_report(report.clone());
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            if store
+                .completion_report(&report.run_id)
+                .await
+                .map_err(RunError::Evidence)?
+                .is_some()
+            {
+                return Err(RunError::Evidence(
+                    "managed completion report is immutable".into(),
+                ));
+            }
+        }
+        let report = Self::sanitize_evidence_report(&self.policy, report.clone());
         let scope = evidence_scope(
             self.run_ownership(&report.run_id).await?.as_ref(),
             principal,
@@ -2748,6 +2841,16 @@ impl RunService {
         principal: Option<&Principal>,
     ) -> Result<Option<crate::evidence::EvidenceReport>, RunError> {
         self.authorize_run(run_id, principal).await?;
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            if let Some(report) = store
+                .completion_report(run_id)
+                .await
+                .map_err(RunError::Evidence)?
+            {
+                return Ok(Some(report));
+            }
+        }
         let scope = evidence_scope(self.run_ownership(run_id).await?.as_ref(), principal);
         self.evidence
             .load_scoped(&scope, run_id)
@@ -3923,7 +4026,17 @@ async fn stream_events(
 
 /// HTTP routes for the run service.
 pub fn router(service: Arc<RunService>) -> Router {
-    Router::new()
+    let routes = Router::new();
+    #[cfg(feature = "managed")]
+    let routes = if service.managed.is_some() {
+        routes.route(
+            "/v1/runs/{run_id}/control",
+            get(managed_status).post(managed_command),
+        )
+    } else {
+        routes
+    };
+    routes
         .route("/v1/runs", post(submit))
         .route("/v1/runs/{run_id}", get(show))
         .route("/v1/runs/{run_id}/events", get(list_events))
@@ -3993,6 +4106,41 @@ fn uuid_like() -> String {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     format!("{now:x}")
+}
+
+#[cfg(feature = "managed")]
+async fn managed_status(
+    State(s): State<Arc<RunService>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match request_principal(&s, &headers) {
+        Ok(p) => p,
+        Err(e) => return run_error_response(e),
+    };
+    match s.managed_view(&id, principal.as_ref()).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => run_error_response(e),
+    }
+}
+#[cfg(feature = "managed")]
+async fn managed_command(
+    State(s): State<Arc<RunService>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(command): Json<crate::managed::Command>,
+) -> Response {
+    let principal = match request_principal(&s, &headers) {
+        Ok(p) => p,
+        Err(e) => return run_error_response(e),
+    };
+    match s.command(&id, principal.as_ref(), command).await {
+        Ok(v) => Json(v).into_response(),
+        Err(RunError::Scheduler(message)) => {
+            (StatusCode::CONFLICT, Json(json!({"error":message}))).into_response()
+        }
+        Err(e) => run_error_response(e),
+    }
 }
 
 #[cfg(test)]
@@ -7947,7 +8095,12 @@ mod tests {
             service.run_ownership("orphan-run").await.unwrap(),
             Some(RunOwnership::new("tenant-a", "alice"))
         );
-        assert!(service.progress("orphan-run").await.unwrap().is_some());
+        assert!(service.progress("orphan-run").await.is_err());
+        assert!(service
+            .progress_as("orphan-run", Some(&alice))
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -8401,7 +8554,11 @@ mod tests {
             .unwrap();
         // Default trace loads only this run/tenant from the stores.
         let trace = service
-            .trace_with_extras("run-filter", TraceExtras::default())
+            .trace_with_extras_as(
+                "run-filter",
+                TraceExtras::default(),
+                Some(&Principal::new("tenant-a", "alice")),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -8443,7 +8600,11 @@ mod tests {
             max_text_bytes: 512,
         };
         let trace = service
-            .trace_with_extras("run-filter", spoofed)
+            .trace_with_extras_as(
+                "run-filter",
+                spoofed,
+                Some(&Principal::new("tenant-a", "alice")),
+            )
             .await
             .unwrap()
             .unwrap();

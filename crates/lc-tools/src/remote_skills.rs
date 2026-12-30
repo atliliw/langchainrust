@@ -1,4 +1,8 @@
-//! Remote Skills over MCP (0.37.0 F08).
+//! Remote Skills over MCP. The original body-by-name mode remains the default.
+//! After discovery, opt into the URI/manifest contract using
+//! [`RemoteSkillClient::with_resource_contract`]. Only fixed, text-only
+//! `skill://<name>/SKILL.md` bundles are accepted in that mode. The
+//! authenticated transport and client must be replaced on identity changes.
 //!
 //! Pinned draft contract: [`SKILLS_OVER_MCP_DRAFT_VERSION`] (SEP-2640 /
 //! `skills-over-mcp` beta). The client reads:
@@ -188,6 +192,9 @@ pub struct RemoteResourcePayload {
 /// bounded size walk before deserializing manifest/body entries.
 #[async_trait]
 pub trait RemoteSkillTransport: Send + Sync {
+    /// Opt into the URI contract. Stateless transports additionally change
+    /// per-request metadata. Custom transports may already implement it.
+    fn select_resource_contract(&mut self) {}
     /// Calls `skills/list` and returns the raw JSON result.
     async fn list_skills(&self) -> Result<Value, String>;
     /// Calls `skills/get` for `name` and returns the raw JSON result.
@@ -201,6 +208,7 @@ pub struct RemoteSkillClient<T: RemoteSkillTransport> {
     transport: T,
     server_id: String,
     draft_version: String,
+    resource_scope: Option<String>,
     /// First observed digest for legacy resources (which lack server digests),
     /// so later content changes are still detected.
     legacy_resource_digests: tokio::sync::Mutex<std::collections::BTreeMap<String, String>>,
@@ -216,9 +224,32 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
             transport,
             server_id: server_id.into(),
             draft_version: SKILLS_OVER_MCP_DRAFT_VERSION.to_string(),
+            resource_scope: None,
             legacy_resource_digests: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             legacy_digest_path: None,
         }
+    }
+
+    /// Select the URI and resource contract after the host has verified
+    /// server discovery. Bind the bundle to the authenticated tenant/subject
+    /// and permission scope. This mode never shares or caches responses.
+    pub fn with_resource_contract(
+        mut self,
+        scope: &str,
+        version: &str,
+    ) -> Result<Self, RemoteSkillError> {
+        if scope.trim().is_empty()
+            || self.server_id.trim().is_empty()
+            || version != SKILLS_OVER_MCP_DRAFT_VERSION
+        {
+            return Err(RemoteSkillError::Payload(
+                "missing identity or unsupported skill contract".into(),
+            ));
+        }
+        self.transport.select_resource_contract();
+        self.resource_scope = Some(sha256_hex(scope.as_bytes()));
+        self.draft_version = format!("{version}-resources");
+        Ok(self)
     }
 
     /// Persists first-seen digests of legacy resources (which lack server
@@ -302,11 +333,72 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
             .list_skills()
             .await
             .map_err(RemoteSkillError::Transport)?;
+        if self.resource_scope.is_some() {
+            check_cache_metadata(&raw)?;
+            if raw.get("nextCursor").is_some_and(|v| !v.is_null()) {
+                return Err(RemoteSkillError::Payload(
+                    "paginated manifests require a paging transport".into(),
+                ));
+            }
+            let list = raw["skills"]
+                .as_array()
+                .ok_or_else(|| RemoteSkillError::Payload("missing skills".into()))?;
+            if list.len() > MAX_REMOTE_SKILL_MANIFEST_ENTRIES {
+                return Err(RemoteSkillError::TooLarge("skills".into()));
+            }
+            let entries = list
+                .iter()
+                .map(normalize_skill)
+                .collect::<Result<Vec<_>, _>>()?;
+            return self.parse_manifest(&serde_json::json!({"skills":entries}));
+        }
         self.parse_manifest(&raw)
     }
 
     /// Loads and verifies one remote skill.
     pub async fn get_skill(&self, name: &str) -> Result<RemoteSkill, RemoteSkillError> {
+        if let Some(scope) = &self.resource_scope {
+            if !safe_skill_name(name) {
+                return Err(RemoteSkillError::Payload("unsafe skill name".into()));
+            }
+            let uri = format!("skill://{name}/SKILL.md");
+            let raw = self
+                .transport
+                .get_skill(&uri)
+                .await
+                .map_err(RemoteSkillError::Transport)?;
+            check_cache_metadata(&raw)?;
+            let mut entry = normalize_skill(&raw["skill"])?;
+            if raw["skill"]["uri"] != uri {
+                return Err(RemoteSkillError::Payload("skill URI mismatch".into()));
+            }
+            // Validate every declared path before reading even the primary file.
+            self.parse_manifest(&serde_json::json!({"skills":[entry]}))?;
+            let content = self
+                .transport
+                .read_resource(&uri)
+                .await
+                .map_err(RemoteSkillError::Transport)?;
+            if content.uri != uri || content.blob_base64.is_some() || content.text.is_none() {
+                return Err(RemoteSkillError::ResourceRejected(
+                    "expected exact text resource".into(),
+                ));
+            }
+            let text = content.text.unwrap();
+            if entry["bodySize"].as_u64() != Some(text.len() as u64) {
+                return Err(RemoteSkillError::ResourceRejected(
+                    "SKILL.md length mismatch".into(),
+                ));
+            }
+            entry["content"] = Value::String(text);
+            let mut skill = self.parse_skill(name, &entry)?;
+            skill.bundle_digest = self.scoped_digest(scope, &uri, &skill.bundle_digest);
+            // No partially verified bundle may become eligible for execution.
+            for file in &skill.resources {
+                self.read_resource(&skill, &file.path).await?;
+            }
+            return Ok(skill);
+        }
         let raw = self
             .transport
             .get_skill(name)
@@ -315,17 +407,69 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         self.parse_skill(name, &raw)
     }
 
+    /// Reopen a previously verified skill without granting execution.
+    /// Use this on resume even for read-only skills. An unavailable version,
+    /// changed bundle or different scope must be handled by the host before
+    /// any content is inserted into a new model input.
+    pub async fn get_pinned_skill(
+        &self,
+        skill: &RemoteSkill,
+    ) -> Result<RemoteSkill, RemoteSkillError> {
+        if skill.source != self.source() {
+            return Err(RemoteSkillError::PermissionDenied(format!(
+                "skill '{}' belongs to another server '{}'",
+                skill.name, skill.source.server
+            )));
+        }
+        let current = self.get_skill(&skill.name).await?;
+        if current.version != skill.version
+            || current.digest != skill.digest
+            || current.bundle_digest != skill.bundle_digest
+            || current.permissions != skill.permissions
+        {
+            return Err(RemoteSkillError::PermissionDenied(
+                "remote skill content changed after approval; re-evaluate authorization"
+                    .to_string(),
+            ));
+        }
+        Ok(current)
+    }
+
+    fn scoped_digest(&self, scope: &str, uri: &str, bundle: &str) -> String {
+        sha256_hex(
+            serde_json::json!([self.server_id, scope, self.draft_version, uri, bundle])
+                .to_string()
+                .as_bytes(),
+        )
+    }
+
     /// Reads a listed resource of `skill`, verifying its path, size and digest.
     pub async fn read_resource(
         &self,
         skill: &RemoteSkill,
         path: &str,
     ) -> Result<Vec<u8>, RemoteSkillError> {
-        if skill.source.server != self.server_id {
+        if skill.source != self.source() {
             return Err(RemoteSkillError::PermissionDenied(format!(
                 "skill '{}' belongs to another server '{}'",
                 skill.name, skill.source.server
             )));
+        }
+        if let Some(scope) = &self.resource_scope {
+            let digest = compute_bundle_digest(
+                &skill.name,
+                &skill.version,
+                &skill.digest,
+                &skill.permissions,
+                &skill.resources,
+            );
+            if self.scoped_digest(scope, &format!("skill://{}/SKILL.md", skill.name), &digest)
+                != skill.bundle_digest
+            {
+                return Err(RemoteSkillError::PermissionDenied(
+                    "bundle scope or contents changed".into(),
+                ));
+            }
         }
         let normalized = safe_remote_path(path)?;
         let resource = skill
@@ -345,12 +489,18 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
                 resource.path
             )
         });
+        if self.resource_scope.is_some() && uri != format!("skill://{}/{}", skill.name, normalized)
+        {
+            return Err(RemoteSkillError::ResourceRejected(
+                "resource URI no longer matches its approved path".into(),
+            ));
+        }
         let payload = self
             .transport
             .read_resource(&uri)
             .await
             .map_err(RemoteSkillError::Transport)?;
-        if payload.uri.trim() != uri {
+        if payload.uri != uri || (self.resource_scope.is_some() && payload.blob_base64.is_some()) {
             return Err(RemoteSkillError::ResourceRejected(format!(
                 "resource '{path}' payload URI '{}' does not match requested URI '{uri}'",
                 payload.uri
@@ -417,26 +567,15 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         skill: &RemoteSkill,
         approval: &SkillExecutionApproval,
     ) -> Result<RemoteSkill, RemoteSkillError> {
-        if skill.source.server != self.server_id {
-            return Err(RemoteSkillError::PermissionDenied(format!(
-                "skill '{}' belongs to another server '{}'",
-                skill.name, skill.source.server
-            )));
-        }
-        let current = self.get_skill(&skill.name).await?;
-        if current.version != skill.version
-            || current.digest != skill.digest
-            || current.bundle_digest != skill.bundle_digest
-            || current.permissions != skill.permissions
-        {
-            return Err(RemoteSkillError::PermissionDenied(
-                "remote skill content changed after approval; re-evaluate authorization"
-                    .to_string(),
-            ));
-        }
+        let current = self.get_pinned_skill(skill).await?;
         if approval.digest != current.digest || approval.digest != skill.digest {
             return Err(RemoteSkillError::PermissionDenied(
                 "approval digest does not match the current remote skill content".to_string(),
+            ));
+        }
+        if self.resource_scope.is_some() && approval.bundle_digest.is_none() {
+            return Err(RemoteSkillError::PermissionDenied(
+                "resource mode requires a scoped bundle digest".into(),
             ));
         }
         if let Some(expected) = &approval.bundle_digest {
@@ -682,6 +821,7 @@ pub fn verify_script_environment(
 /// feature (which enables the optional `lc-mcp` dependency).
 #[cfg(feature = "remote-skills")]
 pub struct StatelessMcpSkillTransport {
+    resource_contract: bool,
     client: lc_mcp::StatelessMcpClient,
     server_id: String,
 }
@@ -691,9 +831,21 @@ impl StatelessMcpSkillTransport {
     /// Wraps a stateless MCP client with a host-assigned server identity.
     pub fn new(client: lc_mcp::StatelessMcpClient, server_id: impl Into<String>) -> Self {
         Self {
+            resource_contract: false,
             client,
             server_id: server_id.into(),
         }
+    }
+
+    async fn read(&self, method: &str, params: Option<Value>) -> Result<Value, String> {
+        if self.resource_contract {
+            self.client
+                .read_skill_extension(method, params.unwrap_or_else(|| serde_json::json!({})))
+                .await
+        } else {
+            self.client.send(method, params).await
+        }
+        .map_err(|error| error.to_string())
     }
 
     /// Server identity recorded on loaded skills.
@@ -705,30 +857,31 @@ impl StatelessMcpSkillTransport {
 #[cfg(feature = "remote-skills")]
 #[async_trait]
 impl RemoteSkillTransport for StatelessMcpSkillTransport {
+    fn select_resource_contract(&mut self) {
+        self.resource_contract = true;
+    }
     async fn list_skills(&self) -> Result<Value, String> {
-        self.client
-            .send("skills/list", None)
-            .await
-            .map_err(|error| error.to_string())
+        self.read("skills/list", None).await
     }
-
     async fn get_skill(&self, name: &str) -> Result<Value, String> {
-        self.client
-            .send("skills/get", Some(serde_json::json!({ "name": name })))
-            .await
-            .map_err(|error| error.to_string())
+        let params = if self.resource_contract {
+            serde_json::json!({"uri":name})
+        } else {
+            serde_json::json!({"name":name})
+        };
+        self.read("skills/get", Some(params)).await
     }
-
     async fn read_resource(&self, uri: &str) -> Result<RemoteResourcePayload, String> {
         let result = self
-            .client
-            .send("resources/read", Some(serde_json::json!({ "uri": uri })))
-            .await
-            .map_err(|error| error.to_string())?;
+            .read("resources/read", Some(serde_json::json!({"uri":uri})))
+            .await?;
         let contents = result
             .get("contents")
             .and_then(Value::as_array)
             .ok_or_else(|| "resources/read response missing 'contents'".to_string())?;
+        if contents.len() != 1 {
+            return Err("expected one resource per URI".into());
+        }
         let first = contents
             .first()
             .ok_or_else(|| "resources/read returned no contents".to_string())?;
@@ -736,7 +889,7 @@ impl RemoteSkillTransport for StatelessMcpSkillTransport {
             uri: first
                 .get("uri")
                 .and_then(Value::as_str)
-                .unwrap_or(uri)
+                .ok_or_else(|| "missing resource URI".to_string())?
                 .to_string(),
             text: first
                 .get("text")
@@ -753,6 +906,71 @@ impl RemoteSkillTransport for StatelessMcpSkillTransport {
                 .map(str::to_string),
         })
     }
+}
+
+fn check_cache_metadata(raw: &Value) -> Result<(), RemoteSkillError> {
+    if json_size_exceeds(raw, MAX_REMOTE_SKILL_RESPONSE_BYTES) {
+        return Err(RemoteSkillError::TooLarge("skill metadata".into()));
+    }
+    if raw["resultType"] != "complete"
+        || !raw["ttlMs"].is_u64()
+        || !matches!(raw["cacheScope"].as_str(), Some("private" | "public"))
+    {
+        return Err(RemoteSkillError::Payload(
+            "invalid cache metadata or incomplete result".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_skill(entry: &Value) -> Result<Value, RemoteSkillError> {
+    let invalid = || RemoteSkillError::Payload("invalid or dynamic URI skill manifest".into());
+    let meta = &entry["frontmatter"];
+    let name = meta["name"]
+        .as_str()
+        .filter(|n| safe_skill_name(n))
+        .ok_or_else(invalid)?;
+    let prefix = format!("skill://{name}/");
+    if entry["uri"] != format!("{prefix}SKILL.md") || !meta["description"].is_string() {
+        return Err(invalid());
+    }
+    let files = entry["resources"].as_array().ok_or_else(invalid)?;
+    if files.len() > MAX_REMOTE_SKILL_RESOURCES + 1 {
+        return Err(invalid());
+    }
+    let mut body = None;
+    let mut extra = Vec::new();
+    for file in files {
+        let uri = file["uri"].as_str().ok_or_else(invalid)?;
+        let path = uri.strip_prefix(&prefix).ok_or_else(invalid)?;
+        if path.contains(['%', '?', '#', '\\']) || safe_remote_path(path)? != path {
+            return Err(invalid());
+        }
+        let digest = validate_digest(file["digest"].as_str().ok_or_else(invalid)?, path)?;
+        let size = file["size"]
+            .as_u64()
+            .filter(|n| *n <= MAX_REMOTE_SKILL_RESOURCE_BYTES as u64)
+            .ok_or_else(invalid)?;
+        if path == "SKILL.md" {
+            if body.replace((digest, size)).is_some() {
+                return Err(invalid());
+            }
+        } else {
+            extra.push(serde_json::json!({"path":path,"uri":uri,"digest":digest,"size":size}));
+        }
+    }
+    let (digest, size) = body.ok_or_else(invalid)?;
+    let version = match meta.get("version") {
+        Some(value) => value
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(invalid)?,
+        None => &digest,
+    };
+    Ok(
+        serde_json::json!({"name":name,"description":meta["description"],"version":version,
+        "digest":digest,"bodySize":size,"permissions":meta["permissions"],"resources":extra}),
+    )
 }
 
 fn json_size_exceeds(value: &Value, limit: usize) -> bool {
@@ -1232,6 +1450,82 @@ mod tests {
         );
         transport.add_skill(manifest, body);
         transport.add_resource("skill://reader/scripts/run.sh", script);
+    }
+
+    fn scoped(scope: &str, script: &str) -> RemoteSkillClient<FakeTransport> {
+        let t = FakeTransport::new();
+        let uri = "skill://reader/SKILL.md";
+        let script_uri = "skill://reader/scripts/run.sh";
+        let entry = serde_json::json!({"uri":uri,"frontmatter":{"name":"reader","description":"Read","permissions":{"scripts":true}},
+            "resources":[{"uri":uri,"digest":body_digest("body"),"size":4},{"uri":script_uri,"digest":body_digest(script),"size":script.len()}]});
+        let get = serde_json::json!({"skill":entry,"ttlMs":0,"cacheScope":"private","resultType":"complete"});
+        t.skills.lock().unwrap().insert(format!("body:{uri}"), get);
+        t.add_resource(uri, "body");
+        t.add_resource(script_uri, script);
+        RemoteSkillClient::new(t, "same-server")
+            .with_resource_contract(scope, SKILLS_OVER_MCP_DRAFT_VERSION)
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn uri_bundle_is_bound_to_scope_manifest_and_live_resource_bytes() {
+        let a = scoped("tenant-a", "echo 1");
+        let skill = a.get_skill("reader").await.unwrap();
+        let approval = SkillExecutionApproval {
+            digest: skill.digest.clone(),
+            bundle_digest: Some(skill.bundle_digest.clone()),
+            scripts_allowed: true,
+            network_allowed: false,
+            sandboxed: true,
+        };
+        a.authorize_execution(&skill, &approval).await.unwrap();
+        let saved: RemoteSkill =
+            serde_json::from_slice(&serde_json::to_vec(&skill).unwrap()).unwrap();
+        assert_eq!(
+            scoped("tenant-a", "echo 1")
+                .get_pinned_skill(&saved)
+                .await
+                .unwrap(),
+            saved
+        );
+        let b = scoped("tenant-b", "echo 1");
+        assert!(b.get_pinned_skill(&saved).await.is_err());
+        let other = b.get_skill("reader").await.unwrap();
+        assert_ne!(skill.bundle_digest, other.bundle_digest);
+        assert!(b.read_resource(&skill, "scripts/run.sh").await.is_err());
+        assert!(b.authorize_execution(&other, &approval).await.is_err());
+        let changed = scoped("tenant-a", "echo 2");
+        assert!(changed.get_pinned_skill(&saved).await.is_err());
+        assert!(changed
+            .authorize_execution(&skill, &approval)
+            .await
+            .is_err());
+        a.transport
+            .add_resource("skill://reader/scripts/run.sh", "echo 3");
+        assert!(a.get_skill("reader").await.is_err());
+        a.transport.add_resource("skill://reader/SKILL.md", "fake");
+        assert!(a.get_skill("reader").await.is_err());
+        assert!(a.with_resource_contract("tenant", "unrecognized").is_err());
+    }
+
+    #[tokio::test]
+    async fn uri_mode_rejects_dynamic_out_of_scope_and_missing_files() {
+        let client = scoped("tenant", "echo 1");
+        client
+            .transport
+            .resources
+            .lock()
+            .unwrap()
+            .remove("skill://reader/scripts/run.sh");
+        assert!(client.get_skill("reader").await.is_err());
+        let mut raw = client
+            .transport
+            .get_skill("skill://reader/SKILL.md")
+            .await
+            .unwrap();
+        raw["skill"]["resources"][1]["uri"] = "skill://reader/%2e%2e/run.sh".into();
+        assert!(normalize_skill(&raw["skill"]).is_err());
+        raw["skill"]["resources"] = "dynamic".into();
+        assert!(normalize_skill(&raw["skill"]).is_err());
     }
 
     #[tokio::test]

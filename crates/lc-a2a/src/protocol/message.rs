@@ -159,7 +159,7 @@ struct A2AMessageWire {
     #[serde(default)]
     content: String,
     #[serde(default)]
-    parts: Vec<A2APart>,
+    parts: Vec<Value>,
     #[serde(default, rename = "messageId")]
     message_id: Option<String>,
     #[serde(default, rename = "contextId")]
@@ -177,7 +177,18 @@ impl<'de> Deserialize<'de> for A2AMessage {
         let mut message = Self {
             role: wire.role,
             content: wire.content,
-            parts: wire.parts,
+            parts: wire
+                .parts
+                .into_iter()
+                .map(|mut part| {
+                    if part.get("kind").is_none() {
+                        let tag = super::part::untagged_content(&part)
+                            .map_err(serde::de::Error::custom)?;
+                        part["kind"] = Value::String(tag.into());
+                    }
+                    serde_json::from_value(part).map_err(serde::de::Error::custom)
+                })
+                .collect::<Result<Vec<_>, D::Error>>()?,
             message_id: wire.message_id,
             context_id: wire.context_id,
             task_id: wire.task_id,

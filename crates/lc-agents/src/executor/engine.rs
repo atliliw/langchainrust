@@ -871,6 +871,32 @@ impl AgentExecutor {
         self
     }
 
+    /// Forks an isolated executor with one additional dispatch check. Any
+    /// existing governor and configured constraints remain in force.
+    pub fn guarded_for_task(
+        &self,
+        guard: Arc<dyn ToolGovernor>,
+        constraint: Option<crate::executor::TaskConstraint>,
+    ) -> Result<Self, String> {
+        let mut scoped = self.clone_for_task();
+        scoped.tool_governor = Some(match scoped.tool_governor.take() {
+            Some(prior) => crate::governance::combine_tool_governors(prior, guard),
+            None => guard,
+        });
+        if let Some(constraint) = constraint {
+            if scoped
+                .task_constraints
+                .snapshot()
+                .iter()
+                .any(|c| c.key == constraint.key)
+            {
+                return Err("managed constraint key already in use".into());
+            }
+            scoped.task_constraints.update(constraint)?;
+        }
+        Ok(scoped)
+    }
+
     /// Sets the authenticated principal forwarded to the tool governor.
     pub fn with_governance_principal(mut self, principal: Principal) -> Self {
         self.governance_principal = Some(principal);

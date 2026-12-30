@@ -26,6 +26,7 @@
 
 pub mod adapter;
 pub mod adaptive_rag;
+pub mod adaptive_run;
 /// Approval gate (§4.2): asynchronous approval gate before tool execution.
 /// Implement [`ApprovalHandler`] and inject it via [`AgentExecutor::with_approval`];
 /// off by default.

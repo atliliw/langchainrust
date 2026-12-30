@@ -1,0 +1,19 @@
+[package]
+name = "managed-start"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+default = ["managed"]
+managed = ["lc-runtime/managed"]
+
+[dependencies]
+lc-runtime = { path = "../../crates/lc-runtime" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+tempfile = "3"

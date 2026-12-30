@@ -103,6 +103,80 @@ impl PlanExecuteAgent {
         self
     }
 
+    /// Execute a bounded chat step with durable admission, host verification
+    /// and local replanning. Supply one endpoint matching this agent's model.
+    /// No tool calls returned by the model are executed implicitly. Use
+    /// AdaptiveRun::chat directly when dispatching across multiple endpoints.
+    /// A dropped future leaves its lease and hold for explicit reconciliation.
+    pub async fn adaptive_step(
+        &self,
+        run: &crate::adaptive_run::AdaptiveRun,
+        revision: crate::adaptive_run::Revision,
+        mut call: crate::adaptive_run::Call,
+        authorize: impl FnOnce(&crate::adaptive_run::Route) -> bool,
+        verify: impl FnOnce(&lc_core::language_models::LLMResult) -> crate::adaptive_run::Assessment,
+    ) -> crate::adaptive_run::Result<Option<crate::adaptive_run::Decision>> {
+        use crate::adaptive_run::{Endpoints, Error};
+        let endpoint = self.llm.model_name().to_owned();
+        if call.models.len() != 1 || call.models[0].id != endpoint {
+            return Err(Error::NoModel);
+        }
+        let branch = run.claim_step(revision, &call.step)?;
+        call.branch = Some(branch.clone());
+        let endpoints = Endpoints::from([(endpoint, self.llm.clone())]);
+        let response = match run.chat(revision, &call, &endpoints, authorize).await {
+            Ok(response) => response,
+            Err(err) => {
+                run.release(&branch, matches!(err, Error::Unconfirmed))?;
+                return Err(err);
+            }
+        };
+        run.assess_owned(&branch, verify(&response), self.max_replans)
+    }
+
+    /// Drive the authorized adaptive plan through this agent's model.
+    /// Rebuild scoped inputs on each attempt, including after restart.
+    /// The host verifies access and classifies actual responses.
+    /// Call IDs must be unique across attempts. Tool proposals are never
+    /// executed without a separate host authorization boundary.
+    pub async fn run_adaptive(
+        &self,
+        run: &crate::adaptive_run::AdaptiveRun,
+        prepare: impl Fn(
+            &crate::adaptive_run::Branch,
+        ) -> crate::adaptive_run::Result<crate::adaptive_run::Call>,
+        authorize: impl Fn(&crate::adaptive_run::Branch, &crate::adaptive_run::Route) -> bool,
+        verify: impl Fn(
+            &crate::adaptive_run::Branch,
+            &lc_core::language_models::LLMResult,
+        ) -> crate::adaptive_run::Assessment,
+    ) -> crate::adaptive_run::Result<crate::adaptive_run::Pass> {
+        use crate::adaptive_run::{Endpoints, Error};
+        let endpoint = self.llm.model_name().to_owned();
+        let endpoints = Endpoints::from([(endpoint.clone(), self.llm.clone())]);
+        let (prepare, authorize, verify, endpoints, endpoint) =
+            (&prepare, &authorize, &verify, &endpoints, &endpoint);
+        run.drive_checked(self.max_replans, |branch| async move {
+            let mut call = prepare(&branch)?;
+            if call.step != branch.step.id
+                || call.models.len() != 1
+                || call.models[0].id != *endpoint
+            {
+                return Err(Error::Invalid(
+                    "step or endpoint does not match the claimed plan",
+                ));
+            }
+            call.branch = Some(branch.clone());
+            let result = run
+                .chat(branch.revision, &call, endpoints, |route| {
+                    authorize(&branch, route)
+                })
+                .await?;
+            Ok(verify(&branch, &result))
+        })
+        .await
+    }
+
     /// Custom factory for the per-step execution agent (P1-2).
     ///
     /// The `BaseAgent` returned by the factory is used for each `execute_step`

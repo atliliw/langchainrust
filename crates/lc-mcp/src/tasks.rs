@@ -105,6 +105,35 @@ pub struct UpdateTaskParams {
 }
 
 impl UpdateTaskParams {
+    /// Parse the keyed 2026-07-28 form-response contract. The provider receives
+    /// the entire action and content, including explicit decline/cancel.
+    pub(crate) fn from_keyed(params: &Value) -> Result<Self, MCPError> {
+        let bad = || MCPError::invalid_params("invalid keyed form response or taskId");
+        if params.get("id").is_some() {
+            return Err(bad());
+        }
+        let id = params["taskId"].as_str().ok_or_else(bad)?.to_owned();
+        let mut input_responses = Vec::new();
+        for (key, value) in params["inputResponses"].as_object().ok_or_else(bad)? {
+            match value["action"].as_str() {
+                Some("accept") if value["content"].is_object() => {}
+                Some("decline" | "cancel") if value.get("content").is_none() => {}
+                _ => return Err(bad()),
+            }
+            input_responses.push(TaskInputResponse {
+                request_id: key.clone(),
+                value: Some(value.clone()),
+                error: None,
+            });
+        }
+        let update = Self {
+            id,
+            input_responses,
+        };
+        update.validate()?;
+        Ok(update)
+    }
+
     /// Validates the basic wire shape before handing responses to a provider.
     ///
     /// Rejects an empty response list, an empty task/request id, a response
@@ -178,6 +207,9 @@ impl TaskCallResult {
     /// Parses either the new (`resultType` + `task.taskId` + string status) or
     /// legacy (`id` + nested `status.state`) shape.
     pub fn parse(value: &Value) -> Option<Self> {
+        if value["isError"] == true {
+            return None;
+        }
         if value.get("resultType").and_then(Value::as_str) == Some("task") {
             let task = value.get("task")?;
             let task_id = task.get("taskId").and_then(Value::as_str)?.to_string();
@@ -330,6 +362,53 @@ pub struct TaskResponse {
     pub extensions: Option<Value>,
 }
 
+impl TaskResponse {
+    /// Convert the provider snapshot to a 2026-07-28 task. The provider
+    /// supplies createdAt, optional ttlMs, pollIntervalMs and final result in
+    /// extensions. Do not fabricate timestamps or successful tool output.
+    pub fn to_task_snapshot(&self) -> Result<Value, MCPError> {
+        use serde_json::json;
+        let malformed = || MCPError::new(-32603, "incomplete task provider snapshot");
+        let ext = self.extensions.as_ref().ok_or_else(malformed)?;
+        let created = ext["createdAt"].as_str().ok_or_else(malformed)?;
+        let updated = self
+            .last_updated
+            .as_deref()
+            .or_else(|| ext["lastUpdatedAt"].as_str())
+            .ok_or_else(malformed)?;
+        let state = self.status.state;
+        let status = match state {
+            TaskState::Queued | TaskState::Running => "working",
+            other => other.wire_name(),
+        };
+        let mut out = json!({"resultType":"complete","taskId":self.id,"status":status,
+            "createdAt":created,"lastUpdatedAt":updated,"ttlMs":ext["ttlMs"]});
+        if let Some(ms) = ext.get("pollIntervalMs") {
+            out["pollIntervalMs"] = ms.as_u64().ok_or_else(malformed)?.into();
+        }
+        match state {
+            TaskState::InputRequired=>{
+                let mut inputs=serde_json::Map::new();
+                for question in &self.status.input_requests {
+                    if question.request_id.is_empty() || inputs.contains_key(&question.request_id){return Err(malformed())}
+                    let schema=question.schema.clone().unwrap_or_else(||json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}));
+                    inputs.insert(question.request_id.clone(),json!({"method":"elicitation/create","params":{
+                        "mode":"form","message":question.prompt,"requestedSchema":schema}}));
+                }
+                if inputs.is_empty(){return Err(malformed())}
+                out["inputRequests"]=Value::Object(inputs);
+            }
+            TaskState::Completed=>{
+                if !ext["result"].is_object(){return Err(malformed())}
+                out["result"]=ext["result"].clone();
+            }
+            TaskState::Failed=>out["error"]=ext.get("error").cloned().unwrap_or_else(||json!({"code":-32603,"message":self.status.reason.as_deref().unwrap_or("task failed")})),
+            _=>{}
+        }
+        Ok(out)
+    }
+}
+
 fn default_task_kind() -> String {
     "task".to_string()
 }
@@ -373,6 +452,25 @@ impl TaskCallContext {
 /// `method_not_found` (an honest boundary).
 #[async_trait]
 pub trait TaskProvider: Send + Sync {
+    /// Opt in an already registered tool to async creation when the client
+    /// advertises the Tasks extension. Synchronous dispatch remains the default.
+    fn accepts_tool(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Authorize, durably register and start a tool task. Implementations must
+    /// scope any client idempotency key by authenticated caller, tool and input.
+    /// An error never triggers a second, synchronous invocation.
+    async fn start_tool_with_context(
+        &self,
+        _name: &str,
+        _arguments: &Value,
+        _idempotency_key: Option<&str>,
+        _caller: &TaskCallContext,
+    ) -> Result<TaskResponse, MCPError> {
+        Err(MCPError::method_not_found())
+    }
+
     /// Whether this provider enforces the authenticated caller context carried
     /// by [`TaskCallContext`] (the `*_with_context` methods).
     ///
@@ -480,6 +578,19 @@ mod tests {
     }
 
     #[test]
+    fn task_keyed_response_requires_explicit_form_actions() {
+        let raw = serde_json::json!({"taskId":"a","inputResponses":{"z":{"action":"decline"},"b":{"action":"accept","content":{"x":2}}}});
+        let update = UpdateTaskParams::from_keyed(&raw).unwrap();
+        assert_eq!(update.input_responses.len(), 2);
+        let mut invalid = raw.clone();
+        invalid["inputResponses"]["z"] = true.into();
+        assert!(UpdateTaskParams::from_keyed(&invalid).is_err());
+        invalid = raw;
+        invalid["id"] = "other".into();
+        assert!(UpdateTaskParams::from_keyed(&invalid).is_err());
+    }
+
+    #[test]
     fn task_response_roundtrip() {
         let resp = TaskResponse {
             id: "t-1".to_string(),
@@ -501,6 +612,14 @@ mod tests {
             scheduled_for_time: None,
             extensions: None,
         };
+        let mut current = resp.clone();
+        current.extensions = Some(
+            serde_json::json!({"createdAt":"2026-01-01T00:00:00Z","lastUpdatedAt":"2026-01-01T00:01:00Z","pollIntervalMs":250}),
+        );
+        let snapshot = current.to_task_snapshot().unwrap();
+        assert_eq!(snapshot["taskId"], "t-1");
+        assert_eq!(snapshot["status"], "working");
+        assert_eq!(snapshot["pollIntervalMs"], 250);
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["type"], "task");
         assert_eq!(json["status"]["state"], "running");

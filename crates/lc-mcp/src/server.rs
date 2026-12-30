@@ -665,8 +665,11 @@ impl MCPServer {
                 }
             }
             "tools/call" => {
-                self.handle_tools_call(session.map(str::to_string), req)
-                    .await
+                self.handle_tools_call(
+                    TaskCallContext::new(principal.clone(), session.map(str::to_string)),
+                    req,
+                )
+                .await
             }
             // 0.27.0 #79 item ④ logging: with a sink, accepts the level and
             // remembers it as the emit threshold; without a sink,
@@ -1032,11 +1035,30 @@ impl MCPServer {
             return Self::error_response(req.id, error);
         }
         let params = req.params.clone().unwrap_or(Value::Null);
-        let id = match params.get("id").and_then(Value::as_str) {
+        let strict = params.get("taskId").is_some();
+        if strict && params.get("id").is_some() {
+            return Self::invalid_params_response(req.id, "use only taskId");
+        }
+        let id = match params[if strict { "taskId" } else { "id" }]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+        {
             Some(i) => i.to_string(),
             None => return Self::invalid_params_response(req.id, "missing id parameter"),
         };
         match provider.get_task_with_context(&id, caller).await {
+            Ok(result) if strict => {
+                if result.id != id {
+                    return Self::error_response(
+                        req.id,
+                        MCPError::new(-32603, "task provider id mismatch"),
+                    );
+                }
+                match result.to_task_snapshot() {
+                    Ok(value) => Self::ok_response(req.id, value),
+                    Err(e) => Self::error_response(req.id, e),
+                }
+            }
             Ok(result) => {
                 let result = serde_json::to_value(result).unwrap_or(Value::Null);
                 Self::ok_response(req.id, result)
@@ -1055,11 +1077,19 @@ impl MCPServer {
             return Self::error_response(req.id, error);
         }
         let params = req.params.clone().unwrap_or(Value::Null);
-        let id = match params.get("id").and_then(Value::as_str) {
+        let strict = params.get("taskId").is_some();
+        if strict && params.get("id").is_some() {
+            return Self::invalid_params_response(req.id, "use only taskId");
+        }
+        let id = match params[if strict { "taskId" } else { "id" }]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+        {
             Some(i) => i.to_string(),
             None => return Self::invalid_params_response(req.id, "missing id parameter"),
         };
         match provider.cancel_task_with_context(&id, caller).await {
+            Ok(_) if strict => Self::ok_response(req.id, json!({"resultType":"complete"})),
             Ok(cancelled) => {
                 let mut result = json!({ "cancelled": cancelled });
                 // 2026-07-28 clients may expect the cancelled task object; when
@@ -1087,13 +1117,21 @@ impl MCPServer {
             return Self::error_response(req.id, error);
         }
         let params = req.params.clone().unwrap_or(Value::Null);
-        let update: super::tasks::UpdateTaskParams = match serde_json::from_value(params) {
-            Ok(update) => update,
-            Err(error) => {
-                return Self::invalid_params_response(
-                    req.id,
-                    format!("invalid tasks/update params: {error}"),
-                )
+        let strict = params.get("taskId").is_some();
+        let update: super::tasks::UpdateTaskParams = if strict {
+            match super::tasks::UpdateTaskParams::from_keyed(&params) {
+                Ok(value) => value,
+                Err(e) => return Self::error_response(req.id, e),
+            }
+        } else {
+            match serde_json::from_value(params) {
+                Ok(update) => update,
+                Err(error) => {
+                    return Self::invalid_params_response(
+                        req.id,
+                        format!("invalid tasks/update params: {error}"),
+                    )
+                }
             }
         };
         if let Err(error) = update.validate() {
@@ -1103,6 +1141,7 @@ impl MCPServer {
             .update_task_input_with_context(&update.id, &update.input_responses, caller)
             .await
         {
+            Ok(_) if strict => Self::ok_response(req.id, json!({"resultType":"complete"})),
             Ok(result) => {
                 let value = serde_json::to_value(result).unwrap_or(Value::Null);
                 Self::ok_response(req.id, value)
@@ -1244,7 +1283,8 @@ impl MCPServer {
         Self::error_response(id, MCPError::invalid_params(msg))
     }
 
-    async fn handle_tools_call(&self, session: Option<String>, req: MCPRequest) -> MCPResponse {
+    async fn handle_tools_call(&self, caller: TaskCallContext, req: MCPRequest) -> MCPResponse {
+        let session = caller.session.clone();
         let params = req.params.clone().unwrap_or(Value::Null);
         let name = params.get("name").and_then(|v| v.as_str());
         let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
@@ -1275,6 +1315,52 @@ impl MCPServer {
                         .or_insert_with(|| Arc::new(Notify::new()))
                         .clone()
                 };
+                let async_capable = params["_meta"]["io.modelcontextprotocol/clientCapabilities"]
+                    ["extensions"]["io.modelcontextprotocol/tasks"]
+                    .is_object();
+                if let Some(provider) = self
+                    .tasks
+                    .as_deref()
+                    .filter(|p| async_capable && p.accepts_tool(name))
+                {
+                    let start = async {
+                        self.ensure_task_context_supported(provider, &caller)?;
+                        let key = params["_meta"]["idempotencyKey"].as_str();
+                        let task = provider
+                            .start_tool_with_context(name, &arguments, key, &caller)
+                            .await?;
+                        if task.id.trim().is_empty() {
+                            return Err(MCPError::new(
+                                -32603,
+                                "task provider returned no identifier",
+                            ));
+                        }
+                        let mut snapshot = task.to_task_snapshot()?;
+                        if let Some(fields) = snapshot.as_object_mut() {
+                            fields.remove("resultType");
+                        }
+                        Ok(json!({"resultType":"task","task":snapshot}))
+                    };
+                    let deadline = async {
+                        match self.tool_timeout {
+                            Some(timeout) => tokio::time::sleep(timeout).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    let result = tokio::select! {
+                        r=start=>r,
+                        _=notify.notified()=>Err(MCPError::new(-32603,"task creation interrupted; verify outcome")),
+                        _=deadline=>Err(MCPError::new(-32603,"task creation timed out; verify outcome")),
+                    };
+                    self.cancellations
+                        .lock()
+                        .await
+                        .remove(&(session, req.id.clone()));
+                    return match result {
+                        Ok(value) => Self::ok_response(req.id, value),
+                        Err(error) => Self::error_response(req.id, error),
+                    };
+                }
                 let input_str = serde_json::to_string(&arguments).unwrap_or_else(|_| "null".into());
                 let mut run = Box::pin(t.run(input_str));
                 let mut cancelled = Box::pin(notify.notified());
@@ -2222,6 +2308,78 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn task_creation_requires_both_capability_and_registered_tool_opt_in() {
+        struct AsyncEcho;
+        #[async_trait::async_trait]
+        impl TaskProvider for AsyncEcho {
+            fn accepts_tool(&self, name: &str) -> bool {
+                name == "echo"
+            }
+            async fn start_tool_with_context(
+                &self,
+                name: &str,
+                args: &Value,
+                key: Option<&str>,
+                _: &TaskCallContext,
+            ) -> Result<TaskResponse, MCPError> {
+                assert_eq!(name, "echo");
+                assert_eq!(args["text"], "queued");
+                if key != Some("test-key") {
+                    return Err(MCPError::invalid_params("missing idempotency key"));
+                }
+                self.get_task("t-1").await
+            }
+            async fn get_task(&self, id: &str) -> Result<TaskResponse, MCPError> {
+                let mut result = MockTasks.get_task(id).await?;
+                result.status.state = TaskState::Running;
+                result.extensions = Some(
+                    json!({"createdAt":"2026-01-01T00:00:00Z","lastUpdatedAt":"2026-01-01T00:00:00Z","ttlMs":60000}),
+                );
+                Ok(result)
+            }
+        }
+        let server = server_with_echo().with_task_provider(Arc::new(AsyncEcho));
+        let mut params = json!({"name":"echo","arguments":{"text":"queued"}});
+        let call = |p: Value| MCPRequest::new(1, "tools/call", Some(p));
+        let sync = server
+            .handle_request(call(params.clone()))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(sync["resultType"], "complete");
+        params["_meta"] = json!({"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}});
+        assert!(server.handle_request(call(params.clone())).await.is_error());
+        params["_meta"]["idempotencyKey"] = "test-key".into();
+        let async_result = server
+            .handle_request(call(params.clone()))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(async_result["resultType"], "task");
+        assert_eq!(async_result["task"]["taskId"], "t-1");
+        assert_eq!(async_result["task"]["status"], "working");
+        assert!(async_result["task"].get("resultType").is_none());
+        let status = server
+            .handle_request(MCPRequest::new(
+                2,
+                "tasks/get",
+                Some(json!({"taskId":"t-1"})),
+            ))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(status["taskId"], "t-1");
+        let denied = server
+            .handle_request_with_context(
+                None,
+                Some(lc_core::Principal::new("org", "alice")),
+                call(params),
+            )
+            .await;
+        assert!(denied.is_error());
+        assert_eq!(denied.error.unwrap().code, 403);
+    }
     struct MockTasks;
     #[async_trait::async_trait]
     impl TaskProvider for MockTasks {
