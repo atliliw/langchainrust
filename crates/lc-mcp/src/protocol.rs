@@ -72,6 +72,17 @@ pub fn cacheable_result(mut result: Value) -> Value {
     result
 }
 
+// The legacy wire format predates result discriminators and cache hints.
+pub(crate) fn restrict_result_to_wire_version(result: &mut Value, version: &str) {
+    if version != MCP_VERSION_STATELESS {
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("resultType");
+            fields.remove("ttlMs");
+            fields.remove("cacheScope");
+        }
+    }
+}
+
 /// JSON-RPC error code for authorization failures on the stateless track
 /// (maps to HTTP 401 at the transport boundary).
 pub const MCP_ERROR_UNAUTHORIZED: i32 = -32001;

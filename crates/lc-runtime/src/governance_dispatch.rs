@@ -265,6 +265,21 @@ impl<R: CredentialResolver + 'static> ToolCredentialProvider for CredentialBroke
 /// Resolves the authenticated principal for a run id (per-run multi-tenant use).
 pub type PrincipalResolver = Arc<dyn Fn(&str) -> Option<Principal> + Send + Sync>;
 
+/// Authoritative, side-effect-free check of ownership, run revision and current
+/// tool permission. It must be safe to call twice with the same request. Use
+/// durable state for a shared worker deployment. Errors must be treated as a
+/// temporary failure to verify permission.
+#[async_trait]
+pub trait DispatchAuthority: Send + Sync {
+    /// Returns whether the final request still belongs to a current permitted
+    /// attempt. The principal was resolved by the runtime governor.
+    async fn is_current(
+        &self,
+        request: &ToolGovernanceRequest,
+        principal: Option<&Principal>,
+    ) -> Result<bool, String>;
+}
+
 /// Explicit host opt-in that constructs and attaches the tool governor.
 ///
 /// The existing [`lc_agents::ApprovalHandler`] still collects human decisions;
@@ -384,7 +399,26 @@ impl GovernedExecutorConfig {
 
     /// Builds the governor.
     pub fn governor(&self) -> Arc<dyn ToolGovernor> {
+        self.build_governor(None)
+    }
+
+    /// Builds a governor that verifies live authority before broker/approval
+    /// access and immediately before releasing the final dispatch decision.
+    /// Already-issued remote actions still require connector-side conditions
+    /// and an operation receipt.
+    pub fn governor_with_authority(
+        &self,
+        authority: Arc<dyn DispatchAuthority>,
+    ) -> Arc<dyn ToolGovernor> {
+        self.build_governor(Some(authority))
+    }
+
+    fn build_governor(
+        &self,
+        authority: Option<Arc<dyn DispatchAuthority>>,
+    ) -> Arc<dyn ToolGovernor> {
         Arc::new(RuntimeToolGovernor {
+            authority,
             policy: self.policy.clone(),
             approvals: self.approvals.clone(),
             binding_resolver: self.binding_resolver.clone(),
@@ -400,7 +434,28 @@ impl GovernedExecutorConfig {
 
     /// Attaches the governor (and principal) to an executor.
     pub fn attach(&self, executor: AgentExecutor) -> AgentExecutor {
-        let executor = executor.with_tool_governor(self.governor());
+        self.attach_governor(executor, self.governor())
+    }
+
+    /// Attaches a governor with live dispatch-authority checks.
+    pub fn attach_with_authority(
+        &self,
+        executor: AgentExecutor,
+        authority: Arc<dyn DispatchAuthority>,
+    ) -> Result<AgentExecutor, String> {
+        let executor = executor.guarded_for_task(self.governor_with_authority(authority), None)?;
+        Ok(match &self.principal {
+            Some(principal) => executor.with_governance_principal(principal.clone()),
+            None => executor,
+        })
+    }
+
+    fn attach_governor(
+        &self,
+        executor: AgentExecutor,
+        governor: Arc<dyn ToolGovernor>,
+    ) -> AgentExecutor {
+        let executor = executor.with_tool_governor(governor);
         match &self.principal {
             Some(principal) => executor.with_governance_principal(principal.clone()),
             None => executor,
@@ -427,6 +482,7 @@ impl GovernedExecutorConfig {
 /// Adapter implementing `lc-agents`'s [`ToolGovernor`] over runtime
 /// governance primitives.
 pub struct RuntimeToolGovernor {
+    authority: Option<Arc<dyn DispatchAuthority>>,
     binding_resolver: Option<Arc<dyn ApprovalBindingResolver>>,
     policy: Option<ExecutionPolicy>,
     approvals: Option<Arc<dyn ApprovalStore>>,
@@ -440,6 +496,19 @@ pub struct RuntimeToolGovernor {
 }
 
 impl RuntimeToolGovernor {
+    async fn check_authority(
+        &self,
+        request: &ToolGovernanceRequest,
+        principal: Option<&Principal>,
+    ) -> Option<ToolGovernanceDecision> {
+        let authority = self.authority.as_ref()?;
+        match authority.is_current(request, principal).await {
+            Ok(true) => None,
+            Ok(false) => Some(deny("dispatch authority was withdrawn")),
+            Err(_) => Some(pause("dispatch authority is unavailable")),
+        }
+    }
+
     fn resolve_principal(&self, request: &ToolGovernanceRequest) -> Option<Principal> {
         // When a per-run resolver is configured it is authoritative: a `None`
         // result fails closed instead of falling back to a static principal
@@ -635,6 +704,10 @@ impl ToolGovernor for RuntimeToolGovernor {
             format!("{base}:i{}:a{}", request.iteration, request.action_index)
         };
 
+        if let Some(decision) = self.check_authority(request, principal.as_ref()).await {
+            return Ok(decision);
+        }
+
         // 2. Credential availability runs BEFORE approval consumption so a
         //    missing/failed credential resolver pauses without consuming the
         //    approval. Resolvers should be cheap/idempotent; a denied approval
@@ -692,12 +765,12 @@ impl ToolGovernor for RuntimeToolGovernor {
                     // connectors resolve their own credential for the send.
                     drop(resolved);
                 }
-                Err(CredentialError::Expired(reason) | CredentialError::Rejected(reason)) => {
-                    return Ok(deny(format!("tool credential rejected: {reason}")));
+                Err(CredentialError::Expired(_) | CredentialError::Rejected(_)) => {
+                    return Ok(deny("tool credential rejected"));
                 }
-                Err(CredentialError::Resolver(reason)) => {
+                Err(CredentialError::Resolver(_)) => {
                     return Ok(pause(format!(
-                        "tool credential resolver failed for '{}': {reason}",
+                        "tool credential resolver failed for '{}'",
                         request.tool
                     )));
                 }
@@ -833,6 +906,17 @@ impl ToolGovernor for RuntimeToolGovernor {
             }
         }
 
+        if self.resolve_principal(request) != principal {
+            return Ok(pause("authenticated principal changed before dispatch"));
+        }
+        if let Some(decision) = self.check_authority(request, principal.as_ref()).await {
+            return Ok(decision);
+        }
+        // The authority lookup can block on another service. Ownership in
+        // the configured principal resolver remains authoritative afterward.
+        if self.resolve_principal(request) != principal {
+            return Ok(pause("authenticated principal changed before dispatch"));
+        }
         Ok(ToolGovernanceDecision::Allow)
     }
 }
@@ -954,6 +1038,116 @@ mod tests {
             .await
             .unwrap();
         store
+    }
+
+    struct WithdrawBeforeDispatch(AtomicUsize);
+
+    #[async_trait]
+    impl DispatchAuthority for WithdrawBeforeDispatch {
+        async fn is_current(
+            &self,
+            request: &ToolGovernanceRequest,
+            principal: Option<&Principal>,
+        ) -> Result<bool, String> {
+            assert_eq!(request.tool, "write");
+            assert_eq!(
+                principal.map(|principal| principal.tenant_id.as_str()),
+                Some("tenant")
+            );
+            Ok(self.0.fetch_add(1, Ordering::SeqCst) == 0)
+        }
+    }
+
+    #[tokio::test]
+    async fn live_authority_revoked_between_checks_blocks_tool_dispatch() {
+        for streaming in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let authority = Arc::new(WithdrawBeforeDispatch(AtomicUsize::new(0)));
+            let config = GovernedExecutorConfig::new()
+                .with_policy(allowed_policy())
+                .with_principal(Principal::new("tenant", "user"))
+                .with_rule("write", ToolGovernanceRule::new(GovernedToolClass::General));
+            let base = AgentExecutor::new(
+                Arc::new(OneToolAgent),
+                vec![Arc::new(CountingTool {
+                    calls: calls.clone(),
+                })],
+            );
+            let agent = config
+                .attach_with_authority(base, authority.clone())
+                .unwrap();
+            if streaming {
+                use futures_util::StreamExt;
+                let mut stream = agent.stream("do it".to_owned());
+                while stream.next().await.is_some() {}
+            } else {
+                let _ = agent.invoke("do it".to_owned()).await;
+            }
+            assert_eq!(authority.0.load(Ordering::SeqCst), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    struct PrincipalChangesDuringLookup {
+        checks: AtomicUsize,
+        current: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl DispatchAuthority for PrincipalChangesDuringLookup {
+        async fn is_current(
+            &self,
+            _: &ToolGovernanceRequest,
+            _: Option<&Principal>,
+        ) -> Result<bool, String> {
+            if self.checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.current.store(1, Ordering::SeqCst);
+            }
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn principal_change_during_final_authority_lookup_blocks_dispatch() {
+        for streaming in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let principal_epoch = Arc::new(AtomicUsize::new(0));
+            let captured = principal_epoch.clone();
+            let mut config = GovernedExecutorConfig::new()
+                .with_policy(allowed_policy())
+                .with_rule("write", ToolGovernanceRule::new(GovernedToolClass::General));
+            config.principal_resolver = Some(Arc::new(move |_| {
+                let tenant = if captured.load(Ordering::SeqCst) == 0 {
+                    "before"
+                } else {
+                    "after"
+                };
+                Some(Principal::new(tenant, "user"))
+            }));
+            let authority = Arc::new(PrincipalChangesDuringLookup {
+                checks: AtomicUsize::new(0),
+                current: principal_epoch.clone(),
+            });
+            let base = AgentExecutor::new(
+                Arc::new(OneToolAgent),
+                vec![Arc::new(CountingTool {
+                    calls: calls.clone(),
+                })],
+            );
+            let agent = config
+                .attach_with_authority(base, authority.clone())
+                .unwrap();
+            if streaming {
+                use futures_util::StreamExt;
+                let mut stream = agent.stream("do it".to_owned());
+                while stream.next().await.is_some() {}
+            } else {
+                let _ = agent.invoke("do it".to_owned()).await;
+            }
+            assert_eq!(authority.checks.load(Ordering::SeqCst), 2);
+            assert_eq!(principal_epoch.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

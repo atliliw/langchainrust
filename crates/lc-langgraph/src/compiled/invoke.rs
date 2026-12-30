@@ -167,6 +167,32 @@ impl<S: StateSchema> CompiledGraph<S> {
                     })
                 }
             }
+            Err(GraphError::DynamicInterrupt { node, mut payload }) => {
+                // A subgraph carries its own exact checkpoint. Save the enclosing
+                // node's pre-interrupt state in this graph's namespace as well.
+                if payload
+                    .get(crate::subgraph::SUBGRAPH_TERRITORY_KEY)
+                    .is_some()
+                {
+                    if let (Some(cp), Some(fields)) = (&self.checkpointer, payload.as_object_mut())
+                    {
+                        let enclosing = cp
+                            .lock()
+                            .await
+                            .save(state, recursion_count.saturating_sub(1))
+                            .await?;
+                        fields.insert(
+                            crate::subgraph::SUBGRAPH_PARENT_CHECKPOINT_KEY.into(),
+                            enclosing.into(),
+                        );
+                        fields.insert(
+                            crate::subgraph::SUBGRAPH_PARENT_NODE_KEY.into(),
+                            current_node.into(),
+                        );
+                    }
+                }
+                Err(GraphError::DynamicInterrupt { node, payload })
+            }
             other => other,
         };
 

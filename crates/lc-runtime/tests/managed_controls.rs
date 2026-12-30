@@ -492,3 +492,83 @@ async fn cancellation_during_step_skips_verifier() {
     work.await.unwrap().unwrap();
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn revising_parallel_work_rejects_old_branch_dispatch_and_publishes_the_new_goal() {
+    struct Parallel(Arc<Notify>, Arc<Notify>);
+    #[async_trait]
+    impl ManagedTask for Parallel {
+        async fn step(&self, step: Step) -> Result<Next, String> {
+            if step.version == 0 {
+                let a = step.clone();
+                let b = step.clone();
+                let primary = async {
+                    self.0.notify_one();
+                    a.wait_until_invalidated().await?;
+                    assert!(a.reserve("late-primary", &json!({})).await.is_err());
+                    Ok::<_, String>(())
+                };
+                let sibling = async {
+                    self.1.notify_one();
+                    b.wait_until_invalidated().await?;
+                    assert!(b.reserve("late-sibling", &json!({})).await.is_err());
+                    Ok::<_, String>(())
+                };
+                tokio::try_join!(primary, sibling)?;
+                return Ok(Next::Done("obsolete".into()));
+            }
+            assert_eq!(step.instructions, ["new goal"]);
+            Ok(Next::Done("new goal applied".into()))
+        }
+    }
+    use lc_agents::durable::RunEventKind;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let left = Arc::new(Notify::new());
+    let right = Arc::new(Notify::new());
+    let task = || Parallel(left.clone(), right.clone());
+    let worker = open(dir.path().join("parallel.db"), task()).unwrap();
+    let controller = open(dir.path().join("parallel.db"), task()).unwrap();
+    controller
+        .submit_with_id("job".into(), "initial".into())
+        .await
+        .unwrap();
+    let active = tokio::spawn(async move { worker.process_one().await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(left.notified(), right.notified());
+    })
+    .await
+    .unwrap();
+    let receipt = controller
+        .command(
+            "job",
+            None,
+            Command {
+                id: "edit".into(),
+                expected: 0,
+                action: Action::Revise {
+                    text: "new goal".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.version, 1);
+    tokio::time::timeout(Duration::from_secs(10), active)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    controller.process_one().await.unwrap();
+    let outcomes: Vec<_> = controller
+        .events("job")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            RunEventKind::RunFinished { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes, ["new goal applied"]);
+}

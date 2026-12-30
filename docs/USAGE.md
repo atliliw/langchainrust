@@ -7448,6 +7448,22 @@ langchainrust = { version = "0.37", features = ["catalog-pricing"] }
 
 ## 0.38.0 持续执行与动态决策
 
+使用 GET /v1/runs 分页查询授权范围内的任务，可选 all、pending、active 和 finished。响应有 next_cursor 时，将其中的 started_at_ms 与 run_id 分别作为 after_started_at_ms 和 after_run_id。每页按当前运行状态筛选。
+
+使用 GET /v1/runs/{id}/events/stream?snapshot=true 获取初始快照。旧游标已不可用时，服务发送新快照。重连可用 Last-Event-ID。format=ag_ui 可投影已记录的生命周期、状态快照和自定义工具、审批、控制事件。控制命令仍通过运行控制端点提交，accepted 表示已落盘，observed 表示 worker 已应用对应版本。
+
+使用 GET /v1/runs/{id}/diagnostics 获取仅含元数据的时间线，可用于离线对照。返回事件类别和时间，省略已记录的提示、回复、工具参数和产物引用。运行 ID 仍保留。
+
+托管任务可等待 Step::wait_until_invalidated，在控制修订或租约失效后停止接收旧生成的输出。已发出的外部操作仍需核实。工作进程在提交结果时仍会检查修订版本。
+
+可选 managed-agent 功能提供统一的类型化 Agent 定义。托管 SQLite 支持版本绑定和固定间隔调度。本地 Docker 隔离需要可信 daemon 和预载的固定镜像。
+
+托管 SQLite 支持一次性、固定间隔和每日 IANA 时区计划。用 RunService::put_iana_daily_schedule 按当地时间调度。春季跳过不存在的时刻，秋季重复时刻只提交较早的一次。可选 managed-postgres 特性通过独立的、需要身份认证的 managed::postgres::router 提供 PostgreSQL 托管运行。
+
+Docker 工作区支持按版本保存普通文件快照、恢复到新工作区，并按基线在独立工作区生成三方合并结果。启用 artifacts 特性，并通过 RunService::with_workspace_artifacts 接入 WorkspaceArtifactStore，即可在 GET /v1/runs/{id}/artifacts/{version} 提供经过授权的下载。
+
+在 2026-07-28 MCP Tasks 线协议中，创建响应使用顶层任务字段，按任务派发的请求在 Mcp-Name 中携带任务 ID。可选官方 SDK 测试覆盖工作进程重开后继续处理待输入问题。examples/managed_acp 提供托管运行的 ACP v1 会话创建、提示、取消和权限请求适配示例。
+
 托管队列自行接管过期租约。recover_unfinished 不会从普通日志重建托管任务。修改目标会结束旧定时或事件等待，保留检查点和人工暂停；未回答的问题仍需处理。
 
 单条命令和等待对象序列化后分别最多 64 KiB 和 1 MiB。合并状态上限为 2 MiB，提交时预留 4 KiB 用于状态转换。等待无效时，有未决操作的任务先进入核实流程。通过 evidence_report_as 和 trace_as 可在重启后按权限读取已提交的验收报告与等待轨迹。最终报告不可覆盖。

@@ -30,6 +30,14 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
+#[path = "execution_env_docker.rs"]
+mod docker;
+pub use docker::{DockerExecutionEnvironment, WorkspaceArtifact, WorkspaceSnapshot};
+
+#[path = "workspace_artifacts.rs"]
+mod artifacts;
+pub use artifacts::{SavedWorkspaceArtifact, WorkspaceArtifactStore};
+
 const MAX_MANIFEST_FILES: usize = 10_000;
 const MAX_MANIFEST_FILE_BYTES: u64 = 16 * 1024 * 1024;
 

@@ -1987,6 +1987,10 @@ impl HttpMcpTaskClient {
             request = request.header("Mcp-Name", "mcp");
         } else if method == "tools/call" {
             request = request.header("Mcp-Name", self.create_tool.as_deref().unwrap_or("mcp"));
+        } else if let Some(binding) = binding {
+            // The Tasks extension requires Mcp-Name to mirror params.taskId
+            // for every task-addressed method on the modern HTTP wire.
+            request = request.header("Mcp-Name", binding.remote_id());
         }
         if let Some(token) = &self.bearer_token {
             request = request.bearer_auth(token);
@@ -2514,15 +2518,25 @@ impl McpTaskClient for HttpMcpTaskClient {
                 error: Some("synchronous tool returned isError=true".into()),
             });
         }
-        // 2026-07-28: resultType + task.taskId + string status.
+        // The 2026-07-28 extension puts the task fields at the top level.
+        // Retain the former nested response for deployed preview peers. Two
+        // task representations in one result are ambiguous and fail closed.
         if result.get("resultType").and_then(Value::as_str) == Some("task") {
-            let task = result
-                .get("task")
-                .ok_or_else(|| "task result is missing `task`".to_string())?;
+            let task = match result.get("task") {
+                Some(nested)
+                    if nested.is_object()
+                        && result.get("taskId").is_none()
+                        && result.get("status").is_none() =>
+                {
+                    nested
+                }
+                Some(_) => return Err("ambiguous task result".into()),
+                None => &result,
+            };
             task.get("taskId")
                 .and_then(Value::as_str)
                 .filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| "task result is missing `task.taskId`".to_string())?;
+                .ok_or_else(|| "task result is missing taskId".to_string())?;
             task.get("status")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "task result is missing string status".to_string())?;

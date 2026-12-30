@@ -8,11 +8,18 @@ repository = "https://github.com/atliliw/langchainrust"
 rust-version.workspace = true
 
 [features]
-managed = ["lc-agents/sqlite-store", "dep:rusqlite", "dep:hmac"]
+managed = ["lc-agents/sqlite-store", "dep:rusqlite", "dep:hmac", "dep:jiff"]
+managed-postgres = ["managed", "dep:sqlx"]
+managed-postgres-tls = ["managed-postgres", "sqlx/tls-rustls"]
+
+artifacts = ["dep:lc-tools"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
+lc-tools = { path = "../lc-tools", version = "0.38.0", default-features = false, optional = true }
 rusqlite = { version = "0.31", optional = true, features = ["bundled"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"], optional = true }
 hmac = { version = "0.12", optional = true }
 lc-agents = { path = "../lc-agents", version = "0.38.0", default-features = false, features = ["openai-server"] }
 lc-core = { path = "../lc-core", version = "0.38.0" }
@@ -52,3 +59,11 @@ required-features = ["managed"]
 [[example]]
 name = "managed_capacity"
 required-features = ["managed"]
+
+[[example]]
+name = "managed_http_demo"
+required-features = ["managed"]
+
+[[example]]
+name = "postgres_managed_demo"
+required-features = ["managed-postgres"]

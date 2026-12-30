@@ -30,6 +30,8 @@ pub mod experience_index;
 pub mod file_memory;
 /// 0.37.0: layered memory, citations and offline consolidation.
 pub mod layered;
+/// Persistent, scope-bound offline memory consolidation.
+pub mod layered_file;
 pub mod persistent;
 pub mod semantic;
 pub mod summary;

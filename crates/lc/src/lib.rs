@@ -76,6 +76,26 @@ pub mod tools;
 
 /// Agent implementations: FunctionCallingAgent, ReActAgent.
 pub mod agents;
+/// Unified agent entry point for direct, streaming, and managed calls.
+pub mod application;
+/// Bind A2A child creation to a managed operation receipt.
+#[cfg(all(feature = "managed-agent", feature = "a2a"))]
+pub mod managed_a2a;
+/// Authorize managed workers against one shared adaptive model budget.
+#[cfg(feature = "managed-agent")]
+pub mod managed_budget;
+/// Submit a local child run using a fenced managed operation receipt.
+#[cfg(feature = "managed-agent")]
+pub mod managed_child;
+/// Compare paired, authorized managed-run diagnostics offline.
+#[cfg(feature = "managed-agent")]
+pub mod managed_experiment;
+/// Resume checkpointed graphs through managed human input.
+#[cfg(all(feature = "managed-agent", feature = "graph"))]
+pub mod managed_graph;
+/// Bind managed agent runs to authorized event sessions.
+#[cfg(feature = "managed-agent")]
+pub mod managed_session;
 
 /// Memory management: Buffer, Window, Summary, SummaryBuffer.
 pub mod memory;

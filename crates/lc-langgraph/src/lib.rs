@@ -115,7 +115,7 @@ pub use state::{
 };
 pub use subgraph::{
     SubgraphBuilder, SubgraphNode, SUBGRAPH_CHECKPOINT_KEY, SUBGRAPH_INTERRUPT_NODE_KEY,
-    SUBGRAPH_TERRITORY_KEY,
+    SUBGRAPH_PARENT_CHECKPOINT_KEY, SUBGRAPH_PARENT_NODE_KEY, SUBGRAPH_TERRITORY_KEY,
 };
 
 #[cfg(feature = "mongodb-persistence")]

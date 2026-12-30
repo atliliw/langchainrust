@@ -52,6 +52,7 @@ const MAX_SESSIONS: usize = 1024;
 struct Session {
     /// Set once the client sends `notifications/initialized`.
     initialized: bool,
+    protocol_version: String,
     born: Instant,
     /// Principal that created this session (when authentication is enabled).
     /// Requests carrying the same session id with a different principal are
@@ -264,30 +265,29 @@ async fn handle_connection(
             let envelope = envelope_with_id(&id_value, &response);
             return write_envelope(sock, 400, sse_only, None, &envelope).await;
         }
-        let session_id = match insert_session(state, request_principal.clone()) {
+        // The response format is selected by initialize, rather than by
+        // request headers that can vary as a client reconnects.
+        let negotiated = response
+            .result
+            .as_ref()
+            .and_then(|r| r.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .unwrap_or(crate::MCP_VERSION);
+        let session_id = match insert_session(state, request_principal.clone(), negotiated) {
             Ok(id) => id,
-            // P0-6 (H7): session table at capacity — fail closed instead of
-            // letting an initialize flood grow memory unboundedly.
             Err(()) => {
                 return write_plain(sock, 503, "Service Unavailable", &[], b"too many sessions")
                     .await
             }
         };
-        // Echo the version the server actually negotiated so the header tracks
-        // the wire track (B8): stateful → MCP_VERSION, stateless → STATELESS.
-        let negotiated = response
-            .result
-            .as_ref()
-            .and_then(|r| r.get("protocolVersion"))
-            .and_then(Value::as_str);
-        let envelope = envelope_with_id(&id_value, &response);
+        let envelope = versioned_envelope(&id_value, &response, negotiated);
         return write_envelope(
             sock,
             200,
             sse_only,
             Some(SessionHeaders {
                 session_id: &session_id,
-                protocol_version: negotiated,
+                protocol_version: Some(negotiated),
             }),
             &envelope,
         )
@@ -299,17 +299,16 @@ async fn handle_connection(
         Ok(id) => id,
         Err(status) => return write_plain(sock, status.0, status.1, &[], b"").await,
     };
-    let initialized = {
+    let protocol_version = {
         let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions
             .get(&session_id)
-            .map(|s| s.initialized)
-            .unwrap_or(false)
-        // guard dropped here — never across an await
+            .filter(|session| session.initialized)
+            .map(|session| session.protocol_version.clone())
     };
-    if !initialized {
+    let Some(protocol_version) = protocol_version else {
         return write_plain(sock, 400, "Bad Request", &[], b"session not initialized").await;
-    }
+    };
 
     let (id_value, typed_request) = match coerce_request(message) {
         Ok(pair) => pair,
@@ -322,7 +321,7 @@ async fn handle_connection(
         .server
         .handle_request_with_context(Some(&session_id), request_principal, typed_request)
         .await;
-    let envelope = envelope_with_id(&id_value, &response);
+    let envelope = versioned_envelope(&id_value, &response, &protocol_version);
     write_envelope(
         sock,
         200,
@@ -427,6 +426,7 @@ fn require_session(
 fn insert_session(
     state: &Arc<StreamableState>,
     principal: Option<lc_core::Principal>,
+    protocol_version: &str,
 ) -> Result<String, ()> {
     let mut sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
     // Opportunistic TTL sweep (age bound).
@@ -458,6 +458,7 @@ fn insert_session(
         id.clone(),
         Session {
             initialized: false,
+            protocol_version: protocol_version.to_string(),
             born: now,
             principal,
         },
@@ -523,6 +524,14 @@ fn envelope_with_id(id_value: &Value, response: &MCPResponse) -> Value {
         envelope["error"] = serde_json::to_value(error).unwrap_or(Value::Null);
     } else {
         envelope["result"] = response.result.clone().unwrap_or(Value::Null);
+    }
+    envelope
+}
+
+fn versioned_envelope(id: &Value, response: &MCPResponse, version: &str) -> Value {
+    let mut envelope = envelope_with_id(id, response);
+    if let Some(result) = envelope.get_mut("result") {
+        crate::protocol::restrict_result_to_wire_version(result, version);
     }
     envelope
 }
@@ -730,13 +739,13 @@ mod tests {
         });
         for _ in 0..MAX_SESSIONS {
             assert!(
-                insert_session(&state, None).is_ok(),
+                insert_session(&state, None, crate::MCP_VERSION).is_ok(),
                 "room must exist for each session up to the ceiling"
             );
         }
         assert_eq!(state.sessions.lock().unwrap().len(), MAX_SESSIONS);
         assert!(
-            insert_session(&state, None).is_err(),
+            insert_session(&state, None, crate::MCP_VERSION).is_err(),
             "a session past the ceiling must be rejected"
         );
         // Rejecting must not have evicted any existing session.
@@ -756,8 +765,8 @@ mod tests {
             server,
             sessions: Mutex::new(HashMap::new()),
         });
-        let sess_a = insert_session(&state, None).expect("session a");
-        let sess_b = insert_session(&state, None).expect("session b");
+        let sess_a = insert_session(&state, None, crate::MCP_VERSION).expect("session a");
+        let sess_b = insert_session(&state, None, crate::MCP_VERSION).expect("session b");
         subs.subscribe("file:///a.txt", &sess_a).unwrap();
         subs.subscribe("file:///a.txt", &sess_b).unwrap();
         assert!(subs.is_subscribed("file:///a.txt", &sess_a));
@@ -769,7 +778,8 @@ mod tests {
                 s.born = Instant::now() - SESSION_TTL - Duration::from_secs(1);
             }
         }
-        let _sess_c = insert_session(&state, None).expect("session c triggers the sweep");
+        let _sess_c =
+            insert_session(&state, None, crate::MCP_VERSION).expect("session c triggers the sweep");
 
         // The swept session's subscription is gone; the live one's remains.
         assert!(
@@ -846,6 +856,30 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&buf).to_string()
+    }
+
+    #[test]
+    fn stateful_ping_and_list_omit_stateless_discriminator_and_cache_fields() {
+        let id = json!("ordinary-id");
+        for result in [
+            json!({"resultType":"complete"}),
+            json!({"resultType":"complete","ttlMs":3000,"cacheScope":"public","tools":[]}),
+        ] {
+            let response = MCPResponse {
+                jsonrpc: "2.0".into(),
+                id: None,
+                result: Some(result.clone()),
+                error: None,
+            };
+            let stateful = versioned_envelope(&id, &response, crate::MCP_VERSION);
+            let stateless = versioned_envelope(&id, &response, crate::MCP_VERSION_STATELESS);
+            assert_eq!(stateful["id"], id);
+            assert!(stateful["result"].get("resultType").is_none());
+            assert!(stateful["result"].get("ttlMs").is_none());
+            assert!(stateful["result"].get("cacheScope").is_none());
+            assert_eq!(stateful["result"].get("tools"), result.get("tools"));
+            assert_eq!(stateless["result"], result);
+        }
     }
 
     /// B8: the `MCP-Protocol-Version` header echoes the negotiated protocol

@@ -180,6 +180,7 @@ pub fn project(events: &[SessionEvent]) -> Result<ProjectedSession, SessionError
                     events: vec![e.clone()],
                 });
             }
+            EventPayload::Metadata { key, .. } if key == super::store::MANAGED_TURN_MARKER => {}
             EventPayload::Metadata { .. } => {
                 // Metadata is bookkeeping, not conversation content.
                 current_turn!(turn_index).events.push(e.clone());

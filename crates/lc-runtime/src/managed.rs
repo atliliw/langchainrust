@@ -16,6 +16,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod client_view;
+mod definition_migration;
+mod inbox_page;
+#[cfg(feature = "managed-postgres")]
+pub mod postgres;
+mod schedules;
+pub use schedules::{DailyRecurrence, MissedRuns, Schedule, ScheduleSpec};
+
 type Db<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn now() -> u64 {
     SystemTime::now()
@@ -163,9 +171,41 @@ pub struct Step {
     pub answer_key: Option<String>,
     /// Deadline reached. Verify before deciding whether to continue.
     pub expired: bool,
-    store: Store,
+    store: StepStore,
     fence: u64,
+    binding: StepBinding,
 }
+// An application can adjust its step input, but not the authority carried by a
+// dispatch token. Fence numbers are per run, so they are not sufficient alone.
+#[derive(Clone)]
+struct StepBinding {
+    run: String,
+    tenant: Option<String>,
+    revision: u64,
+    generation: u64,
+    journal_seq: u64,
+}
+
+#[derive(Clone)]
+enum StepStore {
+    Sqlite(Store),
+    #[cfg(feature = "managed-postgres")]
+    Postgres(postgres::PgStore),
+}
+
+impl StepStore {
+    async fn tx<T: Send + 'static>(
+        &self,
+        request: impl FnOnce(&Connection) -> Db<T> + Send + 'static,
+    ) -> Result<T, String> {
+        match self {
+            Self::Sqlite(store) => store.tx(request).await,
+            #[cfg(feature = "managed-postgres")]
+            Self::Postgres(_) => Err("managed operation lacks a PostgreSQL implementation".into()),
+        }
+    }
+}
+
 /// Durable result of reserving an external operation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Permit {
@@ -268,6 +308,9 @@ pub struct View {
     /// A signal or answer is latched while the worker is on hold.
     #[serde(default)]
     pub input_ready: bool,
+    /// A managed question still requires a user response.
+    #[serde(default)]
+    pub awaiting_answer: bool,
     /// An attempted completion was blocked by unresolved external effects.
     #[serde(default)]
     pub verifying: bool,
@@ -294,6 +337,7 @@ pub(crate) struct Store(
     Arc<dyn ManagedTask>,
     Arc<std::sync::RwLock<Arc<lc_agents::durable::DurablePolicy>>>,
     Arc<crate::metrics::Metrics>,
+    Option<String>,
 );
 impl Store {
     pub(crate) fn set_policy(&self, policy: Arc<lc_agents::durable::DurablePolicy>) {
@@ -384,6 +428,30 @@ fn event(db: &Connection, id: &str, kind: Event) -> Db<()> {
     db.execute("INSERT INTO run_events(run_id,seq,at_ms,root_run_id,parent_run_id,data) VALUES(?,?,?,?,?,?)",params![id,seq,e.at_ms,e.root_run_id,e.parent_run_id,serde_json::to_string(&e)?])?;
     Ok(())
 }
+fn admit_queue(
+    db: &Connection,
+    id: &str,
+    input: &str,
+    context: Option<&str>,
+    version: Option<&str>,
+    at: u64,
+) -> Db<()> {
+    event(
+        db,
+        id,
+        Event::Custom {
+            name: "managed_admitted".into(),
+            payload: serde_json::json!({"definition_version": version}),
+        },
+    )?;
+    db.execute(
+        "INSERT INTO managed_run_queue(run_id,input,enqueued_at_ms,status,context,definition_version)
+         VALUES(?1,?2,?3,'queued',?4,?5)",
+        params![id, input, at, context, version],
+    )?;
+    Ok(())
+}
+
 fn transition(db: &Connection, id: &str, to: &str) -> Db<()> {
     db.execute(
         "UPDATE managed_run_queue SET status=?1,worker=NULL,expires_at_ms=NULL,
@@ -521,23 +589,88 @@ impl Store {
         .map_err(|e| e.to_string())
     }
 
-    pub(crate) async fn wake(&self) -> Result<bool, String> {
-        self.tx(|db|{
+    pub(crate) async fn wake(&self, multi_tenant: bool) -> Result<bool, String> {
+        let version = self.4.clone();
+        self.tx(move |db|{
+            let at = now();
             let mut q=db.prepare("SELECT run FROM managed_state WHERE due<=? ORDER BY due,run LIMIT 64")?;
-            let ids=q.query_map([now()],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+            let ids=q.query_map([at],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
             for id in ids{
                 let mut s=state(db,&id)?;
                 check(db,&id,&mut s)?;
                 save(db,&id,&s)?;
             }
             db.execute("DELETE FROM managed_inbox WHERE rowid IN (SELECT rowid FROM managed_inbox WHERE expires<=? LIMIT 128)",[now()])?;
+            schedules::admit(db, version.as_deref(), multi_tenant, at)?;
             Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM managed_cancel WHERE due<=?)",
-                [now()],
+                "SELECT EXISTS(SELECT 1 FROM managed_cancel c JOIN managed_run_queue q ON q.run_id=c.run
+                  WHERE c.due<=?1 AND q.definition_version IS ?2)",
+                params![at, version],
                 |row| row.get(0),
             )?)
         }).await
     }
+    /// Admit queue and ownership records in the same database transaction.
+    pub(crate) async fn enqueue_owned(
+        &self,
+        id: String,
+        input: String,
+        context: Option<String>,
+        owner: Option<lc_core::RunOwnership>,
+    ) -> Result<(), RunError> {
+        use crate::identity::{
+            ownership_from_events, ownership_payload, RUN_OWNERSHIP_ABORTED_EVENT,
+            RUN_OWNERSHIP_EVENT,
+        };
+        if !lc_agents::durable::is_valid_run_id(&id) {
+            return Err(RunError::Scheduler(format!("invalid run id: {id:?}")));
+        }
+        if owner
+            .as_ref()
+            .is_some_and(|o| o.tenant_id.trim().is_empty() || o.owner.trim().is_empty())
+        {
+            return Err(RunError::Configuration(
+                "tenant_id and owner must not be empty".into(),
+            ));
+        }
+        let version = self.4.clone();
+        self.tx(move |db| {
+            let mut query = db.prepare("SELECT data FROM run_events WHERE run_id=? ORDER BY seq")?;
+            let events = query
+                .query_map([&id], |row| row.get::<_, String>(0))?
+                .map(|row| -> Db<_> { Ok(serde_json::from_str::<RunEvent>(&row?)?) })
+                .collect::<Db<Vec<_>>>()?;
+            let existing = ownership_from_events(&events);
+            let already_queued: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_run_queue WHERE run_id=?)",
+                [&id], |row| row.get(0),
+            )?;
+            let stateful = events.iter().any(|e| !matches!(
+                &e.event,
+                Event::Custom {name, ..} if name == RUN_OWNERSHIP_EVENT || name == RUN_OWNERSHIP_ABORTED_EVENT)
+            );
+            if existing.as_ref().is_some_and(|e| Some(e) != owner.as_ref()) {
+                return Ok(Err(RunError::Forbidden(format!("run '{id}' is owned by another principal"))));
+            }
+            if existing.is_none() && owner.is_some() && (already_queued || stateful) {
+                return Ok(Err(RunError::Forbidden(format!("run '{id}' has no persisted owner (legacy)"))));
+            }
+            // A journal added by a legacy writer does not grant execution
+            // authority inside a managed database, even with an explicit ID.
+            if already_queued || stateful {
+                return Ok(Err(RunError::Duplicate(id)));
+            }
+            if let (Some(owner), None) = (owner, existing) {
+                event(db, &id, Event::Custom {
+                    name: RUN_OWNERSHIP_EVENT.into(),
+                    payload: ownership_payload(&owner),
+                })?;
+            }
+            admit_queue(db, &id, &input, context.as_deref(), version.as_deref(), now())?;
+            Ok(Ok(()))
+        }).await.map_err(RunError::Scheduler)?
+    }
+
     pub(crate) async fn control(&self, id: &str, action: Action) -> Result<(), String> {
         let id = id.to_owned();
         self.tx(move |db| {
@@ -797,12 +930,14 @@ impl RunService {
 impl Store {
     pub(crate) async fn reconcile_one(&self) -> Result<bool, RunError> {
         let store = self;
+        let version = store.4.clone();
         let item = store
-            .tx(|db| {
+            .tx(move |db| {
                 let row: Option<(String, u32)> = db
                     .query_row(
-                        "SELECT run,attempt FROM managed_cancel WHERE due<=? ORDER BY due LIMIT 1",
-                        [now()],
+                        "SELECT c.run,c.attempt FROM managed_cancel c JOIN managed_run_queue q ON q.run_id=c.run
+                         WHERE c.due<=?1 AND q.definition_version IS ?2 ORDER BY c.due,c.run LIMIT 1",
+                        params![now(), version],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
@@ -928,16 +1063,32 @@ impl RunService {
         command: Command,
     ) -> Result<Receipt, RunError> {
         self.authorize_run(id, who).await?;
-        self.managed_store()?
-            .1
-            .validate_action(&command.action)
-            .map_err(RunError::Configuration)?;
         if command.id.starts_with("internal-") {
             return Err(RunError::Configuration("reserved command id".into()));
         }
+        let store = self.managed_store()?;
+        let run_id = id.to_owned();
+        let version = store
+            .tx(move |db| read_definition_version(db, &run_id))
+            .await
+            .map_err(RunError::Scheduler)?;
+        if version != store.4 {
+            return Err(RunError::Configuration(
+                "control must reach a worker configured for the run definition".into(),
+            ));
+        }
+        store
+            .1
+            .validate_action(&command.action)
+            .map_err(RunError::Configuration)?;
         let id = id.to_owned();
-        self.managed_store()?
-            .tx(move |db| apply(db, &id, command))
+        store
+            .tx(move |db| {
+                if read_definition_version(db, &id)? != version {
+                    return Err("run definition changed during control admission".into());
+                }
+                apply(db, &id, command)
+            })
             .await
             .map_err(RunError::Scheduler)
     }
@@ -1046,6 +1197,13 @@ fn read_view(db: &Connection, id: String) -> Db<View> {
         verifying: s.verifying,
         unresolved_operations: unresolved(db, &id)?,
         input_ready: s.waiting && (s.signalled || s.answer.is_some()),
+        awaiting_answer: status == "paused"
+            && s.answer.is_none()
+            && wait.as_ref().is_some_and(|w| {
+                w.due.is_none()
+                    && w.source.is_none()
+                    && w.deadline.is_none_or(|deadline| deadline > now())
+            }),
         remote_cancel,
         version: s.version,
         applied: s.applied,
@@ -1235,6 +1393,22 @@ pub struct Hint {
     pub at_ms: u64,
 }
 impl Step {
+    fn binding_intact(&self) -> bool {
+        self.binding.run == self.run_id
+            && self.binding.tenant == self.tenant
+            && self.binding.revision == self.version
+            && self.binding.generation == self.generation
+            && self.binding.journal_seq == self.journal_seq
+    }
+
+    fn check_binding(&self) -> Result<(), String> {
+        if self.binding_intact() {
+            Ok(())
+        } else {
+            Err("managed step authority cannot be reassigned".into())
+        }
+    }
+
     /// Attach a provider receipt to this continuation, in host minor units.
     pub async fn record_model_cost(&self, cost: u64) -> Result<(), String> {
         self.account(WaitEvent::Model(cost)).await
@@ -1254,6 +1428,14 @@ impl Step {
         .await
     }
     async fn account(&self, entry: WaitEvent) -> Result<(), String> {
+        self.check_binding()?;
+        #[cfg(feature = "managed-postgres")]
+        if let StepStore::Postgres(store) = &self.store {
+            return store
+                .account(&self.run_id, self.fence, self.version, entry, false)
+                .await
+                .map_err(|e| e.to_string());
+        }
         let (id, fence) = (self.run_id.clone(), self.fence);
         self.store
             .tx(move |db| {
@@ -1269,6 +1451,20 @@ impl Step {
     }
     /// Record a read-only reconciliation attempt before contacting the peer.
     pub async fn record_poll(&self) -> Result<(), String> {
+        self.check_binding()?;
+        #[cfg(feature = "managed-postgres")]
+        if let StepStore::Postgres(store) = &self.store {
+            return store
+                .account(
+                    &self.run_id,
+                    self.fence,
+                    self.version,
+                    WaitEvent::Poll,
+                    true,
+                )
+                .await
+                .map_err(|e| e.to_string());
+        }
         let (id, version, fence) = (self.run_id.clone(), self.version, self.fence);
         self.store
             .tx(move |db| {
@@ -1284,20 +1480,61 @@ impl Step {
     }
     /// Recheck control revision and ownership before any new dispatch.
     pub async fn current(&self) -> Result<bool, String> {
+        if !self.binding_intact() {
+            return Ok(false);
+        }
+        #[cfg(feature = "managed-postgres")]
+        if let StepStore::Postgres(store) = &self.store {
+            return store
+                .current_for_dispatch(&self.run_id, self.fence, self.version, true)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let path = match &self.store {
+            StepStore::Sqlite(store) => store.0.clone(),
+            #[cfg(feature = "managed-postgres")]
+            StepStore::Postgres(_) => unreachable!("handled above"),
+        };
         let (id, fence, version) = (self.run_id.clone(), self.fence, self.version);
-        self.store
-            .tx(move |db| {
-                let s = state(db, &id)?;
-                Ok(!s.held
-                    && !past_deadline(&s)
-                    && s.version == version
-                    && owned(db, &id, fence).is_ok())
-            })
-            .await
+        tokio::task::spawn_blocking(move || -> Db<bool> {
+            let mut db =
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            let tx = db.transaction()?;
+            let s = state(&tx, &id)?;
+            let leased: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_run_queue
+                 WHERE run_id=?1 AND fence=?2 AND status='leased' AND expires_at_ms>?3)",
+                params![id, fence, now()],
+                |row| row.get(0),
+            )?;
+            Ok(leased && !s.held && !past_deadline(&s) && s.version == version)
+        })
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())
     }
+    /// Wait until this dispatch is no longer allowed to produce results.
+    ///
+    /// This follows the durable control state across workers. A caller can
+    /// race it against a model stream or use it to trigger connector-specific
+    /// cancellation. Dropping this future has no effect on the run. Stopping
+    /// local consumption cannot retract an operation already sent externally.
+    pub async fn wait_until_invalidated(&self) -> Result<(), String> {
+        let mut ticks = tokio::time::interval(Duration::from_millis(50));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if !self.current().await? {
+                return Ok(());
+            }
+        }
+    }
+
     /// Reserve a logical operation *after* host approval and budget checks.
     /// The host must enforce the same resource version at the destination.
     pub async fn reserve(&self, key: &str, parameters: &Value) -> Result<Permit, String> {
+        self.check_binding()?;
         if !valid(key) {
             return Err("invalid operation".into());
         }
@@ -1308,6 +1545,13 @@ impl Step {
             key.to_owned(),
         );
         let hash = format!("{:x}", Sha256::digest(parameters.to_string().as_bytes()));
+        #[cfg(feature = "managed-postgres")]
+        if let StepStore::Postgres(store) = &self.store {
+            return store
+                .reserve(&id, fence, version, &key, &hash)
+                .await
+                .map_err(|e| e.to_string());
+        }
         self.store
             .tx(move |db| {
                 owned(db, &id, fence)?;
@@ -1342,6 +1586,14 @@ impl Step {
     }
     /// Return the logical keys that still need independent verification.
     pub async fn unresolved_operations(&self) -> Result<Vec<String>, String> {
+        self.check_binding()?;
+        #[cfg(feature = "managed-postgres")]
+        if let StepStore::Postgres(store) = &self.store {
+            return store
+                .unresolved_for_step(&self.run_id, self.fence)
+                .await
+                .map_err(|e| e.to_string());
+        }
         let (id, fence) = (self.run_id.clone(), self.fence);
         self.store
             .tx(move |db| {
@@ -1352,6 +1604,14 @@ impl Step {
     }
     /// Record a verified remote receipt; reusing the key cannot send twice.
     pub async fn confirm(&self, key: &str, receipt: Value) -> Result<(), String> {
+        self.check_binding()?;
+        #[cfg(feature = "managed-postgres")]
+        if let StepStore::Postgres(store) = &self.store {
+            return store
+                .confirm_for_step(&self.run_id, self.fence, key, receipt)
+                .await
+                .map_err(|e| e.to_string());
+        }
         let (id, key, fence) = (self.run_id.clone(), key.to_owned(), self.fence);
         self.store
             .tx(move |db| {
@@ -1516,6 +1776,13 @@ impl RunRunner for Runner {
                 Ok(Some((
                     continuation,
                     Step {
+                        binding: StepBinding {
+                            run: run.clone(),
+                            tenant: tenant.clone(),
+                            revision: s.version,
+                            generation: s.dispatched,
+                            journal_seq,
+                        },
                         recovered: None,
                         recovery_floor,
                         journal_seq,
@@ -1529,7 +1796,7 @@ impl RunRunner for Runner {
                         answer: s.answer,
                         answer_key: s.answer_key,
                         expired: s.expired,
-                        store,
+                        store: StepStore::Sqlite(store),
                         fence,
                     },
                 )))
@@ -1730,6 +1997,62 @@ fn finish_error(db: &Connection, id: &str, error: String) -> Db<RunOutcome> {
     transition(db, id, "completed")?;
     Ok(RunOutcome::Failed { error })
 }
+fn read_definition_version(db: &Connection, id: &str) -> Db<Option<String>> {
+    Ok(db.query_row(
+        "SELECT definition_version FROM managed_run_queue WHERE run_id=?",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+impl RunService {
+    /// Returns the definition a managed run was admitted under.
+    pub async fn run_definition_version(
+        &self,
+        id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Option<String>, RunError> {
+        self.authorize_run(id, principal).await?;
+        let id = id.to_owned();
+        self.managed_store()?
+            .tx(move |db| read_definition_version(db, &id))
+            .await
+            .map_err(RunError::Scheduler)
+    }
+}
+
+/// Open a worker for an immutable managed definition version.
+/// Use a dedicated versioned database. Keep old workers available until runs
+/// admitted under those definitions finish.
+pub fn open_versioned<T: ManagedTask>(
+    path: impl AsRef<Path>,
+    task: T,
+    family: &str,
+    version: &str,
+    capacity: usize,
+) -> Result<RunService, String> {
+    if !valid(family) || !valid(version) {
+        return Err("invalid managed definition family or version".into());
+    }
+    open_persistent(path, task, capacity, Some((family, version)), false)
+}
+
+/// Explicitly register an existing unversioned database as the initial
+/// version of a definition family. Stop old workers and back up the file
+/// before calling this method. The task must use the existing dispatch contract.
+pub fn adopt_unversioned<T: ManagedTask>(
+    path: impl AsRef<Path>,
+    task: T,
+    family: &str,
+    version: &str,
+    capacity: usize,
+) -> Result<RunService, String> {
+    if !valid(family) || !valid(version) {
+        return Err("invalid managed definition family or version".into());
+    }
+    open_persistent(path, task, capacity, Some((family, version)), true)
+}
+
 /// Open a persistent managed service. Use a dedicated local file, not an
 /// in-memory SQLite URL. All processes must use this same managed mode.
 pub fn open<T: ManagedTask>(path: impl AsRef<Path>, task: T) -> Result<RunService, String> {
@@ -1742,6 +2065,16 @@ pub fn open_with_capacity<T: ManagedTask>(
     path: impl AsRef<Path>,
     task: T,
     capacity: usize,
+) -> Result<RunService, String> {
+    open_persistent(path, task, capacity, None, false)
+}
+
+fn open_persistent<T: ManagedTask>(
+    path: impl AsRef<Path>,
+    task: T,
+    capacity: usize,
+    definition: Option<(&str, &str)>,
+    adopt_legacy: bool,
 ) -> Result<RunService, String> {
     if capacity == 0 || capacity > 1_000_000 {
         return Err("queue.capacity: expected 1..=1000000".into());
@@ -1761,12 +2094,29 @@ pub fn open_with_capacity<T: ManagedTask>(
     SqliteRunScheduler::new(path).map_err(|e| format!("storage.queue: {e}"))?;
     let scheduler =
         SqliteRunScheduler::new_managed(path).map_err(|e| format!("storage.queue: {e}"))?;
-    initialize(path, &identity, capacity).map_err(|e| format!("storage.managed: {e}"))?;
+    let definition_version = definition.map(|(_, version)| version.to_owned());
+    let scheduler = if let Some((family, version)) = definition {
+        let shared = format!("managed-definition-family#{:x}", Sha256::digest(family));
+        initialize(
+            path,
+            &shared,
+            capacity,
+            Some((version, &identity)),
+            adopt_legacy,
+        )
+        .map_err(|e| format!("storage.managed: {e}"))?;
+        scheduler.for_definition_version(version.to_owned())
+    } else {
+        initialize(path, &identity, capacity, None, false)
+            .map_err(|e| format!("storage.managed: {e}"))?;
+        scheduler
+    };
     let store = Store(
         path.to_owned(),
         Arc::new(task),
         Default::default(),
         Default::default(),
+        definition_version,
     );
     let runner = Runner {
         store: store.clone(),
@@ -1776,7 +2126,13 @@ pub fn open_with_capacity<T: ManagedTask>(
     service.managed = Some(store);
     Ok(service)
 }
-fn initialize(path: &Path, task_name: &str, capacity: usize) -> Db<()> {
+fn initialize(
+    path: &Path,
+    task_name: &str,
+    capacity: usize,
+    definition: Option<(&str, &str)>,
+    adopt_legacy: bool,
+) -> Db<()> {
     let mut db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1799,12 +2155,31 @@ fn initialize(path: &Path, task_name: &str, capacity: usize) -> Db<()> {
         "INSERT OR IGNORE INTO managed_task VALUES(1,?)",
         [task_name],
     )?;
-    if tx.query_row("SELECT name FROM managed_task WHERE slot=1", [], |r| {
-        r.get::<_, String>(0)
-    })? != task_name
+    let persisted_task: String =
+        tx.query_row("SELECT name FROM managed_task WHERE slot=1", [], |r| {
+            r.get(0)
+        })?;
+    let adopted_version = if persisted_task == task_name {
+        None
+    } else if let Some((version, _)) =
+        definition.filter(|(_, legacy)| adopt_legacy && *legacy == persisted_task)
     {
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_run_queue WHERE status='leased' AND expires_at_ms > ?)
+              OR EXISTS(SELECT 1 FROM run_queue WHERE status='leased' AND expires_at_ms > ?)",
+            params![now(), now()],
+            |row| row.get(0),
+        )?;
+        if busy {
+            return Err(
+                "stop old workers and wait for active leases before adopting a definition".into(),
+            );
+        }
+        tx.execute("UPDATE managed_task SET name=? WHERE slot=1", [task_name])?;
+        Some(version)
+    } else {
         return Err("task type or dispatch contract differs from the configured worker".into());
-    }
+    };
     if !configured {
         tx.execute_batch(
             "CREATE TABLE managed_schema(version INTEGER PRIMARY KEY);
@@ -1917,6 +2292,60 @@ fn initialize(path: &Path, task_name: &str, capacity: usize) -> Db<()> {
     {
         return Err("queue.capacity: workers must agree on admission limit".into());
     }
+    let has_definitions: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('managed_run_queue')
+         WHERE name='definition_version')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_definitions {
+        tx.execute(
+            "ALTER TABLE managed_run_queue ADD COLUMN definition_version TEXT",
+            [],
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS managed_definitions(
+        version TEXT PRIMARY KEY, identity TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS managed_queue_definition
+        ON managed_run_queue(definition_version,status,enqueued_at_ms);",
+    )?;
+    if let Some((version, identity)) = definition {
+        tx.execute(
+            "INSERT INTO managed_definitions VALUES(?1,?2) ON CONFLICT(version) DO NOTHING",
+            params![version, identity],
+        )?;
+        let persisted: String = tx.query_row(
+            "SELECT identity FROM managed_definitions WHERE version=?",
+            [version],
+            |r| r.get(0),
+        )?;
+        if persisted != identity {
+            return Err(
+                "definition version already registered with a different dispatch contract".into(),
+            );
+        }
+    }
+    schedules::initialize(&tx)?;
+    inbox_page::initialize(&tx)?;
+    if let Some(version) = adopted_version {
+        tx.execute(
+            "UPDATE managed_run_queue SET definition_version=? WHERE definition_version IS NULL",
+            [version],
+        )?;
+        tx.execute(
+            "UPDATE managed_schedules SET definition_version=? WHERE definition_version IS NULL",
+            [version],
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS managed_definition_admission
+        BEFORE INSERT ON managed_run_queue
+        WHEN ((SELECT name FROM managed_task WHERE slot=1) LIKE 'managed-definition-family#%'
+          AND (NEW.definition_version IS NULL OR NOT EXISTS(
+            SELECT 1 FROM managed_definitions WHERE version=NEW.definition_version)))
+        BEGIN SELECT RAISE(ABORT, 'registered definition version required'); END;",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1951,7 +2380,8 @@ impl Step {
         read: impl FnMut(&crate::progress::ArtifactRef) -> Option<Vec<u8>>,
         redact: impl FnMut(&str) -> String,
     ) -> Result<crate::quality::RecoveredContext, crate::quality::RecoveryError> {
-        if input.run_id != self.run_id
+        if !self.binding_intact()
+            || input.run_id != self.run_id
             || input.revision != self.version
             || input.journal_seq != self.journal_seq
         {
@@ -1981,6 +2411,7 @@ impl Step {
         step: &str,
         tokens: u64,
     ) -> Result<Option<lc_agents::adaptive_run::ContextItem>, String> {
+        self.check_binding()?;
         if tenant.trim().is_empty()
             || step.trim().is_empty()
             || tokens == 0
@@ -2037,7 +2468,20 @@ impl Step {
         use futures_util::StreamExt;
         let scoped = self.scoped(agent).await?;
         let mut events = scoped.stream(self.model_input());
-        while let Some(item) = events.next().await {
+        let invalidated = self.wait_until_invalidated();
+        tokio::pin!(invalidated);
+        loop {
+            let item = tokio::select! {
+                biased;
+                changed = &mut invalidated => {
+                    changed?;
+                    return Err("superseded output".into());
+                }
+                item = events.next() => item,
+            };
+            let Some(item) = item else {
+                return Err("stream ended without final answer".into());
+            };
             let e = item.map_err(|e| e.to_string())?;
             if !self.current().await? {
                 return Err("superseded output".into());
@@ -2049,7 +2493,6 @@ impl Step {
                 _ => {}
             }
         }
-        Err("stream ended without final answer".into())
     }
     async fn scoped(&self, agent: &AgentExecutor) -> Result<AgentExecutor, String> {
         if !self.current().await? {
@@ -2517,8 +2960,16 @@ mod integration {
                 .unwrap();
             let response=crate::runs::router(r.clone()).oneshot(Request::post("/v1/runs/edit/control").header("Content-Type","application/json").body(Body::from(r#"{"id":"rev","expected":0,"action":{"type":"revise","text":"revised"}}"#)).unwrap()).await.unwrap();
             assert_eq!(response.status(), 200);
-            go.notify_one();
-            handle.await.unwrap().unwrap();
+            // Keep the stale provider silent: the streaming worker must
+            // return promptly without waiting for an obsolete upstream event.
+            if !streaming {
+                go.notify_one();
+            }
+            tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("superseded worker did not stop")
+                .unwrap()
+                .unwrap();
             tokio::time::timeout(Duration::from_secs(15), r.process_one())
                 .await
                 .unwrap()
@@ -2530,6 +2981,14 @@ mod integration {
                     .any(|e| matches!(&e.event,Event::RunFinished{output,..} if output=="ok")),
                 "{events:?}"
             );
+            let outputs: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.event {
+                    Event::RunFinished { output, .. } => Some(output.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(outputs, ["ok"]);
             assert_eq!(r.managed_view("edit", None).await.unwrap().applied, 1);
         }
     }
@@ -2562,7 +3021,7 @@ mod limits {
             DROP VIEW managed_ready;
             DROP TABLE managed_lanes;
             DROP TABLE managed_turns;
-            INSERT INTO run_queue SELECT * FROM managed_run_queue;
+            INSERT INTO run_queue SELECT run_id,input,agent,enqueued_at_ms,status,worker,expires_at_ms,fence,context FROM managed_run_queue;
             DROP TABLE managed_run_queue;
             UPDATE managed_schema SET version=1;
             COMMIT;",

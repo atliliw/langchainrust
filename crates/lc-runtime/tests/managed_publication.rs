@@ -95,6 +95,12 @@ async fn recovery_never_adopts_an_unmanaged_journal_append_after_open() {
     assert!(service.process_one().await.unwrap().is_none());
     assert_eq!(service.events("orphan").await.unwrap().len(), 1);
     let good = service.submit("valid".into()).await.unwrap();
+    let page = service
+        .inbox_as(None, lc_runtime::runs::InboxFilter::All, None, 20)
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].cursor.run_id, good);
     assert_eq!(service.process_one().await.unwrap(), Some(good));
 }
 
@@ -272,4 +278,111 @@ async fn already_ready_timer_cannot_expire_revised_goal() {
             .conclusion,
         EvidenceConclusion::Verified
     );
+}
+
+#[tokio::test]
+async fn http_client_reconnects_to_an_applied_control_and_committed_report() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use lc_runtime::runs::{router, RunService};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    async fn request(
+        service: Arc<RunService>,
+        method: &str,
+        path: &str,
+        json: Option<serde_json::Value>,
+    ) -> String {
+        let body = json.map_or_else(Body::empty, |value| Body::from(value.to_string()));
+        let response = router(service)
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", "Bearer test-hub")
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            status == StatusCode::OK
+                || status == StatusCode::ACCEPTED
+                || status == StatusCode::CREATED,
+            "{status} {body}"
+        );
+        body
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client.sqlite");
+    let owner = lc_core::Principal::new("demo", "hub");
+    let connect = || {
+        Arc::new(
+            open(&path, Review)
+                .unwrap()
+                .with_multi_tenant(true)
+                .with_principal("test-hub", owner.clone()),
+        )
+    };
+    let api = connect();
+    request(
+        api.clone(),
+        "POST",
+        "/v1/runs",
+        Some(json!({"input":"found","run_id":"job"})),
+    )
+    .await;
+    api.process_one().await.unwrap();
+    let before = api
+        .progress_as("job", Some(&owner))
+        .await
+        .unwrap()
+        .unwrap()
+        .last_seq
+        .unwrap();
+    let receipt: lc_runtime::managed::Receipt = serde_json::from_str(
+        &request(
+            api.clone(),
+            "POST",
+            "/v1/runs/job/control",
+            Some(serde_json::to_value(revise(0)).unwrap()),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(receipt.version, 1);
+    assert_eq!(receipt.status, "accepted");
+    drop(api);
+
+    let api = connect();
+    assert_eq!(api.process_one().await.unwrap().as_deref(), Some("job"));
+    let stream = request(
+        api.clone(),
+        "GET",
+        &format!("/v1/runs/job/events/stream?format=ag_ui&after={before}"),
+        None,
+    )
+    .await;
+    assert!(stream.contains("managed_control_observed"));
+    assert!(stream.contains("RUN_FINISHED"));
+    assert!(!stream.contains("RUN_STARTED"));
+    let view: lc_runtime::managed::View =
+        serde_json::from_str(&request(api.clone(), "GET", "/v1/runs/job/control", None).await)
+            .unwrap();
+    assert_eq!(view.applied, 1);
+    assert_eq!(view.receipts[0].status, "observed");
+    let report: lc_runtime::evidence::EvidenceReport =
+        serde_json::from_str(&request(api, "GET", "/v1/runs/job/report", None).await).unwrap();
+    assert_eq!(report.conclusion, EvidenceConclusion::Verified);
 }

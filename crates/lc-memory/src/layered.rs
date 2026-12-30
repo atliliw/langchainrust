@@ -989,6 +989,36 @@ impl LayeredMemory {
         self.invalidate_cache();
     }
 
+    /// Revoke a bounded batch of run records older than a host-selected cutoff.
+    ///
+    /// Scope matching follows the same exact-boundary rule as recall. Existing
+    /// audit records are retained. Each run is revoked at most once, so the
+    /// same schedule can resume after an interruption without reapplying a
+    /// previously completed revocation.
+    pub fn expire_runs(&mut self, scope: &MemoryScope, before_ms: u64, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let mut expired = BTreeSet::new();
+        for run in self.runs.values() {
+            if run.scope.visible_to(scope)
+                && run.updated_at_ms < before_ms
+                && !self.revoked_sources.contains(&run.run_id)
+            {
+                expired.insert((run.updated_at_ms, run.run_id.as_str()));
+                if expired.len() > limit {
+                    expired.pop_last();
+                }
+            }
+        }
+        let ids: Vec<_> = expired.into_iter().map(|(_, id)| id.to_owned()).collect();
+        for id in &ids {
+            self.revoke_source(id);
+        }
+        let count = ids.len();
+        count
+    }
+
     /// Returns a knowledge entry.
     pub fn entry(&self, entry_id: &str) -> Option<&KnowledgeEntry> {
         self.entries.get(entry_id)

@@ -1763,3 +1763,53 @@ fn cancelled_orphan_lease_releases_only_unused_allowance() {
     .unwrap();
     assert_eq!(control.usage().unwrap().tokens, 30);
 }
+
+#[tokio::test]
+async fn revised_parallel_wave_stops_stale_workers_and_keeps_writes_pending_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = AdaptiveRun::create(
+        dir.path(),
+        "tenant",
+        "run",
+        Limits::default(),
+        vec![
+            Step::new("read", "read").reads("a"),
+            Step::new("write", "write").writes("b"),
+        ],
+    )
+    .unwrap();
+    let control = AdaptiveRun::open(dir.path(), "tenant", "run").unwrap();
+    let started = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let old = Revision::default();
+    let cfg = SubagentConfig::default();
+    let wave = run.execute_wave(old, 2, 0, &cfg, |_| async {
+        started.add_permits(1);
+        std::future::pending::<Report>().await
+    });
+    let revise = async {
+        let permits = started.acquire_many(2).await.unwrap();
+        permits.forget();
+        let stale = control.pending().unwrap();
+        let revised = control.revise(old, &["read", "write"]).unwrap();
+        assert!(matches!(
+            control.merge(&stale[0], "late"),
+            Err(Error::Conflict)
+        ));
+        revised
+    };
+    let (results, revised) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(wave, revise)
+    })
+    .await
+    .unwrap();
+    let results = results.unwrap();
+    assert_eq!(results["read"], BranchResult::Rejected);
+    assert_eq!(results["write"], BranchResult::Reconcile);
+    assert!(control.completed().unwrap().is_empty());
+    assert!(control.pending().unwrap().is_empty());
+    let branch = control.claim_wave(revised, 2).unwrap().pop().unwrap();
+    assert_eq!(branch.step.id, "read");
+    control.merge(&branch, "new goal").unwrap();
+    assert!(control.plan_wave(2).unwrap().is_empty());
+    assert_eq!(control.completed().unwrap()["read"], "new goal");
+}

@@ -45,6 +45,11 @@ pub enum BranchResult {
     Rejected,
 }
 
+enum WaveReport {
+    Complete(Report),
+    Revoked,
+}
+
 impl AdaptiveRun {
     // Clones share a token, but a separately opened file handle or another
     // process can only observe cancellation through the durable state. One
@@ -69,6 +74,29 @@ impl AdaptiveRun {
                 // An unreadable store cannot authorize continued dispatch.
                 return;
             }
+        }
+    }
+
+    /// Wait for a branch to lose its authority to dispatch or publish.
+    ///
+    /// This observes revisions in the shared ledger. A host that stops a
+    /// worker in response must still reconcile already-issued writes.
+    async fn wait_for_branch_invalidation(&self, branch: &Branch) -> Error {
+        loop {
+            let status = if matches!(self.backend.as_ref(), Backend::Memory(_)) {
+                self.check_branch(branch)
+            } else {
+                let handle = self.clone();
+                let branch = branch.clone();
+                match tokio::task::spawn_blocking(move || handle.check_branch(&branch)).await {
+                    Ok(status) => status,
+                    Err(_) => return Error::Unconfirmed,
+                }
+            };
+            if let Err(err) = status {
+                return err;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
@@ -198,7 +226,7 @@ impl AdaptiveRun {
             let worker = &worker;
             async move {
                 if self.check_branch(branch).is_err() {
-                    return Some(Report::Failed);
+                    return Some(WaveReport::Complete(Report::Failed));
                 }
                 let task = async {
                     let host_cancel = async {
@@ -210,9 +238,16 @@ impl AdaptiveRun {
                     };
                     tokio::select! {
                         biased;
-                        _ = stop => Report::Unknown,
-                        _ = host_cancel => Report::Unknown,
-                        report = async { worker(branch.clone()).await } => report,
+                        _ = stop => WaveReport::Complete(Report::Unknown),
+                        _ = host_cancel => WaveReport::Complete(Report::Unknown),
+                        reason = self.wait_for_branch_invalidation(branch) => {
+                            if matches!(reason, Error::Conflict) {
+                                WaveReport::Revoked
+                            } else {
+                                WaveReport::Complete(Report::Unknown)
+                            }
+                        },
+                        report = async { worker(branch.clone()).await } => WaveReport::Complete(report),
                     }
                 };
                 let remaining = run_deadline.map(|ms| {
@@ -233,7 +268,14 @@ impl AdaptiveRun {
         let mut reports = tasks.collect::<FuturesOrdered<_>>();
         let mut results = BTreeMap::new();
         for branch in &branches {
-            let report = reports.next().await.ok_or(Error::Conflict)?;
+            let report = match reports.next().await.ok_or(Error::Conflict)? {
+                Some(WaveReport::Complete(report)) => Some(report),
+                Some(WaveReport::Revoked) => {
+                    results.insert(branch.step.id.clone(), self.reject_artifact(branch)?);
+                    continue;
+                }
+                None => None,
+            };
             if let Some(Report::Artifact { tokens, .. }) = &report {
                 // Persist measured work even for rejected or cancelled artifacts.
                 // A report contains all branch tokens, including nested chat calls.

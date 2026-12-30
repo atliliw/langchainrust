@@ -7590,6 +7590,22 @@ feature, the existing price table and estimates are unchanged.
 
 ## 0.38.0 Managed tasks and adaptive execution
 
+Use GET /v1/runs to page through authorized task metadata. Filter by all, pending, active or finished. When next_cursor is present, pass its started_at_ms and run_id as after_started_at_ms and after_run_id. Filters reflect the current run state on each request.
+
+Use GET /v1/runs/{id}/events/stream?snapshot=true for a startup snapshot and a reset if the provided event cursor is unavailable. Reconnect with Last-Event-ID. Set format=ag_ui for a projection of retained lifecycle events, state snapshots and custom tool, approval and control events. Submit control through the run control endpoint. A command is accepted when it is persisted and observed when the worker applies the corresponding version.
+
+Use GET /v1/runs/{id}/diagnostics for a metadata-only timeline suitable for offline comparison. It includes event categories and times without recorded prompts, replies, tool payloads or artifact references. The run identifier is still included.
+
+Managed task implementations can await Step::wait_until_invalidated to stop consuming an old generation when its control revision or lease becomes invalid. The signal does not undo external operations already issued. The worker still checks the revision when committing a result.
+
+The optional managed-agent feature supplies a typed Agent definition. Managed SQLite supports version binding and fixed-interval schedules. Local Docker isolation requires a trusted daemon and a preloaded immutable image.
+
+Managed SQLite provides one-shot, fixed-interval, and daily IANA time zone schedules. Use RunService::put_iana_daily_schedule for wall-clock time. A nonexistent time during the spring transition is skipped. A repeated time during the fall transition is admitted at its earlier instant only. The optional managed-postgres feature provides a separate authenticated managed::postgres::router for PostgreSQL-backed runs.
+
+Docker workspaces support version-bound regular-file snapshots, restoration to a new workspace, and three-way merging into a separate workspace. Enable the artifacts feature and attach WorkspaceArtifactStore through RunService::with_workspace_artifacts to expose authorized downloads at GET /v1/runs/{id}/artifacts/{version}.
+
+On the 2026-07-28 MCP Tasks wire, creation uses a flat task result and task-addressed requests carry the task ID in Mcp-Name. The optional official SDK test reopens a worker while its input is pending. See examples/managed_acp for an ACP v1 adapter for session creation, prompting, cancellation, and permission requests on a managed run.
+
 Managed claims reclaim expired leases. recover_unfinished does not rebuild managed work from journal entries. Revising a goal releases the old timer or event wait while preserving the checkpoint and any manual hold. Unanswered prompts still require attention.
 
 Serialized commands and waits are limited to 64 KiB and 1 MiB respectively. Combined state is capped at 2 MiB with 4 KiB reserved for transitions. Invalid waits require reconciliation if operations are pending. After restart, authorized callers can read committed assessments and wait timelines via evidence_report_as and trace_as. Final reports are immutable.

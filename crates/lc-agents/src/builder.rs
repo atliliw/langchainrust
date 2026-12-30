@@ -88,6 +88,32 @@ impl AgentBuilder {
         self
     }
 
+    /// Attach a model after verifying exact declared requirements.
+    ///
+    /// An optional budget requires a valid model price. Runtime limits and
+    /// usage collection are configured separately on the executor.
+    pub fn checked_llm<L>(
+        self,
+        llm: L,
+        provider: &str,
+        registry: &lc_core::model_registry::ModelRegistry,
+        required: &[lc_core::model_registry::Capability],
+        require_price: bool,
+    ) -> Result<Self, lc_providers::request_readiness::ReadinessError>
+    where
+        L: BaseChatModel + Send + Sync + 'static,
+        L::Error: Into<ProviderError>,
+    {
+        lc_providers::request_readiness::check_model_readiness(
+            registry,
+            provider,
+            llm.model_name(),
+            required,
+            require_price,
+        )?;
+        Ok(self.llm(llm))
+    }
+
     /// Sets the LLM (from an already-wrapped `Arc<dyn BaseChatModel>`)
     ///
     /// For LLM instances already created via `wrap_chat_model()` or `LLMClient`.

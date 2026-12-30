@@ -61,6 +61,14 @@ pub const SUBGRAPH_CHECKPOINT_KEY: &str = "__lc_subgraph_checkpoint_id";
 /// node that requested the interrupt (the node to re-enter on resume).
 pub const SUBGRAPH_INTERRUPT_NODE_KEY: &str = "__lc_subgraph_interrupt_node";
 
+/// Exact checkpoint of the graph enclosing a suspended subgraph.
+pub const SUBGRAPH_PARENT_CHECKPOINT_KEY: &str = "__lc_subgraph_parent_checkpoint";
+
+/// Node in the enclosing graph that owns the suspended subgraph.
+pub const SUBGRAPH_PARENT_NODE_KEY: &str = "__lc_subgraph_parent_node";
+
+const SUBGRAPH_RESUME_PAYLOAD_KEY: &str = "__lc_subgraph_resume_payload";
+
 /// Deterministic checkpoint territory for a subgraph node, derived from the
 /// parent node name. The same node therefore maps to the same namespace in
 /// every process, which is what makes a payload-driven resume work across
@@ -85,6 +93,7 @@ pub(crate) fn is_subgraph_territory(thread: &str) -> bool {
 struct PendingResume {
     checkpoint_id: String,
     node: String,
+    payload: Option<Value>,
 }
 
 /// Give a nested graph its own checkpoint territory, when its back-end supports
@@ -193,19 +202,19 @@ impl<S: StateSchema, SubS: StateSchema> SubgraphNode<S, SubS> {
     ///    `resume_with_value`, which carries no payload).
     fn checkpoint_resume_target(&self, config: &NodeConfig) -> Option<PendingResume> {
         if let Some(payload) = config.metadata.get(INTERRUPT_PAYLOAD_KEY) {
-            let territory = payload.get(SUBGRAPH_TERRITORY_KEY).and_then(Value::as_str);
-            if territory == Some(self.territory.as_str()) {
-                let checkpoint_id = payload.get(SUBGRAPH_CHECKPOINT_KEY).and_then(Value::as_str);
-                let node = payload
-                    .get(SUBGRAPH_INTERRUPT_NODE_KEY)
-                    .and_then(Value::as_str);
-                if let (Some(checkpoint_id), Some(node)) = (checkpoint_id, node) {
-                    return Some(PendingResume {
-                        checkpoint_id: checkpoint_id.to_string(),
-                        node: node.to_string(),
-                    });
-                }
+            if payload.get(SUBGRAPH_TERRITORY_KEY).and_then(Value::as_str)
+                != Some(self.territory.as_str())
+            {
+                return None;
             }
+            return Some(PendingResume {
+                checkpoint_id: payload.get(SUBGRAPH_CHECKPOINT_KEY)?.as_str()?.to_string(),
+                node: payload
+                    .get(SUBGRAPH_INTERRUPT_NODE_KEY)?
+                    .as_str()?
+                    .to_string(),
+                payload: payload.get(SUBGRAPH_RESUME_PAYLOAD_KEY).cloned(),
+            });
         }
         self.take_pending_resume()
     }
@@ -219,7 +228,7 @@ impl<S: StateSchema, SubS: StateSchema> SubgraphNode<S, SubS> {
         }
     }
 
-    fn remember_interrupt(&self, node: &str, checkpoint_id: &str) {
+    fn remember_interrupt(&self, node: &str, checkpoint_id: &str, payload: Option<Value>) {
         let mut guard = match self.pending_resume.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -227,6 +236,7 @@ impl<S: StateSchema, SubS: StateSchema> SubgraphNode<S, SubS> {
         *guard = Some(PendingResume {
             checkpoint_id: checkpoint_id.to_string(),
             node: node.to_string(),
+            payload,
         });
     }
 
@@ -240,7 +250,18 @@ impl<S: StateSchema, SubS: StateSchema> SubgraphNode<S, SubS> {
         mut payload: Value,
         checkpoint_id: Option<&str>,
     ) -> Value {
+        let nested = payload
+            .get(SUBGRAPH_TERRITORY_KEY)
+            .is_some()
+            .then(|| payload.clone());
         if let Some(map) = payload.as_object_mut() {
+            map.remove(SUBGRAPH_PARENT_CHECKPOINT_KEY);
+            map.remove(SUBGRAPH_PARENT_NODE_KEY);
+            map.remove(SUBGRAPH_RESUME_PAYLOAD_KEY);
+            map.remove(SUBGRAPH_CHECKPOINT_KEY);
+            if let Some(nested) = nested {
+                map.insert(SUBGRAPH_RESUME_PAYLOAD_KEY.to_string(), nested);
+            }
             map.insert(
                 SUBGRAPH_TERRITORY_KEY.to_string(),
                 Value::String(self.territory.clone()),
@@ -331,14 +352,18 @@ impl<S: StateSchema + 'static, SubS: StateSchema + 'static> GraphNode<S> for Sub
         let sub_result = match (resume_decision, resume_target) {
             (Some(decision), Some(target)) => {
                 subgraph
-                    .resume_from_checkpoint(
+                    .resume_from_checkpoint_with_payload(
                         resume_thread,
                         &target.checkpoint_id,
                         &target.node,
                         decision,
+                        target.payload,
                     )
                     .await
             }
+            (Some(_), None) if sub_config.metadata.contains_key(INTERRUPT_PAYLOAD_KEY) => Err(
+                GraphError::ResumeError("nested interrupt target missing or mismatched".into()),
+            ),
             _ => subgraph.invoke_with_config(sub_input, sub_config).await,
         };
 
@@ -355,13 +380,27 @@ impl<S: StateSchema + 'static, SubS: StateSchema + 'static> GraphNode<S> for Sub
             // `__checkpoint_id` belongs to the nested graph, not to itself, and can
             // resume the nested run at exactly this point instead of its entry.
             Err(GraphError::DynamicInterrupt { node, payload }) => {
+                let nested = payload.get(SUBGRAPH_TERRITORY_KEY).is_some();
+                let (checkpoint_key, resume_node) = if nested {
+                    (
+                        SUBGRAPH_PARENT_CHECKPOINT_KEY,
+                        payload
+                            .get(SUBGRAPH_PARENT_NODE_KEY)
+                            .and_then(Value::as_str)
+                            .unwrap_or(&node),
+                    )
+                } else {
+                    ("__checkpoint_id", node.as_str())
+                };
+                let resume_node = resume_node.to_string();
                 let checkpoint_id = payload
-                    .get("__checkpoint_id")
+                    .get(checkpoint_key)
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let payload = self.stamp_interrupt(&node, payload, checkpoint_id.as_deref());
+                let payload = self.stamp_interrupt(&resume_node, payload, checkpoint_id.as_deref());
                 if let Some(checkpoint_id) = checkpoint_id {
-                    self.remember_interrupt(&node, &checkpoint_id);
+                    let nested_payload = payload.get(SUBGRAPH_RESUME_PAYLOAD_KEY).cloned();
+                    self.remember_interrupt(&resume_node, &checkpoint_id, nested_payload);
                 }
                 return Err(GraphError::DynamicInterrupt { node, payload });
             }

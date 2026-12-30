@@ -1336,10 +1336,8 @@ impl MCPServer {
                             ));
                         }
                         let mut snapshot = task.to_task_snapshot()?;
-                        if let Some(fields) = snapshot.as_object_mut() {
-                            fields.remove("resultType");
-                        }
-                        Ok(json!({"resultType":"task","task":snapshot}))
+                        snapshot["resultType"] = "task".into();
+                        Ok(snapshot)
                     };
                     let deadline = async {
                         match self.tool_timeout {
@@ -1440,6 +1438,7 @@ impl MCPServer {
         let stdin = tokio::io::stdin();
         let mut reader = BufReader::new(stdin);
         let mut stdout = tokio::io::stdout();
+        let mut protocol_version = MCP_VERSION.to_owned();
 
         loop {
             let mut line = String::new();
@@ -1492,7 +1491,18 @@ impl MCPServer {
                 params: msg.params,
                 meta: None,
             };
-            let resp = self.handle_request(req).await;
+            let initialize = req.method == "initialize";
+            let mut resp = self.handle_request(req).await;
+            if let Some(result) = resp.result.as_mut() {
+                if let Some(version) = result
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .filter(|_| initialize)
+                {
+                    protocol_version = version.to_owned();
+                }
+                crate::protocol::restrict_result_to_wire_version(result, &protocol_version);
+            }
             let json = serde_json::to_string(&resp)
                 .map_err(|e| MCPError::new(-1, format!("serialization failed: {}", e)))?;
             write_line(&mut stdout, &json)
@@ -2357,9 +2367,9 @@ mod tests {
             .result
             .unwrap();
         assert_eq!(async_result["resultType"], "task");
-        assert_eq!(async_result["task"]["taskId"], "t-1");
-        assert_eq!(async_result["task"]["status"], "working");
-        assert!(async_result["task"].get("resultType").is_none());
+        assert_eq!(async_result["taskId"], "t-1");
+        assert_eq!(async_result["status"], "working");
+        assert!(async_result.get("task").is_none());
         let status = server
             .handle_request(MCPRequest::new(
                 2,

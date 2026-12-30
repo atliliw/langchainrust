@@ -309,6 +309,10 @@ impl AdaptiveRun {
     pub fn revision(&self) -> Result<Revision> {
         self.read(|s| Ok(s.revision))
     }
+    /// Whether the parent has permanently stopped future dispatch.
+    pub fn is_cancelled(&self) -> Result<bool> {
+        self.read(|state| Ok(state.cancelled))
+    }
     /// Permanently stop dispatch. Provider receipts remain reconcilable.
     pub fn cancel(&self) -> Result<()> {
         self.edit(|s| {

@@ -39,6 +39,8 @@ pub mod saas;
 pub mod sandbox;
 pub mod schema;
 mod search;
+#[cfg(feature = "remote-skills")]
+pub mod skill_catalog;
 mod skills;
 mod ssrf;
 mod url_fetch;

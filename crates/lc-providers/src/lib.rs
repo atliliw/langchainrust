@@ -38,6 +38,7 @@ pub mod openai;
 pub mod openai_compatible;
 /// Third-party provider integrations.
 pub mod providers;
+pub mod request_readiness;
 /// Role-based model/option selection and billing basis reporting (0.37.0 F11).
 pub mod role_selection;
 

@@ -625,10 +625,8 @@ fn lifecycle_status(events: &[RunEvent]) -> RunStatus {
 
 /// Applies count-based retention while keeping run identity and terminal state.
 ///
-/// The newest `keep` events are retained (at least one); the first
-/// `RunStarted` and the last terminal event are force-kept even when they fall
-/// outside that window, so a pruned journal still has a run identity and a
-/// status. The result can therefore contain up to `keep + 2` events.
+/// Retain the newest `keep` events (at least one) along with markers
+/// needed to reconstruct run identity, authorization and terminal status.
 pub(crate) fn retain_events(mut events: Vec<RunEvent>, keep: usize) -> Vec<RunEvent> {
     let keep = keep.max(1);
     if events.len() <= keep {
@@ -657,7 +655,19 @@ pub(crate) fn retain_events(mut events: Vec<RunEvent>, keep: usize) -> Vec<RunEv
         .rev()
         .find(|event| matches!(event.event, RunEventKind::RecoveryDataIncomplete { .. }))
         .cloned();
+    // Keep the first valid ownership after the last aborted admission. Losing
+    // that record would make an owned run appear public to a single-tenant API.
+    let ownership_aborted = events.iter().rev().find(|event| {
+        matches!(&event.event, RunEventKind::Custom { name, .. } if name == "run_ownership_aborted")
+    }).cloned();
+    let ownership = events.iter().find(|event| {
+        ownership_aborted.as_ref().is_none_or(|aborted| event.seq > aborted.seq)
+            && matches!(&event.event, RunEventKind::Custom { name, payload }
+                if name == "run_ownership" && ["tenant_id", "owner"].iter().all(|field|
+                    payload.get(*field).and_then(Value::as_str).is_some_and(|value| !value.is_empty())))
+    }).cloned();
     let mut retained: Vec<RunEvent> = events.drain(events.len() - keep..).collect();
+    retained.extend([ownership_aborted, ownership].into_iter().flatten());
     if let Some(started) = first_started {
         if retained.first().map(|event| event.seq) != Some(started.seq) {
             retained.insert(0, started);

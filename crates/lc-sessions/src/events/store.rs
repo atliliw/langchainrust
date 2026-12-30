@@ -29,6 +29,13 @@ pub struct PendingMemoryTurn {
     pub output: String,
 }
 
+pub(super) const MANAGED_TURN_MARKER: &str = "lc.managed_turn";
+
+pub(super) fn retain_managed_turn_marker(event: &SessionEvent, before_id: u64) -> bool {
+    before_id != u64::MAX
+        && matches!(&event.payload, super::model::EventPayload::Metadata { key, .. } if key == MANAGED_TURN_MARKER)
+}
+
 /// Append-only event storage. Keys are `(session_id, branch, id)`.
 #[async_trait]
 pub trait EventStore: Send + Sync {
@@ -437,7 +444,9 @@ impl EventStore for MemoryEventStore {
                 (session_id.to_string(), branch.to_string(), 0)
                     ..=(session_id.to_string(), branch.to_string(), upper),
             )
-            .filter(|((s, b, _), _)| s == session_id && b == branch)
+            .filter(|((s, b, _), event)| {
+                s == session_id && b == branch && !retain_managed_turn_marker(event, before_id)
+            })
             .map(|((s, b, id), _)| (s.clone(), b.clone(), *id))
             .collect();
         for k in keys {

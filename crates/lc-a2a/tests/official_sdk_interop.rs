@@ -91,7 +91,7 @@ async fn start_server_with(chain: Arc<dyn BaseChain>) -> String {
 #[tokio::test]
 async fn official_sdk_client_drives_our_server() {
     let url = start_server().await;
-    let client = JsonRpcClient::new(url);
+    let client = JsonRpcClient::new(url.clone());
 
     let task = client
         .send_task_message(
@@ -99,15 +99,22 @@ async fn official_sdk_client_drives_our_server() {
             &Message::user_text("hello".to_string(), "m1".to_string()),
             None,
             None,
-            SendCompletion::WhenSettled,
+            SendCompletion::WhenCreated,
         )
         .await
         .expect("a2a-rs client must reach our server and get a task back");
 
     assert!(!task.id.is_empty(), "task must carry an id");
-    // Poll until the background EchoChain settles, so this asserts the real
-    // result/artifact contract rather than only the acknowledgement.
-    let mut fetched = task;
+    // Recover the result with a fresh official client using only the remote
+    // identity returned by the original transport.
+    let task_id = task.id.clone();
+    let context_id = task.context_id.clone();
+    drop(client);
+    let client = JsonRpcClient::new(url);
+    let mut fetched = client
+        .get_task(&task_id, None)
+        .await
+        .expect("fresh SDK client can recover the task");
     for _ in 0..200 {
         if fetched.status.state.is_terminal() {
             break;
@@ -126,6 +133,8 @@ async fn official_sdk_client_drives_our_server() {
         fetched.status.state.as_known(),
         Some(a2a_rs::domain::TaskState::TASK_STATE_COMPLETED)
     );
+    assert_eq!(fetched.id, task_id);
+    assert_eq!(fetched.context_id, context_id);
     assert_eq!(
         fetched.artifacts.len(),
         1,

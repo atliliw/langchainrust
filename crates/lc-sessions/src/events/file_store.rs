@@ -515,7 +515,9 @@ fn delete_before_blocking(
     let result: Result<(), SessionError> = {
         let mut events = read_events_file(data_path)?;
         let before = events.len();
-        events.retain(|event| event.id >= before_id);
+        events.retain(|event| {
+            event.id >= before_id || super::store::retain_managed_turn_marker(event, before_id)
+        });
         if events.len() != before {
             rewrite_events(data_path, &events)?;
         }

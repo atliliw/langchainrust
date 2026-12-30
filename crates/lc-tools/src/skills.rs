@@ -108,6 +108,25 @@ pub struct SkillFrontmatter {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+#[cfg(feature = "remote-skills")]
+pub(crate) fn preview_skill(dir: &Path) -> Result<(String, String, String), SkillError> {
+    let path = dir.join("SKILL.md");
+    if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(SkillError::ResourcePath(
+            "SKILL.md must be a regular file".into(),
+        ));
+    }
+    let bytes = read_limited(&path, MAX_SKILL_MD_BYTES, "SKILL.md")?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|error| SkillError::Frontmatter(error.to_string()))?;
+    let (frontmatter, _) = parse_frontmatter(text, &path)?;
+    Ok((
+        frontmatter.name.unwrap_or_default(),
+        frontmatter.description.unwrap_or_default(),
+        sha256_hex(&bytes),
+    ))
+}
+
 /// A parsed, loadable skill unit.
 #[derive(Debug, Clone)]
 pub struct Skill {

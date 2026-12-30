@@ -326,6 +326,14 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
         }
     }
 
+    pub(crate) fn catalog_scope(&self) -> String {
+        sha256_hex(
+            serde_json::json!([self.server_id, self.draft_version, self.resource_scope])
+                .to_string()
+                .as_bytes(),
+        )
+    }
+
     /// Lists remote skill manifests without loading bodies.
     pub async fn list_skills(&self) -> Result<Vec<RemoteSkillManifest>, RemoteSkillError> {
         let raw = self
@@ -405,6 +413,34 @@ impl<T: RemoteSkillTransport> RemoteSkillClient<T> {
             .await
             .map_err(RemoteSkillError::Transport)?;
         self.parse_skill(name, &raw)
+    }
+
+    /// Loads a disclosed version without accepting changed metadata, permissions
+    /// or bundle resources. Legacy manifests without a digest can still be
+    /// accessed with the explicit legacy API.
+    pub async fn get_disclosed_skill(
+        &self,
+        manifest: &RemoteSkillManifest,
+    ) -> Result<RemoteSkill, RemoteSkillError> {
+        if manifest.source != self.source() || manifest.digest.is_none() || manifest.legacy {
+            return Err(RemoteSkillError::PermissionDenied(
+                "skill disclosure is unpinned or belongs to another source".into(),
+            ));
+        }
+        let current = self.get_skill(&manifest.name).await?;
+        if current.source != manifest.source
+            || current.name != manifest.name
+            || current.version != manifest.version
+            || current.description != manifest.description
+            || manifest.digest.as_ref() != Some(&current.digest)
+            || current.permissions != manifest.permissions
+            || current.resources != manifest.resources
+        {
+            return Err(RemoteSkillError::PermissionDenied(
+                "skill changed after discovery; refresh the available skills".into(),
+            ));
+        }
+        Ok(current)
     }
 
     /// Reopen a previously verified skill without granting execution.
@@ -1450,6 +1486,75 @@ mod tests {
         );
         transport.add_skill(manifest, body);
         transport.add_resource("skill://reader/scripts/run.sh", script);
+    }
+
+    #[tokio::test]
+    async fn mixed_catalog_loads_only_pinned_selections_for_owner() {
+        use crate::skill_catalog::{SelectedSkill, SkillCatalog, SkillSource};
+        use lc_core::identity::Principal;
+
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path().join("local");
+        std::fs::create_dir(&local).unwrap();
+        let local_file = local.join("SKILL.md");
+        std::fs::write(
+            &local_file,
+            "---\nname: local\ndescription: Local tool\n---\nLocal body",
+        )
+        .unwrap();
+        let transport = FakeTransport::new();
+        let body = remote_skill_body(
+            "catalog",
+            "1",
+            "Remote body",
+            serde_json::json!({"permissions":{"scripts":false,"network":false}}),
+        );
+        let manifest = serde_json::json!({
+            "name":"catalog","version":"1","description":"desc","digest":body["digest"],
+            "permissions":{"scripts":false,"network":false},
+        });
+        transport.add_skill(manifest.clone(), body);
+        let client = RemoteSkillClient::new(transport, "fixture");
+        let owner = Principal::new("tenant", "owner");
+        let other = Principal::new("tenant", "other");
+        let catalog =
+            SkillCatalog::new(owner.clone(), Some(directory.path()), Some(&client)).unwrap();
+        let selections = catalog.discover(&owner).await.unwrap();
+        assert_eq!(selections.len(), 2);
+        let remote = selections
+            .iter()
+            .find(|s| s.source() == SkillSource::Mcp)
+            .unwrap();
+        let local = selections
+            .iter()
+            .find(|s| s.source() == SkillSource::Local)
+            .unwrap();
+        assert!(matches!(
+            catalog.load(&owner, remote).await.unwrap(),
+            SelectedSkill::Mcp(_)
+        ));
+        assert!(matches!(
+            catalog.load(&owner, local).await.unwrap(),
+            SelectedSkill::Local(_)
+        ));
+        assert!(catalog.discover(&other).await.is_err());
+        assert!(catalog.load(&other, remote).await.is_err());
+        std::fs::write(
+            &local_file,
+            "---\nname: local\ndescription: Local tool\n---\nNew content",
+        )
+        .unwrap();
+        assert!(catalog.load(&owner, local).await.is_err());
+        client.transport.add_skill(
+            manifest,
+            remote_skill_body(
+                "catalog",
+                "1",
+                "Changed body",
+                serde_json::json!({"permissions":{"scripts":false,"network":false}}),
+            ),
+        );
+        assert!(catalog.load(&owner, remote).await.is_err());
     }
 
     fn scoped(scope: &str, script: &str) -> RemoteSkillClient<FakeTransport> {

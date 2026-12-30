@@ -143,6 +143,11 @@ impl EventSessionManager {
         }
     }
 
+    /// Name of the configured event branch.
+    pub fn branch_name(&self) -> &str {
+        &self.branch
+    }
+
     /// Operates on a non-main branch (a fork target).
     pub fn with_branch(mut self, branch: impl Into<String>) -> Self {
         self.branch = branch.into();
@@ -584,6 +589,36 @@ impl EventSessionManager {
     where
         L::Error: std::fmt::Display,
     {
+        self.run_turn(session_id, user_message, |messages| async move {
+            llm.chat(messages, None)
+                .await
+                .map(|answer| answer.content)
+                .map_err(|error| SessionError::Llm(error.to_string()))
+        })
+        .await
+    }
+
+    /// Execute a turn using a caller-provided agent or model.
+    ///
+    /// The callback receives the projected context and the current user
+    /// message. The current user message and returned answer are committed
+    /// together on success. A pending memory commit may reuse a stored answer
+    /// without invoking the callback. This API holds the session operation lock
+    /// throughout the callback. Do not call back into the same session.
+    ///
+    /// The host must authorize access to the session before invoking this API.
+    /// The callback remains responsible for reconciling any external effects
+    /// if an event append fails after it returns.
+    pub async fn run_turn<F, Fut>(
+        &self,
+        session_id: &str,
+        user_message: String,
+        run: F,
+    ) -> Result<String, SessionError>
+    where
+        F: FnOnce(Vec<Message>) -> Fut,
+        Fut: std::future::Future<Output = Result<String, SessionError>>,
+    {
         // C7 fix: serialize the whole turn against concurrent chat()/record_tool_use()
         // on the same session — without the lock, two requests compute the same
         // next id and the idempotent append silently drops one user message.
@@ -622,8 +657,8 @@ impl EventSessionManager {
         }
         let content = if let Some(pending) = pending_response.clone() {
             pending.output
-        } else if let Some(memory) = &session_memory {
-            let history_messages = {
+        } else {
+            let mut messages = if let Some(memory) = &session_memory {
                 let mem = memory.lock().await;
                 let inputs = HashMap::from([(self.memory_input_key.clone(), user_message.clone())]);
                 let vars = mem
@@ -631,25 +666,15 @@ impl EventSessionManager {
                     .await
                     .map_err(|e| SessionError::Memory(format!("failed to load memory: {e}")))?;
                 lc_memory::memory_variables_to_messages(&vars)
+            } else {
+                let events = self.store.read(session_id, &self.branch, None).await?;
+                match self.max_context_turns {
+                    Some(n) => last_n_turns_messages(&events, n)?,
+                    None => project(&events)?.messages,
+                }
             };
-            let mut messages = history_messages;
             messages.push(Message::human(&user_message));
-            llm.chat(messages, None)
-                .await
-                .map_err(|e| SessionError::Llm(e.to_string()))?
-                .content
-        } else {
-            let events = self.store.read(session_id, &self.branch, None).await?;
-            let mut messages = project(&events)?.messages;
-            if let Some(n) = self.max_context_turns {
-                messages = last_n_turns_messages(&events, n)?;
-            }
-            // fold the current user message in (not yet persisted)
-            messages.push(Message::human(&user_message));
-            llm.chat(messages, None)
-                .await
-                .map_err(|e| SessionError::Llm(e.to_string()))?
-                .content
+            run(messages).await?
         };
 
         // Retain the response with the pending memory write until its event batch
@@ -748,6 +773,79 @@ impl EventSessionManager {
         }
 
         Ok(content)
+    }
+
+    /// Record a confirmed external turn without invoking a model or memory writer.
+    ///
+    /// The caller authorizes the session and proves the external turn completed.
+    /// The user, assistant, and idempotency marker append atomically. Built-in
+    /// memory and file stores retain the marker when compacting prior turns.
+    /// A custom store must retain reserved managed turn markers on prefix pruning.
+    pub async fn record_confirmed_turn(
+        &self,
+        session_id: &str,
+        receipt: &str,
+        input: String,
+        output: String,
+    ) -> Result<bool, SessionError> {
+        use super::store::MANAGED_TURN_MARKER;
+        if receipt.trim().is_empty() || receipt.len() > 256 {
+            return Err(SessionError::StoreError(
+                "invalid confirmed turn receipt".into(),
+            ));
+        }
+        let _wide_guard = self.store.lock_session_operation(session_id).await?;
+        let session_lock = self.session_lock(session_id).await;
+        let _session_guard = session_lock.lock().await;
+        let events = self.store.read(session_id, &self.branch, None).await?;
+        if events.is_empty() {
+            return Err(SessionError::NotFound(session_id.to_string()));
+        }
+        if events.iter().any(|event| {
+            matches!(&event.payload,
+            EventPayload::Metadata { key, value }
+                if key == MANAGED_TURN_MARKER && value.as_str() == Some(receipt))
+        }) {
+            return Ok(false);
+        }
+        if self
+            .store
+            .load_pending_memory_turn(session_id)
+            .await?
+            .is_some()
+        {
+            return Err(SessionError::Memory(
+                "reconcile the pending session memory turn first".into(),
+            ));
+        }
+        let (first, turn_index) = self.turn_count(session_id).await?;
+        let last = first
+            .checked_add(2)
+            .ok_or_else(|| SessionError::StoreError("session event ids exhausted".into()))?;
+        let events = [
+            (first, EventPayload::UserMessage { content: input }),
+            (
+                first + 1,
+                EventPayload::AssistantMessage { content: output },
+            ),
+            (
+                last,
+                EventPayload::Metadata {
+                    key: MANAGED_TURN_MARKER.into(),
+                    value: receipt.into(),
+                },
+            ),
+        ]
+        .map(|(id, payload)| {
+            SessionEvent::now(id, session_id, turn_index, self.branch.clone(), payload)
+        });
+        self.store.append_batch(&events).await?;
+        if let Some(policy) = self.auto_compaction {
+            if let Err(error) = self.compact_and_prune(session_id, policy.max_turns).await {
+                log::warn!("automatic compaction failed after confirmed turn: {error}");
+            }
+        }
+        Ok(true)
     }
 
     /// Compaction step shared by `chat()` (count-triggered) and [`Self::gc`]

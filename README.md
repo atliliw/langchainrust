@@ -19,6 +19,14 @@ call is interrupted.
 
 ## Managed execution (0.38.0 release candidate)
 
+The managed run API includes authorized inbox pages and metadata-only diagnostics. Event subscribers can request a state snapshot and resume from a retained event cursor.
+
+Managed task implementations can await Step::wait_until_invalidated to stop consuming an old generation when its control revision or lease becomes invalid. The signal does not undo external operations already issued. The worker still checks the revision when committing a result.
+
+The optional managed-agent feature supplies a typed Agent definition. Managed SQLite supports version binding and fixed-interval schedules. Local Docker isolation requires a trusted daemon and a preloaded immutable image.
+
+Use daily IANA schedules on managed SQLite, or enable the separate authenticated PostgreSQL router with managed-postgres. Docker snapshots restore and merge to new, version-checked workspaces. The optional artifacts feature adds authorized immutable downloads. See [the ACP v1 example](examples/managed_acp/README.md) and [official MCP Tasks interoperability test](crates/lc-runtime/tests/official_sdk/README.md).
+
 Managed completion evidence and waiting timelines survive restarts. Goal revisions release obsolete timers while preserving manual holds. Reconcile outstanding operations and receipts before resuming dependent work.
 
 [Migration and execution limits](docs/USAGE_EN.md#managed-038) · [中文指南](docs/USAGE.md#managed-038)

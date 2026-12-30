@@ -40,6 +40,14 @@ use crate::identity::{
     RUN_OWNERSHIP_ABORTED_EVENT, RUN_OWNERSHIP_EVENT,
 };
 use crate::progress::{progress_from_events, HandoffRecord, TaskProgress};
+mod ag_ui;
+#[cfg(feature = "artifacts")]
+mod artifacts;
+mod diagnostics;
+mod inbox;
+pub use diagnostics::{DiagnosticComparison, DiagnosticEvent, RunDiagnostics};
+pub use inbox::{InboxCursor, InboxEntry, InboxFilter, InboxPage};
+
 use crate::trace::{
     build_trace_with_queue, ActionChannel, TraceActionError, TraceActionLog, TraceActionRequest,
     TraceActionResult, TraceActionStatus, TraceExtras, TracePendingKind, TraceView,
@@ -381,6 +389,8 @@ pub struct RunService {
     lease: Duration,
     policy: Arc<lc_agents::durable::DurablePolicy>,
     evidence: Arc<dyn crate::evidence::EvidenceReportStore>,
+    #[cfg(feature = "artifacts")]
+    workspace_artifacts: Option<Arc<lc_tools::execution_env::WorkspaceArtifactStore>>,
     approvals: Option<Arc<dyn crate::governance::ApprovalStore>>,
     operations: Option<Arc<dyn crate::operations::RemoteOperationStore>>,
     trace_actions: Mutex<HashMap<String, Arc<Mutex<TraceActionLog>>>>,
@@ -453,6 +463,8 @@ impl RunService {
             lease: Duration::from_secs(60),
             policy: Arc::new(lc_agents::durable::DurablePolicy::default()),
             evidence: Arc::new(crate::evidence::MemoryEvidenceReportStore::new()),
+            #[cfg(feature = "artifacts")]
+            workspace_artifacts: None,
             approvals: None,
             operations: None,
             trace_actions: Mutex::new(HashMap::new()),
@@ -1028,6 +1040,10 @@ impl RunService {
         if owner.is_some() {
             self.ensure_shared_claims()?;
         }
+        #[cfg(feature = "managed")]
+        if let Some(store) = &self.managed {
+            return store.enqueue_owned(run_id, input, context, owner).await;
+        }
         // Serialize "check ownership -> persist ownership -> enqueue" across
         // service instances. A completed creation claim is still re-checked by
         // the inner idempotency/ownership logic, so recovery/re-enqueue of an
@@ -1441,7 +1457,11 @@ impl RunService {
             // The database fences each attempt across processes. Limit the
             // background lane to one in-flight request per service without
             // holding up normal claims or spawning an unbounded task queue.
-            if store.wake().await.map_err(RunError::Scheduler)? {
+            if store
+                .wake(self.is_multi_tenant())
+                .await
+                .map_err(RunError::Scheduler)?
+            {
                 if let Ok(permit) = self.cancel_worker.clone().try_lock_owned() {
                     let store = store.clone();
                     tokio::spawn(async move {
@@ -3929,10 +3949,72 @@ async fn resume_run(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RunStreamFormat {
+    #[default]
+    Journal,
+    AgUi,
+}
+
 #[derive(Debug, Deserialize)]
 struct StreamParams {
     #[serde(default)]
     after: Option<u64>,
+    #[serde(default)]
+    snapshot: bool,
+    #[serde(default)]
+    format: RunStreamFormat,
+}
+
+// A retained identity event followed by a gap is not a replayable prefix.
+fn stream_needs_reset(events: &[RunEvent], after: u64) -> bool {
+    let Some(last) = events.last() else {
+        return true;
+    };
+    if after > last.seq {
+        return true;
+    }
+    let mut expected = after.checked_add(1);
+    for event in events.iter().filter(|event| event.seq > after) {
+        if Some(event.seq) != expected {
+            return true;
+        }
+        expected = event.seq.checked_add(1);
+    }
+    false
+}
+
+async fn run_subscription_snapshot(
+    service: &RunService,
+    id: &str,
+    principal: Option<&Principal>,
+    events: &[RunEvent],
+) -> Result<(Option<u64>, serde_json::Value), RunError> {
+    #[cfg(feature = "managed")]
+    if service.managed.is_some() {
+        let (progress, control) = service.managed_client_snapshot(id, principal).await?;
+        return Ok((
+            progress.last_seq,
+            json!({"progress":progress, "control":control}),
+        ));
+    }
+    let _ = principal;
+    let queue = service
+        .scheduler
+        .status(id)
+        .await
+        .map_err(|err| RunError::Scheduler(err.to_string()))?;
+    let snapshot = progress_from_events(id, events, queue.as_ref());
+    let cursor = snapshot.last_seq;
+    let value = serde_json::to_value(snapshot).map_err(|err| RunError::Runner(err.to_string()))?;
+    Ok((cursor, value))
+}
+
+async fn send_run_frame(channel: &mpsc::Sender<Result<Event, Infallible>>, frame: Event) -> bool {
+    tokio::time::timeout(Duration::from_secs(15), channel.send(Ok(frame)))
+        .await
+        .is_ok_and(|result| result.is_ok())
 }
 
 async fn stream_events(
@@ -3978,16 +4060,61 @@ async fn stream_events(
     }
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
+        let mut initial = true;
         loop {
             let events = match service.events_as(&run_id, principal.as_ref()).await {
                 Ok(events) => events,
                 Err(error) => {
-                    let _ = tx
-                        .send(Ok(Event::default().event("error").data(error.to_string())))
-                        .await;
+                    let message = if matches!(error, RunError::Forbidden(_)) {
+                        "run access denied"
+                    } else {
+                        "run stream unavailable"
+                    };
+                    let _ =
+                        send_run_frame(&tx, Event::default().event("error").data(message)).await;
                     return;
                 }
             };
+            if params.snapshot
+                && ((initial && after.is_none())
+                    || after.is_some_and(|seq| stream_needs_reset(&events, seq)))
+            {
+                let (cursor, snapshot) =
+                    match run_subscription_snapshot(&service, &run_id, principal.as_ref(), &events)
+                        .await
+                    {
+                        Ok(snapshot) => snapshot,
+                        Err(_) => {
+                            let _ = send_run_frame(
+                                &tx,
+                                Event::default()
+                                    .event("error")
+                                    .data("run state unavailable"),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                let mut frame = Event::default();
+                if matches!(params.format, RunStreamFormat::Journal) {
+                    frame = frame.event("run_snapshot");
+                }
+                frame = frame.id(cursor.map(|seq| seq.to_string()).unwrap_or_default());
+                let frame = match params.format {
+                    RunStreamFormat::Journal => frame.json_data(&snapshot),
+                    RunStreamFormat::AgUi => {
+                        frame.json_data(json!({"type":"STATE_SNAPSHOT","snapshot":snapshot}))
+                    }
+                };
+                let Ok(frame) = frame else {
+                    return;
+                };
+                if !send_run_frame(&tx, frame).await {
+                    return;
+                }
+                after = cursor;
+            }
+            initial = false;
             let terminal = matches!(
                 lc_agents::durable::status_from_events(&events),
                 RunStatus::Succeeded | RunStatus::Failed | RunStatus::Cancelled
@@ -4003,15 +4130,18 @@ async fn stream_events(
                 .collect();
             for event in new_events {
                 after = Some(event.seq);
-                let data = serde_json::to_string(&event).unwrap_or_default();
-                if tx
-                    .send(Ok(Event::default()
-                        .id(event.seq.to_string())
-                        .event("run_event")
-                        .data(data)))
-                    .await
-                    .is_err()
-                {
+                let frame = Event::default().id(event.seq.to_string());
+                let frame = match params.format {
+                    RunStreamFormat::Journal => frame.event("run_event").json_data(&event),
+                    RunStreamFormat::AgUi => match ag_ui::project(&event) {
+                        Some(payload) => frame.json_data(payload),
+                        None => continue,
+                    },
+                };
+                let Ok(frame) = frame else {
+                    return;
+                };
+                if !send_run_frame(&tx, frame).await {
                     return;
                 }
             }
@@ -4036,14 +4166,20 @@ pub fn router(service: Arc<RunService>) -> Router {
     } else {
         routes
     };
+    #[cfg(feature = "artifacts")]
+    let routes = routes.route(
+        "/v1/runs/{run_id}/artifacts/{version}",
+        get(artifacts::download),
+    );
     routes
-        .route("/v1/runs", post(submit))
+        .route("/v1/runs", get(inbox::list).post(submit))
         .route("/v1/runs/{run_id}", get(show))
         .route("/v1/runs/{run_id}/events", get(list_events))
         .route("/v1/runs/{run_id}/events/stream", get(stream_events))
         .route("/v1/runs/{run_id}/progress", get(show_progress))
         .route("/v1/runs/{run_id}/handoff", get(show_handoff))
         .route("/v1/runs/{run_id}/trace", get(show_trace))
+        .route("/v1/runs/{run_id}/diagnostics", get(diagnostics::export))
         .route("/v1/runs/{run_id}/trace.txt", get(show_trace_text))
         .route("/v1/runs/{run_id}/trace.html", get(show_trace_html))
         .route("/v1/runs/{run_id}/input", post(submit_input))
@@ -5670,6 +5806,211 @@ mod tests {
 
         let result = worker.await.unwrap();
         assert!(matches!(result, Err(RunError::Cancelled(_))));
+    }
+
+    #[cfg(feature = "artifacts")]
+    #[tokio::test]
+    async fn downloads_only_verified_artifacts_for_the_authorized_run() {
+        use lc_tools::execution_env::{WorkspaceArtifact, WorkspaceArtifactStore};
+        use sha2::{Digest, Sha256};
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(WorkspaceArtifactStore::new(dir.path()).unwrap());
+        let alice = Principal::new("shared-tenant", "alice");
+        let bob = Principal::new("shared-tenant", "bob");
+        let service = Arc::new(
+            RunService::new(
+                Arc::new(MemoryRunJournal::new()),
+                Arc::new(InProcessScheduler::new()),
+                Arc::new(EchoRunner),
+            )
+            .with_multi_tenant(true)
+            .with_principal("alice", alice.clone())
+            .with_principal("bob", bob.clone())
+            .with_workspace_artifacts(store.clone()),
+        );
+        for (principal, id) in [(&alice, "one"), (&alice, "other"), (&bob, "foreign")] {
+            service
+                .submit_with_id_as(principal, id.into(), "inspect".into())
+                .await
+                .unwrap();
+        }
+        let bytes = b"verified artifact bytes";
+        let item = store
+            .publish_verified(
+                &alice,
+                "one",
+                &WorkspaceArtifact {
+                    environment_id: "workspace-1".into(),
+                    path: "result.bin".into(),
+                    workspace_version: format!("{:x}", Sha256::digest(b"manifest")),
+                    digest: format!("{:x}", Sha256::digest(bytes)),
+                },
+                bytes,
+            )
+            .unwrap();
+        for (actor, run, version, expected) in [
+            ("alice", "one", item.id.as_str(), StatusCode::OK),
+            ("alice", "other", item.id.as_str(), StatusCode::NOT_FOUND),
+            ("bob", "one", item.id.as_str(), StatusCode::NOT_FOUND),
+            ("bob", "foreign", item.id.as_str(), StatusCode::NOT_FOUND),
+            ("alice", "one", "not-a-version", StatusCode::NOT_FOUND),
+        ] {
+            let response = router(service.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/v1/runs/{run}/artifacts/{version}"))
+                        .header("authorization", format!("Bearer {actor}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(response.headers()["cache-control"], "private, no-store");
+                assert_eq!(response.headers()["content-disposition"], "attachment");
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    bytes
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inbox_http_scopes_each_page_and_only_exports_metadata() {
+        use tower::ServiceExt;
+        let a = Principal::new("tenant-a", "alice");
+        let b = Principal::new("tenant-b", "bob");
+        let service = Arc::new(
+            RunService::new(
+                Arc::new(MemoryRunJournal::new()),
+                Arc::new(InProcessScheduler::new()),
+                Arc::new(EchoRunner),
+            )
+            .with_multi_tenant(true)
+            .with_principal("alice-key", a.clone()),
+        );
+        for (owner, id) in [(&a, "a-first"), (&b, "foreign"), (&a, "a-last")] {
+            service
+                .submit_with_id_as(owner, id.into(), "sensitive contents".into())
+                .await
+                .unwrap();
+        }
+        let first = service
+            .inbox_as(Some(&a), InboxFilter::All, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(first.entries.len(), 1);
+        let cursor = first.next_cursor.unwrap();
+        let response = router(service)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/v1/runs?limit=1&after_started_at_ms={}&after_run_id={}",
+                        cursor.started_at_ms, cursor.run_id
+                    ))
+                    .header("authorization", "Bearer alice-key")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["entries"].as_array().unwrap().len(), 1);
+        assert!(payload["next_cursor"].is_null());
+        let id = payload["entries"][0]["run_id"].as_str().unwrap();
+        assert!(["a-first", "a-last"].contains(&id) && id != cursor.run_id);
+        assert!(!String::from_utf8_lossy(&body).contains("sensitive contents"));
+    }
+
+    #[tokio::test]
+    async fn sse_snapshot_recovers_from_a_cursor_ahead_of_the_journal() {
+        use tower::ServiceExt;
+        let service = Arc::new(RunService::new(
+            Arc::new(MemoryRunJournal::new()),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        ));
+        let id = service.submit("hello".into()).await.unwrap();
+        service.process_one().await.unwrap();
+        let result = router(service)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/v1/runs/{id}/events/stream?snapshot=true&after=9999"
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(result.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("event: run_snapshot") && body.contains("\"phase\":\"succeeded\""));
+        assert!(!body.contains("event: run_event"));
+    }
+
+    #[tokio::test]
+    async fn journal_ag_ui_projection_uses_retained_cursor_and_terminal_event() {
+        use tower::ServiceExt;
+        let service = Arc::new(RunService::new(
+            Arc::new(MemoryRunJournal::new()),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        ));
+        let id = service.submit("sensitive prompt".into()).await.unwrap();
+        service.process_one().await.unwrap();
+        let events = service.events(&id).await.unwrap();
+        let started = events
+            .iter()
+            .find(|event| matches!(event.event, RunEventKind::RunStarted { .. }))
+            .unwrap()
+            .seq;
+        let res = router(service.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/v1/runs/{id}/events/stream?format=ag_ui&after={started}"
+                    ))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let output = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(output.contains("RUN_FINISHED"));
+        assert!(!output.contains("RUN_STARTED"));
+        let report = service
+            .export_diagnostics_as(&id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.schema_version, 1);
+        assert_eq!(report.phase, crate::progress::TaskPhase::Succeeded);
+        let comparison = report.compare(&report).unwrap();
+        assert_eq!(
+            comparison.baseline_elapsed_ms,
+            comparison.candidate_elapsed_ms
+        );
+        assert!(comparison.baseline_elapsed_ms.is_some());
+        assert!(!serde_json::to_string(&report)
+            .unwrap()
+            .contains("sensitive prompt"));
     }
 
     #[tokio::test]

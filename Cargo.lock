@@ -3287,6 +3287,7 @@ checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
 dependencies = [
  "jiff-core 0.1.8",
  "jiff-static 0.2.46",
+ "jiff-tzdb",
  "log",
  "portable-atomic",
  "portable-atomic-util",
@@ -3348,6 +3349,12 @@ dependencies = [
  "quote",
  "syn 3.0.6",
 ]
+
+[[package]]
+name = "jiff-tzdb"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
 
 [[package]]
 name = "jni"
@@ -3451,6 +3458,7 @@ dependencies = [
  "lc-prompts",
  "lc-providers",
  "lc-rag",
+ "lc-runtime",
  "lc-schema",
  "lc-sessions",
  "lc-tools",
@@ -3873,17 +3881,20 @@ dependencies = [
  "getrandom 0.3.4",
  "hmac 0.12.1",
  "http-body-util",
+ "jiff 0.2.46",
  "lc-agents",
  "lc-core",
  "lc-providers",
  "lc-schema",
  "lc-shared",
+ "lc-tools",
  "log",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -7052,6 +7063,8 @@ dependencies = [
  "once_cell",
  "paste",
  "percent-encoding",
+ "rustls 0.21.12",
+ "rustls-pemfile 1.0.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -7062,6 +7075,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots 0.25.4",
 ]
 
 [[package]]

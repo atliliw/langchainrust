@@ -589,8 +589,20 @@ impl<S: StateSchema> CompiledGraph<S> {
         let is_subgraph_interrupt = payload
             .get(crate::subgraph::SUBGRAPH_TERRITORY_KEY)
             .is_some();
+        if let Some(enclosing) = payload
+            .get(crate::subgraph::SUBGRAPH_PARENT_NODE_KEY)
+            .and_then(serde_json::Value::as_str)
+        {
+            if is_subgraph_interrupt && enclosing != interrupted_node {
+                return Err(GraphError::ResumeError(
+                    "interrupt does not belong to the requested enclosing node".into(),
+                ));
+            }
+        }
         let checkpoint_id = if is_subgraph_interrupt {
-            None
+            payload
+                .get(crate::subgraph::SUBGRAPH_PARENT_CHECKPOINT_KEY)
+                .and_then(serde_json::Value::as_str)
         } else {
             payload.get("__checkpoint_id").and_then(|v| v.as_str())
         };
@@ -620,6 +632,34 @@ impl<S: StateSchema> CompiledGraph<S> {
         self.invoke_with_execution(execution).await
     }
 
+    /// Read the exact enclosing state captured for an interrupt.
+    ///
+    /// A missing or pruned checkpoint is an error; this never falls back to
+    /// the latest state. A caller may transform the result before starting a
+    /// separate execution for a revised goal.
+    pub async fn interrupt_state(
+        &self,
+        interrupted_node: &str,
+        payload: &serde_json::Value,
+    ) -> GraphResult<S> {
+        let key = if payload
+            .get(crate::subgraph::SUBGRAPH_TERRITORY_KEY)
+            .is_some()
+        {
+            crate::subgraph::SUBGRAPH_PARENT_CHECKPOINT_KEY
+        } else {
+            "__checkpoint_id"
+        };
+        let checkpoint = payload
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| GraphError::ResumeError("interrupt lacks an exact checkpoint".into()))?;
+        self.create_resume_execution(interrupted_node, Some(checkpoint))
+            .await
+            .map(|execution| execution.state)
+            .ok_or_else(|| GraphError::ResumeError("cannot load exact interrupt checkpoint".into()))
+    }
+
     /// Resume a run from a specific checkpoint in a thread, re-entering
     /// `interrupted_node` with the human's `value`.
     ///
@@ -636,6 +676,24 @@ impl<S: StateSchema> CompiledGraph<S> {
         checkpoint_id: &str,
         interrupted_node: &str,
         value: serde_json::Value,
+    ) -> GraphResult<GraphInvocation<S>> {
+        self.resume_from_checkpoint_with_payload(
+            thread,
+            checkpoint_id,
+            interrupted_node,
+            value,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn resume_from_checkpoint_with_payload(
+        &self,
+        thread: &str,
+        checkpoint_id: &str,
+        interrupted_node: &str,
+        value: serde_json::Value,
+        payload: Option<serde_json::Value>,
     ) -> GraphResult<GraphInvocation<S>> {
         let snapshot = {
             let guard = self.checkpointer_locked().await?;
@@ -660,9 +718,7 @@ impl<S: StateSchema> CompiledGraph<S> {
             pending_interrupt: Some(PendingInterrupt {
                 id: interrupted_node.to_string(),
                 value,
-                // No `DynamicInterrupt` payload is available on this entry point;
-                // a subgraph node falls back to its in-process bookkeeping.
-                payload: None,
+                payload,
             }),
         };
         self.invoke_with_execution(execution).await

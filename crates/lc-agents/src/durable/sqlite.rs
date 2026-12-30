@@ -425,6 +425,7 @@ impl RunJournal for SqliteRunJournal {
 pub struct SqliteRunScheduler {
     path: PathBuf,
     managed: bool,
+    definition_version: Option<String>,
 }
 
 impl SqliteRunScheduler {
@@ -440,6 +441,13 @@ impl SqliteRunScheduler {
         Self::open_queue(path.into(), true)
     }
 
+    /// Restrict this managed worker to a registered definition version.
+    #[doc(hidden)]
+    pub fn for_definition_version(mut self, version: String) -> Self {
+        self.definition_version = Some(version);
+        self
+    }
+
     fn sql(&self, statement: &'static str) -> std::borrow::Cow<'static, str> {
         if self.managed {
             statement.replace("run_queue", "managed_run_queue").into()
@@ -449,7 +457,11 @@ impl SqliteRunScheduler {
     }
 
     fn open_queue(path: PathBuf, managed: bool) -> Result<Self, SchedulerError> {
-        let scheduler = Self { path, managed };
+        let scheduler = Self {
+            path,
+            managed,
+            definition_version: None,
+        };
         scheduler.with_connection(|connection| {
             connection
                 .execute_batch(&scheduler.sql(
@@ -484,6 +496,46 @@ impl SqliteRunScheduler {
         Ok(scheduler)
     }
 
+    fn insert_request(
+        &self,
+        connection: &Connection,
+        request: &RunRequest,
+    ) -> Result<usize, SchedulerError> {
+        if let Some(version) = &self.definition_version {
+            connection.execute(
+                "INSERT OR IGNORE INTO managed_run_queue
+                 (run_id, input, agent, enqueued_at_ms, status, fence, context, definition_version)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7)",
+                params![
+                    request.run_id,
+                    request.input,
+                    request.agent,
+                    request.enqueued_at_ms as i64,
+                    request.fence as i64,
+                    request.context,
+                    version
+                ],
+            )
+        } else {
+            connection.execute(
+                &self.sql(
+                    "INSERT OR IGNORE INTO run_queue
+                 (run_id, input, agent, enqueued_at_ms, status, fence, context)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
+                ),
+                params![
+                    request.run_id,
+                    request.input,
+                    request.agent,
+                    request.enqueued_at_ms as i64,
+                    request.fence as i64,
+                    request.context
+                ],
+            )
+        }
+        .map_err(scheduler_backend)
+    }
+
     fn with_connection<T>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, SchedulerError>,
@@ -516,23 +568,7 @@ impl RunScheduler for SqliteRunScheduler {
     async fn enqueue(&self, request: RunRequest) -> Result<(), SchedulerError> {
         self.run(move |scheduler| {
             scheduler.with_connection(|connection| {
-                connection
-                    .execute(
-                        &scheduler.sql(
-                            "INSERT OR IGNORE INTO run_queue
-                            (run_id, input, agent, enqueued_at_ms, status, fence, context)
-                         VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
-                        ),
-                        params![
-                            request.run_id,
-                            request.input,
-                            request.agent,
-                            request.enqueued_at_ms as i64,
-                            request.fence as i64,
-                            request.context
-                        ],
-                    )
-                    .map_err(scheduler_backend)?;
+                scheduler.insert_request(connection, &request)?;
                 // Recovery/resume moves a paused row back to the queue.
                 connection
                     .execute(
@@ -562,23 +598,7 @@ impl RunScheduler for SqliteRunScheduler {
     async fn enqueue_if_absent(&self, request: RunRequest) -> Result<bool, SchedulerError> {
         self.run(move |scheduler| {
             scheduler.with_connection(|connection| {
-                let changed = connection
-                    .execute(
-                        &scheduler.sql(
-                            "INSERT OR IGNORE INTO run_queue
-                            (run_id, input, agent, enqueued_at_ms, status, fence, context)
-                         VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6)",
-                        ),
-                        params![
-                            request.run_id,
-                            request.input,
-                            request.agent,
-                            request.enqueued_at_ms as i64,
-                            request.fence as i64,
-                            request.context
-                        ],
-                    )
-                    .map_err(scheduler_backend)?;
+                let changed = scheduler.insert_request(connection, &request)?;
                 Ok(changed > 0)
             })
         })
@@ -602,7 +622,8 @@ impl RunScheduler for SqliteRunScheduler {
                 let claim_sql = if scheduler.managed {
                     "SELECT run_id, input, agent, enqueued_at_ms, fence, context
                      FROM managed_ready
-                     WHERE status = 'queued' OR (status = 'leased' AND expires_at_ms <= ?1)
+                     WHERE (status = 'queued' OR (status = 'leased' AND expires_at_ms <= ?1))
+                       AND definition_version IS ?2
                      ORDER BY last_turn, enqueued_at_ms, position LIMIT 1"
                 } else {
                     "SELECT run_id, input, agent, enqueued_at_ms, fence, context
@@ -610,8 +631,14 @@ impl RunScheduler for SqliteRunScheduler {
                      WHERE status = 'queued' OR (status = 'leased' AND expires_at_ms <= ?1)
                      ORDER BY enqueued_at_ms ASC LIMIT 1"
                 };
+                let now_int = now as i64;
+                let claim_params: &[&dyn rusqlite::ToSql] = if scheduler.managed {
+                    &[&now_int, &scheduler.definition_version]
+                } else {
+                    &[&now_int]
+                };
                 let candidate = transaction
-                    .query_row(claim_sql, params![now as i64], |row| {
+                    .query_row(claim_sql, claim_params, |row| {
                         Ok(RunRequest {
                             run_id: row.get(0)?,
                             input: row.get(1)?,

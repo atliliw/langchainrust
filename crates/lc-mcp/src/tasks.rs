@@ -181,19 +181,20 @@ impl UpdateTaskParams {
 
 /// A `tools/call` result that returns a task handle instead of an inline result.
 ///
-/// The 2026-07-28 Tasks extension uses `resultType` and a `task.taskId` plus a
-/// string status; the older nested `status.state` shape is still accepted by
+/// The 2026-07-28 Tasks extension uses `resultType`, `taskId` and a string
+/// status at the top level; older nested responses are still accepted by
 /// [`TaskCallResult::parse`] so existing providers keep working.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskCallResult {
     /// Discriminator; `"task"` when the tool created a task.
     #[serde(rename = "resultType")]
     pub result_type: String,
-    /// Task handle.
+    /// Task handle encoded at the top level on the current wire.
+    #[serde(flatten)]
     pub task: TaskCallHandle,
 }
 
-/// The `task` object inside a task-returning `tools/call` result.
+/// The task identity and state normalized from a `tools/call` result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskCallHandle {
     /// Task id.
@@ -203,16 +204,36 @@ pub struct TaskCallHandle {
     pub status: String,
 }
 
+impl<'de> Deserialize<'de> for TaskCallResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Self::parse(&value).ok_or_else(|| serde::de::Error::custom("invalid MCP task result"))
+    }
+}
+
 impl TaskCallResult {
-    /// Parses either the new (`resultType` + `task.taskId` + string status) or
-    /// legacy (`id` + nested `status.state`) shape.
+    /// Parses the flat extension result and existing nested preview or legacy results.
     pub fn parse(value: &Value) -> Option<Self> {
         if value["isError"] == true {
             return None;
         }
         if value.get("resultType").and_then(Value::as_str) == Some("task") {
-            let task = value.get("task")?;
-            let task_id = task.get("taskId").and_then(Value::as_str)?.to_string();
+            let task = match value.get("task") {
+                Some(nested)
+                    if nested.is_object()
+                        && value.get("taskId").is_none()
+                        && value.get("status").is_none() =>
+                {
+                    nested
+                }
+                Some(_) => return None,
+                None => value,
+            };
+            let task_id = task
+                .get("taskId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())?
+                .to_string();
             let status = task.get("status").and_then(Value::as_str)?.to_string();
             return Some(Self {
                 result_type: "task".to_string(),
@@ -647,13 +668,23 @@ mod tests {
             serde_json::from_value(json!({"request_id": "old", "prompt": "p"})).unwrap();
         assert_eq!(legacy_input.request_id, "old");
 
-        let modern = json!({
-            "resultType": "task",
-            "task": {"taskId": "t-9", "status": "input_required"}
-        });
+        let modern = json!({"resultType":"task","taskId":"t-9","status":"input_required"});
+        let preview =
+            json!({"resultType":"task","task":{"taskId":"t-9","status":"input_required"}});
         let parsed = TaskCallResult::parse(&modern).unwrap();
         assert_eq!(parsed.task.task_id, "t-9");
         assert_eq!(parsed.task.status, "input_required");
+        assert_eq!(TaskCallResult::parse(&preview), Some(parsed.clone()));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), modern);
+        assert_eq!(
+            serde_json::from_value::<TaskCallResult>(preview).unwrap(),
+            parsed
+        );
+        assert!(TaskCallResult::parse(&json!({
+            "resultType":"task","taskId":"t-9","status":"working",
+            "task":{"taskId":"different","status":"working"}
+        }))
+        .is_none());
 
         let legacy = json!({
             "id": "t-old",
