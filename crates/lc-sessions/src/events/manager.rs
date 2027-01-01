@@ -619,6 +619,26 @@ impl EventSessionManager {
         F: FnOnce(Vec<Message>) -> Fut,
         Fut: std::future::Future<Output = Result<String, SessionError>>,
     {
+        self.run_turn_with_replay_check(session_id, user_message, run, |_, _| async { Ok(()) })
+            .await
+    }
+
+    /// Like [Self::run_turn], with a check on a pending answer restored from
+    /// memory. The check runs under the session lock before appending events.
+    /// Rejection keeps the pending marker and never replays the original work.
+    pub async fn run_turn_with_replay_check<F, Fut, C, Checked>(
+        &self,
+        session_id: &str,
+        user_message: String,
+        run: F,
+        check: C,
+    ) -> Result<String, SessionError>
+    where
+        F: FnOnce(Vec<Message>) -> Fut,
+        Fut: std::future::Future<Output = Result<String, SessionError>>,
+        C: FnOnce(String, String) -> Checked,
+        Checked: std::future::Future<Output = Result<(), SessionError>>,
+    {
         // C7 fix: serialize the whole turn against concurrent chat()/record_tool_use()
         // on the same session — without the lock, two requests compute the same
         // next id and the idempotent append silently drops one user message.
@@ -656,6 +676,7 @@ impl EventSessionManager {
             }
         }
         let content = if let Some(pending) = pending_response.clone() {
+            check(pending.input, pending.output.clone()).await?;
             pending.output
         } else {
             let mut messages = if let Some(memory) = &session_memory {
@@ -778,8 +799,9 @@ impl EventSessionManager {
     /// Record a confirmed external turn without invoking a model or memory writer.
     ///
     /// The caller authorizes the session and proves the external turn completed.
-    /// The user, assistant, and idempotency marker append atomically. Built-in
-    /// memory and file stores retain the marker when compacting prior turns.
+    /// The user, assistant, receipt and content digest append atomically.
+    /// Exact redelivery returns false. Reuse with different content fails.
+    /// Earlier receipt-only entries with pruned messages retain ID-only deduplication.
     /// A custom store must retain reserved managed turn markers on prefix pruning.
     pub async fn record_confirmed_turn(
         &self,
@@ -789,6 +811,7 @@ impl EventSessionManager {
         output: String,
     ) -> Result<bool, SessionError> {
         use super::store::MANAGED_TURN_MARKER;
+        use sha2::{Digest, Sha256};
         if receipt.trim().is_empty() || receipt.len() > 256 {
             return Err(SessionError::StoreError(
                 "invalid confirmed turn receipt".into(),
@@ -801,11 +824,45 @@ impl EventSessionManager {
         if events.is_empty() {
             return Err(SessionError::NotFound(session_id.to_string()));
         }
-        if events.iter().any(|event| {
+        // Keep the original receipt string readable to older workers. The
+        // adjacent digest survives prefix compaction under the same reserved
+        // key, without retaining the original text or depending on separators.
+        let mut hash = Sha256::new();
+        for field in [receipt, input.as_str(), output.as_str()] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        let digest = format!("{:x}", hash.finalize());
+        if let Some(index) = events.iter().position(|event| {
             matches!(&event.payload,
             EventPayload::Metadata { key, value }
                 if key == MANAGED_TURN_MARKER && value.as_str() == Some(receipt))
         }) {
+            let marker = &events[index];
+            let conflict = match events.get(index + 1) {
+                Some(SessionEvent {
+                    id,
+                    payload: EventPayload::Metadata { key, value },
+                    ..
+                }) if key == MANAGED_TURN_MARKER
+                    && value.is_object()
+                    && marker.id.checked_add(1) == Some(*id) =>
+                {
+                    value.get("sha256").and_then(|v| v.as_str()) != Some(digest.as_str())
+                }
+                _ => matches!(&events[..index],
+                    [.., user, assistant] if user.id.checked_add(2) == Some(marker.id)
+                        && assistant.id.checked_add(1) == Some(marker.id)
+                        && matches!((&user.payload, &assistant.payload),
+                            (EventPayload::UserMessage { content: original_input },
+                             EventPayload::AssistantMessage { content: original_output })
+                            if original_input != &input || original_output != &output)),
+            };
+            if conflict {
+                return Err(SessionError::StoreError(
+                    "confirmed turn receipt reused with different content".into(),
+                ));
+            }
             return Ok(false);
         }
         if self
@@ -820,7 +877,7 @@ impl EventSessionManager {
         }
         let (first, turn_index) = self.turn_count(session_id).await?;
         let last = first
-            .checked_add(2)
+            .checked_add(3)
             .ok_or_else(|| SessionError::StoreError("session event ids exhausted".into()))?;
         let events = [
             (first, EventPayload::UserMessage { content: input }),
@@ -829,10 +886,17 @@ impl EventSessionManager {
                 EventPayload::AssistantMessage { content: output },
             ),
             (
-                last,
+                first + 2,
                 EventPayload::Metadata {
                     key: MANAGED_TURN_MARKER.into(),
                     value: receipt.into(),
+                },
+            ),
+            (
+                last,
+                EventPayload::Metadata {
+                    key: MANAGED_TURN_MARKER.into(),
+                    value: serde_json::json!({"sha256": digest}),
                 },
             ),
         ]
@@ -870,6 +934,19 @@ impl EventSessionManager {
             return Ok(false);
         };
         let prune_before = super::replay::compaction_prune_boundary(&events, keep_turns)?;
+        // A committed pair may be the only evidence that an interrupted
+        // memory write already landed. Retire its stale marker under the
+        // session-wide lock before removing that evidence. A genuinely
+        // pending turn must remain available for retry.
+        if prune_before.is_some()
+            && self
+                .store
+                .load_pending_memory_turn(session_id)
+                .await?
+                .is_none()
+        {
+            self.store.clear_pending_memory_turn(session_id).await?;
+        }
         self.store.append(&snapshot).await?;
         if let Some(before_id) = prune_before {
             self.store
@@ -1151,6 +1228,68 @@ mod tests {
 
     fn manager() -> EventSessionManager {
         EventSessionManager::new(Arc::new(MemoryEventStore::new()))
+    }
+
+    #[tokio::test]
+    async fn session_delivery_binds_receipts_across_pruning_and_reopen() {
+        let store = Arc::new(MemoryEventStore::new());
+        let manager = EventSessionManager::new(store.clone());
+        let id = manager.create_session().await.unwrap();
+        assert!(manager
+            .record_confirmed_turn(&id, "one", "ab".into(), "c".into())
+            .await
+            .unwrap());
+        assert!(manager
+            .record_confirmed_turn(&id, "two", "next".into(), "ok".into())
+            .await
+            .unwrap());
+        store.delete_before(&id, "main", 6).await.unwrap();
+        let reopened = EventSessionManager::new(store);
+        assert!(!reopened
+            .record_confirmed_turn(&id, "one", "ab".into(), "c".into())
+            .await
+            .unwrap());
+        for (input, output) in [("a", "bc"), ("ab", "changed")] {
+            let error = reopened
+                .record_confirmed_turn(&id, "one", input.into(), output.into())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("different content"));
+        }
+        assert_eq!(reopened.history(&id).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn session_delivery_accepts_original_string_receipts() {
+        let store = Arc::new(MemoryEventStore::new());
+        let manager = EventSessionManager::new(store.clone());
+        let id = manager.create_session().await.unwrap();
+        manager
+            .run_turn(&id, "a".into(), |_| async { Ok("b".into()) })
+            .await
+            .unwrap();
+        store
+            .append(&SessionEvent::now(
+                4,
+                &id,
+                0,
+                "main",
+                EventPayload::Metadata {
+                    key: super::super::store::MANAGED_TURN_MARKER.into(),
+                    value: "legacy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(manager
+            .record_confirmed_turn(&id, "legacy", "a".into(), "other".into())
+            .await
+            .is_err());
+        store.delete_before(&id, "main", 4).await.unwrap();
+        assert!(!manager
+            .record_confirmed_turn(&id, "legacy", "a".into(), "b".into())
+            .await
+            .unwrap());
     }
 
     #[derive(Debug)]

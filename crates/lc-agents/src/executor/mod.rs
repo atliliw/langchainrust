@@ -95,8 +95,9 @@ impl AgentError {
     }
 }
 
-/// Internal input key for a request-scoped, serialized chat history.
-pub(crate) const CHAT_MESSAGES_KEY: &str = "__lc_chat_messages";
+/// Reserved input key for the serialized, request-scoped chat history.
+/// Session adapters use this to distinguish the history from ordinary inputs.
+pub const CHAT_MESSAGES_KEY: &str = "__lc_chat_messages";
 
 /// Base Agent trait.
 ///
@@ -267,10 +268,16 @@ mod agent_loop;
 mod budget;
 mod compaction;
 mod constraints;
+mod effects;
+pub use effects::{EffectLedger, EffectPermit, MemoryEffectLedger};
 mod engine;
 mod experience_planner;
 mod file_memory_tool;
+#[cfg(test)]
+mod framework_extension;
 mod hooks;
+mod middleware;
+pub use middleware::{AgentMiddleware, MiddlewareContext, MiddlewareExit, MiddlewareRelease};
 mod run_checkpoint;
 mod semantic_memory;
 mod stream;

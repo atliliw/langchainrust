@@ -666,6 +666,44 @@
                     <span class="module-icon">🚀</span>
                     <h2>1.1 Installation &amp; Feature Flags</h2>
                 </div>
+<h3>Try 0.38.0 without a model key</h3>
+<p>Run this from the 0.38.0 repository root. The example prints 42 without a model key. Cargo may need to download dependencies on the first build.</p>
+<pre><code>cargo run -p langchainrust --example first_agent</code></pre>
+<p>For a separate project, adjust the local dependency path and save the Rust example as src/main.rs.</p>
+<p>This manifest is for a new standalone project. Resolver 3 prefers dependencies compatible with Rust 1.85. Existing projects should keep their package name and lockfile. Configure the resolver at the workspace root and omit [workspace] from members.</p>
+<pre><code>[package]
+name = "consumer"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+langchainrust = { path = "../langchainrust/crates/lc" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
+<pre><code>use langchainrust::{prelude::*, testing::ScriptedChat};
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let model = ScriptedChat::new([
+        r#"{"tool":"calculator","input":{"expression":"6 * 7"}}"#,
+        r#"{"final":42}"#,
+    ]);
+    let app = AgentApplication::build(
+        AgentBuilder::new()
+            .llm(model)
+            .tool(Calculator::new())
+            .tool_mode(ToolCallingMode::Json),
+    )?
+    .json::&lt;u32&gt;();
+
+    let answer = app.invoke("What is 6 * 7?").await?;
+    println!("{answer}");
+    Ok(())
+}</code></pre>
+<p>ScriptedChat returns preset replies in order. Clones share the queue. Each model call consumes a reply, including repairs and retries. The calculator runs locally. The final 42 comes from the second reply and stays fixed if you edit the question. Only attach trusted tools. tool_mode selects the tool protocol. json::&lt;u32&gt;() validates the final answer. For a native tool model, omit tool_mode. For explicit JSON mode, supply a model without pre-bound tools.</p>
 
                 <div class="card">
                     <p><strong>Build a complete LLM application from scratch:</strong> first <strong>chat</strong>, then <strong>remember context</strong>, then <strong>retrieve documents</strong>, finally <strong>call tools</strong>. It is one continuous program — each section adds one capability on top of the previous one, so just read straight down.</p>
@@ -3604,15 +3642,93 @@ store.add_documents(vec![
 <section class="module" id="managed-038">
 <div class="module-header"><h2>Managed tasks and adaptive execution <span class="badge new">v0.38.0</span></h2></div>
 
+<h3>Application composition and verification</h3>
+<p>New worker definitions use the same identity in either order of with_session and with_correction. For preview databases created with session first and correction second, back up the database and finish pending runs with the original version before starting new work in a fresh store. Memory, experience and session tenants must match. with_context_bytes counts the current message and its embedded output schema once, retaining the cost of earlier history.</p>
+
+<p>For a 0.38.0 source checkout, point the langchainrust dependency at crates/lc with managed-agent enabled. Enable Tokio macros and rt-multi-thread and set OPENAI_API_KEY. This single-tenant example uses a dedicated SQLite file and makes a real model request.</p>
+
+<pre><code>use langchainrust::prelude::*;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let model = OpenAIChat::new(OpenAIConfig::from_env_result()?);
+    let app = Arc::new(AgentApplication::build(AgentBuilder::new().llm(model))?);
+    let service = app.open_managed("example.db", "summary-v1")?;
+    let id = service.submit("Summarize the benefits of Rust.".into()).await?;
+    service.process_one().await?;
+    match app.managed_output(&amp;service, &amp;id, None).await? {
+        Some(answer) =&gt; println!("{answer}"),
+        None =&gt; println!("Run {id} is pending"),
+    }
+    Ok(())
+}</code></pre>
+
+<p>process_one handles one queued work item. A backlog or input request can leave this run pending. Run workers independently in production. managed_output reads the persisted answer by run ID and returns Ok(None) while pending. Pass Some(&amp;principal) for tenant access. Use postgres_output with &amp;principal on PostgreSQL. ManagedOutputError distinguishes failed and cancelled runs, access errors and decoding failures. Redaction or truncation can affect decoding.</p>
+
+<p>Enable managed-postgres for PostgreSQL or managed-postgres-tls to include rustls. Both stores support view.command(id, action) and view.answer(id, key, value) to bind the current revision and answer generation. Reuse the original command on retry. Supply alternate_keys in PostgreSQL RunView literals. Older JSON defaults to an empty list.</p>
+
+<p>langchainrust::managed exports RunService and custom backend types such as WaitEvent. langchainrust::runtime exposes diagnostics and governance modules. invoke_session preserves model, decoding and verification errors. The first tool registered under a name supplies both declaration and execution. strict_tools rejects duplicates at build time. The executor and FanOutFanIn clamp concurrency between 1 and the Tokio semaphore limit.</p>
+
+<p>Define the model and tools once with AgentApplication::build. Use json for typed output and with_verifier for bounded repairs. invoke, stream and invoke_session check candidates before publishing the final result. Intermediate stream output can be superseded. Private managed tasks recheck access before tool dispatch and after verification. A second verifier is rejected. Local repairs preserve a host-supplied effect ledger. Scope it to one logical run. with_context_bytes bounds application input and trajectory bytes. References are refreshed before planning. Model token limits are separate.</p>
+
+<p>With managed-agent, call managed_task on an Arc-wrapped application and attach with_session or with_correction. Private sessions require managed_task_for, ApplicationScope and a host ScopeResolver. On SQLite, ManagedSession::process_and_project projects completed turns. Use with_archive for authorized consolidation and retry project_completed by run ID on delivery failure. With managed-postgres, process_and_project_postgres drains the owner's pending turns before claiming new work. Use project_postgres_pending for explicit recovery. Keep the source label unique per service. Changing archive policy requires a new definition version.</p>
+
+<h3>Managed storage and collaboration</h3>
+
+<p>Use managed::open for SQLite or enable managed-postgres for PostgresService::open. Custom stores implement managed::backend::ManagedBackend and Attempt for BackendWorker. The host must check ownership, leases, revisions and evidence in the same transaction as publication. Negotiate optional capabilities at bind time.</p>
+
+<p><strong>Recover a write</strong> Configure AgentExecutor::with_business_operation_field("refund", "refund_id") for a registered tool. Authorize this top-level string after approval, and use it as an idempotency key at the destination. Within one logical run the same ID and approved payload reuse a receipt. A changed payload conflicts. Use a run-scoped effect ledger or reliable operation store. Process-local receipts cannot survive a crash.</p>
+
+<p><strong>Resolve an uncertain operation</strong> Read RunService::managed_view(id, Some(&amp;owner)) or PostgresService::managed_view(&amp;owner, id). The latter is also exposed by GET /v1/runs/{id}/control. Inspect View::recovery_action(), unresolved_operations and the latest 64 receipts. Use opaque operation keys. A trusted host may confirm an independently verified receipt while paused or cancelled. Unknown results must not be resent. Continue a verified hold against the latest revision. A terminal queue entry can represent failure. Check the run outcome.</p>
+<p>A repeated cancellation reuses the committed result. Verify outstanding operations after the worker stops. PostgreSQL runs host policy checks outside its write transaction and rechecks ownership, replay and revision at admission.</p>
+<p><strong>Change the goal</strong> Replaying a command requires its original ID and content. A revision can supersede unobserved edits. Older PostgreSQL receipts may lack historical supersession data. PlanWorker::affected can use ManagedPlan::affected_by_resources to select roots from trusted resource declarations. Unknown changes invalidate the plan conservatively. Completed unaffected work can be reused. Old in-flight writes still require reconciliation.</p>
+<p><strong>Verify delivery</strong> Use CandidateVerifier::evidence_current for mutable evidence. Its default assumes immutable evidence. Enforce resource versions at the write destination. Identical consecutive candidates and diagnostics under the same verifier stop repairs. Include a stable evidence version in a safe diagnostic when the evidence changes. Typed or verified application streams suppress text drafts and publish Finished only on success. Replace executor memory auto-writes with invoke_session or ManagedSession for these contracts.</p>
+<p>The session must have one writer. Use invoke_session or ManagedSession without executor memory auto-writes, even for text. Read-only layered recall remains supported. Pausing and resuming keeps correction history. Changed instructions invalidate stale advice and preserve spent attempts. Legacy checkpoints without a goal digest require an exact revision match.</p>
+<p><strong>Upgrade a worker</strong> Managed definitions now include static tool schemas, descriptions, risk, reliability and business ID bindings. Drain affected preview jobs on the previous definition or explicitly migrate compatible waits before switching workers. Bump your definition ID for changes to prompts, model selection, tool implementations and authorization logic.</p>
+<p>Changing an idempotency window changes the tool contract. Finish legacy local checkpoints without a business binding marker under their original configuration before switching. Ambiguous operation records require reconciliation. If cancellation of an obsolete branch loses its acknowledgement, plan-review allows a read-only check without sending a second cancellation.</p>
+<p><strong>Measure a replay</strong> RegressionCase::evaluate_metered returns separate observations for both sides. Inspect plans, unmetered, pending and settled_micros. An incomplete planning total stays out of the aggregate token report. Price estimates and settlements for the same request must never be added together. A shared RunBudget is needed for a shared ceiling. Independently spawned workers and external evaluators must provide their own receipts.</p>
+<p>A reservation stays attributed to its initiating measurement scope even when another task settles it. An outstanding reservation is pending at snapshot time. Check the ledger for later settlement. An unmetered JSON repair makes total usage incomplete. Retry a regression export if the journal advances during capture.</p>
+<p><strong>Offline checks</strong> Run cargo run -p langchainrust --features managed-agent,experience --example refund_recovery from the workspace root. Substitute revised_project or experience_review for file reuse and paired evaluation. The examples use local fixtures. Run cargo run -p lc-runtime --features managed --example active_capacity -- 3 4 2 for active tasks, or managed_capacity -- 20 10 1 live for waiting rows. Compare only like workloads.</p>
+<p><strong>Managed runs</strong> An explicit JSON null counts as an answer across a manual hold and restart. A goal revision invalidates early notifications already recorded for the previous goal. Retry a pause with its original command ID. A second pause with a new ID conflicts while the hold is active.</p>
+<p><strong>Memory recovery</strong> Keep every citation in the same tenant and project as its note. After a source is revoked, review the remaining evidence and the revised text before reactivation. A completed archive batch accepts only the original payload. Older receipts without a digest still deduplicate by batch ID.</p>
+<p><strong>Cost reconciliation</strong> A failed stream releases its concurrency slot immediately. Check pending usage before retrying. Shared budgets reject inconsistent reservation records. Claude Code can report a valid cost even on failure. An absent final receipt leaves usage pending. A command timeout stops the direct child process. Check external effects before retrying.</p>
+<p><strong>Session recovery</strong> FileEventStore rejects empty session IDs. A confirmed turn receipt binds the input and answer, even after compaction. Replay the same payload after an interrupted delivery. Older receipts without retained messages can only deduplicate by ID. Retry legacy pending memory writes with the original input.</p>
+<p><strong>Scheduled work</strong> Editing input or missed-run policy preserves the next occurrence when the start, period and calendar are unchanged. PostgreSQL rejects new inputs containing a NUL byte. A legacy schedule with this problem pauses without losing its due time. Correct the input before resuming.</p>
+<p><strong>Interrupted work</strong> Goal changes and deadlines can interrupt sequential work and pending model responses. Verify uncertain writes and settle outstanding model reservations before retrying. A failed child cancellation does not prevent attempts for siblings. A claimed cancellation is reconciled by checking remote state.</p>
+<p>When upgrading from 0.37, align explicit tenants, projects and users across the tool catalog, memory and experience. The application rejects conflicts before reading a session or calling a model. Streams report the error as the first item. Hosts must still authorize each session. Reliable tool recovery checks the current ToolPolicy and Rule of Two. Nested calls inherit the principal and governance. For legacy MCP peers, refresh existing bindings with with_legacy_wire(). A null error field preserves a successful result. Tool call IDs must be unique within a batch. Recovery preserves approval positions from the original plan. Legacy operation-only records lack those positions and use the existing fallback.</p>
+<p>When tenant memory or experience is configured, open_managed and open_managed_versioned require an authenticated principal. Use submit_as and pass the owner when reading results. Private tasks recheck access after retrieval and around the experience start record.</p>
+<p>BackendWorker checks the lease before restoring context and keeps renewing through the final reads for unresolved operations and evidence. Attempt::finish must check ownership and commit atomically.</p>
+<p>Dropping a stream releases pending planning and model reads. Already dispatched tools can still finish. A failed memory load ends the stream without saving a turn.</p>
+<p>RouterLLM checks capabilities and budget before charging the rate window. In strict routing, tool results require tool support. An empty tool list alone does not.</p>
+
+<p>ManagedPlan runs parallel dependency waves in a trusted shared local directory. PlanWorker owns authorization, affected-root selection and external reconciliation. Connect children with start_for_plan and retire_for_plan. Resolve competing proposals by version with select_proposal. Confirm child completion before merging or retrying a branch. ManagedGraph::with_correction keeps graph interrupts separate from repair state.</p>
+
+<h3>Tools, policy and budgets</h3>
+
+<p>Verified application retries and managed steps deduplicate state-changing or reliable local tools by tool name and final approved arguments. Declare state_changing on write tools and include distinct business operation IDs for intentional repeats. Provider-executed actions require provider-side idempotency. Catalog fingerprints cover risk and reliability declarations. Rebuild snapshots that fail validation. AgentBuilder::catalog pins the authorized step snapshot. strict_tools rejects duplicate names. Rebuild a step after a permission or catalog change. SkillReader loads instructions on demand. AgentExecutor::with_middleware enters in registration order and releases in reverse. ClaudeCodeTask::with_tool_governor submits final operations to a versioned host policy.</p>
+
+<p>Register exact model keys with RouterLLM::with_model_as and set require_capabilities. Share RunBudget through with_run_budget on routers and ClaudeCodeTask. Use RunBudget::new for one process or RunBudget::open_shared(directory, limit_usd) for workers sharing a trusted local directory with reliable file locks and atomic replacement. Use a dedicated directory per budget scope outside writable tool workspaces. Reopen with the same limit. Interrupted reservations remain blocked until reconciled using provider evidence. Admission reserves the declared context window and output bound. All-zero usage reports leave the reservation pending. Inspect pending and reconcile unknown usage against provider receipts. Use try_pending and try_spent_usd to surface storage errors. Configure accurate prices and provider-enforced output limits.</p>
+
+<h3>Regression and comparison</h3>
+
+<p>RegressionCase::capture requires authorized access and an explicit host redactor to select inputs and assertions. compare_recordings scores recorded answers locally. run_pair assigns distinct IDs to both sides even with a pinned run ID. evaluate accepts an explicit EvalRunner and Predictor. Supply isolated environments, credentials and permissions for any live evaluation.</p>
+
+<h3>Runtime interfaces</h3>
+
 <p>Use GET /v1/runs to page through authorized task metadata. Filter by all, pending, active or finished. When next_cursor is present, pass its started_at_ms and run_id as after_started_at_ms and after_run_id. Filters reflect the current run state on each request.</p>
 <p>Use GET /v1/runs/{id}/events/stream?snapshot=true for a startup snapshot and a reset if the provided event cursor is unavailable. Reconnect with Last-Event-ID. Set format=ag_ui for a projection of retained lifecycle events, state snapshots and custom tool, approval and control events. Submit control through the run control endpoint. A command is accepted when it is persisted and observed when the worker applies the corresponding version.</p>
 <p>Use GET /v1/runs/{id}/diagnostics for a metadata-only timeline suitable for offline comparison. It includes event categories and times without recorded prompts, replies, tool payloads or artifact references. The run identifier is still included.</p>
 
 <p>Managed task implementations can await Step::wait_until_invalidated to stop consuming an old generation when its control revision or lease becomes invalid. The signal does not undo external operations already issued. The worker still checks the revision when committing a result.</p>
 
+<p>Use lc_runtime::managed::claude_code::ClaudeCodeTask with managed::open and a trusted Claude Code executable. A goal revision stops the old Claude process and starts a replacement generation with the latest requirements under the same framework run ID. The adapter disables CLI tools, MCP and session persistence. In a trusted workspace, use with_operation to grant named ClaudeOperation::Append or Replace edits to existing files and Command calls with a fixed executable and arguments. Claude selects names. The host runs each distinct operation once per run, including across revisions. An admitted command can finish before a revision takes effect. Unknown outcomes require reconciliation. Alternatively, ClaudeCodeTask::with_approval accepts an lc_agents::ApprovalHandler for model-selected files, text, executables and arguments. Inspect arguments.operation, workspace, run_id, tenant and revision. Modify replaces operation and requires fresh approval. Deny stops the plan. Commands inherit worker privileges. Use a trusted workspace and review exact arguments. A repeated proposal may request approval again, but the same normalized operation reuses its recorded result within the run. Each generation has a 120-second timeout and a USD 0.25 Claude Code budget. Previously generated tokens may still be billed.</p>
+
+<p>Opt into bounded repairs with ClaudeCodeTask::with_correction(CorrectionLoop::new(version, max_repairs, verifier)?). The host implements managed::correction::Verifier with a repeatable check against the actual artifact. Return Verdict::Repair with a model-safe diagnostic (up to 8192 bytes), Verdict::Passed with the checked resource version and evidence reference, or Err for infrastructure failures. Run the worker until terminal status. A failed check schedules a durable continuation under the same run ID. Repairs share the operation ledger and still require approval. Revisions discard obsolete feedback without resetting the repair budget. Each check times out after 120 seconds. Each generation has its own cost limit.</p>
+
 <p>The optional managed-agent feature supplies a typed Agent definition. Managed SQLite supports version binding and fixed-interval schedules. Local Docker isolation requires a trusted daemon and a preloaded immutable image.</p>
 
-<p>Managed SQLite provides one-shot, fixed-interval, and daily IANA time zone schedules. Use RunService::put_iana_daily_schedule for wall-clock time. A nonexistent time during the spring transition is skipped. A repeated time during the fall transition is admitted at its earlier instant only. The optional managed-postgres feature provides a separate authenticated managed::postgres::router for PostgreSQL-backed runs.</p>
+<p>Managed SQLite and optional PostgreSQL support one-shot, fixed-interval, and daily IANA time zone schedules. Use put_iana_daily_schedule on RunService or PostgresService for wall-clock time. PostgresService::process_one admits due occurrences transactionally before claiming work. A nonexistent time during the spring transition is skipped. A repeated time during the fall transition is admitted at its earlier instant only. The optional managed-postgres feature provides a separate authenticated managed::postgres::router for PostgreSQL-backed runs.</p>
 
 <p>Docker workspaces support version-bound regular-file snapshots, restoration to a new workspace, and three-way merging into a separate workspace. Enable the artifacts feature and attach WorkspaceArtifactStore through RunService::with_workspace_artifacts to expose authorized downloads at GET /v1/runs/{id}/artifacts/{version}.</p>
 

@@ -28,11 +28,15 @@
 //!     .build()?;
 //! ```
 
-use crate::{AgentError, AgentExecutor, BaseAgent, FunctionCallingAgent};
+use crate::{AgentError, AgentExecutor, BaseAgent, FunctionCallingAgent, ToolCallingMode};
 use lc_core::language_models::BaseChatModel;
 use lc_core::tools::BaseTool;
 use lc_providers::ProviderError;
 use std::sync::Arc;
+
+mod catalog;
+pub(crate) use catalog::ToolSnapshot;
+pub use catalog::{ToolBinding, ToolCatalog, ToolScope};
 
 /// Agent Builder — fluent API to create a FunctionCallingAgent
 ///
@@ -62,6 +66,9 @@ pub struct AgentBuilder {
     llm: Option<Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>>,
     system_prompt: Option<String>,
     tools: Vec<Arc<dyn BaseTool>>,
+    strict_tools: bool,
+    tool_mode: Option<ToolCallingMode>,
+    catalog: Option<Arc<ToolSnapshot>>,
     max_iterations: usize,
 }
 
@@ -72,6 +79,9 @@ impl AgentBuilder {
             llm: None,
             system_prompt: None,
             tools: Vec::new(),
+            strict_tools: false,
+            tool_mode: None,
+            catalog: None,
             max_iterations: 10,
         }
     }
@@ -131,6 +141,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Choose the tool protocol before building the model request.
+    /// Use [ToolCallingMode::Json] with an unbound model to embed schemas
+    /// in the prompt without registering native tools. By default the model
+    /// may request the JSON protocol when native binding is unsupported.
+    pub fn tool_mode(mut self, mode: ToolCallingMode) -> Self {
+        self.tool_mode = Some(mode);
+        self
+    }
+
     /// Adds a single tool
     pub fn tool<T: BaseTool + 'static>(mut self, tool: T) -> Self {
         self.tools.push(Arc::new(tool));
@@ -160,14 +179,37 @@ impl AgentBuilder {
     ///
     /// Returns `AgentError::Other` if no LLM was set.
     pub fn build(self) -> Result<FunctionCallingAgent, AgentError> {
+        if self.catalog.is_some() {
+            return Err(AgentError::Other(
+                "a scoped tool catalog requires build_executor".into(),
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        for tool in &self.tools {
+            if !names.insert(tool.name()) {
+                if self.strict_tools {
+                    return Err(AgentError::Other(format!(
+                        "duplicate tool declaration: {}",
+                        tool.name()
+                    )));
+                }
+                log::warn!(
+                    "duplicate tool {}, dispatch uses the first registration",
+                    tool.name()
+                );
+            }
+        }
         let llm = self.llm.ok_or_else(|| {
             AgentError::Other("AgentBuilder: LLM is required. Call .llm() first.".into())
         })?;
 
-        Ok(
-            FunctionCallingAgent::from_arc(llm, self.tools, self.system_prompt)
-                .with_max_iterations(self.max_iterations),
+        Ok(FunctionCallingAgent::from_arc_with_mode(
+            llm,
+            self.tools,
+            self.system_prompt,
+            self.tool_mode,
         )
+        .with_max_iterations(self.max_iterations))
     }
 
     /// Builds and wraps as `Arc<dyn BaseAgent>` for direct use with `AgentExecutor`
@@ -192,13 +234,19 @@ impl AgentBuilder {
     /// # Errors
     ///
     /// Returns `AgentError::Other` if no LLM was set.
-    pub fn build_executor(self) -> Result<AgentExecutor, AgentError> {
+    pub fn build_executor(mut self) -> Result<AgentExecutor, AgentError> {
+        let snapshot = self.catalog.take();
         // Clone the Arc list before `self` is consumed by `build_as_agent`.
         // `Vec<Arc<dyn BaseTool>>` clone is only refcount bumps.
         let tools = self.tools.clone();
         let max_iterations = self.max_iterations;
         let agent = self.build_as_agent()?;
-        Ok(AgentExecutor::new(agent, tools).with_max_iterations(max_iterations))
+        let mut executor = AgentExecutor::new(agent, tools).with_max_iterations(max_iterations);
+        if let Some(snapshot) = snapshot {
+            executor = executor.with_governance_principal(catalog::principal(&snapshot));
+            executor.catalog = Some(snapshot);
+        }
+        Ok(executor)
     }
 
     /// Returns the max iterations
@@ -280,6 +328,20 @@ mod tests {
 
         let allowed = agent.get_allowed_tools();
         assert!(allowed.is_some());
+    }
+
+    #[test]
+    fn api_dx_max_concurrency_clamps_instead_of_panicking() {
+        let executor = AgentBuilder::new()
+            .llm(OpenAIChat::new(OpenAIConfig::new("test_key")))
+            .build_executor()
+            .unwrap()
+            .with_max_concurrency(usize::MAX);
+        assert_eq!(
+            executor.max_concurrency,
+            tokio::sync::Semaphore::MAX_PERMITS
+        );
+        assert_eq!(executor.with_max_concurrency(0).max_concurrency, 1);
     }
 
     #[test]

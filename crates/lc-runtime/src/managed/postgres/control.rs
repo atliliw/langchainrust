@@ -75,12 +75,12 @@ impl PostgresService {
                 ))
             }
         }
-        let schedules_installed: bool = sqlx::query_scalar(
-            "SELECT to_regclass('lc_managed_schedules') IS NOT NULL",
-        ).fetch_one(&mut *tx).await?;
-        if !schedules_installed {
-            sqlx::raw_sql(include_str!("schedules.sql")).execute(&mut *tx).await?;
-        }
+        sqlx::raw_sql(include_str!("schedules.sql"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::raw_sql(include_str!("projection.sql"))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO lc_managed_namespaces(namespace,family,capacity) VALUES ($1,$2,$3)
             ON CONFLICT DO NOTHING",
@@ -173,14 +173,7 @@ impl PostgresService {
         }
         let store = &self.store;
         let mut tx = store.pool.begin().await?;
-        let capacity: i32 = sqlx::query_scalar(
-            "SELECT capacity FROM lc_managed_namespaces
-            WHERE namespace=$1 AND family=$2 FOR UPDATE",
-        )
-        .bind(&store.namespace)
-        .bind(&store.family)
-        .fetch_one(&mut *tx)
-        .await?;
+        let capacity = self.lock_capacity(&mut tx).await?;
         match store.lock(&mut tx, id).await {
             Ok(existing) => {
                 owner(&existing, who)?;
@@ -195,14 +188,7 @@ impl PostgresService {
             Err(PostgresError::NotFound) => {}
             Err(err) => return Err(err),
         }
-        let queued: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM lc_managed_runs
-            WHERE namespace=$1 AND family=$2 AND phase IN ('queued','waiting','leased')",
-        )
-        .bind(&store.namespace)
-        .bind(&store.family)
-        .fetch_one(&mut *tx)
-        .await?;
+        let queued = self.pending_count(&mut tx).await?;
         if queued >= i64::from(capacity) {
             return Err(PostgresError::Conflict("managed queue is at capacity"));
         }
@@ -212,8 +198,37 @@ impl PostgresService {
         Ok(())
     }
 
+    pub(super) async fn lock_capacity(&self, tx: &mut Tx<'_>) -> Result<i32> {
+        let capacity: i32 = sqlx::query_scalar(
+            "SELECT capacity FROM lc_managed_namespaces
+            WHERE namespace=$1 AND family=$2 FOR UPDATE",
+        )
+        .bind(&self.store.namespace)
+        .bind(&self.store.family)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(capacity)
+    }
+
+    pub(super) async fn pending_count(&self, tx: &mut Tx<'_>) -> Result<i64> {
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lc_managed_runs
+            WHERE namespace=$1 AND family=$2 AND phase IN ('queued','waiting','leased')",
+        )
+        .bind(&self.store.namespace)
+        .bind(&self.store.family)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(queued)
+    }
+
     pub(super) async fn insert_admitted(
-        &self, tx: &mut Tx<'_>, who: &Principal, id: &str, input: &str, at: i64,
+        &self,
+        tx: &mut Tx<'_>,
+        who: &Principal,
+        id: &str,
+        input: &str,
+        at: i64,
     ) -> Result<()> {
         let store = &self.store;
         let mut run = Run {
@@ -278,7 +293,14 @@ impl PostgresService {
                 .as_ref()
                 .filter(|_| state.waiting)
                 .map(|w| w.key.clone()),
-            awaiting_answer: state.waiting
+            alternate_keys: state
+                .wait
+                .as_ref()
+                .filter(|_| state.waiting)
+                .map(|w| w.alternate_keys.clone())
+                .unwrap_or_default(),
+            awaiting_answer: run.phase == Phase::Waiting
+                && state.waiting
                 && !wait_deadline(state, now)
                 && state.answer.is_none()
                 && state
@@ -291,6 +313,58 @@ impl PostgresService {
         };
         tx.commit().await?;
         Ok(view)
+    }
+
+    /// Read the same redacted recovery and control data as SQLite.
+    ///
+    /// The run lock protects the owner check, outstanding keys and the last
+    /// 64 receipts as a single snapshot. Only use opaque, non-secret keys.
+    /// Verify an unknown outcome independently before calling confirm_operation.
+    pub async fn managed_view(&self, who: &Principal, id: &str) -> Result<super::super::View> {
+        let store = &self.store;
+        let mut tx = store.pool.begin().await?;
+        let run = store.lock(&mut tx, id).await?;
+        owner(&run, who)?;
+        let unresolved = store.unresolved(&mut tx, id).await?;
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT receipt FROM lc_managed_commands
+             WHERE namespace=$1 AND family=$2 AND run_id=$3
+             ORDER BY ((receipt::jsonb ->> 'version')::bigint) DESC LIMIT 64",
+        )
+        .bind(&store.namespace)
+        .bind(&store.family)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let receipts = rows
+            .iter()
+            .map(|row| serde_json::from_str(row))
+            .collect::<serde_json::Result<Vec<Receipt>>>()?;
+        let remote_cancel = sqlx::query_scalar(
+            "SELECT state FROM lc_managed_cancels WHERE namespace=$1 AND family=$2 AND run_id=$3",
+        )
+        .bind(&store.namespace)
+        .bind(&store.family)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let at = db_now(&mut tx).await? as u64;
+        let status = match run.phase {
+            Phase::Queued => "queued",
+            Phase::Leased => "leased",
+            Phase::Waiting => "paused",
+            Phase::Succeeded | Phase::Failed => "completed",
+            Phase::Cancelled => "cancelled",
+        };
+        tx.commit().await?;
+        Ok(super::super::control_view(
+            run.state,
+            status.into(),
+            receipts,
+            unresolved,
+            remote_cancel,
+            at,
+        ))
     }
 
     /// Read a bounded journal page after the supplied sequence number.
@@ -395,82 +469,154 @@ impl PostgresService {
         supplied: Option<Command>,
     ) -> Result<Receipt> {
         let store = &self.store;
-        let mut tx = store.pool.begin().await?;
-        let mut run = store.lock(&mut tx, id).await?;
-        owner(&run, who)?;
-        if run.definition != self.definition {
-            return Err(PostgresError::Conflict(
-                "command requires this run's definition version",
-            ));
-        }
-        if supplied.is_none() && run.phase == Phase::Cancelled {
-            let version = run.state.version;
-            tx.commit().await?;
-            return Ok(Receipt {
-                id: format!("internal-pg-cancel-{}", version.saturating_sub(1)),
-                version,
-                in_flight: false,
-                status: "observed".into(),
-            });
-        }
-        let command = supplied.unwrap_or_else(|| Command {
-            id: format!("internal-pg-cancel-{}", run.state.version),
-            expected: run.state.version,
-            action: Action::Cancel,
-        });
-        let encoded = serde_json::to_vec(&command)?;
-        if !valid(&command.id) || encoded.len() > super::COMMAND_BYTES {
-            return Err(PostgresError::Input("invalid managed command"));
-        }
-        let hash = format!("{:x}", Sha256::digest(&encoded));
-        if let Some((previous_hash, saved)) = sqlx::query_as::<_, (String, String)>(
-            "SELECT hash, receipt FROM lc_managed_commands
-             WHERE namespace=$1 AND family=$2 AND run_id=$3 AND id=$4",
-        )
-        .bind(&store.namespace)
-        .bind(&store.family)
-        .bind(id)
-        .bind(&command.id)
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            if previous_hash != hash {
+        // The task's policy can consult another service, including this very
+        // run. Release the connection before validation, then repeat the
+        // authorization, replay and revision checks under the commit lock.
+        let mut validated = false;
+        let (mut tx, mut run, command, hash) = loop {
+            let mut tx = store.pool.begin().await?;
+            let run = store.lock(&mut tx, id).await?;
+            owner(&run, who)?;
+            if run.definition != self.definition {
                 return Err(PostgresError::Conflict(
-                    "command ID was reused with different content",
+                    "command requires this run's definition version",
                 ));
             }
-            let mut receipt: Receipt = serde_json::from_str(&saved)?;
-            if receipt.version <= run.state.applied {
-                receipt.status = "observed".into();
+            if supplied.is_none() && run.phase == Phase::Cancelled {
+                // Repeating the convenience endpoint must return the actual
+                // committed ID and in-flight flag, even when the first caller
+                // used the explicit command API.
+                let saved: String = sqlx::query_scalar(
+                    "SELECT receipt FROM lc_managed_commands
+                     WHERE namespace=$1 AND family=$2 AND run_id=$3
+                     AND (receipt::jsonb ->> 'version')::bigint=$4",
+                )
+                .bind(&store.namespace)
+                .bind(&store.family)
+                .bind(id)
+                .bind(number(run.state.version)?)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(PostgresError::Conflict("cancellation receipt missing"))?;
+                let receipt: Receipt = serde_json::from_str(&saved)?;
+                tx.commit().await?;
+                return Ok(receipt.at_boundary(run.state.applied, true));
+            }
+            let command = supplied.clone().unwrap_or_else(|| Command {
+                id: format!("internal-pg-cancel-{}", run.state.version),
+                expected: run.state.version,
+                action: Action::Cancel,
+            });
+            let encoded = command.validated_body().map_err(PostgresError::Input)?;
+            let hash = format!("{:x}", Sha256::digest(&encoded));
+            if let Some((previous_hash, saved)) = sqlx::query_as::<_, (String, String)>(
+                "SELECT hash, receipt FROM lc_managed_commands
+             WHERE namespace=$1 AND family=$2 AND run_id=$3 AND id=$4",
+            )
+            .bind(&store.namespace)
+            .bind(&store.family)
+            .bind(id)
+            .bind(&command.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                if previous_hash != hash {
+                    return Err(PostgresError::Conflict(
+                        "command ID was reused with different content",
+                    ));
+                }
+                let receipt: Receipt = serde_json::from_str(&saved)?;
+                tx.commit().await?;
+                return Ok(receipt.at_boundary(run.state.applied, run.phase == Phase::Cancelled));
+            }
+            if run.phase.terminal() || run.state.version != command.expected {
+                return Err(PostgresError::Conflict(
+                    "run phase or control revision changed",
+                ));
+            }
+            if matches!(command.action, Action::Continue)
+                && (!run.state.held
+                    || (run.state.verifying && !store.unresolved(&mut tx, id).await?.is_empty()))
+            {
+                return Err(PostgresError::Conflict(
+                    "manual hold or operation verification must be resolved",
+                ));
+            }
+            if validated {
+                break (tx, run, command, hash);
             }
             tx.commit().await?;
-            return Ok(receipt);
-        }
-        if run.phase.terminal() || run.state.version != command.expected {
-            return Err(PostgresError::Conflict(
-                "run phase or control revision changed",
-            ));
-        }
-        if matches!(command.action, Action::Continue)
-            && (!run.state.held
-                || (run.state.verifying && !store.unresolved(&mut tx, id).await?.is_empty()))
-        {
-            return Err(PostgresError::Conflict(
-                "manual hold or operation verification must be resolved",
-            ));
-        }
-        self.task
-            .validate_action(&command.action)
-            .map_err(PostgresError::Task)?;
+            super::super::validate_control(self.task.clone(), command.action)
+                .await
+                .map_err(PostgresError::Task)?;
+            validated = true;
+        };
         let at = db_now(&mut tx).await?;
-        let in_flight = run.phase == Phase::Leased;
+        let in_flight =
+            run.phase == Phase::Leased || !store.unresolved(&mut tx, id).await?.is_empty();
+        let revising = matches!(command.action, Action::Revise { .. });
         let kind = action(&mut run, command.action, at)?;
+        if kind == "answer" {
+            run.state.answer_id = Some(command.id.clone());
+        }
+        if revising {
+            // Only queued edits and answers are superseded. Pauses and resumes
+            // take effect at admission. Older receipts lack the action field,
+            // so consult their original control event by revision.
+            sqlx::query(
+                "UPDATE lc_managed_commands AS c
+                 SET receipt=(c.receipt::jsonb || '{\"status\":\"superseded\"}'::jsonb)::text
+                 WHERE namespace=$1 AND family=$2 AND run_id=$3
+                 AND (c.receipt::jsonb ->> 'version')::bigint > $4
+                 AND c.receipt::jsonb ->> 'status' = 'accepted'
+                 AND COALESCE(c.receipt::jsonb ->> 'action',(
+                     SELECT e.data::json #>> '{event,payload,action}' FROM lc_managed_events e
+                     WHERE e.namespace=c.namespace AND e.family=c.family AND e.run_id=c.run_id
+                     AND e.data::json #>> '{event,name}'='managed_control'
+                     AND e.data::json #>> '{event,payload,version}'=c.receipt::jsonb ->> 'version'
+                     LIMIT 1
+                 )) IN ('append','revise','answer')",
+            )
+            .bind(&store.namespace)
+            .bind(&store.family)
+            .bind(id)
+            .bind(number(run.state.applied)?)
+            .execute(&mut *tx)
+            .await?;
+            // A hint may arrive before the old goal's first claim. Fence its
+            // generation while holding the same run lock used by notify_hint.
+            let early: Option<i64> = sqlx::query_scalar(
+                "SELECT max(generation) FROM lc_managed_hints
+                 WHERE namespace=$1 AND family=$2 AND run_id=$3",
+            )
+            .bind(&store.namespace)
+            .bind(&store.family)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if let Some(generation) = early {
+                run.state.dispatched = run.state.dispatched.max(
+                    u64::try_from(generation)
+                        .map_err(|_| PostgresError::Conflict("invalid hint generation"))?,
+                );
+            }
+        }
         let version = run
             .state
             .version
             .checked_add(1)
             .ok_or(PostgresError::Conflict("control revision exhausted"))?;
         run.state.version = version;
+        // Reserve space for lease and recovery markers before accepting any
+        // user-controlled state. Continue and cancel must remain available.
+        if matches!(kind, "append" | "revise" | "answer" | "pause")
+            && serde_json::to_vec(&run.state)?.len()
+                > super::super::STATE_BYTES - super::super::TRANSITION_BYTES
+        {
+            return Err(PostgresError::Input(
+                "managed state exceeds the reserved byte limit",
+            ));
+        }
         if run.phase == Phase::Cancelled {
             run.lease = None;
             sqlx::query(
@@ -513,8 +659,15 @@ impl PostgresService {
             id: command.id,
             version,
             in_flight,
-            status: "accepted".into(),
+            status: if matches!(kind, "pause" | "continue" | "cancel") {
+                "applied"
+            } else {
+                "accepted"
+            }
+            .into(),
         };
+        let mut persisted = serde_json::to_value(&receipt)?;
+        persisted["action"] = json!(kind);
         sqlx::query(
             "INSERT INTO lc_managed_commands(namespace,family,run_id,id,hash,receipt)
             VALUES ($1,$2,$3,$4,$5,$6)",
@@ -524,7 +677,7 @@ impl PostgresService {
         .bind(id)
         .bind(&receipt.id)
         .bind(hash)
-        .bind(serde_json::to_string(&receipt)?)
+        .bind(serde_json::to_string(&persisted)?)
         .execute(&mut *tx)
         .await?;
         store.save(&mut tx, &run, at).await?;
@@ -616,16 +769,10 @@ fn action(run: &mut Run, action: Action, at: i64) -> Result<&'static str> {
     let state = &mut run.state;
     match action {
         Action::Append { text } => {
-            if text.trim().is_empty() {
-                return Err(PostgresError::Input("empty instruction"));
-            }
             state.instructions.push(text);
             Ok("append")
         }
         Action::Revise { text } => {
-            if text.trim().is_empty() {
-                return Err(PostgresError::Input("empty instruction"));
-            }
             state.instructions = vec![text];
             if state.waiting
                 && (state.answer.is_some()
@@ -636,18 +783,23 @@ fn action(run: &mut Run, action: Action, at: i64) -> Result<&'static str> {
             {
                 state.waiting = false;
                 state.signalled = false;
-                state.expired = false;
-                if let Some(wait) = state.wait.as_mut() {
-                    wait.deadline = None;
-                }
                 run.phase = if state.held {
                     Phase::Waiting
                 } else {
                     Phase::Queued
                 };
             }
+            // The previous timer can already have been claimed by a worker.
+            // Its deadline must never expire the replacement goal.
+            if !state.waiting {
+                state.expired = false;
+                if let Some(wait) = state.wait.as_mut() {
+                    wait.deadline = None;
+                }
+            }
             state.answer = None;
             state.answer_key = None;
+            state.answer_id = None;
             Ok("revise")
         }
         Action::Answer {
@@ -655,16 +807,7 @@ fn action(run: &mut Run, action: Action, at: i64) -> Result<&'static str> {
             key,
             value,
         } => {
-            if !state.waiting
-                || state.generation != generation
-                || state.answer.is_some()
-                || wait_deadline(state, at as u64)
-                || !state.wait.as_ref().is_some_and(|w| {
-                    w.due.is_none()
-                        && w.source.is_none()
-                        && (w.key == key || w.alternate_keys.contains(&key))
-                })
-            {
+            if !state.accepts_answer(generation, &key, at as u64) {
                 return Err(PostgresError::Conflict("question is no longer available"));
             }
             state.answer = Some(value);
@@ -672,6 +815,9 @@ fn action(run: &mut Run, action: Action, at: i64) -> Result<&'static str> {
             Ok("answer")
         }
         Action::Pause => {
+            if state.held {
+                return Err(PostgresError::Conflict("run already on manual hold"));
+            }
             state.held = true;
             if run.phase != Phase::Leased {
                 run.phase = Phase::Waiting;
@@ -688,6 +834,8 @@ fn action(run: &mut Run, action: Action, at: i64) -> Result<&'static str> {
         }
         Action::Cancel => {
             run.phase = Phase::Cancelled;
+            state.waiting = false;
+            state.held = false;
             Ok("cancel")
         }
     }

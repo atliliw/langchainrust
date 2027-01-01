@@ -3,7 +3,6 @@
 use crate::capabilities::normalize_provider;
 use lc_core::{
     cost::ModelPrice,
-    language_models::TokenUsage,
     model_registry::{Capability, ModelCapabilities, ModelRegistry},
 };
 
@@ -75,41 +74,12 @@ pub fn check_model_readiness(
     })
 }
 
-/// Completeness of a model call's usage needed for billing reconciliation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UsageStatus {
-    /// The provider returned usage and the response completed.
-    Reported(TokenUsage),
-    /// The call completed without usage.
-    Unreported,
-    /// The response did not complete. Reconcile any received usage before billing.
-    Incomplete(Option<TokenUsage>),
-}
-
-impl UsageStatus {
-    /// Preserve missing usage and distinguish stream completion from transport EOF.
-    pub fn from_response(usage: Option<TokenUsage>, completed: bool) -> Self {
-        match (completed, usage) {
-            (true, Some(usage)) => Self::Reported(usage),
-            (true, None) => Self::Unreported,
-            (false, usage) => Self::Incomplete(usage),
-        }
-    }
-
-    /// Usage eligible for normal settlement, including provider cache counters.
-    pub fn settleable(&self) -> Option<&TokenUsage> {
-        match self {
-            Self::Reported(usage) => Some(usage),
-            Self::Unreported | Self::Incomplete(_) => None,
-        }
-    }
-}
-
+pub use lc_core::router_llm::UsageStatus;
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::capabilities::apply_provider_defaults;
-    use lc_core::model_registry::ModelInfo;
+    use lc_core::{language_models::TokenUsage, model_registry::ModelInfo};
 
     #[test]
     fn provider_defaults_do_not_admit_a_model_without_exact_declaration() {

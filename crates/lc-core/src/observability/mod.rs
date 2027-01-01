@@ -11,6 +11,7 @@ mod agent_metrics;
 mod error;
 
 pub use agent_metrics::AgentMetrics;
+pub mod measurement;
 pub use error::ObsError;
 
 use crate::language_models::TokenUsage;

@@ -1,7 +1,7 @@
 //! A durable graph interrupt bridge for the managed task service.
 
 use lc_langgraph::{CompiledGraph, GraphError, NodeConfig, StateSchema};
-use lc_runtime::managed::{Action, ManagedTask, Next, Step, Wait};
+use lc_runtime::managed::{correction::CorrectionLoop, Action, ManagedTask, Next, Step, Wait};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -15,6 +15,50 @@ struct GraphWait {
     instructions: Vec<String>,
     #[serde(default)]
     trigger: ManagedGraphTrigger,
+}
+
+/// Keep graph interrupts independent of verifier state. Existing GraphWait
+/// values remain valid when the host migrates a running graph.
+#[derive(Default, Serialize, Deserialize)]
+struct GraphCheckpoint {
+    graph: Option<GraphWait>,
+    correction: Value,
+    repair_state: Option<Value>,
+}
+
+impl GraphCheckpoint {
+    fn read(checkpoint: &Value) -> Result<Self, String> {
+        if checkpoint.is_null() {
+            return Ok(Self::default());
+        }
+        if let Some(saved) = checkpoint.get("lc.graph.v2") {
+            let mut parts: Self =
+                serde_json::from_value(saved.clone()).map_err(|e| e.to_string())?;
+            // Option<Value> otherwise conflates a valid null state with no repair.
+            if saved.get("null_repair") == Some(&Value::Bool(true)) {
+                if saved.get("repair_state") != Some(&Value::Null) {
+                    return Err("invalid null repair checkpoint".into());
+                }
+                parts.repair_state = Some(Value::Null);
+            }
+            if parts.graph.is_some() == parts.repair_state.is_some() {
+                return Err("ambiguous graph checkpoint".into());
+            }
+            return Ok(parts);
+        }
+        Ok(Self {
+            graph: Some(serde_json::from_value(checkpoint.clone()).map_err(|e| e.to_string())?),
+            ..Self::default()
+        })
+    }
+
+    fn encode(&self) -> Result<Value, String> {
+        let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        if self.repair_state == Some(Value::Null) {
+            value["null_repair"] = Value::Bool(true);
+        }
+        Ok(serde_json::json!({"lc.graph.v2": value}))
+    }
 }
 
 /// Host-selected condition used to resume a node after a durable suspension.
@@ -59,6 +103,8 @@ type InitialState<S> = dyn Fn(&Step) -> Result<S, String> + Send + Sync;
 type Output<S> = dyn Fn(S) -> Result<String, String> + Send + Sync;
 type Replan<S> = dyn Fn(S, &Step) -> Result<S, String> + Send + Sync;
 
+type Repair<S> = dyn Fn(S, &Step, &str) -> Result<S, String> + Send + Sync;
+
 /// Host-owned control for child work reached from a managed graph.
 ///
 /// The runtime calls dispatch after recording the parent's cancellation.
@@ -83,6 +129,7 @@ pub struct ManagedGraph<S: StateSchema> {
     initial: Box<InitialState<S>>,
     output: Box<Output<S>>,
     replan: Option<Box<Replan<S>>>,
+    correction: Option<(CorrectionLoop, Box<Repair<S>>)>,
     cancellation: Option<(String, Box<dyn GraphCancellation>)>,
 }
 
@@ -104,6 +151,7 @@ impl<S: StateSchema> ManagedGraph<S> {
             initial: Box::new(initial),
             output: Box::new(output),
             replan: None,
+            correction: None,
             cancellation: None,
         })
     }
@@ -119,6 +167,18 @@ impl<S: StateSchema> ManagedGraph<S> {
         transform: impl Fn(S, &Step) -> Result<S, String> + Send + Sync + 'static,
     ) -> Self {
         self.replan = Some(Box::new(transform));
+        self
+    }
+
+    /// Check each candidate with a host verifier. A repair receives the last
+    /// completed graph state and bounded diagnostic, in a fresh namespace.
+    /// Retain the stable definition for all workers and journal any writes.
+    pub fn with_correction(
+        mut self,
+        policy: CorrectionLoop,
+        repair: impl Fn(S, &Step, &str) -> Result<S, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.correction = Some((policy, Box::new(repair)));
         self
     }
 
@@ -162,7 +222,15 @@ impl<S: StateSchema> ManagedTask for ManagedGraph<S> {
             None => serde_json::to_vec(&(mode, &self.definition)),
         }
         .map_err(|error| error.to_string())?;
-        Ok(Some(format!("{:x}", Sha256::digest(bytes))))
+        let mut hash = Sha256::new();
+        hash.update(bytes);
+        if let Some((policy, _)) = &self.correction {
+            hash.update(
+                serde_json::to_vec(&("correction/v2", policy.identity()))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(Some(format!("{:x}", hash.finalize())))
     }
 
     fn validate_action(&self, action: &Action) -> Result<(), String> {
@@ -187,7 +255,31 @@ impl<S: StateSchema> ManagedTask for ManagedGraph<S> {
         }
     }
 
-    async fn step(&self, step: Step) -> Result<Next, String> {
+    async fn assess_candidate(
+        &self,
+        step: &Step,
+        output: String,
+    ) -> Result<(Next, Option<lc_runtime::quality::EvidenceWindow>), String> {
+        let Some((policy, _)) = &self.correction else {
+            return Ok((Next::Done(output), None));
+        };
+        let (state, answer): (Value, String) =
+            serde_json::from_str(&output).map_err(|e| e.to_string())?;
+        let mut check = step.clone();
+        check.checkpoint = GraphCheckpoint::read(&step.checkpoint)?.correction;
+        let (mut decision, window) = policy.assess(&check, answer).await?;
+        if let Next::Wait(wait) = &mut decision {
+            wait.checkpoint = GraphCheckpoint {
+                graph: None,
+                correction: wait.checkpoint.take(),
+                repair_state: Some(state),
+            }
+            .encode()?;
+        }
+        Ok((decision, window))
+    }
+
+    async fn step(&self, mut step: Step) -> Result<Next, String> {
         if !step.current().await? {
             return Err("graph invocation was superseded".into());
         }
@@ -199,13 +291,38 @@ impl<S: StateSchema> ManagedTask for ManagedGraph<S> {
         config
             .metadata
             .insert("managed_control_version".into(), step.version.into());
-        let result = if step.checkpoint.is_null() {
+        let parts = GraphCheckpoint::read(&step.checkpoint)?;
+        let correction = parts.correction;
+        if self.correction.is_none() && !correction.is_null() {
+            return Err("missing graph correction policy".into());
+        }
+        let result = if let Some(state) = parts.repair_state {
+            let (policy, repair) = self
+                .correction
+                .as_ref()
+                .ok_or("missing graph repair handler")?;
+            let mut check = step.clone();
+            check.checkpoint = correction.clone();
+            let old: S = serde_json::from_value(state).map_err(|e| e.to_string())?;
+            step.checkpoint = Value::Null;
+            let updated = match policy.feedback(&check)? {
+                Some(diagnostic) => repair(old, &step, &diagnostic)?,
+                None => self
+                    .replan
+                    .as_ref()
+                    .ok_or("graph repair revision changed")?(old, &step)?,
+            };
+            namespace = format!("{namespace}-repair-{}", step.generation);
+            (self.build)(&namespace, &step)?
+                .invoke_with_config(updated, config)
+                .await
+        } else if parts.graph.is_none() {
             (self.build)(&namespace, &step)?
                 .invoke_with_config((self.initial)(&step)?, config)
                 .await
         } else {
-            let wait: GraphWait = serde_json::from_value(step.checkpoint.clone())
-                .map_err(|error| error.to_string())?;
+            let wait = parts.graph.ok_or("missing graph continuation")?;
+            step.checkpoint = serde_json::to_value(&wait).map_err(|e| e.to_string())?;
             // Goal revisions preserve the originating run prefix and only add
             // a numeric version suffix. Never trust an arbitrary checkpoint path.
             let valid_revision = self.replan.is_some()
@@ -215,7 +332,13 @@ impl<S: StateSchema> ManagedTask for ManagedGraph<S> {
                     .and_then(|s| s.strip_prefix("-revision-"))
                     .and_then(|s| s.parse::<u64>().ok().filter(|v| v.to_string() == s))
                     .is_some_and(|v| v <= step.version);
-            if wait.namespace != namespace && !valid_revision {
+            let valid_repair = self.correction.is_some()
+                && wait
+                    .namespace
+                    .strip_prefix(&format!("{namespace}-repair-"))
+                    .and_then(|s| s.parse::<u64>().ok().filter(|n| n.to_string() == s))
+                    .is_some_and(|n| n > 0 && n < step.generation);
+            if wait.namespace != namespace && !valid_revision && !valid_repair {
                 return Err("graph continuation does not match its checkpoint".into());
             }
             if wait.instructions != step.instructions {
@@ -253,6 +376,13 @@ impl<S: StateSchema> ManagedTask for ManagedGraph<S> {
             }
         };
         match result {
+            Ok(result) if self.correction.is_some() => {
+                let state = serde_json::to_value(&result.final_state).map_err(|e| e.to_string())?;
+                let output = (self.output)(result.final_state)?;
+                serde_json::to_string(&(state, output))
+                    .map(Next::Done)
+                    .map_err(|e| e.to_string())
+            }
             Ok(result) => (self.output)(result.final_state).map(Next::Done),
             Err(GraphError::DynamicInterrupt { mut node, payload }) => {
                 let checkpoint_key = if payload.get(lc_langgraph::SUBGRAPH_TERRITORY_KEY).is_some()
@@ -286,7 +416,16 @@ impl<S: StateSchema> ManagedTask for ManagedGraph<S> {
                     instructions: step.instructions,
                     trigger: trigger.clone(),
                 };
-                let checkpoint = serde_json::to_value(wait).map_err(|error| error.to_string())?;
+                let checkpoint = if self.correction.is_some() {
+                    GraphCheckpoint {
+                        graph: Some(wait),
+                        correction,
+                        repair_state: None,
+                    }
+                    .encode()?
+                } else {
+                    serde_json::to_value(wait).map_err(|error| error.to_string())?
+                };
                 let condition = match trigger {
                     ManagedGraphTrigger::Human => Wait::question(GRAPH_INPUT, checkpoint),
                     ManagedGraphTrigger::Timer { delay_ms } if delay_ms > 0 => {
@@ -302,6 +441,130 @@ impl<S: StateSchema> ManagedTask for ManagedGraph<S> {
                 Ok(Next::Wait(condition))
             }
             Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lc_langgraph::{
+        AgentState, FileCheckpointer, GraphBuilder, InterruptibleNode, NodeResult, StateUpdate,
+        END, START,
+    };
+    use lc_runtime::managed::{
+        correction::{Verdict, Verifier},
+        open, Command,
+    };
+    use std::{future::Future, pin::Pin, sync::Arc};
+
+    #[test]
+    fn managed_graph_null_state_survives_repair_checkpoint() {
+        let checkpoint = GraphCheckpoint {
+            repair_state: Some(Value::Null),
+            ..GraphCheckpoint::default()
+        };
+        let mut saved = checkpoint.encode().unwrap();
+        assert_eq!(
+            GraphCheckpoint::read(&saved).unwrap().repair_state,
+            Some(Value::Null)
+        );
+        saved["lc.graph.v2"]["null_repair"] = Value::Bool(false);
+        assert!(GraphCheckpoint::read(&saved).is_err());
+    }
+
+    struct Check;
+    #[async_trait::async_trait]
+    impl Verifier for Check {
+        async fn verify(&self, _: &Step, candidate: &str) -> Result<Verdict, String> {
+            match candidate {
+                "old" => Ok(Verdict::Repair("update".into())),
+                "new" => Ok(Verdict::Passed {
+                    resource: "new".into(),
+                    evidence: "checked".into(),
+                }),
+                _ => Err("unexpected candidate".into()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_graph_approval_and_correction_preserve_their_own_checkpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let reopen = || {
+            let root = dir.path().join("graph");
+            let task = ManagedGraph::new(
+                "graph-v1",
+                move |namespace, _| {
+                    let graph = GraphBuilder::new()
+                        .add_node(InterruptibleNode::new(
+                            "check",
+                            |state: &AgentState, answer: Option<&Value>| {
+                                let mut state = state.clone();
+                                let answer = answer.cloned();
+                                Box::pin(async move {
+                                    if answer.is_none() {
+                                        return Err(GraphError::InterruptRequest {
+                                            payload: serde_json::json!({"question":"approve"}),
+                                        });
+                                    }
+                                    state.set_output(state.input.clone());
+                                    Ok(StateUpdate::full(state))
+                                })
+                                    as Pin<Box<dyn Future<Output = NodeResult<AgentState>> + Send>>
+                            },
+                        ))
+                        .add_edge(START, "check")
+                        .add_edge("check", END)
+                        .compile()
+                        .map_err(|e| e.to_string())?;
+                    let store =
+                        FileCheckpointer::new(root.join(namespace)).map_err(|e| e.to_string())?;
+                    Ok(graph.with_checkpointer(store))
+                },
+                |step| Ok(AgentState::new(step.input.clone())),
+                |state| state.output.ok_or("missing output".into()),
+            )
+            .unwrap()
+            .with_correction(
+                CorrectionLoop::new("check", 1, Arc::new(Check)).unwrap(),
+                |state, _, reason| {
+                    assert_eq!(state.output.as_deref(), Some("old"));
+                    assert_eq!(reason, "update");
+                    Ok(AgentState::new("new"))
+                },
+            );
+            open(dir.path().join("db"), task).unwrap()
+        };
+        let first = reopen();
+        let run = first.submit("old".into()).await.unwrap();
+        drop(first);
+        for index in 0..2 {
+            let worker = reopen();
+            worker.process_one().await.unwrap();
+            let view = worker.managed_view(&run, None).await.unwrap();
+            assert_eq!(view.key.as_deref(), Some(GRAPH_INPUT));
+            worker
+                .command(
+                    &run,
+                    None,
+                    Command {
+                        id: format!("approve-{index}"),
+                        expected: view.version,
+                        action: Action::Answer {
+                            generation: view.generation,
+                            key: GRAPH_INPUT.into(),
+                            value: Value::Bool(true),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            worker.process_one().await.unwrap();
+            assert_eq!(
+                worker.evidence_report(&run).await.unwrap().is_some(),
+                index == 1
+            );
         }
     }
 }

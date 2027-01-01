@@ -271,6 +271,10 @@ pub struct AgentExecutor {
 
     /// Agent hooks (optional).
     pub(crate) hooks: Vec<Arc<dyn AgentHook>>,
+    pub(super) middleware: Vec<Arc<dyn super::AgentMiddleware>>,
+    pub(crate) catalog: Option<Arc<crate::builder::ToolSnapshot>>,
+    pub(crate) effect_ledger: Option<Arc<dyn super::EffectLedger>>,
+    pub(crate) business_fields: Arc<std::collections::BTreeMap<String, String>>,
 
     /// Tool execution timeout (None = no timeout).
     pub(crate) tool_timeout: Option<Duration>,
@@ -566,6 +570,10 @@ impl AgentExecutor {
             memory: None,
             callbacks: None,
             hooks: Vec::new(),
+            middleware: Vec::new(),
+            catalog: None,
+            effect_ledger: None,
+            business_fields: Arc::default(),
             tool_timeout: None,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             concurrency_sem: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENCY)),
@@ -633,6 +641,10 @@ impl AgentExecutor {
             memory: self.memory.clone(),
             callbacks: self.callbacks.clone(),
             hooks: self.hooks.clone(),
+            middleware: self.middleware.clone(),
+            catalog: self.catalog.clone(),
+            effect_ledger: self.effect_ledger.clone(),
+            business_fields: self.business_fields.clone(),
             tool_timeout: self.tool_timeout,
             max_concurrency: self.max_concurrency,
             concurrency_sem: Arc::clone(&self.concurrency_sem),
@@ -790,10 +802,11 @@ impl AgentExecutor {
     /// the actions the model emitted, regardless of which tool finishes first.
     /// A tool that ran and failed (or a hallucinated, unregistered tool name)
     /// becomes an observation so its sibling results survive; framework
-    /// guardrail rejections still abort the batch. Clamped to at least 1. The
+    /// guardrail rejections still abort the batch. Clamped to 1 through
+    /// the Tokio semaphore limit, including for `usize::MAX`. The
     /// default is 8.
     pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
-        let max_concurrency = max_concurrency.max(1);
+        let max_concurrency = max_concurrency.clamp(1, Semaphore::MAX_PERMITS);
         self.max_concurrency = max_concurrency;
         self.concurrency_sem = Arc::new(Semaphore::new(max_concurrency));
         self
@@ -1809,9 +1822,14 @@ impl AgentExecutor {
                 ))
             })?);
         }
-        let mut by_name = HashMap::with_capacity(tools.len());
-        for tool in &tools {
-            by_name.insert(tool.name().to_string(), Arc::clone(tool));
+        for (original, bound) in self.tools.iter().zip(&tools) {
+            if original.name() != bound.name() {
+                return Err(AgentError::Resume("branch tool changed its name".into()));
+            }
+        }
+        let by_name = super::tools::index_tools(&tools);
+        if let Some(snapshot) = &mut branch.catalog {
+            Arc::make_mut(snapshot).rebind(&by_name)?;
         }
         branch.tools = tools;
         branch.tools_by_name = by_name;
@@ -2095,6 +2113,20 @@ impl AgentExecutor {
         let has_started = existing
             .iter()
             .any(|event| matches!(event.event, crate::durable::RunEventKind::RunStarted { .. }));
+        let catalog_marker = self.tool_snapshot_id().map(|id| format!("lc-catalog:{id}"));
+        if has_started {
+            let stored = existing.iter().find_map(|entry| match &entry.event {
+                crate::durable::RunEventKind::RunStarted {
+                    agent: Some(agent), ..
+                } if agent.starts_with("lc-catalog:") => Some(agent),
+                _ => None,
+            });
+            if stored != catalog_marker.as_ref() {
+                return Err(AgentError::Resume(
+                    "tool catalog differs from durable run".into(),
+                ));
+            }
+        }
         if !has_started {
             // If the record policy omits events recovery needs, this journal
             // cannot rebuild the run on its own. Mark it before the run starts
@@ -2131,7 +2163,7 @@ impl AgentExecutor {
             }
             let started = crate::durable::RunEventKind::RunStarted {
                 input: input.to_string(),
-                agent: None,
+                agent: catalog_marker,
                 fork_of: None,
             };
             let original = serde_json::to_string(&started).ok();
@@ -2504,6 +2536,12 @@ impl AgentExecutor {
         self
     }
 
+    /// Whether the executor automatically persists conversation turns or
+    /// extracts semantic facts before an outer application can verify them.
+    pub fn has_automatic_memory_writeback(&self) -> bool {
+        self.memory.is_some() || self.semantic_memory.is_some()
+    }
+
     /// Sets memory.
     pub fn with_memory(mut self, memory: Arc<tokio::sync::Mutex<dyn BaseMemory>>) -> Self {
         self.memory = Some(memory);
@@ -2681,33 +2719,13 @@ impl AgentExecutor {
         // approval. A stale claim (older than the store's `claim_ttl`) may be
         // reclaimed by a later process. Stores without an atomic implementation
         // fall back to load-then-clear.
-        let Some((pending, claim_token)) = store
+        let Some((mut pending, claim_token)) = store
             .claim_pending_owned()
             .await
             .map_err(|e| AgentError::Resume(e.to_string()))?
         else {
             return Ok(None);
         };
-        // Carry external state into the rebound instances before executing the
-        // pending operation, then publish only when it will actually run. If
-        // preparation fails, release the claim so the same approval can be
-        // retried without waiting for the lease to expire.
-        let prepared = async {
-            self.inherit_previous_tool_state_for_resume().await?;
-            self.mark_workspace_dirty()?;
-            self.publish_active_tool_instances();
-            Ok::<(), AgentError>(())
-        }
-        .await;
-        if let Err(error) = prepared {
-            return match store.release_claim_owned(claim_token.as_deref()).await {
-                Ok(()) => Err(error),
-                Err(release_error) => Err(AgentError::Resume(format!(
-                    "{error}; failed to release claimed approval: {release_error}"
-                ))),
-            };
-        }
-
         // The claim's mtime is the cross-process lease. Without a heartbeat a
         // resumed run longer than `claim_ttl` looks abandoned and a second
         // process can reclaim and execute it again.
@@ -2717,6 +2735,56 @@ impl AgentExecutor {
         let lease = lc_core::runnables::CancellationToken::new();
         let _claim_heartbeat =
             ClaimHeartbeat::start(Arc::clone(store), claim_token.clone(), lease.clone());
+        // Carry external state into the rebound instances before executing the
+        // pending operation, then publish only when it will actually run. If
+        // preparation fails, release the claim so the same approval can be
+        // retried without waiting for the lease to expire.
+        let mut active = super::middleware::ActiveMiddleware::default();
+        let prepared = async {
+            self.bind_catalog(&mut pending.inputs, true)?;
+            let input = pending
+                .inputs
+                .get("input")
+                .map(String::as_str)
+                .unwrap_or_default();
+            active = self.enter_middleware(input, false).await?;
+            self.check_catalog().await?;
+            self.inherit_previous_tool_state_for_resume().await?;
+            self.mark_workspace_dirty()?;
+            self.publish_active_tool_instances();
+            Ok::<_, AgentError>(())
+        }
+        .await;
+        let result = match prepared {
+            Ok(()) => {
+                self.resume_claimed(pending, decision, store.as_ref(), claim_token, lease)
+                    .await
+            }
+            Err(error) => match store.release_claim_owned(claim_token.as_deref()).await {
+                Ok(()) => Err(error),
+                Err(release_error) => Err(AgentError::Resume(format!(
+                    "{error}; failed to release claimed approval: {release_error}"
+                ))),
+            },
+        };
+        active.finish(if result.is_ok() {
+            super::MiddlewareExit::Completed
+        } else {
+            super::MiddlewareExit::Failed
+        });
+        result.map(Some)
+    }
+
+    // Keep all early error returns inside the middleware lifetime. Only
+    // cancellation should reach ActiveMiddleware::drop without a final status.
+    async fn resume_claimed(
+        &self,
+        pending: PendingApproval,
+        decision: ApprovalDecision,
+        store: &dyn ResumeStore,
+        claim_token: Option<String>,
+        lease: lc_core::runnables::CancellationToken,
+    ) -> Result<String, AgentError> {
         let pending_snapshot = pending.clone();
 
         // B5: a resumed tool keeps the id it was approved with (uuid or provider id),
@@ -3095,7 +3163,7 @@ impl AgentExecutor {
                 }
             }
         }
-        result.map(Some)
+        result
     }
 
     /// Builds the `plan()` cache key: namespace + inputs + intermediate steps (including
@@ -3141,6 +3209,7 @@ impl AgentExecutor {
         config: Option<&RunnableConfig>,
         loop_start: std::time::Instant,
     ) -> Result<AgentOutput, AgentError> {
+        self.check_catalog().await?;
         // An experience planner makes each round's prompt time-dependent:
         // the same steps can carry a different (or revoked) experience set.
         // Bypass the response cache so every round is a real model request and
@@ -3248,6 +3317,7 @@ impl AgentExecutor {
             if let (Some(planner), Some(experience)) = (&self.experience_planner, &prepared) {
                 planner.start_experience(run_id, &experience.uses).await?;
             }
+            lc_core::observability::measurement::start_plan();
             Ok::<_, AgentError>(
                 self.agent
                     .plan_measured(intermediate_steps, plan_inputs, config)
@@ -3290,6 +3360,7 @@ impl AgentExecutor {
         };
         // Record usage before propagating an error: the model may have consumed
         // tokens and then failed in JSON repair/parsing.
+        lc_core::observability::measurement::observe_plan(usage.as_ref());
         if let Some(usage) = &usage {
             metrics.add_token_usage(usage);
         }
@@ -3404,6 +3475,21 @@ impl AgentExecutor {
             let scoped = self.for_strict_workspace()?;
             return Box::pin(scoped.invoke_inner(input, trace_id, chat_messages)).await;
         }
+        let mut active = self.enter_middleware(&input, false).await?;
+        let result = self.invoke_accepted(input, trace_id, chat_messages).await;
+        active.finish(match &result {
+            Ok(call) if call.output.is_ok() => super::MiddlewareExit::Completed,
+            _ => super::MiddlewareExit::Failed,
+        });
+        result
+    }
+
+    async fn invoke_accepted(
+        &self,
+        input: String,
+        trace_id: Option<String>,
+        chat_messages: Option<String>,
+    ) -> Result<MeasuredInvocation, AgentError> {
         let _boundary = Arc::clone(&self.execution_boundary).read_owned().await;
         let _checkpoint_run = self.try_checkpoint_run()?;
         let _file_lock = self.lock_checkpoint_process().await?;
@@ -3691,6 +3777,10 @@ impl AgentExecutor {
             memory: self.memory.clone(),
             callbacks: effective_callbacks,
             hooks: self.hooks.clone(),
+            middleware: self.middleware.clone(),
+            catalog: self.catalog.clone(),
+            effect_ledger: self.effect_ledger.clone(),
+            business_fields: self.business_fields.clone(),
             tool_timeout: self.tool_timeout,
             max_concurrency: self.max_concurrency,
             concurrency_sem: self.concurrency_sem.clone(),

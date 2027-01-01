@@ -7,9 +7,9 @@ publish = false
 [workspace]
 
 [dependencies]
-langchainrust = { path = "../../crates/lc" }
-rig-core = { version = "0.44.0", features = ["reqwest", "rustls"] }
-swiftide = { version = "0.32.1", default-features = false, features = ["openai"] }
+langchainrust = { path = "../../crates/lc", version = "=0.38.0" }
+rig-core = { version = "=0.44.0", features = ["reqwest", "rustls"] }
+swiftide = { version = "=0.32.1", default-features = false, features = ["openai"] }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

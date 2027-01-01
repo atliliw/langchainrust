@@ -2075,7 +2075,7 @@ impl HttpMcpTaskClient {
                 ));
             }
         }
-        if let Some(error) = value.get("error") {
+        if let Some(error) = value.get("error").filter(|v| !self.legacy || !v.is_null()) {
             let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
             return Err(format!("MCP error ({code}): {error}"));
         }
@@ -2336,7 +2336,7 @@ fn checked_snapshot(
         return Err("invalid taskId or inputRequests in task snapshot".into());
     }
     check_echoed_identity(result, binding)?;
-    let remote = remote_task_from_value(result)?;
+    let remote = remote_task_from_value(result, legacy)?;
     if remote
         .remote_task_id
         .as_deref()
@@ -2369,7 +2369,7 @@ fn acknowledged(binding: &McpTaskBinding, request_id: Option<&str>) -> McpRemote
     }
 }
 
-fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
+fn remote_task_from_value(envelope: &Value, legacy: bool) -> Result<McpRemoteTask, String> {
     let value = envelope
         .get("task")
         .filter(|task| task.is_object())
@@ -2390,22 +2390,27 @@ fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
         .or_else(|| status.and_then(Value::as_str))
         .or_else(|| value.get("state").and_then(Value::as_str))
         .ok_or_else(|| "MCP task response is missing status".to_string())?;
-    let input_requests = parse_input_requests(
-        status
-            .and_then(|status| {
-                status
-                    .get("inputRequests")
-                    .or_else(|| status.get("input_requests"))
-            })
-            .or_else(|| value.get("inputRequests"))
-            .or_else(|| value.get("input_requests")),
-    )?;
+    let requests = status
+        .and_then(|status| {
+            status
+                .get("inputRequests")
+                .or_else(|| status.get("input_requests"))
+        })
+        .or_else(|| value.get("inputRequests"))
+        .or_else(|| value.get("input_requests"));
+    // Older servers may emit null for absent optional fields.
+    let requests = requests.filter(|v| !legacy || !v.is_null());
+    if !legacy && requests.is_some_and(|v| !v.is_object()) {
+        return Err("inputRequests must be keyed by request id".into());
+    }
+    let input_requests = parse_input_requests(requests)?;
     if parse_mcp_task_state(state_text) == McpTaskState::InputRequired && input_requests.is_empty()
     {
         return Err("input_required without a supported input request".into());
     }
     let poll_interval_ms = value
         .get("pollIntervalMs")
+        .filter(|v| !legacy || !v.is_null())
         .map(|v| v.as_u64().ok_or("invalid pollIntervalMs"))
         .transpose()?;
     let expires_at_ms = match value.get("ttlMs") {
@@ -2436,7 +2441,11 @@ fn remote_task_from_value(envelope: &Value) -> Result<McpRemoteTask, String> {
         .and_then(|status| status.get("reason"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| value.get("error").map(Value::to_string))
+        .or_else(|| match value.get("error") {
+            Some(Value::String(message)) => Some(message.clone()),
+            Some(Value::Null) | None => None,
+            Some(error) => Some(error.to_string()),
+        })
         .or_else(|| tool_failed.then(|| "MCP tool returned isError=true".to_string()));
     // Keep the persisted string schema and preserve all structured evidence.
     let result = raw_result.map(|result| match result {
@@ -2543,7 +2552,7 @@ impl McpTaskClient for HttpMcpTaskClient {
             if !self.legacy && task.get("inputRequests").is_some_and(|v| !v.is_object()) {
                 return Err("inputRequests must be keyed by request id".into());
             }
-            return remote_task_from_value(&result);
+            return remote_task_from_value(&result, self.legacy);
         }
         // A legacy task handle can be wrapped in a normal tool envelope.
         // Only explicit compatibility mode interprets this structured payload.
@@ -2558,7 +2567,7 @@ impl McpTaskClient for HttpMcpTaskClient {
                         .and_then(Value::as_str)
                         .is_some_and(|id| !id.trim().is_empty())
                 {
-                    return remote_task_from_value(candidate);
+                    return remote_task_from_value(candidate, true);
                 }
             }
         }
@@ -2600,7 +2609,7 @@ impl McpTaskClient for HttpMcpTaskClient {
                 "tools/call did not return a task handle (missing legacy status.state)".to_string(),
             );
         }
-        remote_task_from_value(structured)
+        remote_task_from_value(structured, true)
     }
 
     async fn get_task(&self, binding: &McpTaskBinding) -> Result<McpRemoteTask, String> {
@@ -2785,6 +2794,82 @@ mod tests {
         assert_eq!(client.creates.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn upgrade_037_reopens_legacy_file_and_refreshes_without_creation() {
+        use axum::{routing::post, Json, Router};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.json");
+        // Actual 0.37 layout, deliberately independent of the current serializer.
+        let old = json!({
+            "task_id":"local", "remote_task_id":"peer-7", "tenant":"team",
+            "service":"svc", "run_id":"run", "step":2, "attempt":1,
+            "state":"running", "input_requests":[], "answered_requests":["q1"],
+            "in_flight_inputs":{}, "revision":5, "created_at_ms":1, "updated_at_ms":2
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/",
+                post(|Json(req): Json<Value>| async move {
+                    assert_eq!(req["method"], "tasks/get");
+                    assert_eq!(req["params"]["id"], "peer-7");
+                    Json(json!({"jsonrpc":"2.0", "id":req["id"], "error":null,
+                    "result":{"id":"peer-7","status":{"state":"completed","inputRequests":null},
+                              "pollIntervalMs":null,"result":"done","error":null}}))
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let coordinator = McpTaskCoordinator::new(
+            Arc::new(FileMcpTaskStore::new(dir.path()).unwrap()),
+            Arc::new(HttpMcpTaskClient::new(url).with_legacy_wire()),
+        );
+        let old = coordinator
+            .start("local", "team", "svc", "run", 2)
+            .await
+            .unwrap();
+        assert_eq!((old.poll_interval_ms, old.expires_at_ms), (None, None));
+        let updated = coordinator.refresh("local", "team", "svc").await.unwrap();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(updated.state, McpTaskState::Completed);
+        assert_eq!(updated.result.as_deref(), Some("done"));
+        assert_eq!(updated.error, None);
+        assert!(updated.answered_requests.contains("q1"));
+        assert_eq!(updated.revision, 6);
+        let reopened = FileMcpTaskStore::new(dir.path()).unwrap();
+        assert_eq!(reopened.load("local").await.unwrap(), Some(updated));
+    }
+
+    #[test]
+    fn upgrade_037_keeps_error_text_and_requires_real_input_requests() {
+        use serde_json::json;
+        for legacy in [false, true] {
+            let task = json!({"status":"failed","error":"rejected"});
+            assert_eq!(
+                remote_task_from_value(&task, legacy)
+                    .unwrap()
+                    .error
+                    .as_deref(),
+                Some("rejected")
+            );
+            let task = json!({"status":"completed","error":null,"result":{"isError":true}});
+            assert!(remote_task_from_value(&task, legacy)
+                .unwrap()
+                .error
+                .is_some());
+            let task = json!({"status":"input_required","inputRequests":null});
+            assert!(remote_task_from_value(&task, legacy).is_err());
+        }
+        let task = json!({"status":"running","inputRequests":null});
+        assert!(remote_task_from_value(&task, false).is_err());
+        assert!(remote_task_from_value(&task, true).is_ok());
+    }
+
     #[test]
     fn completed_task_preserves_structured_tool_errors_and_evidence() {
         for failed in [true, false] {
@@ -2798,7 +2883,7 @@ mod tests {
             });
             let wrapped = serde_json::json!({"resultType": "task", "task": task});
             for response in [&task, &wrapped] {
-                let remote = remote_task_from_value(response).unwrap();
+                let remote = remote_task_from_value(response, false).unwrap();
                 assert_eq!(remote.state, McpTaskState::Completed);
                 assert_eq!(remote.error.is_some(), failed);
                 let stored: Value = serde_json::from_str(&remote.result.unwrap()).unwrap();
@@ -4716,14 +4801,14 @@ mod tests {
                 "inputRequests": [{"requestId": "q1", "prompt": "scope?"}]
             }
         });
-        let remote = remote_task_from_value(&wrapped).unwrap();
+        let remote = remote_task_from_value(&wrapped, true).unwrap();
         assert_eq!(remote.remote_task_id.as_deref(), Some("remote-7"));
         assert_eq!(remote.state, McpTaskState::InputRequired);
         assert_eq!(remote.input_requests[0].request_id, "q1");
 
         let nested =
             serde_json::json!({"task": {"id": "remote-8", "status": {"state": "completed"}}});
-        let remote = remote_task_from_value(&nested).unwrap();
+        let remote = remote_task_from_value(&nested, true).unwrap();
         assert_eq!(remote.remote_task_id.as_deref(), Some("remote-8"));
         assert_eq!(remote.state, McpTaskState::Completed);
     }

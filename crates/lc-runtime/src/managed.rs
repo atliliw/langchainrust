@@ -1,11 +1,12 @@
 //! Opt-in, single-host durable tasks. Use a dedicated SQLite file for workers
 //! running the same task implementation. No network call holds a transaction.
-use crate::quality::{WaitEvent, WaitTimeline};
-use crate::runs::{RunError, RunOutcome, RunRunner, RunService};
+pub use crate::quality::{EvidenceWindow, RecoveredContext, WaitEvent, WaitTimeline};
+use crate::runs::RunRunner;
+pub use crate::runs::{RunError, RunOutcome, RunService};
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use lc_agents::durable::{RunEvent, RunEventKind as Event, SqliteRunJournal, SqliteRunScheduler};
-use lc_core::Principal;
+pub use lc_core::Principal;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,7 +17,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub mod backend;
+/// Claude Code integration for managed runs.
+pub mod claude_code;
 mod client_view;
+pub mod correction;
 mod definition_migration;
 mod inbox_page;
 #[cfg(feature = "managed-postgres")]
@@ -42,6 +47,11 @@ pub trait ManagedTask: Send + Sync + 'static {
     /// Return a stable digest, never raw credentials or sensitive arguments.
     fn dispatch_identity(&self) -> Result<Option<String>, String> {
         Ok(None)
+    }
+    /// Optional stable digest identifying the authorized session projection sink.
+    /// A value enables durable post-commit delivery on PostgreSQL.
+    fn projection_target(&self) -> Option<String> {
+        None
     }
     /// Reject unsupported controls before accepting a new revision.
     fn validate_action(&self, _action: &Action) -> Result<(), String> {
@@ -76,9 +86,27 @@ pub trait ManagedTask: Send + Sync + 'static {
     ) -> Result<Option<crate::quality::EvidenceWindow>, String> {
         Ok(None)
     }
+    /// Evaluate a candidate before publication. A correction may return a durable wait.
+    async fn assess_candidate(
+        &self,
+        step: &Step,
+        output: String,
+    ) -> Result<(Next, Option<crate::quality::EvidenceWindow>), String> {
+        let evidence = self.completion_evidence(step, &output).await?;
+        Ok((Next::Done(output), evidence))
+    }
     /// Perform one step, never sleep to wait for another system.
     async fn step(&self, ctx: Step) -> Result<Next, String>;
 }
+
+// A synchronous host validator may wait for another command or connection.
+// Keep it off the runtime workers that must complete those operations.
+async fn validate_control(task: Arc<dyn ManagedTask>, action: Action) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || task.validate_action(&action))
+        .await
+        .map_err(|_| "managed control validation interrupted".to_owned())?
+}
+
 /// Result of one step.
 pub enum Next {
     /// Commit an answer for the current control revision.
@@ -188,6 +216,7 @@ struct StepBinding {
 
 #[derive(Clone)]
 enum StepStore {
+    External(Arc<dyn backend::Attempt>),
     Sqlite(Store),
     #[cfg(feature = "managed-postgres")]
     Postgres(postgres::PgStore),
@@ -200,6 +229,7 @@ impl StepStore {
     ) -> Result<T, String> {
         match self {
             Self::Sqlite(store) => store.tx(request).await,
+            Self::External(_) => Err("SQLite transaction on a custom backend".into()),
             #[cfg(feature = "managed-postgres")]
             Self::Postgres(_) => Err("managed operation lacks a PostgreSQL implementation".into()),
         }
@@ -256,6 +286,30 @@ pub struct Command {
     /// Requested transition.
     pub action: Action,
 }
+impl Command {
+    // Use the same admission envelope in both native stores and custom workers.
+    // Reject oversized and unreadable nested answers before changing a revision.
+    fn validated_body(&self) -> Result<Vec<u8>, &'static str> {
+        if !valid(&self.id) {
+            return Err("invalid managed command");
+        }
+        match &self.action {
+            Action::Append { text } | Action::Revise { text } if text.trim().is_empty() => {
+                return Err("empty instruction")
+            }
+            Action::Answer { key, .. } if !valid(key) => return Err("invalid question key"),
+            _ => {}
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| "invalid managed command")?;
+        if bytes.len() > COMMAND_BYTES {
+            return Err("invalid or oversize command");
+        }
+        if matches!(self.action, Action::Answer { .. }) {
+            serde_json::from_slice::<Command>(&bytes).map_err(|_| "unreadable answer")?;
+        }
+        Ok(bytes)
+    }
+}
 /// Acknowledgement of durable acceptance.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Receipt {
@@ -263,10 +317,24 @@ pub struct Receipt {
     pub id: String,
     /// Committed revision.
     pub version: u64,
-    /// True if an operation was already admitted.
+    /// True if an attempt was leased or an operation was awaiting confirmation.
     pub in_flight: bool,
     /// Whether the command took effect at a worker boundary.
     pub status: String,
+}
+
+impl Receipt {
+    // Explicit dispositions survive later revisions and cancellation.
+    fn at_boundary(mut self, applied: u64, cancelled: bool) -> Self {
+        if self.status == "accepted" {
+            if self.version <= applied {
+                self.status = "observed".into();
+            } else if cancelled {
+                self.status = "cancelled".into();
+            }
+        }
+        self
+    }
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -293,6 +361,19 @@ struct State {
     answer: Option<Value>,
     instructions: Vec<String>,
     expired: bool,
+}
+impl State {
+    fn accepts_answer(&self, generation: u64, key: &str, at: u64) -> bool {
+        self.waiting
+            && self.generation == generation
+            && self.answer.is_none()
+            && self.wait.as_ref().is_some_and(|w| {
+                w.source.is_none()
+                    && w.due.is_none()
+                    && (w.key == key || w.alternate_keys.iter().any(|other| other == key))
+                    && w.deadline.is_none_or(|deadline| deadline > at)
+            })
+    }
 }
 /// Redacted control state. Contains no checkpoint body or credentials.
 #[derive(Debug, Serialize, Deserialize)]
@@ -330,6 +411,76 @@ pub struct View {
     pub receipts: Vec<Receipt>,
     /// Independent remote cancellation state, if locally cancelled.
     pub remote_cancel: Option<String>,
+}
+/// Suggested next step for an authorized operator. Submit controls against
+/// the displayed revision and check the result before acting again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RecoveryAction {
+    /// Let the active worker or scheduled wake make progress.
+    Observe,
+    /// Check independent evidence for the outstanding keys. Never resend on uncertainty.
+    VerifyOperations,
+    /// Submit a reply using the displayed question key and generation.
+    Answer,
+    /// Explicitly continue if authorized to release this hold.
+    Continue,
+    /// Inspect the outcome and any remote cancellation status.
+    Terminal,
+}
+impl View {
+    /// Choose a safe action without parsing errors. Even cancelled runs may
+    /// still have external operations requiring independent verification.
+    pub fn recovery_action(&self) -> RecoveryAction {
+        if matches!(self.status.as_str(), "leased" | "queued") {
+            RecoveryAction::Observe
+        } else if !self.unresolved_operations.is_empty() {
+            RecoveryAction::VerifyOperations
+        } else if matches!(self.status.as_str(), "completed" | "cancelled") {
+            RecoveryAction::Terminal
+        } else if self.awaiting_answer {
+            RecoveryAction::Answer
+        } else if self.held {
+            RecoveryAction::Continue
+        } else {
+            RecoveryAction::Observe
+        }
+    }
+
+    /// Build a command against the displayed revision. Keep its ID and body
+    /// unchanged when retrying the same submission.
+    pub fn command(&self, id: impl Into<String>, action: Action) -> Command {
+        Command {
+            id: id.into(),
+            expected: self.version,
+            action,
+        }
+    }
+
+    /// Bind a response to the displayed question and generation. The service
+    /// checks the revision and deadline again when accepting the command.
+    pub fn answer(
+        &self,
+        id: impl Into<String>,
+        key: &str,
+        value: Value,
+    ) -> std::result::Result<Command, String> {
+        if !self.awaiting_answer
+            || !(self.key.as_deref() == Some(key)
+                || self.alternate_keys.iter().any(|other| other == key))
+        {
+            return Err("question is not pending in this view".into());
+        }
+        Ok(self.command(
+            id,
+            Action::Answer {
+                generation: self.generation,
+                key: key.into(),
+                value,
+            },
+        ))
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Store(
@@ -670,14 +821,51 @@ impl Store {
             Ok(Ok(()))
         }).await.map_err(RunError::Scheduler)?
     }
+}
 
-    pub(crate) async fn control(&self, id: &str, action: Action) -> Result<(), String> {
-        let id = id.to_owned();
-        self.tx(move |db| {
-            let s = state(db, &id)?;
+impl RunService {
+    // Convenience controls target the current revision atomically. They must
+    // use the same transactional ownership fence as a versioned command.
+    pub(crate) async fn managed_control(
+        &self,
+        id: &str,
+        who: Option<&Principal>,
+        action: Action,
+    ) -> Result<(), RunError> {
+        let store = self.managed_store()?;
+        let cancelling = matches!(action, Action::Cancel);
+        let (version, replay) = self
+            .control_tx(id, who, move |db, id| {
+                Ok((
+                    read_definition_version(db, id)?,
+                    cancelling && status(db, id)? == "cancelled",
+                ))
+            })
+            .await?;
+        if version != store.4 {
+            return Err(RunError::Configuration(
+                "control requires this run's definition version".into(),
+            ));
+        }
+        if replay {
+            return Ok(());
+        }
+        validate_control(store.1.clone(), action.clone())
+            .await
+            .map_err(RunError::Configuration)?;
+        self.control_tx(id, who, move |db, id| {
+            if read_definition_version(db, id)? != version {
+                return Err("control requires this run's definition version".into());
+            }
+            // A concurrent cancellation may have committed during validation.
+            // Keep its receipt and remote-cancel claim intact.
+            if cancelling && status(db, id)? == "cancelled" {
+                return Ok(());
+            }
+            let s = state(db, id)?;
             apply(
                 db,
-                &id,
+                id,
                 Command {
                     id: format!("internal-{}", s.version),
                     expected: s.version,
@@ -704,19 +892,41 @@ fn unresolved(db: &Connection, id: &str) -> Db<Vec<String>> {
     let keys = q.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
     Ok(keys)
 }
-fn record_receipt(db: &Connection, id: &str, key: &str, receipt: &Value) -> Db<()> {
-    if receipt.is_null() || serde_json::to_vec(receipt)?.len() > 1_048_576 {
-        return Err("missing or oversized receipt".into());
+// A durable receipt must be readable by the worker that takes over.
+fn encode_receipt(key: &str, receipt: &Value) -> Result<String, &'static str> {
+    if !valid(key) || receipt.is_null() {
+        return Err("invalid operation key or missing receipt");
     }
-    if db.execute("UPDATE managed_ops SET receipt=?1 WHERE run=?2 AND key=?3 AND (receipt IS NULL OR receipt=?1)",params![receipt.to_string(),id,key])?!=1{return Err("missing or conflicting receipt".into())}
+    let encoded = serde_json::to_string(receipt).map_err(|_| "invalid operation receipt")?;
+    if encoded.len() > 1_048_576 {
+        return Err("oversized operation receipt");
+    }
+    serde_json::from_str::<Value>(&encoded).map_err(|_| "unreadable operation receipt")?;
+    Ok(encoded)
+}
+fn record_receipt(db: &Connection, id: &str, key: &str, receipt: &Value) -> Db<()> {
+    let encoded = encode_receipt(key, receipt)?;
+    let existing: Option<String> = db
+        .query_row(
+            "SELECT receipt FROM managed_ops WHERE run=? AND key=?",
+            params![id, key],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or("operation was never reserved")?;
+    if let Some(saved) = existing {
+        if serde_json::from_str::<Value>(&saved)? != *receipt {
+            return Err("operation receipt was already committed".into());
+        }
+    } else {
+        db.execute(
+            "UPDATE managed_ops SET receipt=?1 WHERE run=?2 AND key=?3",
+            params![encoded, id, key],
+        )?;
+    }
     Ok(())
 }
-fn apply(db: &Connection, id: &str, c: Command) -> Db<Receipt> {
-    let body = serde_json::to_vec(&c)?;
-    if !valid(&c.id) || body.len() > COMMAND_BYTES {
-        return Err("invalid or oversize command".into());
-    }
-    let hash = format!("{:x}", Sha256::digest(body));
+fn replay_command(db: &Connection, id: &str, c: &Command, hash: &str) -> Db<Option<Receipt>> {
     if let Some((old, r)) = db
         .query_row(
             "SELECT hash,receipt FROM managed_commands WHERE run=? AND id=?",
@@ -728,7 +938,18 @@ fn apply(db: &Connection, id: &str, c: Command) -> Db<Receipt> {
         if old != hash {
             return Err("command id reused with different content".into());
         }
-        return Ok(serde_json::from_str(&r)?);
+        let receipt: Receipt = serde_json::from_str(&r)?;
+        return Ok(Some(receipt.at_boundary(
+            state(db, id)?.applied,
+            status(db, id)? == "cancelled",
+        )));
+    }
+    Ok(None)
+}
+fn apply(db: &Connection, id: &str, c: Command) -> Db<Receipt> {
+    let hash = format!("{:x}", Sha256::digest(c.validated_body()?));
+    if let Some(receipt) = replay_command(db, id, &c, &hash)? {
+        return Ok(receipt);
     }
     let mut s = state(db, id)?;
     if c.expected != s.version {
@@ -743,7 +964,11 @@ fn apply(db: &Connection, id: &str, c: Command) -> Db<Receipt> {
         [id],
         |r| r.get(0),
     )?;
-    s.version += 1;
+    let in_flight = pending || q == "leased";
+    s.version = s
+        .version
+        .checked_add(1)
+        .ok_or("control revision exhausted")?;
     let kind = match &c.action {
         Action::Append { .. } => "append",
         Action::Revise { .. } => "revise",
@@ -757,14 +982,11 @@ fn apply(db: &Connection, id: &str, c: Command) -> Db<Receipt> {
         id,
         Event::Custom {
             name: "managed_control".into(),
-            payload: serde_json::json!({"version":s.version,"action":kind,"in_flight":pending}),
+            payload: serde_json::json!({"version":s.version,"action":kind,"in_flight":in_flight}),
         },
     )?;
     let mut immediate = false;
     match c.action {
-        Action::Append { text } | Action::Revise { text } if text.trim().is_empty() => {
-            return Err("empty instruction".into())
-        }
         Action::Append { text } => s.instructions.push(text),
         Action::Revise { text } => {
             let revision = s.version;
@@ -814,16 +1036,7 @@ fn apply(db: &Connection, id: &str, c: Command) -> Db<Receipt> {
             key,
             value,
         } => {
-            if !s.waiting
-                || generation != s.generation
-                || s.answer.is_some()
-                || !s.wait.as_ref().is_some_and(|w| {
-                    w.source.is_none()
-                        && w.due.is_none()
-                        && (w.key == key || w.alternate_keys.contains(&key))
-                        && w.deadline.is_none_or(|d| d > now())
-                })
-            {
+            if !s.accepts_answer(generation, &key, now()) {
                 return Err("no matching open question".into());
             }
             s.answer_id = Some(c.id.clone());
@@ -894,7 +1107,7 @@ fn apply(db: &Connection, id: &str, c: Command) -> Db<Receipt> {
     let receipt = Receipt {
         id: c.id,
         version: s.version,
-        in_flight: pending,
+        in_flight,
         status: if immediate { "applied" } else { "accepted" }.into(),
     };
     db.execute(
@@ -916,10 +1129,130 @@ fn apply(db: &Connection, id: &str, c: Command) -> Db<Receipt> {
     Ok(receipt)
 }
 impl RunService {
+    /// Bound session projection target of this service's registered task.
+    pub fn projection_target(&self) -> Result<Option<String>, RunError> {
+        Ok(self.managed_store()?.1.projection_target())
+    }
+
+    /// Recover the applied controls for an authorized, completed SQLite run.
+    /// The same input redaction and truncation policy as the journal is applied.
+    pub async fn completed_controls(
+        &self,
+        id: &str,
+        principal: &Principal,
+    ) -> Result<(u64, Option<String>), RunError> {
+        self.authorize_run(id, Some(principal)).await?;
+        if !self
+            .run_ownership(id)
+            .await?
+            .is_some_and(|owner| owner.is_owned_by(principal))
+        {
+            return Err(RunError::Forbidden(
+                "completed controls require the run owner".into(),
+            ));
+        }
+        let store = self.managed_store()?;
+        let policy = store
+            .2
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let id = id.to_owned();
+        let definition = store.4.clone();
+        let (version, controls) = store
+            .tx(move |db| {
+                if read_definition_version(db, &id)? != definition {
+                    return Err("run belongs to another managed definition".into());
+                }
+                if status(db, &id)? != "completed" {
+                    return Err("managed run has not completed".into());
+                }
+                let applied = state(db, &id)?;
+                if applied.version != applied.applied {
+                    return Err("run has unapplied instructions".into());
+                }
+                if applied.instructions.is_empty() && applied.answer.is_none() {
+                    return Ok((applied.version, None));
+                }
+                let input = serde_json::json!({
+                    "revision": applied.version,
+                    "instructions": applied.instructions,
+                    "answer": applied.answer,
+                    "question": applied.answer_key
+                })
+                .to_string();
+                Ok((applied.version, Some(input)))
+            })
+            .await
+            .map_err(RunError::Scheduler)?;
+        let Some(input) = controls else {
+            return Ok((version, None));
+        };
+        let event = Event::RunStarted {
+            input,
+            agent: None,
+            fork_of: None,
+        };
+        if !policy.should_record(&event) {
+            return Err(RunError::Forbidden("input recording is disabled".into()));
+        }
+        let Event::RunStarted { input, .. } = policy.sanitize(event) else {
+            return Err(RunError::Forbidden("input redaction failed".into()));
+        };
+        Ok((version, Some(input)))
+    }
+}
+impl RunService {
     fn managed_store(&self) -> Result<&Store, RunError> {
         self.managed
             .as_ref()
             .ok_or_else(|| RunError::Configuration("managed mode not enabled".into()))
+    }
+
+    // Legacy runs can acquire an owner while a request is in flight. Query the
+    // authoritative ownership transitions inside the same transaction as the
+    // read or mutation. No full tool transcript is needed for authorization.
+    async fn control_tx<T: Send + 'static>(
+        &self,
+        id: &str,
+        who: Option<&Principal>,
+        action: impl FnOnce(&Connection, &str) -> Db<T> + Send + 'static,
+    ) -> Result<T, RunError> {
+        let multi = self.is_multi_tenant();
+        if multi && who.is_none() {
+            return Err(RunError::Forbidden("authentication required".into()));
+        }
+        let who = who.cloned();
+        let id = id.to_owned();
+        self.managed_store()?
+            .tx(move |db| {
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM managed_run_queue WHERE run_id=?)",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Ok(Err(RunError::NotFound(id)));
+                }
+                let mut query = db.prepare(
+                "SELECT data FROM run_events WHERE run_id=? AND json_extract(data,'$.event.name')
+                 IN ('run_ownership','run_ownership_aborted') ORDER BY seq",
+            )?;
+                let events = query
+                    .query_map([&id], |row| row.get::<_, String>(0))?
+                    .map(|row| -> Db<_> { Ok(serde_json::from_str::<RunEvent>(&row?)?) })
+                    .collect::<Db<Vec<_>>>()?;
+                let allowed = match crate::identity::ownership_from_events(&events) {
+                    Some(owner) => who.as_ref().is_some_and(|p| owner.is_owned_by(p)),
+                    None => !multi,
+                };
+                if !allowed {
+                    return Ok(Err(RunError::Forbidden("run access denied".into())));
+                }
+                Ok(Ok(action(db, &id)?))
+            })
+            .await
+            .map_err(RunError::Scheduler)?
     }
     /// Claim one cancellation. After a crash or an uncertain response, query
     /// the service unless the binding proves no send was attempted.
@@ -1004,21 +1337,17 @@ impl RunService {
         who: Option<&Principal>,
         generation: u64,
     ) -> Result<Option<WaitTimeline>, RunError> {
-        self.authorize_run(id, who).await?;
-        let id = id.to_owned();
-        self.managed_store()?
-            .tx(move |db| {
-                let data: Option<String> = db
-                    .query_row(
-                        "SELECT data FROM managed_timelines WHERE run=? AND generation=?",
-                        params![id, generation],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                Ok(data.map(|x| serde_json::from_str(&x)).transpose()?)
-            })
-            .await
-            .map_err(RunError::Scheduler)
+        self.control_tx(id, who, move |db, id| {
+            let data: Option<String> = db
+                .query_row(
+                    "SELECT data FROM managed_timelines WHERE run=? AND generation=?",
+                    params![id, generation],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(data.map(|x| serde_json::from_str(&x)).transpose()?)
+        })
+        .await
     }
     /// Attach an independently verified receipt to an existing operation.
     /// Trusted host API only, never use unverified client input. Confirmation
@@ -1030,30 +1359,31 @@ impl RunService {
         key: &str,
         receipt: Value,
     ) -> Result<(), RunError> {
-        self.authorize_run(id, who).await?;
-        let (id, key) = (id.to_owned(), key.to_owned());
-        self.managed_store()?
-            .tx(move |db| {
-                let s = state(db, &id)?;
-                if status(db, &id)? == "leased" {
-                    return Err("cannot reconcile an active lease".into());
+        let key = key.to_owned();
+        self.control_tx(id, who, move |db, id| {
+            let mut s = state(db, id)?;
+            if !matches!(status(db, id)?.as_str(), "paused" | "cancelled") {
+                return Err("operation verification requires a stopped worker".into());
+            }
+            let missing = unresolved(db, id)?.contains(&key);
+            record_receipt(db, id, &key, &receipt)?;
+            if missing {
+                if s.verifying && unresolved(db, id)?.is_empty() {
+                    s.verifying = false;
+                    save(db, id, &s)?;
                 }
-                let missing = unresolved(db, &id)?.contains(&key);
-                record_receipt(db, &id, &key, &receipt)?;
-                if missing {
-                    event(
-                        db,
-                        &id,
-                        Event::Custom {
-                            name: "managed_operation_verified".into(),
-                            payload: serde_json::json!({"version":s.version,"key":key}),
-                        },
-                    )?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(RunError::Scheduler)
+                event(
+                    db,
+                    id,
+                    Event::Custom {
+                        name: "managed_operation_verified".into(),
+                        payload: serde_json::json!({"version":s.version,"key":key}),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await
     }
     /// Submit an authorized, versioned control command.
     pub async fn command(
@@ -1062,35 +1392,44 @@ impl RunService {
         who: Option<&Principal>,
         command: Command,
     ) -> Result<Receipt, RunError> {
-        self.authorize_run(id, who).await?;
         if command.id.starts_with("internal-") {
             return Err(RunError::Configuration("reserved command id".into()));
         }
         let store = self.managed_store()?;
-        let run_id = id.to_owned();
-        let version = store
-            .tx(move |db| read_definition_version(db, &run_id))
-            .await
-            .map_err(RunError::Scheduler)?;
+        let saved = command.clone();
+        let expected_version = store.4.clone();
+        let (version, replay) = self
+            .control_tx(id, who, move |db, id| {
+                let version = read_definition_version(db, id)?;
+                let replay = if version == expected_version {
+                    let hash = format!("{:x}", Sha256::digest(saved.validated_body()?));
+                    replay_command(db, id, &saved, &hash)?
+                } else {
+                    None
+                };
+                Ok((version, replay))
+            })
+            .await?;
         if version != store.4 {
             return Err(RunError::Configuration(
                 "control must reach a worker configured for the run definition".into(),
             ));
         }
-        store
-            .1
-            .validate_action(&command.action)
-            .map_err(RunError::Configuration)?;
-        let id = id.to_owned();
-        store
-            .tx(move |db| {
-                if read_definition_version(db, &id)? != version {
-                    return Err("run definition changed during control admission".into());
-                }
-                apply(db, &id, command)
-            })
+        if let Some(receipt) = replay {
+            return Ok(receipt);
+        }
+        // Host validation can block. Never hold the database writer lock
+        // across it. The commit rechecks ownership, definition and replay.
+        validate_control(store.1.clone(), command.action.clone())
             .await
-            .map_err(RunError::Scheduler)
+            .map_err(RunError::Configuration)?;
+        self.control_tx(id, who, move |db, id| {
+            if read_definition_version(db, id)? != version {
+                return Err("run definition changed during control admission".into());
+            }
+            apply(db, id, command)
+        })
+        .await
     }
     /// Observe a local terminal state without holding an execution slot.
     /// Uses bounded polling of the local queue, never calls the remote service.
@@ -1125,12 +1464,8 @@ impl RunService {
     }
     /// Query control state without resuming the task.
     pub async fn managed_view(&self, id: &str, who: Option<&Principal>) -> Result<View, RunError> {
-        self.authorize_run(id, who).await?;
-        let id = id.to_owned();
-        self.managed_store()?
-            .tx(move |db| read_view(db, id))
+        self.control_tx(id, who, |db, id| read_view(db, id.to_owned()))
             .await
-            .map_err(RunError::Scheduler)
     }
     /// Receive an HMAC-SHA256 signed hint. The host supplies a secret from its
     /// trusted source registry, never from the incoming request. Sign raw JSON.
@@ -1162,47 +1497,59 @@ impl RunService {
     /// Notify from an already trusted host. Network receivers should call
     /// [Self::signed_hint]. Hints cannot supply results or answer questions.
     pub async fn notify_hint(&self, who: Option<&Principal>, hint: Hint) -> Result<bool, RunError> {
-        self.authorize_run(&hint.run, who).await?;
-        self.managed_store()?
-            .tx(move |db| accept_hint(db, hint))
+        let id = hint.run.clone();
+        self.control_tx(&id, who, move |db, _| accept_hint(db, hint))
             .await
-            .map_err(RunError::Scheduler)
     }
 }
 fn read_view(db: &Connection, id: String) -> Db<View> {
     let s = state(db, &id)?;
     let status = status(db, &id)?;
-    let wait = s.wait.filter(|_| s.waiting);
     let mut stmt = db.prepare(
         "SELECT receipt FROM managed_commands WHERE run=? ORDER BY version DESC LIMIT 64",
     )?;
     let mut receipts = Vec::new();
     for r in stmt.query_map([&id], |r| r.get::<_, String>(0))? {
-        let mut receipt: Receipt = serde_json::from_str(&r?)?;
-        if receipt.status == "accepted" {
-            if s.applied >= receipt.version {
-                receipt.status = "observed".into()
-            } else if status == "cancelled" {
-                receipt.status = "cancelled".into()
-            }
-        }
-        receipts.push(receipt)
+        receipts.push(serde_json::from_str(&r?)?);
     }
     let remote_cancel = db
         .query_row("SELECT state FROM managed_cancel WHERE run=?", [&id], |r| {
             r.get(0)
         })
         .optional()?;
-    Ok(View {
+    Ok(control_view(
+        s,
+        status,
+        receipts,
+        unresolved(db, &id)?,
+        remote_cancel,
+        now(),
+    ))
+}
+
+fn control_view(
+    s: State,
+    status: String,
+    receipts: Vec<Receipt>,
+    unresolved_operations: Vec<String>,
+    remote_cancel: Option<String>,
+    at: u64,
+) -> View {
+    let wait = s.wait.filter(|_| s.waiting);
+    let receipts = receipts
+        .into_iter()
+        .map(|receipt| receipt.at_boundary(s.applied, status == "cancelled"))
+        .collect();
+    View {
         verifying: s.verifying,
-        unresolved_operations: unresolved(db, &id)?,
+        unresolved_operations,
         input_ready: s.waiting && (s.signalled || s.answer.is_some()),
         awaiting_answer: status == "paused"
             && s.answer.is_none()
             && wait.as_ref().is_some_and(|w| {
                 w.due.is_none()
                     && w.source.is_none()
-                    && w.deadline.is_none_or(|deadline| deadline > now())
+                    && w.deadline.is_none_or(|deadline| deadline > at)
             }),
         remote_cancel,
         version: s.version,
@@ -1217,7 +1564,7 @@ fn read_view(db: &Connection, id: String) -> Db<View> {
             .unwrap_or_default(),
         due: wait.and_then(|w| w.due.into_iter().chain(w.deadline).min()),
         receipts,
-    })
+    }
 }
 struct JournalBoundary {
     tenant: Option<String>,
@@ -1429,6 +1776,9 @@ impl Step {
     }
     async fn account(&self, entry: WaitEvent) -> Result<(), String> {
         self.check_binding()?;
+        if let StepStore::External(backend) = &self.store {
+            return backend.account(entry).await;
+        }
         #[cfg(feature = "managed-postgres")]
         if let StepStore::Postgres(store) = &self.store {
             return store
@@ -1452,6 +1802,9 @@ impl Step {
     /// Record a read-only reconciliation attempt before contacting the peer.
     pub async fn record_poll(&self) -> Result<(), String> {
         self.check_binding()?;
+        if let StepStore::External(backend) = &self.store {
+            return backend.account(WaitEvent::Poll).await;
+        }
         #[cfg(feature = "managed-postgres")]
         if let StepStore::Postgres(store) = &self.store {
             return store
@@ -1491,6 +1844,7 @@ impl Step {
                 .map_err(|e| e.to_string());
         }
         let path = match &self.store {
+            StepStore::External(backend) => return backend.current().await,
             StepStore::Sqlite(store) => store.0.clone(),
             #[cfg(feature = "managed-postgres")]
             StepStore::Postgres(_) => unreachable!("handled above"),
@@ -1521,6 +1875,18 @@ impl Step {
     /// cancellation. Dropping this future has no effect on the run. Stopping
     /// local consumption cannot retract an operation already sent externally.
     pub async fn wait_until_invalidated(&self) -> Result<(), String> {
+        if !self.binding_intact() {
+            return Ok(());
+        }
+        if let StepStore::Sqlite(store) = &self.store {
+            return client_view::watch_sqlite(
+                store.0.clone(),
+                self.run_id.clone(),
+                self.fence,
+                self.version,
+            )
+            .await;
+        }
         let mut ticks = tokio::time::interval(Duration::from_millis(50));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1545,6 +1911,9 @@ impl Step {
             key.to_owned(),
         );
         let hash = format!("{:x}", Sha256::digest(parameters.to_string().as_bytes()));
+        if let StepStore::External(backend) = &self.store {
+            return backend.reserve(&key, &hash).await;
+        }
         #[cfg(feature = "managed-postgres")]
         if let StepStore::Postgres(store) = &self.store {
             return store
@@ -1587,6 +1956,9 @@ impl Step {
     /// Return the logical keys that still need independent verification.
     pub async fn unresolved_operations(&self) -> Result<Vec<String>, String> {
         self.check_binding()?;
+        if let StepStore::External(backend) = &self.store {
+            return backend.unresolved().await;
+        }
         #[cfg(feature = "managed-postgres")]
         if let StepStore::Postgres(store) = &self.store {
             return store
@@ -1605,6 +1977,10 @@ impl Step {
     /// Record a verified remote receipt; reusing the key cannot send twice.
     pub async fn confirm(&self, key: &str, receipt: Value) -> Result<(), String> {
         self.check_binding()?;
+        if let StepStore::External(backend) = &self.store {
+            encode_receipt(key, &receipt)?;
+            return backend.confirm(key, receipt).await;
+        }
         #[cfg(feature = "managed-postgres")]
         if let StepStore::Postgres(store) = &self.store {
             return store
@@ -1832,7 +2208,7 @@ impl RunRunner for Runner {
             }).await?;
             if step.expired {step.answer=None;step.answer_key=None;}
             let next = task.step(step.clone()).await?;
-            if let Next::Done(output) = &next {
+            if let Next::Done(output) = next {
                 let run=step.run_id.clone();
                 self.store.tx(move|db|{
                     owned(db,&run,fence)?;
@@ -1840,7 +2216,9 @@ impl RunRunner for Runner {
                     if s.version!=version || s.held {return Err("control changed before verification".into())}
                     Ok(())
                 }).await?;
-                evidence = task.completion_evidence(&step, output).await?;
+                let (decision, window) = task.assess_candidate(&step, output).await?;
+                evidence = window;
+                return Ok(decision);
             }
             Ok::<_, String>(next)
         }
@@ -2012,12 +2390,8 @@ impl RunService {
         id: &str,
         principal: Option<&Principal>,
     ) -> Result<Option<String>, RunError> {
-        self.authorize_run(id, principal).await?;
-        let id = id.to_owned();
-        self.managed_store()?
-            .tx(move |db| read_definition_version(db, &id))
+        self.control_tx(id, principal, read_definition_version)
             .await
-            .map_err(RunError::Scheduler)
     }
 }
 
@@ -2211,6 +2585,8 @@ fn initialize(
     )?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS managed_state(run TEXT PRIMARY KEY,data TEXT NOT NULL,due INTEGER);
     CREATE INDEX IF NOT EXISTS managed_due ON managed_state(due,run) WHERE due IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS managed_owner_events_v1 ON run_events(run_id,seq)
+        WHERE json_extract(data,'$.event.name') IN ('run_ownership','run_ownership_aborted');
     CREATE TABLE IF NOT EXISTS managed_commands(run TEXT,id TEXT,hash TEXT,receipt TEXT,version INTEGER,PRIMARY KEY(run,id));
     CREATE INDEX IF NOT EXISTS managed_versions ON managed_commands(run,version);
     CREATE TABLE IF NOT EXISTS managed_cancel(run TEXT PRIMARY KEY,state TEXT NOT NULL,due INTEGER,attempt INTEGER NOT NULL);
@@ -2453,10 +2829,19 @@ impl Step {
     /// External writes still require operation-specific idempotency.
     pub async fn invoke(&self, agent: &AgentExecutor) -> Result<String, String> {
         let scoped = self.scoped(agent).await?;
-        scoped
-            .invoke(self.model_input())
-            .await
-            .map_err(|e| e.to_string())
+        tokio::select! {
+            biased;
+            changed = self.wait_until_invalidated() => {
+                changed?;
+                Err("superseded invocation".into())
+            }
+            result = scoped.invoke(self.model_input()) => {
+                if !self.current().await? {
+                    return Err("superseded invocation".into());
+                }
+                result.map_err(|e| e.to_string())
+            }
+        }
     }
     /// Stream version-tagged events to a host. Already delivered text cannot
     /// be withdrawn. A revision change interrupts consumption of old output.
@@ -2507,7 +2892,8 @@ impl Step {
                 self.instructions.join("\n"),
             )
         });
-        agent.guarded_for_task(Arc::new(RevisionGuard(self.clone())), extra)
+        let scoped = agent.guarded_for_task(Arc::new(RevisionGuard(self.clone())), extra)?;
+        Ok(scoped.with_effect_ledger(Arc::new(ManagedEffects(self.clone()))))
     }
 }
 
@@ -3133,5 +3519,32 @@ mod remote_cancel_tests {
         assert_eq!(v.status, "cancelled");
         assert_eq!(v.remote_cancel.as_deref(), Some("completed"));
         assert_eq!(sends.load(Ordering::SeqCst), 1);
+    }
+}
+
+struct ManagedEffects(Step);
+
+#[async_trait]
+impl lc_agents::executor::EffectLedger for ManagedEffects {
+    async fn reserve(
+        &self,
+        key: &str,
+        parameters: &Value,
+    ) -> Result<lc_agents::executor::EffectPermit, String> {
+        use lc_agents::executor::EffectPermit;
+        match self.0.reserve(key, parameters).await? {
+            Permit::Send => Ok(EffectPermit::Send),
+            Permit::Unknown => Ok(EffectPermit::Unknown),
+            Permit::Confirmed(receipt) => receipt
+                .get("output")
+                .and_then(Value::as_str)
+                .map(|s| EffectPermit::Confirmed(s.to_owned()))
+                .ok_or_else(|| "invalid tool effect receipt".into()),
+        }
+    }
+    async fn confirm(&self, key: &str, output: &str) -> Result<(), String> {
+        self.0
+            .confirm(key, serde_json::json!({"output":output}))
+            .await
     }
 }

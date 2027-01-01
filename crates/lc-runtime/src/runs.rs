@@ -670,6 +670,16 @@ impl RunService {
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<(), RunError> {
+        self.authorized_events(run_id, principal).await.map(drop)
+    }
+
+    // Authorization must apply to the exact journal snapshot being returned.
+    // Re-reading after an ownership check could expose a newly adopted run.
+    async fn authorized_events(
+        &self,
+        run_id: &str,
+        principal: Option<&Principal>,
+    ) -> Result<Vec<RunEvent>, RunError> {
         if self.identity.multi_tenant && principal.is_none() {
             return Err(RunError::Forbidden(
                 "multi-tenant mode requires an authenticated principal".to_string(),
@@ -680,7 +690,7 @@ impl RunService {
             && !self.identity.is_configured()
             && ownership_from_events(&events).is_none()
         {
-            return Ok(());
+            return Ok(events);
         }
         let queue = self
             .scheduler
@@ -698,7 +708,7 @@ impl RunService {
             }
             // Configured single-tenant deployments keep legacy ownerless runs
             // accessible; owned runs below require the matching principal.
-            return Ok(());
+            return Ok(events);
         };
         let Some(principal) = principal else {
             return Err(RunError::Forbidden(format!(
@@ -706,7 +716,7 @@ impl RunService {
             )));
         };
         if owner.is_owned_by(principal) {
-            Ok(())
+            Ok(events)
         } else {
             Err(RunError::Forbidden(format!(
                 "run '{run_id}' is not owned by this principal"
@@ -1220,18 +1230,13 @@ impl RunService {
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<(), RunError> {
-        self.authorize_run(run_id, principal).await?;
-        self.cancel_inner(run_id).await
-    }
-
-    async fn cancel_inner(&self, run_id: &str) -> Result<(), RunError> {
         #[cfg(feature = "managed")]
-        if let Some(store) = &self.managed {
-            return store
-                .control(run_id, crate::managed::Action::Cancel)
-                .await
-                .map_err(RunError::Scheduler);
+        if self.managed.is_some() {
+            return self
+                .managed_control(run_id, principal, crate::managed::Action::Cancel)
+                .await;
         }
+        self.authorize_run(run_id, principal).await?;
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -1279,18 +1284,13 @@ impl RunService {
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<(), RunError> {
-        self.authorize_run(run_id, principal).await?;
-        self.pause_inner(run_id).await
-    }
-
-    async fn pause_inner(&self, run_id: &str) -> Result<(), RunError> {
         #[cfg(feature = "managed")]
-        if let Some(store) = &self.managed {
-            return store
-                .control(run_id, crate::managed::Action::Pause)
-                .await
-                .map_err(RunError::Scheduler);
+        if self.managed.is_some() {
+            return self
+                .managed_control(run_id, principal, crate::managed::Action::Pause)
+                .await;
         }
+        self.authorize_run(run_id, principal).await?;
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -1376,18 +1376,13 @@ impl RunService {
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<(), RunError> {
-        self.authorize_run(run_id, principal).await?;
-        self.resume_inner(run_id).await
-    }
-
-    async fn resume_inner(&self, run_id: &str) -> Result<(), RunError> {
         #[cfg(feature = "managed")]
-        if let Some(store) = &self.managed {
-            return store
-                .control(run_id, crate::managed::Action::Continue)
-                .await
-                .map_err(RunError::Scheduler);
+        if self.managed.is_some() {
+            return self
+                .managed_control(run_id, principal, crate::managed::Action::Continue)
+                .await;
         }
+        self.authorize_run(run_id, principal).await?;
         let handle =
             RunHandle::new(Arc::clone(&self.journal), run_id).with_policy(Arc::clone(&self.policy));
         let events = handle
@@ -2208,8 +2203,7 @@ impl RunService {
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<Vec<RunEvent>, RunError> {
-        self.authorize_run(run_id, principal).await?;
-        let events = self.events_raw(run_id).await?;
+        let events = self.authorized_events(run_id, principal).await?;
         if events.is_empty() {
             let queue = self
                 .scheduler
@@ -2228,25 +2222,28 @@ impl RunService {
         self.events_as(run_id, None).await
     }
 
-    async fn inspect_raw(&self, run_id: &str) -> Result<Option<serde_json::Value>, RunError> {
+    async fn inspect_snapshot(
+        &self,
+        run_id: &str,
+        events: Vec<RunEvent>,
+    ) -> Result<Option<serde_json::Value>, RunError> {
         let queue = self
             .scheduler
             .status(run_id)
             .await
             .map_err(|error| RunError::Scheduler(error.to_string()))?;
-        let handle = RunHandle::new(Arc::clone(&self.journal), run_id);
-        let events = handle
-            .events()
-            .await
-            .map_err(|error| RunError::Journal(error.to_string()))?;
         if events.is_empty() && queue.is_none() {
             return Ok(None);
         }
         let status = run_status(&events);
-        let output = handle
-            .output()
-            .await
-            .map_err(|error| RunError::Journal(error.to_string()))?;
+        let output = events.iter().rev().find_map(|event| match &event.event {
+            RunEventKind::RunFinished { output, .. }
+            | RunEventKind::Plan {
+                output: Some(output),
+                ..
+            } => Some(output),
+            _ => None,
+        });
         let progress = progress_from_events(run_id, &events, queue.as_ref());
         Ok(Some(json!({
             "run_id": run_id,
@@ -2266,8 +2263,8 @@ impl RunService {
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<Option<serde_json::Value>, RunError> {
-        self.authorize_run(run_id, principal).await?;
-        self.inspect_raw(run_id).await
+        let events = self.authorized_events(run_id, principal).await?;
+        self.inspect_snapshot(run_id, events).await
     }
 
     /// Returns the queue state, run status and output.
@@ -2275,27 +2272,22 @@ impl RunService {
         self.inspect_as(run_id, None).await
     }
 
-    async fn progress_raw(&self, run_id: &str) -> Result<Option<TaskProgress>, RunError> {
-        let queue = self
-            .scheduler
-            .status(run_id)
-            .await
-            .map_err(|error| RunError::Scheduler(error.to_string()))?;
-        let events = self.events_raw(run_id).await?;
-        if events.is_empty() && queue.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(progress_from_events(run_id, &events, queue.as_ref())))
-    }
-
-    /// Rebuilds task progress after ownership authorization.
+    /// Rebuilds progress from the same events used for the ownership decision.
     pub async fn progress_as(
         &self,
         run_id: &str,
         principal: Option<&Principal>,
     ) -> Result<Option<TaskProgress>, RunError> {
-        self.authorize_run(run_id, principal).await?;
-        self.progress_raw(run_id).await
+        let events = self.authorized_events(run_id, principal).await?;
+        let queue = self
+            .scheduler
+            .status(run_id)
+            .await
+            .map_err(|error| RunError::Scheduler(error.to_string()))?;
+        if events.is_empty() && queue.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(progress_from_events(run_id, &events, queue.as_ref())))
     }
 
     /// Rebuilds the task progress view from the journal and queue state.
@@ -2310,8 +2302,7 @@ impl RunService {
         facts: &crate::progress::RecoveryFacts,
         principal: Option<&Principal>,
     ) -> Result<Option<TaskProgress>, RunError> {
-        self.authorize_run(run_id, principal).await?;
-        let Some(mut progress) = self.progress_raw(run_id).await? else {
+        let Some(mut progress) = self.progress_as(run_id, principal).await? else {
             return Ok(None);
         };
         progress.apply_recovery_facts(facts);
@@ -2335,9 +2326,8 @@ impl RunService {
         constraints: Vec<String>,
         principal: Option<&Principal>,
     ) -> Result<Option<HandoffRecord>, RunError> {
-        self.authorize_run(run_id, principal).await?;
         Ok(self
-            .progress_raw(run_id)
+            .progress_as(run_id, principal)
             .await?
             .map(|progress| HandoffRecord::from_progress(&progress, constraints)))
     }
@@ -2375,13 +2365,12 @@ impl RunService {
         mut extras: TraceExtras,
         principal: Option<&Principal>,
     ) -> Result<Option<TraceView>, RunError> {
-        self.authorize_run(run_id, principal).await?;
+        let events = self.authorized_events(run_id, principal).await?;
         let queue = self
             .scheduler
             .status(run_id)
             .await
             .map_err(|error| RunError::Scheduler(error.to_string()))?;
-        let events = self.events_raw(run_id).await?;
         if events.is_empty() && queue.is_none() {
             return Ok(None);
         }
@@ -7824,6 +7813,72 @@ mod tests {
             })
             .count();
         assert_eq!(inputs, 1);
+    }
+
+    #[tokio::test]
+    async fn d17_inspection_uses_only_the_authorized_journal_snapshot() {
+        use lc_agents::durable::{JournalError, RunSummary};
+        struct Counting {
+            inner: MemoryRunJournal,
+            reads: AtomicUsize,
+        }
+        #[async_trait]
+        impl RunJournal for Counting {
+            fn store_id(&self) -> String {
+                self.inner.store_id()
+            }
+            async fn append(&self, draft: RunEventDraft) -> Result<RunEvent, JournalError> {
+                self.inner.append(draft).await
+            }
+            async fn events(&self, id: &str) -> Result<Vec<RunEvent>, JournalError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.events(id).await
+            }
+            async fn list_runs(&self) -> Result<Vec<RunSummary>, JournalError> {
+                self.inner.list_runs().await
+            }
+        }
+        let journal = Arc::new(Counting {
+            inner: MemoryRunJournal::new(),
+            reads: AtomicUsize::new(0),
+        });
+        let service = RunService::new(
+            journal.clone(),
+            Arc::new(InProcessScheduler::new()),
+            Arc::new(EchoRunner),
+        );
+        let owner = Principal::new("store", "alice");
+        journal
+            .append(RunEventDraft {
+                run_id: "adopted".into(),
+                root_run_id: "adopted".into(),
+                parent_run_id: None,
+                event: RunEventKind::Custom {
+                    name: crate::identity::RUN_OWNERSHIP_EVENT.into(),
+                    payload: json!({"owner":"alice","tenant_id":"store"}),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.inspect("adopted").await,
+            Err(RunError::Forbidden(_))
+        ));
+        journal.reads.store(0, Ordering::SeqCst);
+        service
+            .inspect_as("adopted", Some(&owner))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal.reads.swap(0, Ordering::SeqCst), 1);
+        service.events_as("adopted", Some(&owner)).await.unwrap();
+        assert_eq!(journal.reads.swap(0, Ordering::SeqCst), 1);
+        service
+            .progress_as("adopted", Some(&owner))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal.reads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

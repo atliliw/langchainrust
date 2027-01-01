@@ -173,6 +173,40 @@ impl EvalRunner {
         dataset: &Dataset,
         predictor: &dyn Predictor,
     ) -> Result<Report, EvalError> {
+        let id = self
+            .run_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        self.run_identified(dataset, predictor, id).await
+    }
+
+    /// Run both sides with distinct correlation IDs, including when the host
+    /// pinned an experiment ID. Each predictor receives its own report ID.
+    pub async fn run_pair(
+        &self,
+        dataset: &Dataset,
+        baseline: &dyn Predictor,
+        candidate: &dyn Predictor,
+    ) -> Result<(Report, Report), EvalError> {
+        let experiment = self
+            .run_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let left = self
+            .run_identified(dataset, baseline, format!("{experiment}-baseline"))
+            .await?;
+        let right = self
+            .run_identified(dataset, candidate, format!("{experiment}-candidate"))
+            .await?;
+        Ok((left, right))
+    }
+
+    async fn run_identified(
+        &self,
+        dataset: &Dataset,
+        predictor: &dyn Predictor,
+        run_id: String,
+    ) -> Result<Report, EvalError> {
         // FA-62: summary/rows/percentiles are all keyed by evaluator name, so a
         // duplicate name would append to one sample list while overwriting a
         // single per-example slot — the two views would describe different
@@ -181,10 +215,6 @@ impl EvalRunner {
 
         // B9: resolve the run id once, tell the predictor, and carry it on the report so
         // evaluation output can be joined to traces/spans produced by the system under test.
-        let run_id = self
-            .run_id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         predictor.begin_run(&run_id).await;
 
         let mut per_example = Vec::with_capacity(dataset.len());
@@ -195,7 +225,13 @@ impl EvalRunner {
         let mut cost = crate::OverallCost::default();
 
         for (i, ex) in dataset.examples.iter().enumerate() {
-            let prediction = match predictor.predict(&ex.input).await {
+            let (result, usage) = predictor.predict_with_usage(&ex.input).await;
+            // A rejected answer may still be billed. Drain it before advancing
+            // to the next example, including on a prediction error.
+            if let Some(usage) = usage {
+                cost.accumulate(&usage, &self.price_book);
+            }
+            let prediction = match result {
                 Ok(p) => p,
                 Err(e) => {
                     failures.push(FailureRecord {
@@ -206,11 +242,6 @@ impl EvalRunner {
                     continue;
                 }
             };
-
-            // E1: meter whatever usage the predictor reports (None = no metering, ledger stays zero)
-            if let Some(usage) = predictor.report_token_usage().await {
-                cost.accumulate(&usage, &self.price_book);
-            }
 
             let mut scores = HashMap::new();
             // I3: an LLM judge evaluator spends tokens too; drain its usage into the cost ledger
@@ -427,6 +458,26 @@ mod tests {
         let back: Report = serde_json::from_str(&json).unwrap();
         assert_eq!(back.cost.total_tokens, report.cost.total_tokens);
         assert_eq!(back.cost.cost_usd, report.cost.cost_usd);
+    }
+
+    #[tokio::test]
+    async fn d14_failed_prediction_still_drains_usage() {
+        struct Rejected;
+        #[async_trait]
+        impl Predictor for Rejected {
+            async fn predict(&self, _: &str) -> Result<String, EvalError> {
+                Err(EvalError::PredictorError("rejected".into()))
+            }
+            async fn report_token_usage(&self) -> Option<crate::TokenUsage> {
+                UsagePredictor.report_token_usage().await
+            }
+        }
+        let report = EvalRunner::new(vec![Box::new(ConstantEvaluator)])
+            .run(&dataset2().await, &Rejected)
+            .await
+            .unwrap();
+        assert_eq!(report.failures.len(), 2);
+        assert_eq!(report.cost.total_tokens, 300);
     }
 
     #[tokio::test]

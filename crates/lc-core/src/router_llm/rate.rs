@@ -196,13 +196,13 @@ impl ModelGate {
     /// Both waits share ONE deadline, so total admission time never exceeds
     /// `wait_timeout`. The bounded queue counts callers waiting for either
     /// dimension and is released by RAII (cancellation-safe).
-    pub(super) async fn acquire(&self, model: &str) -> Result<GatePermit, RouterError> {
+    pub(super) async fn reserve(&self, model: &str) -> Result<GatePermit, RouterError> {
         let _queue = self.enter_queue(model)?;
         let started = tokio::time::Instant::now();
         let deadline = started
             .checked_add(self.wait_timeout)
             .unwrap_or_else(|| started + Duration::from_secs(24 * 60 * 60));
-        let mut rate = match &self.rate {
+        let rate = match &self.rate {
             Some(rate) => Some(rate.acquire(model, started, deadline).await?),
             None => None,
         };
@@ -212,19 +212,10 @@ impl ModelGate {
         let acquired =
             tokio::time::timeout_at(deadline, self.concurrency.clone().acquire_owned()).await;
         match acquired {
-            Ok(Ok(concurrency)) => {
-                // The rate window starts when the request actually starts, not
-                // when the rate ticket was taken: otherwise a long concurrency
-                // wait can consume the whole window and the ticket is released
-                // too early, admitting a burst above the configured rate.
-                if let Some(rate) = rate.as_mut() {
-                    rate.start();
-                }
-                Ok(GatePermit {
-                    _concurrency: concurrency,
-                    _rate: rate,
-                })
-            }
+            Ok(Ok(concurrency)) => Ok(GatePermit {
+                _concurrency: concurrency,
+                rate,
+            }),
             Ok(Err(_closed)) => {
                 if let Some(rate) = rate {
                     rate.cancel();
@@ -245,6 +236,11 @@ impl ModelGate {
                 })
             }
         }
+    }
+
+    #[cfg(test)]
+    async fn acquire(&self, model: &str) -> Result<GatePermit, RouterError> {
+        Ok(self.reserve(model).await?.start())
     }
 
     /// Enters the bounded admission queue, returning an RAII slot. The slot is
@@ -271,7 +267,18 @@ impl ModelGate {
 /// Held while one call is in flight; dropping it frees the concurrency slot.
 pub(super) struct GatePermit {
     _concurrency: OwnedSemaphorePermit,
-    _rate: Option<RatePermit>,
+    rate: Option<RatePermit>,
+}
+
+impl GatePermit {
+    /// Commit the window only after all post-queue checks pass. Dropping a
+    /// reservation before dispatch returns both permits immediately.
+    pub(super) fn start(mut self) -> Self {
+        if let Some(rate) = self.rate.as_mut() {
+            rate.start();
+        }
+        self
+    }
 }
 
 /// One rate-window slot. The window starts when the request starts (both

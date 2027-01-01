@@ -13,19 +13,47 @@ retrieval, LangGraph, MCP, A2A, guardrails, and evaluation. The mental model is
 familiar if you have used LangChain; the difference is what happens when a tool
 call is interrupted.
 
-[Quick start](#quick-start) · [0.37.0 migration notes](docs/USAGE_EN.md#long-running-037) · [Crash safety](#crash-safe-tool-execution) · [Docs](https://atliliw.github.io/langchainrust/) · [Examples](https://atliliw.github.io/langchainrust/examples.html) · [中文使用指南](docs/USAGE.md)
+[Quick start](#quick-start) · [Upgrade from 0.37 to 0.38](book/src/migration/v0.37-to-v0.38.md) · [Crash safety](#crash-safe-tool-execution) · [Docs](https://atliliw.github.io/langchainrust/) · [Examples](https://atliliw.github.io/langchainrust/examples.html) · [中文使用指南](docs/USAGE.md)
 
 ---
 
+## First agent from the 0.38.0 checkout
+
+Run `cargo run -p langchainrust --example first_agent` from the repository root. The [offline example](crates/lc/examples/first_agent.rs) executes Calculator and prints a scripted, typed answer of `42`. No model key is needed. ScriptedChat consumes one reply per model call, including retries. Configured tools still run.
+
+For Rust 1.85, use Cargo resolver 3 at the workspace root when generating a new lockfile. For an independent project, follow the [local dependency setup](docs/USAGE_EN.md#try-0380-without-a-model-key). Use `AgentBuilder::tool_mode(ToolCallingMode::Json)` with an unbound text model for JSON tool calls. Use `AgentApplication::json` to validate the final answer. Session and correction configuration now compose in either order. See the [preview database upgrade note](docs/USAGE_EN.md#managed-038) before reopening existing workers.
+
 ## Managed execution (0.38.0 release candidate)
+
+For the 0.38.0 checkout, use a path dependency on `crates/lc` with `managed-agent` enabled. The stable 0.37 quick start below uses the older executor API. The [managed example](docs/USAGE_EN.md#managed-038) shows how to read typed answers with `managed_output` or `postgres_output`. Enable `managed-postgres-tls` for PostgreSQL with rustls. Build revision-bound commands with `view.command` or `view.answer`.
+
+Start with AgentApplication and attach verification, session scope and managed storage as needed. The same task can run with SQLite, optional PostgreSQL or a host-provided backend. Managed steps reuse confirmed local write receipts across repairs. Private managed tasks recheck access before tool dispatch and after verification. Confirm outstanding child operations before retrying a branch. RunBudget::open_shared coordinates workers on a shared local filesystem, and PostgreSQL sessions can resume pending turn delivery. See the [composition guide](docs/USAGE_EN.md#managed-038).
+
+For tenant memory or experience, submit managed tasks with submit_as. Dropping a stream releases pending model reads. Tools already in progress can finish. Tool call IDs must be unique within a batch, including on recovery. See the [worker and routing notes](docs/USAGE_EN.md#managed-038) for lease renewal and rate limits.
+
+Repeated session deliveries must carry the original input and answer. Schedule edits preserve progress when timing is unchanged. Verify uncertain writes before retrying interrupted work.
+
+### Verify recovery and goal changes locally
+
+Run `cargo run -p langchainrust --features managed-agent,experience --example refund_recovery` to interrupt a worker after a simulated payment commits and verify the independent ledger on takeover. Try [revised_project](crates/lc/examples/revised_project.rs) for selective file reuse and [experience_review](crates/lc/examples/experience_review.rs) for the baseline, activation and revocation checks. These offline fixtures use no paid models.
+
+Bind approved business IDs with `with_business_operation_field`. Verify unknown operations through `managed_view` and `recovery_action` before continuing. Typed and verified applications publish only accepted text. See the [upgrade notes](book/src/migration/v0.37-to-v0.38.md) for changed worker fingerprints, memory write policies and receipts.
+
+Use a single session writer, including for plain text. Finish older local checkpoints under their original business ID and tool retry settings. Reconcile outstanding writes before resuming a revised plan.
+
+When recovering a workload, reuse command IDs and archive payloads. Check pending usage before retrying interrupted model calls. A failed Claude Code invocation may still incur a charge.
 
 The managed run API includes authorized inbox pages and metadata-only diagnostics. Event subscribers can request a state snapshot and resume from a retained event cursor.
 
 Managed task implementations can await Step::wait_until_invalidated to stop consuming an old generation when its control revision or lease becomes invalid. The signal does not undo external operations already issued. The worker still checks the revision when committing a result.
 
+Use langchainrust::managed::claude_code::ClaudeCodeTask with managed::open and a trusted Claude Code executable. A goal revision stops the old Claude process and starts a replacement generation with the latest requirements under the same framework run ID. The adapter disables CLI tools, MCP and session persistence. In a trusted workspace, use with_operation to grant named ClaudeOperation::Append or Replace edits to existing files and Command calls with a fixed executable and arguments. Claude selects names. The host runs each distinct operation once per run, including across revisions. An admitted command can finish before a revision takes effect. Unknown outcomes require reconciliation. Alternatively, ClaudeCodeTask::with_approval accepts an lc_agents::ApprovalHandler for model-selected files, text, executables and arguments. Inspect arguments.operation, workspace, run_id, tenant and revision. Modify replaces operation and requires fresh approval. Deny stops the plan. Commands inherit worker privileges. Use a trusted workspace and review exact arguments. A repeated proposal may request approval again, but the same normalized operation reuses its recorded result within the run. Each generation has a 120-second timeout and a USD 0.25 Claude Code budget. Previously generated tokens may still be billed.
+
+Opt into bounded repairs with ClaudeCodeTask::with_correction(CorrectionLoop::new(version, max_repairs, verifier)?). The host implements managed::correction::Verifier with a repeatable check against the actual artifact. Return Verdict::Repair with a model-safe diagnostic (up to 8192 bytes), Verdict::Passed with the checked resource version and evidence reference, or Err for infrastructure failures. Run the worker until terminal status. A failed check schedules a durable continuation under the same run ID. Repairs share the operation ledger and still require approval. Revisions discard obsolete feedback without resetting the repair budget. Each check times out after 120 seconds. Each generation has its own cost limit.
+
 The optional managed-agent feature supplies a typed Agent definition. Managed SQLite supports version binding and fixed-interval schedules. Local Docker isolation requires a trusted daemon and a preloaded immutable image.
 
-Use daily IANA schedules on managed SQLite, or enable the separate authenticated PostgreSQL router with managed-postgres. Docker snapshots restore and merge to new, version-checked workspaces. The optional artifacts feature adds authorized immutable downloads. See [the ACP v1 example](examples/managed_acp/README.md) and [official MCP Tasks interoperability test](crates/lc-runtime/tests/official_sdk/README.md).
+Managed SQLite and optional PostgreSQL workers support one-shot, fixed-interval and daily IANA schedules. Enable managed-postgres for the PostgreSQL service and its authenticated router. Docker snapshots restore and merge to new, version-checked workspaces. The optional artifacts feature adds authorized immutable downloads. See [the ACP v1 example](examples/managed_acp/README.md) and [official MCP Tasks interoperability test](crates/lc-runtime/tests/official_sdk/README.md).
 
 Managed completion evidence and waiting timelines survive restarts. Goal revisions release obsolete timers while preserving manual holds. Reconcile outstanding operations and receipts before resuming dependent work.
 

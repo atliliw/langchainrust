@@ -196,6 +196,14 @@ impl State {
         }
     }
     fn invalidate(&mut self, affected: &BTreeSet<String>) {
+        for link in self.managed.links.values_mut() {
+            if affected.contains(&link.branch.step.id) {
+                link.superseded = true;
+            }
+        }
+        self.managed
+            .selections
+            .retain(|_, (proposals, _)| !proposals.keys().any(|id| affected.contains(id)));
         for id in affected {
             self.missing.remove(id);
             self.approval_inputs.remove(id);
@@ -238,6 +246,9 @@ impl State {
             self.conflicts(&self.steps[id], step)
         })
     }
+    pub(super) fn pending_child(&self, branch: &Branch) -> bool {
+        self.managed.links.contains_key(&branch.attempt)
+    }
     pub(super) fn check_lease(&self, branch: &Branch) -> Result<()> {
         self.check(self.revision)?;
         if self.active.get(&branch.step.id) != Some(branch)
@@ -278,6 +289,9 @@ impl State {
             if self.ready(&step.id)
                 && !self.active.contains_key(&step.id)
                 && !self.direct_conflict(step)
+                && !self.managed.links.values().any(|link| {
+                    link.branch.step.id == step.id || self.conflicts(&link.branch.step, step)
+                })
                 && !self.active.values().any(|b| self.conflicts(&b.step, step))
                 && !result.iter().any(|other| self.conflicts(step, other))
             {
@@ -344,6 +358,9 @@ impl State {
                     affected.extend(self.downstream(&source.id)?);
                 }
             }
+            // This attempt's own uncertain write fences other readers, but
+            // does not itself invalidate the child that is executing it.
+            affected.remove(&step.id);
             self.invalidate(&affected);
         }
         Ok(())
@@ -549,6 +566,15 @@ impl AdaptiveRun {
                 return Ok(());
             }
             s.check(rev)?;
+            // A late child can still produce effects until its terminal disposition
+            // has been confirmed. Never publish an artifact on its behalf.
+            if s.managed
+                .links
+                .values()
+                .any(|link| link.branch.step.id == id)
+            {
+                return Err(Error::Blocked);
+            }
             let reason = s.blocked.remove(id).ok_or(Error::Conflict)?;
             let approval = s.approval_inputs.remove(id);
             let recorded = s.verified_pending.remove(id);
@@ -753,6 +779,9 @@ impl AdaptiveRun {
     pub(super) fn merge_outcome(&self, branch: &Branch, digest: &str) -> Result<bool> {
         self.edit(|s| {
             s.check_lease(branch)?;
+            if s.managed.links.contains_key(&branch.attempt) {
+                return Err(Error::Blocked);
+            }
             s.extended_leases.remove(&branch.attempt);
             s.active.remove(&branch.step.id);
             s.finish(&branch.step, digest)
@@ -761,18 +790,352 @@ impl AdaptiveRun {
     /// Release a lease after determining its true outcome. Unknown external
     /// outcomes block further work on that step until resolve is called.
     pub fn release(&self, branch: &Branch, unknown: bool) -> Result<()> {
+        self.release_with_proposal(branch, unknown, None)
+    }
+    pub(super) fn release_with_proposal(
+        &self,
+        branch: &Branch,
+        unknown: bool,
+        digest: Option<&str>,
+    ) -> Result<()> {
         self.edit(|s| {
+            if let Some(digest) = digest.filter(|_| s.managed.generation > 0) {
+                s.managed.rejected.insert(branch.attempt, digest.to_owned());
+            }
             if s.active.get(&branch.step.id) != Some(branch) {
                 return Err(Error::Conflict);
             }
             s.active.remove(&branch.step.id);
             s.extended_leases.remove(&branch.attempt);
-            if unknown {
+            if unknown || s.pending_child(branch) {
                 s.mark_writes(&branch.step)?;
                 s.blocked
                     .insert(branch.step.id.clone(), Decision::Reconcile);
             }
             Ok(())
         })
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct ManagedBinding {
+    generation: u64,
+    control: u64,
+    goal: String,
+    #[serde(default)]
+    links: BTreeMap<usize, ManagedLink>,
+    #[serde(default)]
+    rejected: BTreeMap<usize, String>,
+    #[serde(default)]
+    selections: BTreeMap<String, (BTreeMap<String, String>, String)>,
+}
+
+/// One child associated with a durable adaptive attempt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManagedLink {
+    /// Identity of the parent attempt and its allocated budget.
+    pub branch: Branch,
+    /// Managed control revision, independent of the planner's revision.
+    pub control: u64,
+    /// Trusted destination profile, never a credential.
+    pub profile: String,
+    /// Opaque child handle, absent if admission still needs reconciliation.
+    pub receipt: Option<serde_json::Value>,
+    /// The parent target changed and invalidated this child.
+    #[serde(default)]
+    pub superseded: bool,
+    /// A cancellation may already have been sent. Reconcile using reads.
+    pub cancelling: bool,
+}
+
+/// A transactionally consistent view of progress and suspended work.
+#[derive(Clone, Debug, Serialize)]
+pub struct PlanProgress {
+    /// Current plan revision.
+    pub revision: Revision,
+    /// Committed artifact digests by step.
+    pub artifacts: BTreeMap<String, String>,
+    /// Optional read-only leaves that did not finish.
+    pub missing: BTreeSet<String>,
+    /// Required external decisions.
+    pub blocked: BTreeMap<String, Decision>,
+    /// Digests of discarded proposals for explicit conflict resolution.
+    pub rejected: BTreeMap<usize, String>,
+    /// Unordered writers proposing different artifacts for the same resource.
+    pub conflicts: BTreeMap<String, BTreeMap<String, String>>,
+    /// Host-selected digest per adjudicated resource. All proposals remain available.
+    pub selected: BTreeMap<String, String>,
+    /// Provider operation identifiers requiring host-side accounting.
+    pub outstanding: BTreeSet<String>,
+    /// True only when no provider charge or delegated task remains open.
+    pub complete: bool,
+}
+
+impl AdaptiveRun {
+    /// Bind a new, already fenced managed dispatch. A restarted worker must not
+    /// replay abandoned writes, child submissions, or unknown provider calls.
+    pub fn bind_managed_attempt(
+        &self,
+        generation: u64,
+        control: u64,
+        goal: &str,
+        invalidated: &[String],
+    ) -> Result<Revision> {
+        self.edit(|s| {
+            s.check(s.revision)?;
+            if goal.is_empty() || generation <= s.managed.generation || control < s.managed.control
+            {
+                return Err(Error::Conflict);
+            }
+            if !s.managed.goal.is_empty() && goal != s.managed.goal {
+                if control == s.managed.control {
+                    return Err(Error::Conflict);
+                }
+                for key in invalidated {
+                    let affected = s.downstream(key)?;
+                    s.invalidate(&affected);
+                }
+            }
+            // The scheduler issued a new fence. No actor still holding an
+            // earlier branch may publish or reserve further work.
+            for (id, branch) in std::mem::take(&mut s.active) {
+                if !branch.step.writes.is_empty()
+                    || branch.step.reads.is_empty()
+                    || s.managed.links.contains_key(&branch.attempt)
+                    || s.ledger
+                        .values()
+                        .any(|r| r.attempt == Some(branch.attempt) && r.actual.is_none())
+                {
+                    s.mark_writes(&branch.step)?;
+                    s.blocked.insert(id, Decision::Reconcile);
+                }
+            }
+            s.extended_leases.clear();
+            s.managed.generation = generation;
+            s.managed.control = control;
+            s.managed.goal = goal.to_owned();
+            s.revision.goal = s.revision.goal.checked_add(1).ok_or(Error::Conflict)?;
+            Ok(s.revision)
+        })
+    }
+
+    /// Check the parent dispatch and branch lease together before an external action.
+    pub fn check_managed_branch(
+        &self,
+        branch: &Branch,
+        run: &str,
+        tenant: &str,
+        generation: u64,
+        control: u64,
+    ) -> Result<()> {
+        self.read(|s| {
+            if s.run != run
+                || s.tenant != tenant
+                || generation == 0
+                || s.managed.generation != generation
+                || s.managed.control != control
+            {
+                return Err(Error::Conflict);
+            }
+            s.check_lease(branch)
+        })
+    }
+
+    /// Effective input digest for selecting the affected part of a plan.
+    pub fn managed_goal(&self) -> Result<String> {
+        self.read(|s| Ok(s.managed.goal.clone()))
+    }
+
+    /// Return the current set of steps, including dynamically added children.
+    pub fn plan_steps(&self) -> Result<Vec<Step>> {
+        self.read(|s| Ok(s.steps.values().cloned().collect()))
+    }
+
+    /// Choose a verified proposal after a trusted host decision. The exact
+    /// proposal set is required to prevent an old approval resolving a new conflict.
+    pub fn select_proposal(
+        &self,
+        revision: Revision,
+        resource: &str,
+        proposals: &BTreeMap<String, String>,
+        digest: &str,
+    ) -> Result<()> {
+        self.edit(|s| {
+            s.check(revision)?;
+            if s.conflicting_proposals()?.get(resource) != Some(proposals)
+                || !proposals.values().any(|v| v == digest)
+            {
+                return Err(Error::Conflict);
+            }
+            if let Some((saved, approved)) = s.managed.selections.get(resource) {
+                if saved == proposals && approved != digest {
+                    return Err(Error::Conflict);
+                }
+            }
+            s.managed
+                .selections
+                .insert(resource.into(), (proposals.clone(), digest.into()));
+            Ok(())
+        })
+    }
+
+    /// Read the plan and receipts under one state lock.
+    pub fn progress(&self) -> Result<PlanProgress> {
+        self.read(|s| {
+            let mut conflicts = s.conflicting_proposals()?;
+            let mut selected = BTreeMap::new();
+            conflicts.retain(|resource, proposals| {
+                if let Some((saved, digest)) = s.managed.selections.get(resource) {
+                    if saved == proposals {
+                        selected.insert(resource.clone(), digest.clone());
+                        return false;
+                    }
+                }
+                true
+            });
+            Ok(PlanProgress {
+                revision: s.revision,
+                artifacts: s.done.clone(),
+                missing: s.missing.clone(),
+                blocked: s.blocked.clone(),
+                rejected: s.managed.rejected.clone(),
+                outstanding: s
+                    .ledger
+                    .iter()
+                    .filter(|(_, r)| r.actual.is_none())
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+                complete: s.check(s.revision).is_ok()
+                    && s.blocked.is_empty()
+                    && conflicts.is_empty()
+                    && s.done.len() + s.missing.len() == s.steps.len()
+                    && s.active.is_empty()
+                    && s.managed.links.is_empty()
+                    && s.ledger.values().all(|r| r.actual.is_some()),
+                conflicts,
+                selected,
+            })
+        })
+    }
+
+    /// Record a child intent before external submission. One binding per attempt.
+    pub fn track_child(&self, branch: &Branch, profile: &str) -> Result<()> {
+        self.edit(|s| {
+            s.check_lease(branch)?;
+            if profile.trim().is_empty()
+                || profile.len() > 256
+                || s.managed.generation == 0
+                || s.managed
+                    .links
+                    .values()
+                    .any(|l| l.branch.step.id == branch.step.id)
+            {
+                return Err(Error::Conflict);
+            }
+            s.managed.links.insert(
+                branch.attempt,
+                ManagedLink {
+                    branch: branch.clone(),
+                    control: s.managed.control,
+                    profile: profile.into(),
+                    receipt: None,
+                    cancelling: false,
+                    superseded: false,
+                },
+            );
+            Ok(())
+        })
+    }
+
+    /// Record a verified handle even when the goal changed during admission.
+    pub fn record_child(&self, branch: &Branch, receipt: serde_json::Value) -> Result<()> {
+        self.edit(|s| {
+            let link = s
+                .managed
+                .links
+                .get_mut(&branch.attempt)
+                .ok_or(Error::Conflict)?;
+            if &link.branch != branch
+                || receipt.is_null()
+                || link.receipt.as_ref().is_some_and(|r| r != &receipt)
+            {
+                return Err(Error::Conflict);
+            }
+            link.receipt = Some(receipt);
+            Ok(())
+        })
+    }
+
+    /// Resolve unresolved child links after restart.
+    pub fn children(&self) -> Result<Vec<ManagedLink>> {
+        self.read(|s| Ok(s.managed.links.values().cloned().collect()))
+    }
+
+    /// Claim the sole cancellation send. An uncertain attempt is read-only on recovery.
+    pub fn claim_child_cancel(&self, branch: &Branch) -> Result<bool> {
+        self.edit(|s| {
+            let link = s
+                .managed
+                .links
+                .get_mut(&branch.attempt)
+                .ok_or(Error::Conflict)?;
+            if &link.branch != branch {
+                return Err(Error::Conflict);
+            }
+            if !s.cancelled && !link.superseded {
+                return Err(Error::Blocked);
+            }
+            if link.cancelling || link.receipt.is_none() {
+                return Ok(false);
+            }
+            link.cancelling = true;
+            Ok(true)
+        })
+    }
+
+    /// Call only after authoritative confirmation of a terminal child disposition.
+    pub fn finish_child(&self, branch: &Branch) -> Result<()> {
+        self.edit(|s| {
+            let link = s
+                .managed
+                .links
+                .get(&branch.attempt)
+                .ok_or(Error::Conflict)?;
+            if &link.branch != branch {
+                return Err(Error::Conflict);
+            }
+            s.managed.links.remove(&branch.attempt);
+            Ok(())
+        })
+    }
+}
+
+impl State {
+    // Ordered writes intentionally supersede their ancestors. Only compare
+    // proposals at the tips of independent dependency paths.
+    fn conflicting_proposals(&self) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+        let mut candidates = BTreeMap::<String, BTreeMap<String, String>>::new();
+        for (id, digest) in &self.done {
+            let step = &self.steps[id];
+            if step.writes.is_empty() {
+                continue;
+            }
+            let descendants = self.downstream(id)?;
+            for resource in &step.writes {
+                if descendants.iter().any(|child| {
+                    child != id
+                        && self.done.contains_key(child)
+                        && self.steps[child].writes.contains(resource)
+                }) {
+                    continue;
+                }
+                candidates
+                    .entry(resource.clone())
+                    .or_default()
+                    .insert(id.clone(), digest.clone());
+            }
+        }
+        candidates.retain(|_, values| values.values().collect::<BTreeSet<_>>().len() > 1);
+        Ok(candidates)
     }
 }

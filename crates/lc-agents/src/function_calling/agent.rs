@@ -20,15 +20,22 @@ use std::sync::Arc;
 
 /// Combines the usage of the original reply and its JSON-repair round.
 fn combine_usage(first: Option<TokenUsage>, second: Option<TokenUsage>) -> Option<TokenUsage> {
+    lc_core::observability::measurement::additional_attempt(first.as_ref(), second.as_ref());
     match (first, second) {
         (None, None) => None,
         (Some(usage), None) | (None, Some(usage)) => Some(usage),
         (Some(mut first), Some(second)) => {
-            first.prompt_tokens += second.prompt_tokens;
-            first.completion_tokens += second.completion_tokens;
-            first.total_tokens += second.total_tokens;
-            first.cache_read_tokens += second.cache_read_tokens;
-            first.cache_creation_tokens += second.cache_creation_tokens;
+            first.prompt_tokens = first.prompt_tokens.saturating_add(second.prompt_tokens);
+            first.completion_tokens = first
+                .completion_tokens
+                .saturating_add(second.completion_tokens);
+            first.total_tokens = first.total_tokens.saturating_add(second.total_tokens);
+            first.cache_read_tokens = first
+                .cache_read_tokens
+                .saturating_add(second.cache_read_tokens);
+            first.cache_creation_tokens = first
+                .cache_creation_tokens
+                .saturating_add(second.cache_creation_tokens);
             Some(first)
         }
     }
@@ -54,6 +61,9 @@ pub struct FunctionCallingAgent {
     /// LLM client (with tools bound)
     llm: Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>,
 
+    /// Original handle for switching protocols without leaking native bindings.
+    source_llm: Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>,
+
     /// Available tools
     tools: Vec<Arc<dyn BaseTool>>,
 
@@ -77,6 +87,18 @@ pub struct FunctionCallingAgent {
 
     /// How tool calls are requested from the model.
     tool_mode: ToolCallingMode,
+}
+
+// Match the executor's first-registration-wins dispatch for both wire protocols.
+fn declared_tools(tools: &[Arc<dyn BaseTool>]) -> impl Iterator<Item = &Arc<dyn BaseTool>> {
+    let mut seen = std::collections::HashSet::new();
+    tools.iter().filter(move |&tool| seen.insert(tool.name()))
+}
+
+fn declarations(tools: &[Arc<dyn BaseTool>]) -> Vec<ToolDefinition> {
+    declared_tools(tools)
+        .map(|tool| to_tool_definition(tool.as_ref()))
+        .collect()
 }
 
 impl FunctionCallingAgent {
@@ -125,10 +147,9 @@ impl FunctionCallingAgent {
         }
 
         if self.tool_mode == ToolCallingMode::Json {
-            let (parsed, repair_usage) = self
-                .parse_json_with_repair(&messages, &result.content, config)
+            return self
+                .parse_json_with_repair(&messages, &result.content, config, usage)
                 .await;
-            return (parsed, combine_usage(usage, repair_usage));
         }
 
         (
@@ -176,6 +197,7 @@ impl FunctionCallingAgent {
                     "stream_chat unavailable ({}), falling back to non-streaming plan",
                     e
                 );
+                lc_core::observability::measurement::start_plan();
                 let (output, usage) = self
                     .plan_with_usage(intermediate_steps, inputs, config)
                     .await;
@@ -278,77 +300,55 @@ impl FunctionCallingAgent {
         L: BaseChatModel + Send + Sync + 'static,
         L::Error: Into<ProviderError>,
     {
-        // Wrap the LLM first, unifying the error type to ProviderError
-        let wrapped = lc_providers::ChatModelWrapper::new(llm);
-
-        let tool_definitions: Vec<ToolDefinition> = tools
-            .iter()
-            .map(|t| to_tool_definition(t.as_ref()))
-            .collect();
-
-        // Prefer the trait bind_tools (returns Box<dyn BaseChatModel<Error = ProviderError>>)
-        // Fall back to the wrapped LLM if the provider does not support it
-        let llm_with_tools: Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync> = wrapped
-            .bind_tools(tool_definitions)
-            .map(|boxed| {
-                Arc::from(boxed) as Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>
-            })
-            .unwrap_or_else(|| Arc::new(wrapped));
-        // A provider that declared tools unsupported and chose the JSON
-        // fallback tells the agent to switch protocols here, so dropping the
-        // `tools` field does not silently leave the model without tools.
-        let tool_mode = if llm_with_tools.uses_json_tool_protocol() {
-            ToolCallingMode::Json
-        } else {
-            ToolCallingMode::Native
-        };
-
-        Self {
-            llm: llm_with_tools,
-            tools,
-            system_prompt,
-            last_token_usage: std::sync::RwLock::new(None),
-            max_iterations: 10,
-            tool_mode,
-        }
+        Self::from_arc(lc_providers::wrap_chat_model(llm), tools, system_prompt)
     }
 
-    /// Creates an agent from an already-wrapped `Arc<dyn BaseChatModel>`
-    ///
-    /// For LLM instances already created via `wrap_chat_model()` or `LLMClient`.
+    /// Create an agent from a model wrapped with lc_providers::wrap_chat_model.
     pub fn from_arc(
         llm: Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>,
         tools: Vec<Arc<dyn BaseTool>>,
         system_prompt: Option<String>,
     ) -> Self {
-        let tool_definitions: Vec<ToolDefinition> = tools
-            .iter()
-            .map(|t| to_tool_definition(t.as_ref()))
-            .collect();
+        Self::from_arc_with_mode(llm, tools, system_prompt, None)
+    }
 
-        let llm_with_tools = llm
-            .bind_tools(tool_definitions)
-            .map(|boxed| {
-                Arc::from(boxed) as Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>
-            })
-            .unwrap_or(llm);
-        let tool_mode = if llm_with_tools.uses_json_tool_protocol() {
-            ToolCallingMode::Json
-        } else {
-            ToolCallingMode::Native
-        };
-
-        Self {
-            llm: llm_with_tools,
+    pub(crate) fn from_arc_with_mode(
+        llm: Arc<dyn BaseChatModel<Error = ProviderError> + Send + Sync>,
+        tools: Vec<Arc<dyn BaseTool>>,
+        system_prompt: Option<String>,
+        mode: Option<ToolCallingMode>,
+    ) -> Self {
+        let mut agent = Self {
+            source_llm: llm.clone(),
+            llm,
             tools,
             system_prompt,
             last_token_usage: std::sync::RwLock::new(None),
             max_iterations: 10,
-            tool_mode,
-        }
+            tool_mode: ToolCallingMode::Native,
+        };
+        agent.configure_protocol(mode);
+        agent
     }
 
-    /// Returns the number of tools
+    fn configure_protocol(&mut self, mode: Option<ToolCallingMode>) {
+        // Some providers treat even an empty tools array as a capability request.
+        self.llm = self.source_llm.clone();
+        if !self.tools.is_empty() && mode != Some(ToolCallingMode::Json) {
+            if let Some(bound) = self.source_llm.bind_tools(self.tool_definitions()) {
+                self.llm = Arc::from(bound);
+            }
+        }
+        self.tool_mode = mode.unwrap_or_else(|| {
+            if self.llm.uses_json_tool_protocol() {
+                ToolCallingMode::Json
+            } else {
+                ToolCallingMode::Native
+            }
+        });
+    }
+
+    /// Returns the number of registrations, including shadowed duplicates.
     pub fn tools_count(&self) -> usize {
         self.tools.len()
     }
@@ -367,7 +367,9 @@ impl FunctionCallingAgent {
     /// requires the model to answer with `{"tool":...}` / `{"final":...}`,
     /// which makes tool use work on models without native tool calling.
     pub fn with_tool_mode(mut self, mode: ToolCallingMode) -> Self {
-        self.tool_mode = mode;
+        if self.tool_mode != mode {
+            self.configure_protocol(Some(mode));
+        }
         self
     }
 
@@ -377,10 +379,7 @@ impl FunctionCallingAgent {
     }
 
     fn tool_definitions(&self) -> Vec<ToolDefinition> {
-        self.tools
-            .iter()
-            .map(|tool| to_tool_definition(tool.as_ref()))
-            .collect()
+        declarations(&self.tools)
     }
 
     /// Parses a JSON-mode reply, retrying once with the original reply and the
@@ -390,9 +389,10 @@ impl FunctionCallingAgent {
         messages: &[Message],
         content: &str,
         config: Option<&RunnableConfig>,
+        original_usage: Option<TokenUsage>,
     ) -> (Result<AgentOutput, AgentError>, Option<TokenUsage>) {
         match parse_json_mode_output(content) {
-            Ok(output) => (Ok(output), None),
+            Ok(output) => (Ok(output), original_usage),
             Err(first_error) => {
                 let mut repair = messages.to_vec();
                 if !content.is_empty() {
@@ -419,7 +419,7 @@ impl FunctionCallingAgent {
                             Err(AgentError::Other(format!(
                                 "LLM call failed during JSON repair: {error}"
                             ))),
-                            None,
+                            combine_usage(original_usage, None),
                         )
                     }
                 };
@@ -435,7 +435,7 @@ impl FunctionCallingAgent {
                          first={first_error}; second={second_error}"
                     ))
                 });
-                (parsed, repair_usage)
+                (parsed, combine_usage(original_usage, repair_usage))
             }
         }
     }
@@ -470,8 +470,18 @@ impl FunctionCallingAgent {
         let input = inputs.get("input").unwrap_or(&default_input);
         if let Some(history) = inputs.get(crate::executor::CHAT_MESSAGES_KEY) {
             // This value is produced by AgentExecutor from a Vec<Message>.
-            let history: Vec<Message> = serde_json::from_str(history)
+            let mut history: Vec<Message> = serde_json::from_str(history)
                 .map_err(|e| AgentError::Other(format!("invalid chat messages: {e}")))?;
+            // Session messages predate the current round's references.
+            if let Some(block) = inputs.get(crate::executor::EXPERIENCE_INPUT_KEY) {
+                if let Some(last) = history
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.message_type == lc_schema::MessageType::Human)
+                {
+                    last.content = format!("{block}\n{}", last.content);
+                }
+            }
             messages.extend(history);
         } else {
             messages.push(Message::human(input));
@@ -792,7 +802,7 @@ impl BaseAgent for FunctionCallingAgent {
     }
 
     fn get_allowed_tools(&self) -> Option<Vec<&str>> {
-        Some(self.tools.iter().map(|t| t.name()).collect())
+        Some(declared_tools(&self.tools).map(|t| t.name()).collect())
     }
 
     /// Reports the token usage from the most recent `plan()` call (P1-5).
@@ -836,6 +846,38 @@ mod tests {
 
         let agent = FunctionCallingAgent::new(llm, tools, None);
         assert_eq!(agent.tools.len(), 1);
+    }
+
+    #[test]
+    fn api_dx_duplicate_declarations_match_first_dispatch() {
+        struct Named(&'static str, &'static str);
+        #[async_trait::async_trait]
+        impl BaseTool for Named {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn description(&self) -> &str {
+                self.1
+            }
+            async fn run(&self, _: String) -> Result<String, lc_core::tools::ToolError> {
+                Ok(self.1.into())
+            }
+        }
+        let builder = || {
+            crate::AgentBuilder::new()
+                .llm(OpenAIChat::new(create_test_config()))
+                .tool(Named("z", "first"))
+                .tool(Named("a", "other"))
+                .tool(Named("z", "shadowed"))
+        };
+        assert!(builder().strict_tools().build_executor().is_err());
+        let agent = builder().build().unwrap();
+        assert_eq!(agent.tools_count(), 3);
+        assert_eq!(agent.get_allowed_tools().unwrap(), vec!["z", "a"]);
+        let schemas = agent.tool_definitions();
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas[0].function.description.as_deref(), Some("first"));
+        assert_eq!(schemas[1].function.name, "a");
     }
 
     #[test]
@@ -1470,6 +1512,7 @@ mod tests {
         responses: Mutex<std::collections::VecDeque<LLMResult>>,
         seen: Mutex<Vec<Vec<Message>>>,
         stream_calls: Mutex<usize>,
+        bound: Mutex<Vec<usize>>,
     }
 
     impl ScriptedLLM {
@@ -1478,6 +1521,7 @@ mod tests {
                 responses: Mutex::new(responses.into()),
                 seen: Mutex::new(Vec::new()),
                 stream_calls: Mutex::new(0),
+                bound: Mutex::new(vec![]),
             })
         }
 
@@ -1520,6 +1564,14 @@ mod tests {
 
     #[async_trait]
     impl BaseChatModel for ScriptedLLM {
+        fn bind_tools(
+            &self,
+            tools: Vec<ToolDefinition>,
+        ) -> Option<Box<dyn BaseChatModel<Error = ProviderError> + Send + Sync>> {
+            self.bound.lock().unwrap().push(tools.len());
+            None
+        }
+
         async fn chat(
             &self,
             messages: Vec<Message>,
@@ -1712,6 +1764,31 @@ mod tests {
         .with_tool_mode(ToolCallingMode::Json)
     }
 
+    #[tokio::test]
+    async fn api_onboarding_builder_uses_only_the_requested_protocol() {
+        let llm = ScriptedLLM::new(vec![
+            json_reply("plain"),
+            json_reply(r#"{"tool":"calculator","input":{"expression":"2+3"}}"#),
+            json_reply(r#"{"final":"5"}"#),
+        ]);
+        let builder = || crate::AgentBuilder::new().llm_from_arc(llm.clone());
+        let plain = builder().build_executor().unwrap();
+        assert_eq!(plain.invoke("hello".into()).await.unwrap(), "plain");
+        let json = builder()
+            .tool(Calculator::new())
+            .tool_mode(ToolCallingMode::Json)
+            .build_executor()
+            .unwrap();
+        assert_eq!(json.invoke("2+3".into()).await.unwrap(), "5");
+        let prompts = llm.seen();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[1][0].content.contains("calculator"));
+        assert!(prompts[2].iter().any(|m| m.content.contains("2+3 = 5")));
+        assert!(llm.bound.lock().unwrap().is_empty());
+        let _native = builder().tool(Calculator::new()).build_executor().unwrap();
+        assert_eq!(*llm.bound.lock().unwrap(), vec![1]);
+    }
+
     #[test]
     fn json_mode_prompt_embeds_tool_schema_and_protocol() {
         let llm = ScriptedLLM::new(vec![]);
@@ -1795,6 +1872,39 @@ mod tests {
             ..TokenUsage::default()
         });
         reply
+    }
+
+    #[tokio::test]
+    async fn d14_json_repair_distinguishes_missing_usage_from_no_retry() {
+        use lc_core::observability::measurement::{measure_invocation, observe_plan, start_plan};
+        for (missing, expected) in [(None, 0), (Some(0), 1), (Some(1), 1)] {
+            let mut replies = vec![
+                json_reply_with_usage("bad", 10, 1),
+                json_reply_with_usage(r#"{"final":"ok"}"#, 20, 2),
+            ];
+            if let Some(index) = missing {
+                replies[index as usize].token_usage = None;
+            }
+            let agent = json_agent(ScriptedLLM::new(replies), vec![Arc::new(Calculator::new())]);
+            let (_, report) = measure_invocation(async {
+                start_plan();
+                let (answer, usage) = agent
+                    .plan_measured(&[], &HashMap::from([("input".into(), "task".into())]), None)
+                    .await;
+                answer.unwrap();
+                observe_plan(usage.as_ref());
+            })
+            .await;
+            assert_eq!((report.plans, report.unmetered), (2, expected));
+            assert_eq!(
+                report.prompt_tokens,
+                match missing {
+                    None => 30,
+                    Some(0) => 20,
+                    _ => 10,
+                }
+            );
+        }
     }
 
     #[tokio::test]

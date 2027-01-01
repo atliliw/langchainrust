@@ -1,46 +1,59 @@
-# Cross-framework overhead benchmark (layer 1 + 2)
+# Local framework overhead comparison for LangChainRust 0.38.0
 
-Reproducible comparison of **framework overhead**, not model latency.
+The harness pins the local facade to 0.38.0, rig-core to 0.44.0, Swiftide to
+0.32.1 and async-openai to 0.30.0. This independent workspace needs a Rust
+toolchain compatible with those dependencies, separate from the framework MSRV.
+The vendored swiftide-core patch replaces a Unix-only byte conversion for Windows.
 
-- langchainrust `0.32.0` (path)
-- rig-core `0.44.0`
-- swiftide `0.32.1`
+## Reproduce
 
-All frameworks talk to the same local OpenAI-compatible stub
-(`127.0.0.1`, no network, no API key). Toolchain:
-`1.97.0-x86_64-pc-windows-gnu`, `--release`.
+Run inside this directory with a dedicated temporary target on a volume
+with sufficient space. The first build may fetch dependencies. For repeated
+measurements keep the generated lockfile and use Cargo's --locked option.
+Use a current stable toolchain for the external comparison.
 
-## Methodology
+```sh
+# Once per fresh checkout. Swiftide permits a second, incompatible async-openai
+# even with the direct version pin. Unify the transitive copy if present.
+cargo +stable generate-lockfile
+cargo +stable tree -d | grep '^async-openai '
+# If the second version is 0.43.0, use this command (adjust to match tree).
+cargo +stable update -p async-openai@0.43.0 --precise 0.30.0
+# Smoke run. No provider credentials or paid model calls.
+LC_BENCH_WARMUP=1 LC_BENCH_SAMPLES=3 cargo +stable run --release --locked
+# Measure with the defaults. Keep stderr with the results.
+cargo +stable run --release --locked > samples.csv 2> environment.log
+```
 
-- **Stub**: one axum route `POST /v1/chat/completions`. It returns a fixed
-  completion, or a calculator `tool_call` when the request carries tools and
-  the expected number of tool results has not been reached.
-- **Warmup**: chat 50 iterations, agents 20, RAG 20.
-- **Measured**: chat 500 iterations, agent-1 200, agent-5 100, RAG 200.
-- **Reported**: p50, p95, mean in microseconds (framework-side wall clock).
-- **Workloads**:
-  - `chat`: one chat completion.
-  - `agent-1-tool`: agent + one calculator call.
-  - `agent-5-tools`: agent + five calculator calls.
-  - `rag-100-docs`: 100 documents, BM25 top-5, one completion.
+The executable reports dependency versions from its own lockfile, OS,
+architecture, available CPUs, debug assertions and a runtime compiler probe.
+Record the selected compiler and hardware independently when publishing.
+Do not compare debug builds with release builds. Repeat runs on an idle host.
 
-### Version / platform caveats
+## What a row means
 
-- rig-core 0.47.1 and swiftide 0.34.0 both require rustc 1.97.1; the machine's
-  installed toolchain is 1.93. rig-core **0.44.0** (MSRV 1.95) and swiftide
-  **0.32.1** were pinned because they compile with the available 1.97.0 GNU
-  toolchain. Numbers are valid for those pinned versions, not the latest.
-- swiftide-core 0.32.1 unconditionally imports `std::os::unix::ffi::OsStrExt`
-  and therefore does not build on Windows. `vendor/swiftide-core` is a
-  one-hunk compile fix (`as_encoded_bytes()` instead of `as_bytes()`); no
-  behavior change.
-- swiftide 0.32.1 requires `async-openai 0.30.0`; it is pinned because the
-  loose `>=0.29.6` requirement otherwise resolves to an incompatible 0.41.
-- rig-core 0.44 no longer exposes the agent abstraction (`rig` facade only);
-  its agent/RAG workloads are reported as N/A rather than faking a loop.
-  swiftide's agent/RAG pipelines are out of scope for this first version.
+- All three clients send the same question to an ephemeral loopback HTTP
+  server. Chat requests return a fixed answer. Tool-proposal requests carry
+  a calculator declaration with a required expression. The harness validates
+  the decoded name and argument for every client. Both rows require exactly
+  one request per sample. Tool proposal measures a single model turn only.
+- Only LangChainRust runs the end-to-end one-tool and five-tool loops and
+  the 100-document BM25 retrieval workload. The stub verifies the expected
+  model request count via the harness. These rows have no competitor ranking.
+- Samples include request construction, local HTTP, response decoding,
+  and answer checks. Client creation and indexing happen before timing.
+  The local fixture does not measure model latency or answer quality.
+- Warmup and measured iterations default to 50/500 for chat and proposal,
+  20/200 for one tool and RAG, and 20/100 for five tools. Each override
+  accepts 1 through 100000. CSV latency units are microseconds. Percentiles
+  use nearest rank. A small sample only verifies that the harness works.
 
-## Layer 1 — runtime overhead (release, Windows, µs)
+## Historical results for 0.32.0 only
+
+These archived measurements predate the added proposal workload and revised
+timing boundaries. They must not be presented as 0.38.0 performance results.
+Historical toolchain was 1.97.0 GNU on Windows. The optional measure_build.sh
+script measures separate minimal build probes.
 
 <!-- LAYER1 -->
 | framework | workload | p50 | p95 | mean | n |
@@ -85,14 +98,3 @@ surfaces:
 
 A like-for-like size comparison needs matching feature surfaces (e.g.
 `langchainrust --no-default-features`), which is a follow-up measurement.
-
-## Reproduce
-
-```bash
-# Layer 1 (release, local stub)
-RUSTUP_TOOLCHAIN=1.97.0-x86_64-pc-windows-gnu \
-  CARGO_TARGET_DIR=/d/rt-bench cargo run --release
-
-# Layer 2
-./measure_build.sh
-```

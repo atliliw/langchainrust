@@ -17,6 +17,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 futures-util = "0.3"
 async-stream = "0.3"
+fs4 = "1.1"
 log = "0.4"
 # L137 (0.27.0): structured HTTP request tracing. `HttpClient` is the workspace's
 # single outbound choke point; `tracing` 0.1 (already used by lc-a2a/lc-mcp) lets

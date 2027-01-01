@@ -1765,6 +1765,83 @@ fn cancelled_orphan_lease_releases_only_unused_allowance() {
 }
 
 #[tokio::test]
+async fn revised_sequential_pass_releases_reads_but_fences_unconfirmed_writes() {
+    for write in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let step = Step::new("fetch", "inspect").reads("orders");
+        let step = if write { step.writes("receipt") } else { step };
+        let r = AdaptiveRun::create(tmp.path(), "tenant", "run", Limits::default(), vec![step])
+            .unwrap();
+        let control = AdaptiveRun::open(tmp.path(), "tenant", "run").unwrap();
+        let pass = r.drive(|_| async {
+            control.revise(Revision::default(), &["fetch"]).unwrap();
+            std::future::pending::<Assessment>().await
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), pass)
+            .await
+            .unwrap();
+        assert!(control.pending().unwrap().is_empty());
+        let revision = control.revision().unwrap();
+        if write {
+            assert!(matches!(result, Err(Error::Unconfirmed)));
+            assert!(control.plan_wave(1).unwrap().is_empty());
+            control
+                .resolve(revision, "fetch", Some("confirmed"))
+                .unwrap();
+        } else {
+            assert!(matches!(result, Err(Error::Conflict)));
+            control.claim_step(revision, "fetch").unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn revised_pending_chat_retains_its_provider_reservation() {
+    let r = run();
+    let mut endpoints = Endpoints::new();
+    endpoints.insert("cheap".into(), Arc::new(OfflineChat));
+    let mut request = call("slow");
+    request.models[0].window = 120;
+    request
+        .items
+        .push(ContextItem::required("tenant", "extra", "wait", 10));
+    let v = Revision::default();
+    let chat = r.chat(v, &request, &endpoints, |_| true);
+    tokio::pin!(chat);
+    assert!(futures_util::poll!(&mut chat).is_pending());
+    let revised = r.revise(v, &["fetch"]).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), chat)
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Error::Unconfirmed)));
+    let receipt = r.reservation("slow").unwrap().unwrap();
+    assert!(receipt.dispatched && receipt.actual.is_none());
+    assert!(matches!(
+        r.chat(revised, &call("retry"), &endpoints, |_| true).await,
+        Err(Error::Unconfirmed)
+    ));
+}
+
+#[tokio::test]
+async fn adaptive_deadline_stops_unresponsive_sequential_work() {
+    let r = run();
+    let pass = r.drive(|_| async {
+        // Force the clock boundary after dispatch instead of sleeping in the test.
+        r.edit(|state| {
+            state.limits.deadline_ms = Some(1);
+            Ok(())
+        })
+        .unwrap();
+        std::future::pending::<Assessment>().await
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), pass)
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Error::Unconfirmed)));
+    assert!(r.pending().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn revised_parallel_wave_stops_stale_workers_and_keeps_writes_pending_review() {
     let dir = tempfile::tempdir().unwrap();
     let run = AdaptiveRun::create(

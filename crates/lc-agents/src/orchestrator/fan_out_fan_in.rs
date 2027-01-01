@@ -52,9 +52,9 @@ impl FanOutFanIn {
         self
     }
 
-    /// Cap the number of parallel workers (at least 1).
+    /// Clamp parallelism to the range from 1 through the Tokio semaphore limit.
     pub fn with_max_concurrency(mut self, n: usize) -> Self {
-        self.max_concurrency = n.max(1);
+        self.max_concurrency = n.clamp(1, Semaphore::MAX_PERMITS);
         self.semaphore = Arc::new(Semaphore::new(self.max_concurrency));
         self
     }
@@ -152,5 +152,13 @@ impl Orchestrator for FanOutFanIn {
         })
         .await;
         Ok(aggregated)
+    }
+}
+
+#[test]
+fn api_dx_fan_out_accepts_the_same_concurrency_range_as_the_executor() {
+    for (requested, expected) in [(0, 1), (3, 3), (usize::MAX, Semaphore::MAX_PERMITS)] {
+        let plan = FanOutFanIn::new(Vec::new()).with_max_concurrency(requested);
+        assert_eq!(plan.semaphore.available_permits(), expected);
     }
 }

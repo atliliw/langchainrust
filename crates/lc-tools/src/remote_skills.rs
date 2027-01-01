@@ -1490,8 +1490,9 @@ mod tests {
 
     #[tokio::test]
     async fn mixed_catalog_loads_only_pinned_selections_for_owner() {
-        use crate::skill_catalog::{SelectedSkill, SkillCatalog, SkillSource};
+        use crate::skill_catalog::{SelectedSkill, SkillCatalog, SkillReader, SkillSource};
         use lc_core::identity::Principal;
+        use lc_core::tools::BaseTool;
 
         let directory = tempfile::tempdir().unwrap();
         let local = directory.path().join("local");
@@ -1514,8 +1515,17 @@ mod tests {
             "permissions":{"scripts":false,"network":false},
         });
         transport.add_skill(manifest.clone(), body);
-        let client = RemoteSkillClient::new(transport, "fixture");
+        let client = std::sync::Arc::new(RemoteSkillClient::new(transport, "fixture"));
         let owner = Principal::new("tenant", "owner");
+        let readers =
+            SkillReader::discover(owner.clone(), Some(directory.path()), Some(client.clone()))
+                .await
+                .unwrap();
+        assert_eq!(readers.len(), 2);
+        for reader in &readers {
+            assert!(!reader.identity().2.is_empty());
+            assert!(reader.run("{}".into()).await.unwrap().contains("body"));
+        }
         let other = Principal::new("tenant", "other");
         let catalog =
             SkillCatalog::new(owner.clone(), Some(directory.path()), Some(&client)).unwrap();
@@ -1555,6 +1565,9 @@ mod tests {
             ),
         );
         assert!(catalog.load(&owner, remote).await.is_err());
+        for reader in &readers {
+            assert!(reader.run("{}".into()).await.is_err());
+        }
     }
 
     fn scoped(scope: &str, script: &str) -> RemoteSkillClient<FakeTransport> {

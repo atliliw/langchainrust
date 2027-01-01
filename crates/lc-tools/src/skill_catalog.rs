@@ -207,6 +207,90 @@ impl<'a, T: RemoteSkillTransport> SkillCatalog<'a, T> {
     }
 }
 
+/// Read-only skill disclosure tool. Holds an opaque selection and loads its
+/// validated body on demand. Script execution requires a separate host grant.
+pub struct SkillReader<T: RemoteSkillTransport> {
+    selection: SkillSelection,
+    local_root: Option<PathBuf>,
+    remote: Option<std::sync::Arc<RemoteSkillClient<T>>>,
+}
+
+impl<T: RemoteSkillTransport> SkillReader<T> {
+    /// Discover a set of pinned local and MCP readers for this principal.
+    pub async fn discover(
+        owner: Principal,
+        local_root: Option<&Path>,
+        remote: Option<std::sync::Arc<RemoteSkillClient<T>>>,
+    ) -> Result<Vec<Self>, SkillCatalogError> {
+        let catalog = SkillCatalog::new(owner.clone(), local_root, remote.as_deref())?;
+        Ok(catalog
+            .discover(&owner)
+            .await?
+            .into_iter()
+            .map(|selection| Self {
+                selection,
+                local_root: catalog.local_root.clone(),
+                remote: remote.clone(),
+            })
+            .collect())
+    }
+
+    /// Source, version and content fingerprint for a host tool catalog.
+    pub fn identity(&self) -> (String, String, String) {
+        match &self.selection.token {
+            SelectionToken::Local { directory, digest } => (
+                format!("local:{}", directory.display()),
+                digest.clone(),
+                digest.clone(),
+            ),
+            SelectionToken::Mcp { scope, manifest } => (
+                format!("mcp:{scope}"),
+                manifest.version.clone(),
+                manifest.digest.clone().unwrap_or_default(),
+            ),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: RemoteSkillTransport> lc_core::tools::BaseTool for SkillReader<T> {
+    fn name(&self) -> &str {
+        self.selection.name()
+    }
+    fn description(&self) -> &str {
+        self.selection.description()
+    }
+    fn risk(&self) -> lc_core::tools::ToolRiskProfile {
+        lc_core::tools::ToolRiskProfile {
+            untrusted_input: true,
+            sensitive_access: true,
+            state_changing: false,
+        }
+    }
+    async fn run(&self, _input: String) -> Result<String, lc_core::tools::ToolError> {
+        let owner = &self.selection.owner;
+        let failure = |_: SkillCatalogError| {
+            lc_core::tools::ToolError::ControlAbort("skill unavailable or changed".into())
+        };
+        let catalog = SkillCatalog::new(
+            owner.clone(),
+            self.local_root.as_deref(),
+            self.remote.as_deref(),
+        )
+        .map_err(failure)?;
+        Ok(
+            match catalog
+                .load(owner, &self.selection)
+                .await
+                .map_err(failure)?
+            {
+                SelectedSkill::Local(skill) => skill.full_text(),
+                SelectedSkill::Mcp(skill) => skill.body,
+            },
+        )
+    }
+}
+
 fn source_name(source: SkillSource) -> &'static str {
     match source {
         SkillSource::Local => "local",

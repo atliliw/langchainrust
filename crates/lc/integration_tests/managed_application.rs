@@ -1,13 +1,15 @@
 #![cfg(feature = "managed-agent")]
 
+mod application_depth;
+mod framework_backend;
+mod public_facade;
+
 use futures_util::{Stream, StreamExt};
-use langchainrust::application::{AgentApplication, ApplicationEvent};
-use lc_agents::{durable::RunEventKind, AgentBuilder};
-use lc_core::language_models::{BaseChatModel, BaseLanguageModel, LLMResult, StreamChunk};
-use lc_core::runnables::Runnable;
-use lc_core::RunnableConfig;
-use lc_providers::ProviderError;
-use lc_schema::Message;
+use langchainrust::application::{AgentApplication, ApplicationError, ApplicationEvent};
+use langchainrust::{
+    language_models::ProviderError, schema::Message, AgentBuilder, BaseChatModel,
+    BaseLanguageModel, LLMResult, RunEventKind, Runnable, RunnableConfig, StreamChunk,
+};
 use serde::Deserialize;
 use std::pin::Pin;
 
@@ -57,7 +59,15 @@ impl BaseChatModel for Fixture {
         Ok(LLMResult {
             content: self.0.into(),
             model: self.model_name().into(),
-            token_usage: None,
+            token_usage: (self.0 == "metered-answer").then_some(
+                lc_core::language_models::TokenUsage {
+                    prompt_tokens: 13,
+                    completion_tokens: 3,
+                    total_tokens: 16,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                },
+            ),
             tool_calls: None,
             thinking_content: None,
             finish_reason: Some("stop".into()),
@@ -143,10 +153,12 @@ async fn event_session_commits_valid_answers_atomically() {
             .unwrap(),
         Answer { passed: true }
     );
-    assert!(invalid
-        .invoke_session(&before_restart, &session, "failed message")
-        .await
-        .is_err());
+    assert!(matches!(
+        invalid
+            .invoke_session(&before_restart, &session, "failed message")
+            .await,
+        Err(ApplicationError::Output(_))
+    ));
     drop(before_restart);
 
     let after_restart = open();
@@ -154,6 +166,63 @@ async fn event_session_commits_valid_answers_atomically() {
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].content, "first message");
     assert_eq!(history[1].content, "{\"passed\":true}");
+}
+
+#[tokio::test]
+async fn application_session_preserves_typed_errors_and_decodes_once_before_commit() {
+    use lc_sessions::{
+        events::PendingMemoryTurn, EventSessionManager, EventStore, MemoryEventStore,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    static DECODES: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Debug, schemars::JsonSchema)]
+    struct Counted {
+        passed: bool,
+    }
+    impl<'de> Deserialize<'de> for Counted {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            DECODES.fetch_add(1, Ordering::SeqCst);
+            Ok(Self {
+                passed: Answer::deserialize(deserializer)?.passed,
+            })
+        }
+    }
+
+    let store = Arc::new(MemoryEventStore::new());
+    let sessions = EventSessionManager::new(store.clone());
+    let id = sessions.create_session().await.unwrap();
+    let app = AgentApplication::build(AgentBuilder::new().llm(Fixture(r#"{"passed":true}"#)))
+        .unwrap()
+        .json::<Counted>();
+    assert!(matches!(
+        app.invoke_session(&sessions, "missing", "check").await,
+        Err(ApplicationError::Session(_))
+    ));
+    assert!(
+        app.invoke_session(&sessions, &id, "check")
+            .await
+            .unwrap()
+            .passed
+    );
+    assert_eq!(DECODES.load(Ordering::SeqCst), 1);
+    let pending = PendingMemoryTurn {
+        branch: sessions.branch_name().into(),
+        input: "retry".into(),
+        output: r#"{"passed":false}"#.into(),
+    };
+    store.save_pending_memory_turn(&id, &pending).await.unwrap();
+    assert!(
+        !app.invoke_session(&sessions, &id, "retry")
+            .await
+            .unwrap()
+            .passed
+    );
+    assert_eq!(DECODES.load(Ordering::SeqCst), 2);
+    assert_eq!(sessions.history(&id).await.unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -1120,4 +1189,591 @@ async fn independently_opened_managed_services_compete_for_the_same_budget() {
         .await
         .unwrap();
     assert!(ledger.is_cancelled().unwrap());
+}
+
+#[tokio::test]
+async fn application_candidate_checks_are_shared_by_stream_session_and_reopened_worker() {
+    use langchainrust::application::{CandidateVerdict, CandidateVerifier};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    struct Check(AtomicUsize);
+    #[async_trait::async_trait]
+    impl CandidateVerifier for Check {
+        async fn verify(&self, query: &str, candidate: &str) -> Result<CandidateVerdict, String> {
+            assert_eq!(query, "request");
+            assert_eq!(candidate, "answer");
+            if self.0.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+                Ok(CandidateVerdict::Repair("Reconsider the evidence".into()))
+            } else {
+                Ok(CandidateVerdict::Passed {
+                    resource: "example-v1".into(),
+                    evidence: "check-1".into(),
+                })
+            }
+        }
+    }
+    let verifier = Arc::new(Check(AtomicUsize::new(0)));
+    assert!(
+        AgentApplication::build(AgentBuilder::new().llm(Fixture("answer")))
+            .unwrap()
+            .with_verifier("mandatory", 1, verifier.clone())
+            .unwrap()
+            .with_verifier("override", 1, verifier.clone())
+            .is_err()
+    );
+    let app = Arc::new(
+        AgentApplication::build(AgentBuilder::new().llm(Fixture("answer")))
+            .unwrap()
+            .with_verifier("example", 1, verifier.clone())
+            .unwrap(),
+    );
+    assert_eq!(app.invoke("request").await.unwrap(), "answer");
+    let stream = app.stream("request").await.collect::<Vec<_>>().await;
+    assert_eq!(
+        stream
+            .iter()
+            .filter(|event| matches!(event, Ok(ApplicationEvent::Finished(_))))
+            .count(),
+        1
+    );
+    let sessions =
+        lc_sessions::EventSessionManager::new(Arc::new(lc_sessions::MemoryEventStore::new()));
+    let id = sessions.create_session().await.unwrap();
+    app.invoke_session(&sessions, &id, "request").await.unwrap();
+    assert_eq!(sessions.history(&id).await.unwrap().len(), 2);
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        lc_runtime::managed::open_versioned(
+            dir.path().join("runs"),
+            app.managed_task("app").unwrap(),
+            "example",
+            "v1",
+            10,
+        )
+        .unwrap()
+    };
+    let first = open();
+    let run = first.submit("request".into()).await.unwrap();
+    first.process_one().await.unwrap();
+    assert!(first.evidence_report(&run).await.unwrap().is_none());
+    drop(first);
+    let next = open();
+    next.process_one().await.unwrap();
+    assert!(next.evidence_report(&run).await.unwrap().is_some());
+    assert_eq!(verifier.0.load(Ordering::SeqCst), 8);
+
+    use lc_sessions::{events::PendingMemoryTurn, EventStore};
+    let store = Arc::new(lc_sessions::MemoryEventStore::new());
+    let recovery = lc_sessions::EventSessionManager::new(store.clone());
+    let id = recovery.create_session().await.unwrap();
+    let pending = PendingMemoryTurn {
+        branch: recovery.branch_name().into(),
+        input: "request".into(),
+        output: "answer".into(),
+    };
+    store.save_pending_memory_turn(&id, &pending).await.unwrap();
+    assert!(matches!(
+        app.invoke_session(&recovery, &id, "request").await,
+        Err(ApplicationError::Verification(reason)) if reason.contains("pending session answer")
+    ));
+    assert!(recovery.history(&id).await.unwrap().is_empty());
+    assert_eq!(
+        store.load_pending_memory_turn(&id).await.unwrap(),
+        Some(pending)
+    );
+    assert_eq!(verifier.0.load(Ordering::SeqCst), 9);
+    assert_eq!(
+        app.invoke_session(&recovery, &id, "request").await.unwrap(),
+        "answer"
+    );
+    assert_eq!(recovery.history(&id).await.unwrap().len(), 2);
+    assert!(store.load_pending_memory_turn(&id).await.unwrap().is_none());
+    assert_eq!(verifier.0.load(Ordering::SeqCst), 10);
+}
+
+#[tokio::test]
+async fn application_private_session_projects_only_authorized_effective_goal() {
+    use langchainrust::application::{ApplicationScope, ScopeResolver};
+    use langchainrust::managed_session::ManagedSession;
+    use lc_runtime::managed::{Action, Command};
+    use std::sync::Arc;
+    struct Trusted(ApplicationScope);
+    #[async_trait::async_trait]
+    impl ScopeResolver for Trusted {
+        async fn resolve(&self, _: &str, run: &str) -> Result<ApplicationScope, String> {
+            if run == "authorized" {
+                Ok(self.0.clone())
+            } else {
+                Err("not authorized".into())
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = Arc::new(lc_sessions::EventSessionManager::new(Arc::new(
+        lc_sessions::MemoryEventStore::new(),
+    )));
+    let id = sessions.create_session().await.unwrap();
+    let session = ManagedSession::new(
+        sessions.clone(),
+        "tenant".into(),
+        id.clone(),
+        "private-agent".into(),
+        4096,
+    )
+    .unwrap()
+    .with_owner("owner")
+    .unwrap();
+    assert!(session.clone().with_owner("other").is_err());
+    let scope = ApplicationScope {
+        tenant: "tenant".into(),
+        project: Some("store".into()),
+        subject: "owner".into(),
+        session: Some(id.clone()),
+    };
+    let application = app("{\"passed\":true}");
+    assert!(application
+        .managed_task("v1")
+        .unwrap()
+        .with_session(session.clone())
+        .is_err());
+    let task = application
+        .managed_task_for("v1", scope.clone(), Arc::new(Trusted(scope)))
+        .unwrap()
+        .with_session(session.clone())
+        .unwrap();
+    let service = lc_runtime::managed::open(dir.path().join("runs"), task)
+        .unwrap()
+        .with_multi_tenant(true);
+    let owner = lc_core::Principal::new("tenant", "owner");
+    service
+        .submit_with_id_as(&owner, "authorized".into(), "original".into())
+        .await
+        .unwrap();
+    service
+        .command(
+            "authorized",
+            Some(&owner),
+            Command {
+                id: "edit".into(),
+                expected: 0,
+                action: Action::Revise {
+                    text: "revised request".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    session.process_and_project(&service, &owner).await.unwrap();
+    let history = sessions.history(&id).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].content.contains("revised request"));
+    assert!(!session
+        .project_completed(&service, &owner, "authorized")
+        .await
+        .unwrap());
+    let foreign = lc_core::Principal::new("tenant", "other");
+    service
+        .submit_with_id_as(&foreign, "foreign".into(), "private question".into())
+        .await
+        .unwrap();
+    service.process_one().await.unwrap();
+    assert!(service
+        .events_as("foreign", Some(&foreign))
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e.event, RunEventKind::RunFailed { .. })));
+    assert_eq!(sessions.history(&id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn application_first_session_turn_counts_query_and_output_schema_once() {
+    use langchainrust::prelude::{EventSessionManager, MemoryEventStore};
+    use std::sync::Arc;
+    let sessions = EventSessionManager::new(Arc::new(MemoryEventStore::new()));
+    let id = sessions.create_session().await.unwrap();
+    let request = "\"Rust\"".repeat(512);
+    let app = AgentApplication::build(AgentBuilder::new().llm(Fixture(r#"{"passed":true}"#)))
+        .unwrap()
+        .json::<Answer>()
+        .with_context_bytes(request.len() + 1024)
+        .unwrap();
+    assert!(app.invoke(&request).await.unwrap().passed);
+    assert!(
+        app.invoke_session(&sessions, &id, &request)
+            .await
+            .unwrap()
+            .passed
+    );
+    // A real previous turn must still be charged, even if its text is identical.
+    let error = app
+        .invoke_session(&sessions, &id, &request)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("required planning context"));
+    assert_eq!(sessions.history(&id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn application_failed_decode_keeps_output_error_after_repairs() {
+    use langchainrust::prelude::{
+        CandidateVerdict, CandidateVerifier, EventSessionManager, MemoryEventStore,
+    };
+    use std::sync::Arc;
+    struct Never;
+    #[async_trait::async_trait]
+    impl CandidateVerifier for Never {
+        async fn verify(&self, _: &str, _: &str) -> Result<CandidateVerdict, String> {
+            panic!("a malformed answer must never reach the verifier")
+        }
+    }
+    let app = AgentApplication::build(AgentBuilder::new().llm(Fixture("invalid")))
+        .unwrap()
+        .json::<Answer>()
+        .with_verifier("check", 1, Arc::new(Never))
+        .unwrap();
+    assert!(matches!(
+        app.invoke("go").await,
+        Err(ApplicationError::Output(_))
+    ));
+    let sessions = EventSessionManager::new(Arc::new(MemoryEventStore::new()));
+    let id = sessions.create_session().await.unwrap();
+    assert!(matches!(
+        app.invoke_session(&sessions, &id, "go").await,
+        Err(ApplicationError::Output(_))
+    ));
+    assert!(sessions.history(&id).await.unwrap().is_empty());
+    let events = app.stream("go").await.collect::<Vec<_>>().await;
+    assert!(matches!(
+        events.last(),
+        Some(Err(ApplicationError::Output(_)))
+    ));
+}
+
+#[tokio::test]
+async fn application_context_limit_fails_on_oversized_required_content() {
+    let app = AgentApplication::build(AgentBuilder::new().llm(Fixture("answer")))
+        .unwrap()
+        .with_context_bytes(32)
+        .unwrap();
+    assert!(app.invoke("x".repeat(128)).await.is_err());
+    let events = app.stream("x".repeat(128)).await.collect::<Vec<_>>().await;
+    assert!(events.iter().any(|item| item.is_err()));
+    assert!(!events
+        .iter()
+        .any(|item| matches!(item, Ok(ApplicationEvent::Finished(_)))));
+}
+
+#[cfg(feature = "managed-postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL server (LC_TEST_POSTGRES_URL)"]
+async fn postgres_session_projection_recovers_once_with_the_correct_owner_and_goal() {
+    use langchainrust::managed_session::ManagedSession;
+    use lc_core::Principal;
+    use lc_runtime::managed::{
+        postgres::{PgPool, PostgresService},
+        Action, Command,
+    };
+    use std::sync::Arc;
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = Arc::new(lc_sessions::EventSessionManager::new(Arc::new(
+        lc_sessions::FileEventStore::new(temp.path().join("events")),
+    )));
+    let id = sessions.create_session().await.unwrap();
+    let memory = lc_memory::layered_file::FileLayeredMemory::open(
+        temp.path().join("archive"),
+        lc_memory::layered::MemoryScope::tenant("tenant"),
+    )
+    .await
+    .unwrap();
+    let binding = ManagedSession::new(
+        sessions.clone(),
+        "tenant".into(),
+        id.clone(),
+        "pg-test".into(),
+        4096,
+    )
+    .unwrap()
+    .with_archive(memory.clone())
+    .unwrap();
+    let url = std::env::var("LC_TEST_POSTGRES_URL").unwrap();
+    let namespace = format!(
+        "session-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let open = || async {
+        let task = app("{\"passed\":true}")
+            .managed_task("v1")
+            .unwrap()
+            .with_session(binding.clone())
+            .unwrap();
+        PostgresService::open(
+            PgPool::connect(&url).await.unwrap(),
+            &namespace,
+            "service",
+            "v1",
+            4,
+            task,
+        )
+        .await
+        .unwrap()
+    };
+    let before = open().await;
+    let owner = Principal::new("tenant", "alice");
+    let other = Principal::new("tenant", "bob");
+    before.submit(&owner, "one", "initial").await.unwrap();
+    before
+        .command(&owner, "one", command_for_session("update"))
+        .await
+        .unwrap();
+    before.process_one().await.unwrap();
+    drop(before);
+    let after = open().await;
+    use lc_runtime::managed::ManagedTask;
+    let target = app("{\"passed\":true}")
+        .managed_task("v1")
+        .unwrap()
+        .with_session(binding.clone())
+        .unwrap()
+        .projection_target()
+        .unwrap();
+    let reader = app(r#"{"passed":true}"#);
+    assert!(reader.postgres_output(&after, "one", &other).await.is_err());
+    assert_eq!(
+        reader.postgres_output(&after, "one", &owner).await.unwrap(),
+        Some(Answer { passed: true })
+    );
+    let mut stale = after
+        .pending_turn(&owner, &target, Some("one"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(binding
+        .project_postgres_pending(&after, &other, Some("one"))
+        .await
+        .unwrap()
+        .is_none());
+    let wrong = ManagedSession::new(
+        sessions.clone(),
+        "tenant".into(),
+        sessions.create_session().await.unwrap(),
+        "pg-test".into(),
+        4096,
+    )
+    .unwrap();
+    assert!(wrong
+        .project_postgres_pending(&after, &owner, Some("one"))
+        .await
+        .is_err());
+    assert_eq!(
+        binding
+            .process_and_project_postgres(&after, &owner)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("one")
+    );
+    assert!(binding
+        .project_postgres_pending(&after, &owner, Some("one"))
+        .await
+        .unwrap()
+        .is_none());
+    let history = sessions.history(&id).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].content.contains("current goal"));
+    assert!(memory.drain_one().await.unwrap().is_some());
+    assert!(memory.drain_one().await.unwrap().is_none());
+    after.submit(&owner, "two", "follow up").await.unwrap();
+    after.process_one().await.unwrap();
+    stale.run_id = "two".into();
+    stale.revision = 0;
+    assert!(after.acknowledge_turn(&owner, &stale).await.is_err());
+    assert_eq!(
+        binding
+            .process_and_project_postgres(&after, &owner)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("two")
+    );
+    assert_eq!(sessions.history(&id).await.unwrap().len(), 4);
+
+    fn command_for_session(id: &str) -> Command {
+        Command {
+            id: id.into(),
+            expected: 0,
+            action: Action::Revise {
+                text: "current goal".into(),
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn effect_repair_public_entry_retains_receipts_across_new_call_ids() {
+    use langchainrust::application::{CandidateVerdict, CandidateVerifier};
+    use lc_agents::{
+        AgentAction, AgentError, AgentExecutor, AgentFinish, AgentOutput, AgentStep, BaseAgent,
+        ToolInput,
+    };
+    use lc_core::tools::{BaseTool, ToolError, ToolRiskProfile};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    struct Planner(AtomicUsize);
+    #[async_trait::async_trait]
+    impl BaseAgent for Planner {
+        async fn plan(
+            &self,
+            steps: &[AgentStep],
+            _: &std::collections::HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            if steps.is_empty() {
+                let id = self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(AgentOutput::Action(AgentAction {
+                    tool: "write".into(),
+                    tool_input: ToolInput::Object {
+                        value: serde_json::json!({"invoice":"A"}),
+                    },
+                    log: String::new(),
+                    tool_call_id: Some(format!("call-{id}")),
+                    server_executed: false,
+                }))
+            } else {
+                Ok(AgentOutput::Finish(AgentFinish::new(
+                    "result",
+                    String::new(),
+                )))
+            }
+        }
+    }
+    struct Write(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl BaseTool for Write {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "Write an invoice"
+        }
+        fn risk(&self) -> ToolRiskProfile {
+            ToolRiskProfile {
+                state_changing: true,
+                ..Default::default()
+            }
+        }
+        async fn run(&self, _: String) -> Result<String, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("written".into())
+        }
+    }
+    struct Check(AtomicUsize);
+    #[async_trait::async_trait]
+    impl CandidateVerifier for Check {
+        async fn verify(&self, _: &str, _: &str) -> Result<CandidateVerdict, String> {
+            if self.0.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+                Ok(CandidateVerdict::Repair("try again".into()))
+            } else {
+                Ok(CandidateVerdict::Passed {
+                    resource: "invoice".into(),
+                    evidence: "verified".into(),
+                })
+            }
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let planner = Arc::new(Planner(AtomicUsize::new(0)));
+    let executor = AgentExecutor::new(planner.clone(), vec![Arc::new(Write(count.clone()))]);
+    let app = Arc::new(
+        AgentApplication::from_executor(executor)
+            .with_verifier("v1", 1, Arc::new(Check(AtomicUsize::new(0))))
+            .unwrap(),
+    );
+    assert_eq!(app.invoke("write").await.unwrap(), "result");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let events = app.stream("write").await.collect::<Vec<_>>().await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Ok(ApplicationEvent::Finished(_)))),
+        "{events:?}"
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    let dir = tempfile::tempdir().unwrap();
+    let open = || app.open_managed(dir.path().join("run.db"), "v1").unwrap();
+    let first = open();
+    let id = first.submit("write".into()).await.unwrap();
+    first.process_one().await.unwrap();
+    drop(first);
+    let second = open();
+    second.process_one().await.unwrap();
+    assert!(second.evidence_report(&id).await.unwrap().is_some());
+    assert_eq!(planner.0.load(Ordering::SeqCst), 6);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+
+    // A grant can disappear while the model is deciding to write an invoice.
+    use langchainrust::application::{ApplicationScope, ScopeResolver};
+    struct UntilPlan(ApplicationScope, Arc<Planner>);
+    #[async_trait::async_trait]
+    impl ScopeResolver for UntilPlan {
+        async fn resolve(&self, _: &str, _: &str) -> Result<ApplicationScope, String> {
+            if self.1 .0.load(Ordering::SeqCst) > 6 {
+                Err("revoked while planning".into())
+            } else {
+                Ok(self.0.clone())
+            }
+        }
+    }
+    let scope = ApplicationScope {
+        tenant: "tenant".into(),
+        subject: "owner".into(),
+        project: None,
+        session: None,
+    };
+    let task = app
+        .managed_task_for(
+            "v1",
+            scope.clone(),
+            Arc::new(UntilPlan(scope, planner.clone())),
+        )
+        .unwrap();
+    let private = lc_runtime::managed::open(dir.path().join("private.db"), task)
+        .unwrap()
+        .with_multi_tenant(true);
+    let owner = lc_core::Principal::new("tenant", "owner");
+    private
+        .submit_with_id_as(&owner, "revoked".into(), "write".into())
+        .await
+        .unwrap();
+    private.process_one().await.unwrap();
+    assert_eq!(planner.0.load(Ordering::SeqCst), 7);
+    // Two attempts with one host-provided ledger represent the same logical write.
+    let writes = Arc::new(AtomicUsize::new(0));
+    let host = AgentExecutor::new(
+        Arc::new(Planner(AtomicUsize::new(0))),
+        vec![Arc::new(Write(writes.clone()))],
+    )
+    .with_effect_ledger(Arc::new(lc_agents::executor::MemoryEffectLedger::default()));
+    let retry = AgentApplication::from_executor(host)
+        .with_verifier("v1", 1, Arc::new(Check(AtomicUsize::new(0))))
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(retry.invoke("write").await.unwrap(), "result");
+    }
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert!(private
+        .events_as("revoked", Some(&owner))
+        .await
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e.event, RunEventKind::RunFailed { .. })));
 }

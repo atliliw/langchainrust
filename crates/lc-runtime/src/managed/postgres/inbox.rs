@@ -1,7 +1,7 @@
 //! Bounded owner-scoped listing for PostgreSQL managed runs.
 use super::{failure, Api};
 use crate::{
-    managed::postgres::{Phase, PostgresError, PostgresService, State},
+    managed::postgres::{decode_state, Phase, PostgresError, PostgresService},
     progress::TaskPhase,
     runs::{InboxCursor, InboxEntry, InboxFilter, InboxPage},
 };
@@ -76,7 +76,7 @@ impl PostgresService {
                 started_at_ms: timestamp("created_at")?,
             };
             let phase = Phase::parse(row.try_get::<&str, _>("phase")?)?;
-            let state: State = serde_json::from_str(row.try_get::<&str, _>("state")?)?;
+            let state = decode_state(row.try_get("state")?)?;
             let observed = timestamp("observed")?;
             let answer = !phase.terminal()
                 && state.waiting

@@ -44,6 +44,20 @@ pub(crate) fn ensure_tool_call_ids(output: &mut AgentOutput, run_id: &str, itera
     }
 }
 
+// Recovery keys receipts by call ID. A repeated ID could consume the first
+// receipt and send the second action through the fresh-execution path.
+pub(super) fn validate_batch_ids(actions: &[AgentAction]) -> Result<(), AgentError> {
+    let mut seen = std::collections::HashSet::new();
+    for id in actions.iter().filter_map(|a| a.tool_call_id.as_deref()) {
+        if !seen.insert(id) {
+            return Err(AgentError::Other(
+                "duplicate tool call ID in action batch".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn ensure_one_tool_call_id(action: &mut AgentAction, run_id: &str, iteration: usize, index: usize) {
     if action
         .tool_call_id
@@ -58,6 +72,27 @@ fn ensure_one_tool_call_id(action: &mut AgentAction, run_id: &str, iteration: us
         "call-{}",
         content_hash(&fingerprint).replace(':', "-")
     ));
+}
+
+// Provider call IDs are the checkpoint's only link to approved operations.
+// Distinct business IDs can create distinct records even when a provider
+// reused one call ID across planning rounds. Never guess which receipt wins.
+fn validate_recovery_records(run_id: &str, records: &[OperationRecord]) -> Result<(), AgentError> {
+    let mut calls = std::collections::HashSet::new();
+    for record in records {
+        if record.run_id != run_id || record.tool_call_id.is_empty() {
+            return Err(AgentError::Resume(
+                "operation record lacks a matching run or stable tool call ID".into(),
+            ));
+        }
+        if !calls.insert(record.tool_call_id.as_str()) {
+            return Err(AgentError::Resume(
+                "ambiguous operation records for one tool call ID; reconcile before recovery"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 //
@@ -220,6 +255,8 @@ impl AgentExecutor {
             _ => (inputs, intermediate_steps, 0, Vec::new(), Vec::new()),
         };
 
+        let mut inputs = inputs;
+        self.bind_catalog(&mut inputs, resumed)?;
         let run_id = self
             .durable_run_id
             .clone()
@@ -298,18 +335,10 @@ impl AgentExecutor {
                     // calls with no result. Replay them through the normal
                     // gate before asking the model to plan again; reliable
                     // tools reconcile by operation id instead of re-running.
-                    let pending: Vec<AgentAction> = last_plan_actions
-                        .into_iter()
-                        .filter(|action| {
-                            action.tool_call_id.as_deref().is_none_or(|id| {
-                                !applied_tool_calls.iter().any(|applied| applied == id)
-                            })
-                        })
-                        .collect();
-                    if !pending.is_empty()
+                    if !last_plan_actions.is_empty()
                         && self
                             .resume_pending_actions(
-                                &pending,
+                                &last_plan_actions,
                                 root_run,
                                 last_iteration,
                                 &mut intermediate_steps,
@@ -586,11 +615,16 @@ impl AgentExecutor {
     async fn apply_operation_record(
         &self,
         record: OperationRecord,
-        original_action: Option<&AgentAction>,
+        planned: Option<(&AgentAction, usize, usize)>,
         steps: &mut Vec<AgentStep>,
         metrics: &mut AgentMetrics,
         applied: &mut Vec<String>,
     ) -> Result<(), AgentError> {
+        let (original_action, iteration, action_index) = match planned {
+            Some((action, iteration, index)) => (Some(action), iteration, index),
+            // Legacy operation-only checkpoints have no planned call position.
+            None => (None, steps.len(), 0),
+        };
         let applied_id = record.tool_call_id.clone();
         let Some(store) = &self.operation_store else {
             return Err(AgentError::Resume(format!(
@@ -616,6 +650,37 @@ impl AgentExecutor {
                 record.operation_id, record.tool_name
             )));
         };
+        // An older checkpoint may predate the current host restrictions.
+        // Recovery can issue a remote query and, if safe, retry the call.
+        if let Some(policy) = &self.tool_policy {
+            policy
+                .check(&record.tool_name)
+                .map_err(|error| AgentError::Resume(error.to_string()))?;
+        }
+        if self.rule_of_two && tool.risk().count_armed() >= 3 {
+            return Err(AgentError::Resume(format!(
+                "operation {} blocked by Rule of Two for tool '{}'",
+                record.operation_id, record.tool_name
+            )));
+        }
+        let business_key = if self.business_fields.contains_key(&record.tool_name) {
+            let args: Value = serde_json::from_str(&input)
+                .map_err(|_| AgentError::Resume("invalid stored business arguments".into()))?;
+            super::effects::business_key(&self.business_fields, &record.tool_name, &args)?
+        } else {
+            None
+        };
+        let compatible = match &business_key {
+            Some(key) => {
+                super::effects::business_operation_id(&record.run_id, key) == record.operation_id
+            }
+            None => !record.operation_id.starts_with("op-business-"),
+        };
+        if !compatible {
+            return Err(AgentError::Resume(
+                "business operation binding changed during recovery".into(),
+            ));
+        }
         let context = ToolOperationContext {
             operation_id: record.operation_id.clone(),
             run_id: record.run_id.clone(),
@@ -624,35 +689,105 @@ impl AgentExecutor {
             attempt: 1,
         };
         let owner = uuid::Uuid::now_v7().to_string();
-        let observation = match execute_reliable(
-            tool.as_ref(),
-            &context,
-            input.clone(),
-            store.as_ref(),
-            &owner,
-            self.tool_timeout,
+        let governor = self.dispatch_governor();
+        if let Some(governor) = &governor {
+            let request = crate::ToolGovernanceRequest {
+                run_id: context.run_id.clone(),
+                tool: context.tool_name.clone(),
+                tool_call_id: context.tool_call_id.clone(),
+                arguments: serde_json::from_str(&input).map_err(|_| {
+                    AgentError::Resume("invalid stored governance arguments".into())
+                })?,
+                resuming: true,
+                principal: self.governance_principal.clone(),
+                operation_id: Some(context.operation_id.clone()),
+                iteration,
+                action_index,
+            };
+            match governor
+                .authorize(&request)
+                .await
+                .map_err(AgentError::Resume)?
+            {
+                crate::ToolGovernanceDecision::Allow => {}
+                crate::ToolGovernanceDecision::Deny { reason }
+                | crate::ToolGovernanceDecision::Pause { reason } => {
+                    return Err(AgentError::Resume(reason))
+                }
+            }
+        }
+        // A crash can leave a raw operation result without its post-hook receipt.
+        // Only the existing operation ID may reconcile an outstanding reservation.
+        let mut confirmed = None;
+        let effect = if let Some(ledger) = &self.effect_ledger {
+            let args: Value = serde_json::from_str(&input)
+                .map_err(|_| AgentError::Resume("invalid stored effect arguments".into()))?;
+            let (key, parameters) =
+                super::effects::reservation(&record.tool_name, &args, business_key);
+            match ledger
+                .reserve(&key, &parameters)
+                .await
+                .map_err(AgentError::Resume)?
+            {
+                super::EffectPermit::Confirmed(output) => {
+                    if record.state != crate::reliable::ToolOperationState::Succeeded {
+                        return Err(AgentError::Resume(format!(
+                            "effect {key} already confirmed but operation {} is unresolved",
+                            record.operation_id
+                        )));
+                    }
+                    confirmed = Some(output);
+                }
+                super::EffectPermit::Send | super::EffectPermit::Unknown => {}
+            }
+            Some((ledger, key))
+        } else {
+            None
+        };
+        let observation = match crate::governance::scope_tool_governance(
+            governor,
+            self.governance_principal.clone(),
+            execute_reliable(
+                tool.as_ref(),
+                &context,
+                input.clone(),
+                store.as_ref(),
+                &owner,
+                self.tool_timeout,
+            ),
         )
         .await
         {
             Ok(observation) => {
                 metrics.tool_calls = metrics.tool_calls.saturating_add(1);
-                // Operation records contain the raw result. Recovery must apply
-                // the same output hooks and spotlighting as the live tool gate
-                // before exposing that result to the model.
-                let mut result = ToolResultContext {
-                    name: record.tool_name.clone(),
-                    result: observation,
-                    tool_id: record.tool_call_id.clone(),
-                };
-                for hook in &self.hooks {
-                    if let Err(error) = hook.on_after_tool_call(&mut result) {
-                        log::warn!("Hook on_after_tool_call error: {}", error);
-                    }
-                }
-                if self.spotlight_tool_output {
-                    wrap_tool_output(&result.result)
+                if let Some(receipt) = confirmed {
+                    receipt
                 } else {
-                    result.result
+                    // Operation records contain the raw result. Recovery must apply
+                    // the same output hooks and spotlighting as the live tool gate
+                    // before exposing that result to the model.
+                    let mut result = ToolResultContext {
+                        name: record.tool_name.clone(),
+                        result: observation,
+                        tool_id: record.tool_call_id.clone(),
+                    };
+                    for hook in &self.hooks {
+                        if let Err(error) = hook.on_after_tool_call(&mut result) {
+                            log::warn!("Hook on_after_tool_call error: {}", error);
+                        }
+                    }
+                    let output = if self.spotlight_tool_output {
+                        wrap_tool_output(&result.result)
+                    } else {
+                        result.result
+                    };
+                    if let Some((ledger, key)) = effect {
+                        ledger
+                            .confirm(&key, &output)
+                            .await
+                            .map_err(AgentError::Resume)?;
+                    }
+                    output
                 }
             }
             Err(ReliableExecutionError::Tool { error, .. }) => {
@@ -751,9 +886,13 @@ impl AgentExecutor {
         metrics: &mut AgentMetrics,
         applied: &mut Vec<String>,
     ) -> Result<bool, AgentError> {
-        let mut pending: Vec<AgentAction> = actions
+        validate_batch_ids(actions)?;
+        // Approval identity includes the original position, even when earlier
+        // actions from this batch have already been committed.
+        let pending: Vec<_> = actions
             .iter()
-            .filter(|action| {
+            .enumerate()
+            .filter(|(_, action)| {
                 action.tool_call_id.as_deref().is_none_or(|id| {
                     !applied.iter().any(|applied_id| applied_id == id)
                         && !steps
@@ -761,7 +900,6 @@ impl AgentExecutor {
                             .any(|step| step.action.tool_call_id.as_deref() == Some(id))
                 })
             })
-            .cloned()
             .collect();
         if pending.is_empty() {
             return Ok(false);
@@ -773,21 +911,21 @@ impl AgentExecutor {
             let records = store.operations_for_run(&run_id).await.map_err(|error| {
                 AgentError::Resume(format!("load unfinished operations: {error}"))
             })?;
+            validate_recovery_records(&run_id, &records)?;
             records_by_call = records
                 .into_iter()
-                .filter(|record| !record.tool_call_id.is_empty())
                 .map(|record| (record.tool_call_id.clone(), record))
                 .collect();
         }
 
-        for (action_index, action) in pending.drain(..).enumerate() {
+        for (action_index, action) in pending {
             if action.tool == crate::react::agent::PARSE_ERROR_TOOL {
                 let observation = match &action.tool_input {
                     ToolInput::String { value } => value.clone(),
                     ToolInput::Object { value } => value.to_string(),
                 };
                 let applied_id = action.tool_call_id.clone();
-                steps.push(AgentStep::new(action, observation));
+                steps.push(AgentStep::new(action.clone(), observation));
                 mark_applied_tool_call(applied, applied_id.as_deref());
                 self.record_replayed_step(root_run, steps, false).await?;
                 continue;
@@ -802,8 +940,14 @@ impl AgentExecutor {
                 {
                     return Err(error);
                 }
-                self.apply_operation_record(record, Some(&action), steps, metrics, applied)
-                    .await?;
+                self.apply_operation_record(
+                    record,
+                    Some((action, iteration, action_index)),
+                    steps,
+                    metrics,
+                    applied,
+                )
+                .await?;
                 self.record_replayed_step(root_run, steps, true).await?;
                 continue;
             }
@@ -815,7 +959,7 @@ impl AgentExecutor {
                 return Err(error);
             }
             let (observation, executed) = match self
-                .execute_tool_inner(&action, root_run, None, None, iteration, action_index)
+                .execute_tool_inner(action, root_run, None, None, iteration, action_index)
                 .await
             {
                 Ok(pair) => pair,
@@ -829,7 +973,7 @@ impl AgentExecutor {
                 metrics.tool_calls = metrics.tool_calls.saturating_add(1);
             }
             let applied_id = action.tool_call_id.clone();
-            steps.push(AgentStep::new(action, observation));
+            steps.push(AgentStep::new(action.clone(), observation));
             mark_applied_tool_call(applied, applied_id.as_deref());
             self.record_replayed_step(root_run, steps, executed).await?;
         }
@@ -857,6 +1001,7 @@ impl AgentExecutor {
             .operations_for_run(run_id)
             .await
             .map_err(|error| AgentError::Resume(format!("load unfinished operations: {error}")))?;
+        validate_recovery_records(run_id, &records)?;
         let mut applied_any = false;
         for record in records {
             // A terminal operation already folded into the checkpoint's steps
@@ -1015,6 +1160,9 @@ impl AgentExecutor {
                 )
                 .await?;
             ensure_tool_call_ids(&mut output, &current_run_id(root_run), iteration);
+            if let AgentOutput::Actions(batch) = &output {
+                validate_batch_ids(batch)?;
+            }
 
             // 0.35.0: record the planning decision before any tool runs.
             if self.durable_journal.is_some() {

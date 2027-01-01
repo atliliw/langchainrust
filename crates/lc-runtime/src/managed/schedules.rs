@@ -178,6 +178,25 @@ pub struct Schedule {
 }
 
 impl ScheduleSpec {
+    // Edits to the input, worker definition or missed-run policy are prospective.
+    // In particular, None is a completed cursor and must not rearm a one-shot.
+    pub(super) fn cursor_after_edit(
+        &self,
+        calendar: Option<&DailyRecurrence>,
+        old: Option<&Schedule>,
+    ) -> Option<u64> {
+        match old {
+            Some(previous)
+                if previous.spec.first_at_ms == self.first_at_ms
+                    && previous.spec.period_ms == self.period_ms
+                    && previous.calendar.as_ref() == calendar =>
+            {
+                previous.next_at_ms
+            }
+            _ => Some(self.first_at_ms),
+        }
+    }
+
     /// Schedule a daily occurrence at a local time in a fixed UTC offset.
     /// The offset remains constant for future occurrences.
     pub fn daily_at_utc_offset(
@@ -299,6 +318,7 @@ impl RunService {
     /// Create or update a schedule for a trusted principal. Supply no expected
     /// revision on create and the observed revision on update. Updated
     /// schedules are pinned to this worker's definition for future occurrences.
+    /// Editing input or missed-run policy preserves progress when timing is unchanged.
     pub async fn put_schedule(
         &self,
         principal: Option<&Principal>,
@@ -366,7 +386,7 @@ impl RunService {
                 })?;
                 let paused = old.as_ref().is_some_and(|s| s.paused);
                 let last_run_id = old.as_ref().and_then(|s| s.last_run_id.clone());
-                let next_at_ms = Some(spec.first_at_ms);
+                let next_at_ms = spec.cursor_after_edit(calendar.as_ref(), old.as_ref());
                 db.execute(
                     "INSERT INTO managed_schedules
                      (tenant,actor,id,spec,next_at_ms,calendar_due_ms,revision,paused,last_run_id,definition_version)
@@ -490,15 +510,18 @@ pub(super) fn initialize(db: &Connection) -> Db<()> {
 // Returns a nominal instant to admit and the next nominal instant to check.
 // All arithmetic is bounded by the timestamp captured for this transaction.
 pub(super) fn daily_spec(
-    id: String, input: String, calendar: &DailyRecurrence, missed: MissedRuns,
+    id: String,
+    input: String,
+    calendar: &DailyRecurrence,
+    missed: MissedRuns,
 ) -> Result<ScheduleSpec, RunError> {
     let daily = DailyCalendar::resolve(calendar)?;
     let spec = ScheduleSpec {
         id,
         input,
-        first_at_ms: daily.on_or_after(daily.first_day).ok_or_else(|| {
-            RunError::Configuration("invalid first calendar occurrence".into())
-        })?,
+        first_at_ms: daily
+            .on_or_after(daily.first_day)
+            .ok_or_else(|| RunError::Configuration("invalid first calendar occurrence".into()))?,
         period_ms: None,
         missed,
     };
@@ -507,7 +530,10 @@ pub(super) fn daily_spec(
 }
 
 pub(super) fn schedule_occurrences(
-    spec: &ScheduleSpec, calendar: Option<&DailyRecurrence>, due: u64, at: u64,
+    spec: &ScheduleSpec,
+    calendar: Option<&DailyRecurrence>,
+    due: u64,
+    at: u64,
 ) -> Result<(Option<u64>, Option<u64>), RunError> {
     if at < due {
         return Ok((None, Some(due)));
@@ -687,6 +713,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schedule_edits_preserve_skips_and_progress_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("edits.sqlite");
+        let worker = super::super::open(&db, CalendarTask).unwrap();
+        let mut spec = ScheduleSpec {
+            id: "report".into(),
+            input: "before".into(),
+            first_at_ms: 1_000,
+            period_ms: Some(1_000),
+            missed: MissedRuns::Skip { grace_ms: 0 },
+        };
+        let mut once = ScheduleSpec {
+            id: "once".into(),
+            period_ms: None,
+            ..spec.clone()
+        };
+        worker.put_schedule(None, spec.clone(), None).await.unwrap();
+        worker.put_schedule(None, once.clone(), None).await.unwrap();
+        worker
+            .managed_store()
+            .unwrap()
+            .tx(|db| admit(db, None, false, 4_500))
+            .await
+            .unwrap();
+        drop(worker);
+        let worker = super::super::open(&db, CalendarTask).unwrap();
+        spec.input = "after".into();
+        spec.missed = MissedRuns::CatchUp;
+        once.missed = MissedRuns::CatchUp;
+        let edited = worker
+            .put_schedule(None, spec.clone(), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(edited.next_at_ms, Some(5_000));
+        let expired = worker.put_schedule(None, once, Some(0)).await.unwrap();
+        assert_eq!(expired.next_at_ms, None);
+        worker
+            .managed_store()
+            .unwrap()
+            .tx(|db| {
+                admit(db, None, false, 4_999)?;
+                admit(db, None, false, 5_000)?;
+                let fires: Vec<u64> = db
+                    .prepare("SELECT occurrence FROM managed_schedule_runs")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                assert_eq!(fires, [5_000]);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        spec.first_at_ms = 7_000;
+        let shifted = worker.put_schedule(None, spec, Some(1)).await.unwrap();
+        assert_eq!(shifted.next_at_ms, Some(7_000));
+        assert!(shifted.last_run_id.is_some());
+    }
+
+    #[tokio::test]
     async fn iana_calendar_crosses_dst_after_reopening_the_schedule_store() {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("calendar.sqlite");
@@ -740,8 +824,21 @@ mod tests {
         drop(worker);
         let reopened = super::super::open(&db, CalendarTask).unwrap();
         let saved = reopened.schedule(None, "nightly").await.unwrap().unwrap();
-        assert_eq!(saved.calendar, Some(calendar));
+        assert_eq!(saved.calendar, Some(calendar.clone()));
         assert_eq!(saved.next_at_ms, Some(after_gap));
+        let edited = reopened
+            .put_iana_daily_schedule(
+                None,
+                "nightly".into(),
+                "changed".into(),
+                calendar,
+                MissedRuns::CatchUp,
+                Some(saved.revision),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.next_at_ms, Some(after_gap));
+        assert_eq!(edited.last_run_id, saved.last_run_id);
         reopened
             .managed_store()
             .unwrap()

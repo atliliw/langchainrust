@@ -2021,6 +2021,68 @@ impl crate::approval::ApprovalHandler for DenyApproval {
 /// the test can assert what reached the model.
 struct OnceBatchAgent;
 
+#[tokio::test]
+async fn operation_recovery_rejects_ambiguous_batches_before_dispatch() {
+    struct Duplicate;
+    #[async_trait]
+    impl BaseAgent for Duplicate {
+        async fn plan(
+            &self,
+            _: &[AgentStep],
+            _: &HashMap<String, String>,
+            _: Option<&RunnableConfig>,
+        ) -> Result<AgentOutput, AgentError> {
+            let mut output = OnceBatchAgent.plan(&[], &HashMap::new(), None).await?;
+            if let AgentOutput::Actions(batch) = &mut output {
+                for action in batch {
+                    action.tool_call_id = Some("same".into());
+                }
+            }
+            Ok(output)
+        }
+    }
+    let executor = AgentExecutor::new(Arc::new(Duplicate), vec![Arc::new(Calculator::new())]);
+    let reason = "duplicate tool call ID";
+    assert!(executor
+        .invoke("go".into())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(reason));
+    let mut stream = executor.stream("go".into());
+    let mut rejected = false;
+    while let Some(event) = stream.next().await {
+        if let Err(error) = event {
+            rejected = error.to_string().contains(reason);
+            break;
+        }
+    }
+    assert!(rejected);
+    let AgentOutput::Actions(actions) = Duplicate.plan(&[], &HashMap::new(), None).await.unwrap()
+    else {
+        panic!()
+    };
+    let root = lc_callbacks::RunTree::new(
+        "resume",
+        lc_callbacks::RunType::Chain,
+        serde_json::json!({}),
+    );
+    let mut steps = vec![];
+    let error = executor
+        .resume_pending_actions(
+            &actions,
+            &root,
+            1,
+            &mut steps,
+            &mut crate::metrics::AgentMetrics::default(),
+            &mut vec![],
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(reason));
+    assert!(steps.is_empty());
+}
+
 #[async_trait]
 impl BaseAgent for OnceBatchAgent {
     async fn plan(
@@ -5647,12 +5709,23 @@ async fn assert_resume_releases_claim_on_state_failure(
         .await
         .unwrap();
 
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let executor = executor
+        .with_middleware(vec![Arc::new(super::framework_extension::Layer(
+            "restore",
+            log.clone(),
+        ))])
+        .unwrap();
     fail_restore.store(true, std::sync::atomic::Ordering::SeqCst);
     let error = executor
         .resume(crate::approval::ApprovalDecision::Allow)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("restore state"), "{error}");
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![("restore", MiddlewareExit::Failed)]
+    );
     assert!(
         store.load_pending().await.unwrap().is_some(),
         "a failed preparation must release the claimed approval"
@@ -6385,6 +6458,14 @@ struct RecoveringChargeTool {
 
 #[async_trait]
 impl BaseTool for RecoveringChargeTool {
+    fn risk(&self) -> lc_core::tools::ToolRiskProfile {
+        lc_core::tools::ToolRiskProfile {
+            untrusted_input: true,
+            sensitive_access: true,
+            state_changing: true,
+        }
+    }
+
     fn name(&self) -> &str {
         "charge"
     }
@@ -6406,6 +6487,8 @@ impl BaseTool for RecoveringChargeTool {
         _: &ToolOperationContext,
         _: &str,
     ) -> Result<RecoveryResult, ToolError> {
+        let (_, principal) = crate::current_tool_governance().expect("inherited host governor");
+        assert_eq!(principal, Some(lc_core::Principal::new("shop", "owner")));
         if self.marker.exists() {
             Ok(RecoveryResult::Succeeded("charged".to_string()))
         } else {
@@ -6445,6 +6528,22 @@ async fn mid_tool_crash_child_executes_the_side_effect_then_exits() {
 
 #[tokio::test]
 async fn operation_recovery_handles_a_crash_inside_the_tool() {
+    struct RecoveryGovernor;
+    #[async_trait]
+    impl crate::ToolGovernor for RecoveryGovernor {
+        async fn authorize(
+            &self,
+            request: &crate::ToolGovernanceRequest,
+        ) -> Result<crate::ToolGovernanceDecision, String> {
+            assert!(request.resuming);
+            assert_eq!(request.tool, "charge");
+            assert_eq!(
+                request.principal,
+                Some(lc_core::Principal::new("shop", "owner"))
+            );
+            Ok(crate::ToolGovernanceDecision::Allow)
+        }
+    }
     let root = tempfile::tempdir().unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -6470,18 +6569,99 @@ async fn operation_recovery_handles_a_crash_inside_the_tool() {
     );
     let checkpointer =
         crate::executor::FileRunCheckpointer::new(root.path().join("checkpoints")).unwrap();
+    use super::{EffectLedger, EffectPermit, MemoryEffectLedger};
+    let state = checkpointer.load("thread").await.unwrap().unwrap();
+    let run_id = state.run_id.unwrap();
+    let ledger = Arc::new(MemoryEffectLedger::default());
+    let (key, params) = super::effects::effect_identity("charge", &serde_json::json!(42));
+    assert_eq!(
+        ledger.reserve(&key, &params).await.unwrap(),
+        EffectPermit::Send
+    );
     let executor = AgentExecutor::new(
         Arc::new(MidToolCrashAgent),
         vec![Arc::new(RecoveringChargeTool { marker })],
     )
+    .with_tool_governor(Arc::new(RecoveryGovernor))
+    .with_governance_principal(lc_core::Principal::new("shop", "owner"))
+    .with_effect_ledger(ledger.clone())
     .with_run_checkpointer(Arc::new(checkpointer), "thread")
     .with_workspace_directory(&workspace)
     .unwrap()
     .with_operation_store(operations);
+    // A new worker may have stricter rules than the one that crashed.
+    let mut root_run = lc_callbacks::RunTree::new(
+        "recover-policy",
+        lc_callbacks::RunType::Chain,
+        serde_json::json!({}),
+    );
+    root_run.metadata.insert(
+        super::agent_loop::RUN_ID_METADATA_KEY.into(),
+        serde_json::json!(run_id),
+    );
+    let policy =
+        crate::policy::ToolPolicy::new().risk("charge", crate::policy::ToolRisk::Dangerous);
+    for (restricted, reason) in [
+        (
+            executor.clone_for_task().with_tool_policy(policy),
+            "sandbox",
+        ),
+        (
+            executor.clone_for_task().with_rule_of_two(true),
+            "Rule of Two",
+        ),
+    ] {
+        let error = restricted
+            .reconcile_pending_operations(
+                &run_id,
+                &root_run,
+                &mut vec![],
+                &mut crate::metrics::AgentMetrics::default(),
+                &mut vec![],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    // A partial batch must retain its original approval key across restart.
+    struct InspectPosition;
+    #[async_trait]
+    impl crate::ToolGovernor for InspectPosition {
+        async fn authorize(
+            &self,
+            request: &crate::ToolGovernanceRequest,
+        ) -> Result<crate::ToolGovernanceDecision, String> {
+            assert_eq!((request.iteration, request.action_index), (7, 1));
+            assert!(request.operation_id.is_some());
+            Ok(crate::ToolGovernanceDecision::Pause {
+                reason: "await review".into(),
+            })
+        }
+    }
+    let mut first = state.pending_actions[0].clone();
+    first.tool_call_id = Some("finished".into());
+    let paused = executor
+        .clone_for_task()
+        .with_tool_governor(Arc::new(InspectPosition))
+        .resume_pending_actions(
+            &[first, state.pending_actions[0].clone()],
+            &root_run,
+            7,
+            &mut vec![],
+            &mut crate::metrics::AgentMetrics::default(),
+            &mut vec!["finished".into()],
+        )
+        .await
+        .unwrap_err();
+    assert!(paused.to_string().contains("await review"), "{paused}");
     assert_eq!(
         executor.invoke("resume".to_string()).await.unwrap(),
         "charged"
     );
+    assert!(matches!(
+        ledger.reserve(&key, &params).await.unwrap(),
+        EffectPermit::Confirmed(receipt) if receipt.contains("charged")
+    ));
 }
 
 #[tokio::test]

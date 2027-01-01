@@ -59,6 +59,7 @@ pub type AgentEventResultStream =
 /// "consumer stalled" error instead of a clean EOF that looks like success.
 #[derive(Clone)]
 struct StreamTx {
+    middleware: Option<Arc<std::sync::Mutex<super::middleware::ActiveMiddleware>>>,
     inner: tokio::sync::mpsc::Sender<Result<AgentStreamEvent, AgentError>>,
     cancel: tokio::sync::watch::Sender<bool>,
     closed: Arc<std::sync::atomic::AtomicBool>,
@@ -74,23 +75,37 @@ const STREAM_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 impl StreamTx {
     /// Delivers the event, waiting for capacity when the consumer is slow.
     async fn send(&self, event: Result<AgentStreamEvent, AgentError>) {
+        let outcome = match &event {
+            Ok(AgentStreamEvent::FinalAnswer { .. }) => Some(super::MiddlewareExit::Completed),
+            Ok(AgentStreamEvent::Error { .. }) | Err(_) => Some(super::MiddlewareExit::Failed),
+            _ => None,
+        };
         if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        if tokio::time::timeout(STREAM_SEND_TIMEOUT, self.inner.send(event))
-            .await
-            .is_err()
-        {
-            // The consumer holds the receiver without polling. Stop the agent
-            // loop at the next boundary instead of blocking this task forever.
-            // The dropped event must not look like a clean end of stream: the
-            // receiver latches this flag and emits one terminal error after
-            // draining whatever was already buffered.
-            self.closed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.stalled
-                .store(true, std::sync::atomic::Ordering::Release);
-            let _ = self.cancel.send(true);
+        match tokio::time::timeout(STREAM_SEND_TIMEOUT, self.inner.send(event)).await {
+            Ok(Ok(())) => {
+                if let (Some(active), Some(status)) = (&self.middleware, outcome) {
+                    active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish(status);
+                }
+            }
+            // Abandoned streams release middleware as Cancelled on drop.
+            Ok(Err(_)) => (),
+            Err(_) => {
+                // The consumer holds the receiver without polling. Stop the agent
+                // loop at the next boundary instead of blocking this task forever.
+                // The dropped event must not look like a clean end of stream: the
+                // receiver latches this flag and emits one terminal error after
+                // draining whatever was already buffered.
+                self.closed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.stalled
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let _ = self.cancel.send(true);
+            }
         }
     }
 }
@@ -291,11 +306,12 @@ impl AgentExecutor {
         // for a listener that is gone. The watch channel is the cancel signal: the loop
         // checks it at iteration / tool boundaries, and the wrapper (`AgentEventStream`)
         // sends `true` on drop.
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         // Sends apply backpressure instead of dropping events; dropping the stream
         // (below) closes the receiver and unblocks the producer immediately.
         let tx = StreamTx {
+            middleware: None,
             inner: tx,
             cancel: cancel_tx.clone(),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -393,10 +409,8 @@ impl AgentExecutor {
             self.durable_policy.clone(),
             self.durable_fence,
         )
-        .with_governance(
-            self.tool_governor.clone(),
-            self.governance_principal.clone(),
-        );
+        .with_governance(self.dispatch_governor(), self.governance_principal.clone())
+        .with_effect_ledger(self.effect_ledger.clone(), self.business_fields.clone());
 
         // 0.34.0: the detached task owns a lightweight clone so it can reuse the
         // invoke loop's checkpoint/recovery methods without borrowing `self`.
@@ -414,10 +428,27 @@ impl AgentExecutor {
             hooks: hooks.clone(),
             stream: stream_id,
         };
-        tokio::spawn(async move {
-            let _boundary = Arc::clone(&task_executor.execution_boundary)
-                .read_owned()
-                .await;
+        let producer = async move {
+            let mut tx = tx;
+            if !task_executor.middleware.is_empty() {
+                let admitted = tokio::select! {
+                    biased;
+                    _ = tx.inner.closed() => return,
+                    result = task_executor.enter_middleware(&input, true) => result,
+                };
+                match admitted {
+                    Ok(active) => tx.middleware = Some(Arc::new(std::sync::Mutex::new(active))),
+                    Err(err) => {
+                        tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+            let _boundary = tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => return,
+                guard = Arc::clone(&task_executor.execution_boundary).read_owned() => guard,
+            };
             // Normal end, error, cancellation and consumer drop all reach this
             // guard. `on_stream_end_scoped` already removes the slot on the
             // normal path; release is idempotent.
@@ -497,18 +528,29 @@ impl AgentExecutor {
             }
 
             if let Some(mem) = &memory {
-                let memory_guard = mem.lock().await;
+                let memory_guard = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => return,
+                    guard = mem.lock() => guard,
+                };
                 let variable_keys: Vec<String> = memory_guard
                     .memory_variables()
                     .into_iter()
                     .map(|k| k.to_string())
                     .collect();
-                let loaded = match memory_guard.load_memory_variables(&inputs).await {
+                let loaded = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => return,
+                    vars = memory_guard.load_memory_variables(&inputs) => vars,
+                };
+                drop(memory_guard);
+                let loaded = match loaded {
                     Ok(vars) => vars,
                     Err(e) => {
+                        // A failed load never started a round. As in invoke,
+                        // don't save to a memory we couldn't load.
                         let msg = format!("Failed to load memory: {e}");
-                        emit_stream_failure(&callbacks, &mut root_run, &memory, &inputs, &msg)
-                            .await;
+                        emit_stream_failure(&callbacks, &mut root_run, &None, &inputs, &msg).await;
                         for hook in &hooks {
                             hook.on_error(&HookError::Other(msg.clone()));
                         }
@@ -516,7 +558,6 @@ impl AgentExecutor {
                         return;
                     }
                 };
-                drop(memory_guard);
                 for key in variable_keys {
                     if let Some(value) = loaded.get(&key) {
                         if let Some(s) = value.as_str() {
@@ -528,7 +569,12 @@ impl AgentExecutor {
 
             // B4: semantic recall, same best-effort semantics as invoke.
             if let Some(hook) = &semantic_memory {
-                if let Some(block) = hook.recall(&input).await {
+                let recalled = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => return,
+                    block = hook.recall(&input) => block,
+                };
+                if let Some(block) = recalled {
                     inputs.insert(SEMANTIC_MEMORY_INPUT_KEY.to_string(), block);
                 }
             }
@@ -657,6 +703,19 @@ impl AgentExecutor {
                 }
             }
 
+            if let Err(error) = task_executor.bind_catalog(&mut inputs, resumed) {
+                emit_stream_resume_error(
+                    &tx,
+                    &callbacks,
+                    &mut root_run,
+                    &memory,
+                    &inputs,
+                    &hooks,
+                    error,
+                )
+                .await;
+                return;
+            }
             // The logical run id is the correlation key for reliable operation
             // records. A resumed run keeps the id saved by the original process;
             // a fresh run adopts the root RunTree id.
@@ -780,18 +839,10 @@ impl AgentExecutor {
                             intermediate_steps = journal_steps;
                             start_iteration = last_iteration.saturating_add(1);
                         }
-                        let pending: Vec<AgentAction> = last_plan_actions
-                            .into_iter()
-                            .filter(|action| {
-                                action.tool_call_id.as_deref().is_none_or(|id| {
-                                    !applied_tool_calls.iter().any(|applied| applied == id)
-                                })
-                            })
-                            .collect();
-                        if !pending.is_empty() {
+                        if !last_plan_actions.is_empty() {
                             match task_executor
                                 .resume_pending_actions(
-                                    &pending,
+                                    &last_plan_actions,
                                     &root_run,
                                     last_iteration,
                                     &mut intermediate_steps,
@@ -1219,6 +1270,7 @@ impl AgentExecutor {
                     }) as Pin<Box<dyn Future<Output = ()> + Send>>
                 };
                 let plan_future = async {
+                    task_executor.check_catalog().await?;
                     // Started is recorded when this future is first polled, i.e.
                     // when the framework actually begins the model request.
                     if let (Some(planner), Some(experience)) =
@@ -1228,6 +1280,7 @@ impl AgentExecutor {
                             .start_experience(&planning_run_id, &experience.uses)
                             .await?;
                     }
+                    lc_core::observability::measurement::start_plan();
                     Ok::<_, AgentError>(
                         agent
                             .plan_stream_measured(
@@ -1239,7 +1292,7 @@ impl AgentExecutor {
                             .await,
                     )
                 };
-                let (plan_result, usage) =
+                let bounded_plan = async {
                     if let Some(limit) = budget.as_ref().and_then(|config| config.max_duration) {
                         let remaining = limit.saturating_sub(loop_start.elapsed());
                         if remaining.is_zero() {
@@ -1272,10 +1325,24 @@ impl AgentExecutor {
                             Ok(result) => result,
                             Err(error) => (Err(error), None),
                         }
-                    };
+                    }
+                };
+                // Planning can stall without sending a token, pinning the
+                // checkpoint guard and middleware indefinitely. Cancel the
+                // future here, leaving in-flight tool execution cooperative.
+                let (plan_result, usage) = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        super::hooks::cancel_completion_hooks(&hooks, request_id);
+                        record_stream_paused(&task_executor, &root_run, "consumer cancelled").await;
+                        return;
+                    }
+                    result = bounded_plan => result,
+                };
                 // P2-9: accumulate the real token usage after the LLM call (same semantics
                 // as plan_cached on the invoke path), including a failed planning round.
                 metrics.llm_calls += 1;
+                lc_core::observability::measurement::observe_plan(usage.as_ref());
                 if let Some(u) = &usage {
                     metrics.add_token_usage(u);
                 }
@@ -1304,6 +1371,22 @@ impl AgentExecutor {
                 };
                 ensure_tool_call_ids(&mut output, &run_id, iteration);
                 run_after_completion_hooks(&hooks, request_id, &output, usage.as_ref());
+                if let AgentOutput::Actions(batch) = &output {
+                    if let Err(error) = super::agent_loop::validate_batch_ids(batch) {
+                        record_stream_failed(&task_executor, &root_run, &error.to_string()).await;
+                        emit_stream_failure(
+                            &callbacks,
+                            &mut root_run,
+                            &memory,
+                            &inputs,
+                            &error.to_string(),
+                        )
+                        .await;
+                        publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
+                        tx.send(Err(error)).await;
+                        return;
+                    }
+                }
 
                 // 0.35.0: record the planning decision before tools run.
                 if let Err(error) = task_executor
@@ -2070,7 +2153,10 @@ impl AgentExecutor {
             complete_stream_run_checkpoint(&task_executor, &metrics).await;
             publish_metrics(&metrics, &metrics_store, &metrics_sink, loop_start).await;
             let _ = tx.send(Ok(AgentStreamEvent::FinalAnswer { content })).await;
-        });
+        };
+        tokio::spawn(lc_core::observability::measurement::inherit_measurement(
+            producer,
+        ));
 
         Box::pin(AgentEventStream {
             inner: tokio_stream::wrappers::ReceiverStream::new(rx),
@@ -2373,6 +2459,30 @@ mod tests {
         assert_eq!(filter_final_answer(&hooks, stream, "my secret"), "");
     }
 
+    #[tokio::test]
+    async fn framework_extension_disconnected_final_does_not_report_success() {
+        use super::super::{middleware::ActiveMiddleware, MiddlewareExit};
+        let (inner, rx) = tokio::sync::mpsc::channel(1);
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        let (report, outcome) = tokio::sync::oneshot::channel();
+        let guard =
+            ActiveMiddleware::for_test(Box::new(move |status| report.send(status).unwrap()));
+        let tx = StreamTx {
+            middleware: Some(Arc::new(std::sync::Mutex::new(guard))),
+            inner,
+            cancel,
+            closed: Arc::new(false.into()),
+            stalled: Arc::new(false.into()),
+        };
+        drop(rx);
+        tx.send(Ok(AgentStreamEvent::FinalAnswer {
+            content: "done".into(),
+        }))
+        .await;
+        drop(tx);
+        assert_eq!(outcome.await.unwrap(), MiddlewareExit::Cancelled);
+    }
+
     /// A dropped consumer must not wedge the producer: `send` fails immediately
     /// once the receiver is gone (the no-drop guarantee does not reintroduce the
     /// old hang).
@@ -2381,6 +2491,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<AgentStreamEvent, AgentError>>(8);
         let (cancel, _cancel_rx) = tokio::sync::watch::channel(false);
         let tx = StreamTx {
+            middleware: None,
             inner: tx,
             cancel,
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),

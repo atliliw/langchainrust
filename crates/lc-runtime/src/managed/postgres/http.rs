@@ -142,14 +142,12 @@ async fn control(State(api): State<Api>, Path(id): Path<String>, headers: Header
         Ok(who) => who,
         Err(status) => return status.into_response(),
     };
-    match api.service.view(&who, &id).await {
-        Ok(state) => Json(
-            json!({"version":state.revision, "applied":state.applied_revision,
-                "generation":state.generation, "key":state.wait_key,
-                "awaiting_answer":state.awaiting_answer, "verifying":state.verifying
-            }),
-        )
-        .into_response(),
+    match api.service.managed_view(&who, &id).await {
+        Ok(state) => {
+            let mut body = json!(state);
+            body["recovery_action"] = json!(state.recovery_action());
+            Json(body).into_response()
+        }
         Err(err) => failure(err),
     }
 }

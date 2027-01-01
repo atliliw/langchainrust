@@ -61,6 +61,10 @@ name = "managed_capacity"
 required-features = ["managed"]
 
 [[example]]
+name = "active_capacity"
+required-features = ["managed"]
+
+[[example]]
 name = "managed_http_demo"
 required-features = ["managed"]
 

@@ -208,6 +208,8 @@ pub(crate) struct ToolGate {
     durable_run_id: Option<String>,
     durable_policy: crate::durable::DurablePolicy,
     durable_fence: u64,
+    effect_ledger: Option<Arc<dyn super::EffectLedger>>,
+    business_fields: Arc<std::collections::BTreeMap<String, String>>,
     /// Optional tool-dispatch governance check (0.37.0 F04).
     tool_governor: Option<Arc<dyn ToolGovernor>>,
     /// Authenticated principal forwarded to the tool governor.
@@ -243,9 +245,21 @@ impl ToolGate {
         gate.durable_run_id = ex.durable_run_id.clone();
         gate.durable_policy = ex.durable_policy.clone();
         gate.durable_fence = ex.durable_fence;
-        gate.tool_governor = ex.tool_governor.clone();
+        gate.tool_governor = ex.dispatch_governor();
+        gate.effect_ledger = ex.effect_ledger.clone();
+        gate.business_fields = ex.business_fields.clone();
         gate.governance_principal = ex.governance_principal.clone();
         gate
+    }
+
+    pub(crate) fn with_effect_ledger(
+        mut self,
+        ledger: Option<Arc<dyn super::EffectLedger>>,
+        business_fields: Arc<std::collections::BTreeMap<String, String>>,
+    ) -> Self {
+        self.effect_ledger = ledger;
+        self.business_fields = business_fields;
+        self
     }
 
     /// Attaches the host tool-dispatch governor and authenticated principal.
@@ -333,6 +347,8 @@ impl ToolGate {
             durable_run_id: None,
             durable_policy: crate::durable::DurablePolicy::default(),
             durable_fence: 0,
+            effect_ledger: None,
+            business_fields: Arc::default(),
             tool_governor: None,
             governance_principal: None,
             anonymous_iteration: 0,
@@ -731,6 +747,8 @@ impl ToolGate {
 
         let input_for_tool = serde_json::to_string(&tool_ctx.arguments)
             .unwrap_or_else(|_| tool_ctx.arguments.to_string());
+        let business_key =
+            super::effects::business_key(&self.business_fields, &tool_name, &tool_ctx.arguments)?;
 
         // 0.34.0 reliable execution: opt-in tools persist the intent before the
         // side effect. Missing store / tool-call id is a hard failure, not a
@@ -782,6 +800,10 @@ impl ToolGate {
                         tool_name
                     )));
                 };
+                let operation_id = business_key
+                    .as_ref()
+                    .map(|key| super::effects::business_operation_id(&run_id, key))
+                    .unwrap_or(operation_id);
                 Some((
                     Arc::clone(store),
                     ToolOperationContext {
@@ -841,6 +863,41 @@ impl ToolGate {
                 }
             }
         }
+
+        // Bind to final arguments only after policy and approval. A correction
+        // may assign a new provider call ID for the same logical operation.
+        if business_key.is_some() && self.effect_ledger.is_none() && reliable_call.is_none() {
+            return Err(AgentError::Resume(
+                "business operation requires a run-scoped effect ledger".into(),
+            ));
+        }
+        let effect = if let Some(ledger) = self.effect_ledger.as_ref().filter(|_| {
+            business_key.is_some() || tool.risk().state_changing || reliable_call.is_some()
+        }) {
+            let (key, parameters) =
+                super::effects::reservation(&tool_name, &tool_ctx.arguments, business_key);
+            match ledger
+                .reserve(&key, &parameters)
+                .await
+                .map_err(AgentError::Resume)?
+            {
+                super::EffectPermit::Send => Some((ledger, key)),
+                super::EffectPermit::Confirmed(observation) => {
+                    Self::clear_resume(resume, resume_token.as_ref()).await;
+                    return Ok(ToolOutcome::Done {
+                        observation,
+                        executed: false,
+                    });
+                }
+                super::EffectPermit::Unknown => {
+                    return Err(AgentError::Resume(format!(
+                        "effect {key} needs reconciliation"
+                    )))
+                }
+            }
+        } else {
+            None
+        };
 
         // 5b. The call is final here: every modifying hook and the approval
         // gate have run, and rejected/skipped/denied calls already returned.
@@ -1095,6 +1152,20 @@ impl ToolGate {
             }
         };
 
+        if let Some((ledger, key)) = effect {
+            match &outcome {
+                Ok(ToolOutcome::Done { observation, .. }) => ledger
+                    .confirm(&key, observation)
+                    .await
+                    .map_err(AgentError::Resume)?,
+                Err(error) => {
+                    return Err(AgentError::Resume(format!(
+                        "effect {key} needs reconciliation: {error}"
+                    )))
+                }
+                Ok(ToolOutcome::Denied { .. }) => unreachable!("approval precedes reservation"),
+            }
+        }
         // Journal the **final** observation — after `on_after_tool_call` hooks and
         // spotlight wrapping — so a resumed step sees exactly what normal execution
         // would have fed the model. Recording the raw tool output here used to let a
@@ -1866,6 +1937,234 @@ mod tests {
         assert!(calls[0].1.contains("-i1-"), "{:?}", calls[0].1);
         assert!(calls[2].1.contains("-i2-"), "{:?}", calls[2].1);
     }
+    struct WriteEffect(Arc<AtomicUsize>);
+    #[async_trait]
+    impl BaseTool for WriteEffect {
+        fn name(&self) -> &str {
+            "write"
+        }
+        fn description(&self) -> &str {
+            "test write"
+        }
+        fn risk(&self) -> lc_core::tools::ToolRiskProfile {
+            lc_core::tools::ToolRiskProfile {
+                state_changing: true,
+                ..Default::default()
+            }
+        }
+        async fn run(&self, input: String) -> Result<String, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            if input.contains("uncertain") {
+                return Err(ToolError::ExecutionFailed("unknown".into()));
+            }
+            Ok("written".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn framework_extension_effect_ledger_deduplicates_final_approved_actions() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let ledger = Arc::new(crate::executor::MemoryEffectLedger::default());
+        let make = || {
+            AgentExecutor::new(
+                Arc::new(NoopAgent),
+                vec![Arc::new(WriteEffect(count.clone()))],
+            )
+            .with_effect_ledger(ledger.clone())
+        };
+        let gate = ToolGate::from_executor(&make());
+        let root = RunTree::new("root", RunType::Chain, json!({}));
+        let mut first = action("write");
+        first.tool_call_id = Some("initial".into());
+        let rewrite = ApprovalDecision::Modify {
+            arguments: json!({"value":"approved"}),
+            note: String::new(),
+        };
+        let result = gate
+            .execute_one(&first, &root, None, Some(rewrite))
+            .await
+            .unwrap();
+        assert!(result.executed());
+        let mut second = action("write");
+        second.tool_call_id = Some("retry".into());
+        second.tool_input = ToolInput::Object {
+            value: json!({"value":"approved"}),
+        };
+        let replay = ToolGate::from_executor(&make())
+            .execute_one(&second, &root, None, None)
+            .await
+            .unwrap();
+        assert!(!replay.executed());
+        assert_eq!(replay.into_observation(), result.into_observation());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        second.tool_input = ToolInput::Object {
+            value: json!({"value":"uncertain"}),
+        };
+        for id in ["failed", "new-call"] {
+            second.tool_call_id = Some(id.into());
+            assert!(matches!(
+                gate.execute_one(&second, &root, None, None).await,
+                Err(AgentError::Resume(_))
+            ));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    fn business_action(tool: &str, call: &str, id: &str, amount: usize) -> AgentAction {
+        let mut request = action(tool);
+        request.tool_call_id = Some(call.into());
+        request.tool_input = ToolInput::Object {
+            value: json!({"refund_id":id, "amount":amount}),
+        };
+        request
+    }
+
+    #[tokio::test]
+    async fn business_operation_binds_final_approved_id_and_payload() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let executor = AgentExecutor::new(
+            Arc::new(NoopAgent),
+            vec![Arc::new(WriteEffect(runs.clone()))],
+        )
+        .with_business_operation_field("write", "refund_id")
+        .unwrap();
+        let root = RunTree::new("root", RunType::Chain, json!({}));
+        let a = business_action("write", "old", "A", 12);
+        assert!(ToolGate::from_executor(&executor)
+            .execute_one(&a, &root, None, None)
+            .await
+            .is_err());
+        let executor = executor.with_default_effect_ledger();
+        let gate = ToolGate::from_executor(&executor);
+        let approved = ApprovalDecision::Modify {
+            arguments: json!({"refund_id":"B", "amount":12}),
+            note: String::new(),
+        };
+        assert!(gate
+            .execute_one(&a, &root, None, Some(approved))
+            .await
+            .unwrap()
+            .executed());
+        let retry = business_action("write", "new", "B", 12);
+        assert!(!ToolGate::from_executor(&executor.clone_for_task())
+            .execute_one(&retry, &root, None, None)
+            .await
+            .unwrap()
+            .executed());
+        assert!(gate
+            .execute_one(&a, &root, None, None)
+            .await
+            .unwrap()
+            .executed());
+        for request in [
+            business_action("write", "changed", "B", 13),
+            business_action("write", "missing", "", 12),
+        ] {
+            assert!(matches!(
+                gate.execute_one(&request, &root, None, None).await,
+                Err(AgentError::Resume(_))
+            ));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn business_operation_recovery_refuses_ambiguous_provider_ids() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let executor = AgentExecutor::new(
+            Arc::new(NoopAgent),
+            vec![Arc::new(ReliableTool { runs: runs.clone() })],
+        )
+        .with_operation_store(Arc::new(crate::reliable::MemoryToolOperationStore::new()))
+        .with_run_checkpointer(
+            Arc::new(crate::executor::MemoryRunCheckpointer::new()),
+            "thread",
+        )
+        .with_business_operation_field("reliable", "refund_id")
+        .unwrap();
+        let gate = ToolGate::from_executor(&executor);
+        let root = RunTree::new("root", RunType::Chain, json!({}));
+        let first = business_action("reliable", "same", "A", 12);
+        let second = business_action("reliable", "same", "B", 12);
+        for action in [&first, &second] {
+            gate.execute_one(action, &root, None, None).await.unwrap();
+        }
+        let mut steps = vec![];
+        let mut metrics = crate::metrics::AgentMetrics::default();
+        let mut applied = vec![];
+        let error = executor
+            .resume_pending_actions(&[first], &root, 0, &mut steps, &mut metrics, &mut applied)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ambiguous operation records"));
+        let error = executor
+            .reconcile_pending_operations(
+                &root.id.to_string(),
+                &root,
+                &mut steps,
+                &mut metrics,
+                &mut applied,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ambiguous operation records"));
+        assert!(steps.is_empty() && applied.is_empty());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn business_operation_recovery_uses_original_intent_across_call_ids() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(crate::reliable::MemoryToolOperationStore::new());
+        let make = || {
+            AgentExecutor::new(
+                Arc::new(NoopAgent),
+                vec![Arc::new(ReliableTool { runs: runs.clone() })],
+            )
+            .with_operation_store(store.clone())
+            .with_run_checkpointer(
+                Arc::new(crate::executor::MemoryRunCheckpointer::new()),
+                "thread",
+            )
+            .with_business_operation_field("reliable", "refund_id")
+            .unwrap()
+        };
+        let root = RunTree::new("root", RunType::Chain, json!({}));
+        let planned = business_action("reliable", "original", "A", 12);
+        ToolGate::from_executor(&make())
+            .execute_one(&planned, &root, None, None)
+            .await
+            .unwrap();
+        let replay = business_action("reliable", "new", "A", 12);
+        ToolGate::from_executor(&make())
+            .execute_one(&replay, &root, None, None)
+            .await
+            .unwrap();
+        let executor = make().with_default_effect_ledger();
+        let mut steps = vec![];
+        executor
+            .resume_pending_actions(
+                &[planned],
+                &root,
+                0,
+                &mut steps,
+                &mut crate::metrics::AgentMetrics::default(),
+                &mut vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(steps.len(), 1);
+        let gate = ToolGate::from_executor(&executor);
+        assert!(!gate
+            .execute_one(&replay, &root, None, None)
+            .await
+            .unwrap()
+            .executed());
+        let changed = business_action("reliable", "newer", "A", 13);
+        assert!(gate.execute_one(&changed, &root, None, None).await.is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
     struct NoopAgent;
 
     #[async_trait]

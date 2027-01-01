@@ -25,6 +25,7 @@ fn owner_sql(run: &str) -> String {
 }
 
 pub(super) fn initialize(db: &Connection) -> Db<()> {
+    super::client_view::initialize(db)?;
     let existed: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_inbox_index')",
         [],
@@ -191,6 +192,63 @@ mod tests {
     impl ManagedTask for Work {
         async fn step(&self, step: Step) -> Result<Next, String> {
             Ok(Next::Done(step.input))
+        }
+    }
+
+    #[tokio::test]
+    async fn d17_inbox_preserves_visibility_and_phase_after_control_history() {
+        use crate::managed::{Action, Command};
+        use crate::runs::InboxFilter;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("history.db");
+        let service = open(&db, Work).unwrap().with_multi_tenant(true);
+        let alice = Principal::new("tenant", "alice");
+        let bob = Principal::new("tenant", "bob");
+        service
+            .submit_with_id_as(&alice, "job".into(), "input".into())
+            .await
+            .unwrap();
+        for i in 0..12 {
+            service
+                .command(
+                    "job",
+                    Some(&alice),
+                    Command {
+                        id: format!("rev-{i}"),
+                        expected: i,
+                        action: Action::Revise {
+                            text: format!("goal {i}"),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        for complete in [false, true] {
+            if complete {
+                service.process_one().await.unwrap().unwrap();
+            }
+            let detail = service
+                .managed_client_snapshot("job", Some(&alice))
+                .await
+                .unwrap();
+            let page = service
+                .inbox_as(Some(&alice), InboxFilter::All, None, 10)
+                .await
+                .unwrap();
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].phase, detail.0.phase);
+            assert!(!page.entries[0].answer_required);
+            assert!(service
+                .inbox_as(Some(&bob), InboxFilter::All, None, 10)
+                .await
+                .unwrap()
+                .entries
+                .is_empty());
+            assert!(service
+                .read_control_snapshot("job", Some(&bob), true)
+                .await
+                .is_err());
         }
     }
 

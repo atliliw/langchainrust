@@ -90,3 +90,18 @@ pub trait ExperiencePlanner: Send + Sync {
         Ok(())
     }
 }
+
+impl super::AgentExecutor {
+    /// Attach a per-call planning layer while retaining the underlying usage audit.
+    /// The returned executor shares the same tool, budget and checkpoint state.
+    pub fn scoped_planner(
+        &self,
+        wrap: impl FnOnce(
+            Option<std::sync::Arc<dyn ExperiencePlanner>>,
+        ) -> Option<std::sync::Arc<dyn ExperiencePlanner>>,
+    ) -> Self {
+        let mut scoped = self.clone_for_task();
+        scoped.experience_planner = wrap(scoped.experience_planner.take());
+        scoped
+    }
+}

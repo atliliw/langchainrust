@@ -8,6 +8,215 @@ use std::sync::{
     Arc,
 };
 use tokio::sync::Notify;
+#[path = "support/control_contract.rs"]
+mod control_contract;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_contract_sqlite_rechecks_owner_at_commit_and_replays_before_validation() {
+    struct Host {
+        started: Arc<Notify>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        validations: AtomicUsize,
+    }
+    #[async_trait]
+    impl ManagedTask for Host {
+        fn validate_action(&self, _: &Action) -> Result<(), String> {
+            match self.validations.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    self.started.notify_one();
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    Ok(())
+                }
+                1 => Ok(()),
+                _ => Err("policy has changed".into()),
+            }
+        }
+        async fn step(&self, _: Step) -> Result<Next, String> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let (send, recv) = std::sync::mpsc::channel();
+    let service = Arc::new(
+        open(
+            dir.path().join("state.db"),
+            Host {
+                started: started.clone(),
+                release: std::sync::Mutex::new(recv),
+                validations: AtomicUsize::new(0),
+            },
+        )
+        .unwrap(),
+    );
+    let run = service.submit("legacy".into()).await.unwrap();
+    let owner = Principal::new("store", "operator");
+    let command = service
+        .managed_view(&run, None)
+        .await
+        .unwrap()
+        .command("edit", Action::Append { text: "new".into() });
+    let pending = {
+        let (service, run, command) = (service.clone(), run.clone(), command.clone());
+        tokio::spawn(async move { service.command(&run, None, command).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+        .await
+        .unwrap();
+    service
+        .migrate_run_owner(&run, owner.ownership())
+        .await
+        .unwrap();
+    send.send(()).unwrap();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(RunError::Forbidden(_))
+    ));
+    assert!(service.managed_view(&run, None).await.is_err());
+    for unauthorized in [None, Some(&Principal::new("store", "other"))] {
+        assert!(matches!(
+            service.pause_as(&run, unauthorized).await,
+            Err(RunError::Forbidden(_))
+        ));
+        assert!(matches!(
+            service.resume_as(&run, unauthorized).await,
+            Err(RunError::Forbidden(_))
+        ));
+        assert!(matches!(
+            service.cancel_as(&run, unauthorized).await,
+            Err(RunError::Forbidden(_))
+        ));
+    }
+    let view = service.managed_view(&run, Some(&owner)).await.unwrap();
+    assert_eq!(view.version, 0);
+    let accepted = service
+        .command(&run, Some(&owner), command.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.pause_as(&run, Some(&owner)).await,
+        Err(RunError::Configuration(_))
+    ));
+    assert_eq!(
+        service.command(&run, Some(&owner), command).await.unwrap(),
+        accepted
+    );
+    assert!(service
+        .command(
+            &run,
+            Some(&owner),
+            Command {
+                id: "next".into(),
+                expected: 1,
+                action: Action::Pause
+            }
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn managed_contract_sqlite_confirmation_requires_stopped_worker_and_accepts_reordered_fields()
+{
+    struct Waiting;
+    #[async_trait]
+    impl ManagedTask for Waiting {
+        async fn step(&self, step: Step) -> Result<Next, String> {
+            step.reserve("charge", &json!(7)).await?;
+            Ok(Next::Wait(Wait::question("note", json!(1))))
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let service = open(tmp.path().join("db"), Waiting).unwrap();
+    let id = service.submit("payment".into()).await.unwrap();
+    service.process_one().await.unwrap().unwrap();
+    let waiting = service.managed_view(&id, None).await.unwrap();
+    service
+        .command(
+            &id,
+            None,
+            waiting.answer("reply", "note", json!("ok")).unwrap(),
+        )
+        .await
+        .unwrap();
+    let queued = service.managed_view(&id, None).await.unwrap();
+    assert_eq!(queued.status, "queued");
+    assert_eq!(queued.recovery_action(), RecoveryAction::Observe);
+    let pending = || service.inbox_as(None, lc_runtime::runs::InboxFilter::Pending, None, 10);
+    assert!(pending().await.unwrap().entries.is_empty());
+    let receipt = json!({"payment":"confirmed","amount":7});
+    assert!(service
+        .confirm_operation(&id, None, "charge", receipt.clone())
+        .await
+        .is_err());
+    service
+        .command(&id, None, queued.command("stop", Action::Cancel))
+        .await
+        .unwrap();
+    service.cancel(&id).await.unwrap();
+    let cancelled = service.managed_view(&id, None).await.unwrap();
+    assert_eq!(cancelled.version, queued.version + 1);
+    assert_eq!(cancelled.receipts[0].id, "stop");
+    let review = pending().await.unwrap();
+    assert_eq!(review.entries.len(), 1);
+    assert!(review.entries[0].verification_required);
+    service
+        .confirm_operation(&id, None, "charge", receipt)
+        .await
+        .unwrap();
+    assert!(pending().await.unwrap().entries.is_empty());
+    service
+        .confirm_operation(
+            &id,
+            None,
+            "charge",
+            json!({"amount":7,"payment":"confirmed"}),
+        )
+        .await
+        .unwrap();
+    assert!(service
+        .confirm_operation(
+            &id,
+            None,
+            "charge",
+            json!({"amount":8,"payment":"confirmed"})
+        )
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn managed_contract_sqlite_preserves_control_dispositions() {
+    let temp = tempfile::tempdir().unwrap();
+    let init = || {
+        open(temp.path().join("db"), control_contract::Revision)
+            .unwrap()
+            .with_multi_tenant(true)
+    };
+    let owner = Principal::new("tenant", "operator");
+    let first = init();
+    let id = first.submit_as(&owner, "start".into()).await.unwrap();
+    for cmd in control_contract::controls() {
+        first.command(&id, Some(&owner), cmd).await.unwrap();
+    }
+    first.process_one().await.unwrap().unwrap();
+    drop(first);
+    let other = init();
+    let mut replay = Vec::new();
+    for cmd in control_contract::controls() {
+        replay.push(other.command(&id, Some(&owner), cmd).await.unwrap().status);
+    }
+    control_contract::check(
+        &other.managed_view(&id, Some(&owner)).await.unwrap(),
+        &replay,
+    );
+    assert!(other.process_one().await.unwrap().is_none());
+}
+
 struct Demo(Arc<AtomicUsize>, Arc<Notify>, Arc<Notify>);
 #[async_trait]
 impl ManagedTask for Demo {
@@ -420,6 +629,15 @@ async fn pending_operations_require_authenticated_confirmation_before_success() 
     let v = s.managed_view("payment", Some(&p)).await.unwrap();
     assert!(v.held && v.verifying);
     assert_eq!(v.unresolved_operations, ["charge"]);
+    assert_eq!(v.recovery_action(), RecoveryAction::VerifyOperations);
+    assert!(s
+        .managed_view("payment", Some(&Principal::new("other", "alice")))
+        .await
+        .is_err());
+    assert!(s
+        .confirm_operation("payment", Some(&p), "charge", json!(null))
+        .await
+        .is_err());
     assert_eq!(v.status, "paused");
     assert!(s.resume_as("payment", Some(&p)).await.is_err());
     assert!(s
@@ -433,6 +651,13 @@ async fn pending_operations_require_authenticated_confirmation_before_success() 
         .confirm_operation("payment", Some(&p), "charge", json!("other"))
         .await
         .is_err());
+    assert_eq!(
+        s.managed_view("payment", Some(&p))
+            .await
+            .unwrap()
+            .recovery_action(),
+        RecoveryAction::Continue
+    );
     s.resume_as("payment", Some(&p)).await.unwrap();
     s.process_one().await.unwrap();
     let v = s.managed_view("payment", Some(&p)).await.unwrap();

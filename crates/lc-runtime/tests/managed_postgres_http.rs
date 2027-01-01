@@ -119,6 +119,8 @@ async fn independent_postgres_clients_resume_the_same_authorized_http_run() {
     let (_, view) = request(&app, "GET", "/v1/runs/same/control", "a", None).await;
     let view: Value = serde_json::from_str(&view).unwrap();
     assert_eq!(view["awaiting_answer"], true);
+    assert_eq!(view["recovery_action"], "answer");
+    assert_eq!(view["unresolved_operations"], json!([]));
     let (status, page) = request(&app, "GET", "/v1/runs?filter=pending&limit=1", "a", None).await;
     assert_eq!(status, StatusCode::OK);
     let page: Value = serde_json::from_str(&page).unwrap();

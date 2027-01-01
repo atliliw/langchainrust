@@ -53,6 +53,9 @@
 
 mod budget;
 mod rate;
+mod run_budget;
+use crate::model_registry::Capability;
+pub use run_budget::{CostHold, RunBudget, UsageStatus};
 
 pub use budget::{BudgetExceeded, BudgetKind, RouterBudget};
 pub use rate::{ModelRateLimit, RateLimitReason};
@@ -318,6 +321,8 @@ pub struct RouterLLM {
     registry: Option<Arc<ModelRegistry>>,
     /// Optional shared spend/token circuit breaker (B13).
     budget: Option<Arc<RouterBudget>>,
+    run_budget: Option<Arc<RunBudget>>,
+    required: Vec<Capability>,
 }
 
 impl RouterLLM {
@@ -332,7 +337,121 @@ impl RouterLLM {
             rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
             registry: None,
             budget: None,
+            run_budget: None,
+            required: Vec::new(),
         }
+    }
+
+    /// Require exact registry entries on every route, including fallbacks.
+    pub fn require_capabilities(mut self, required: Vec<Capability>) -> Self {
+        self.required = required;
+        self
+    }
+
+    /// Share an atomic USD ceiling across routers and other model adapters.
+    /// Requires keyed slots, a registry and a declared output bound.
+    pub fn with_run_budget(mut self, budget: Arc<RunBudget>) -> Self {
+        self.run_budget = Some(budget);
+        self
+    }
+
+    fn quote_run(
+        &self,
+        slot: &ModelSlot,
+        messages: &[Message],
+        config: Option<&RunnableConfig>,
+        input: usize,
+        stream: bool,
+    ) -> Result<Option<(&Arc<RunBudget>, ModelPrice, f64)>, String> {
+        if self.run_budget.is_none() && self.required.is_empty() {
+            return Ok(None);
+        }
+        let info = slot
+            .registry_key
+            .as_deref()
+            .and_then(|key| self.registry.as_ref()?.get_by_key(key))
+            .ok_or("strict routing needs an exact model registry entry")?;
+        let caps = info.capabilities;
+        let configured = |name: &str| {
+            config
+                .and_then(|c| c.configurable.get(name))
+                .is_some_and(|v| !v.is_null())
+        };
+        let needs_tools = config
+            .and_then(|c| c.configurable.get("tools"))
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+            || messages.iter().any(|m| {
+                m.is_tool() || m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+            });
+        if self.required.iter().any(|c| !caps.supports(*c))
+            || (stream && !caps.supports(Capability::Streaming))
+            || (needs_tools && !caps.supports(Capability::Tools))
+            || (configured("response_format") && !caps.supports(Capability::StructuredOutput))
+            || (messages.iter().any(Message::has_images) && !caps.supports(Capability::Vision))
+            || (messages.iter().any(Message::has_audio) && !caps.supports(Capability::Audio))
+        {
+            return Err(format!("{} lacks a required capability", info.key()));
+        }
+        let requested = config.and_then(|c| c.max_tokens);
+        if requested
+            .zip(info.max_output_tokens)
+            .is_some_and(|(n, max)| n > max)
+            || input.saturating_add(requested.or(info.max_output_tokens).unwrap_or(0))
+                > info.context_window
+        {
+            return Err(format!("{} cannot fit this request", info.key()));
+        }
+        let Some(budget) = &self.run_budget else {
+            return Ok(None);
+        };
+        let output = requested
+            .or(info.max_output_tokens)
+            .filter(|n| *n > 0)
+            .ok_or("no output bound for budgeted request")?;
+        let price = self.slot_price(slot).ok_or("missing model price")?;
+        if ![price.input_per_1k, price.output_per_1k]
+            .iter()
+            .all(|p| p.is_finite() && *p >= 0.0)
+        {
+            return Err("invalid model price".into());
+        }
+        // Reserve against the full declared input window, including unseen provider framing.
+        Ok(Some((
+            budget,
+            price,
+            price.cost_of(info.context_window, output),
+        )))
+    }
+
+    /// Both dispatch modes skip incompatible slots before queueing. Recheck
+    /// shared spend after waiting and commit the rate window only at dispatch.
+    async fn admit_route(
+        &self,
+        slot: &ModelSlot,
+        messages: &[Message],
+        config: Option<&RunnableConfig>,
+        input: usize,
+        stream: bool,
+    ) -> Result<(Option<rate::GatePermit>, Option<run_budget::Meter>), RouterError> {
+        self.precheck_budget(slot, input)
+            .map_err(RouterError::BudgetExceeded)?;
+        let quote = self
+            .quote_run(slot, messages, config, input, stream)
+            .map_err(RouterError::Internal)?;
+        let permit = match &slot.gate {
+            Some(gate) => Some(gate.reserve(slot.model.name()).await?),
+            None => None,
+        };
+        self.precheck_budget(slot, input)
+            .map_err(RouterError::BudgetExceeded)?;
+        let meter = match quote {
+            Some((budget, price, cost)) => {
+                let hold = budget.reserve_cost(cost).map_err(RouterError::Internal)?;
+                Some(run_budget::Meter::new(hold, price))
+            }
+            None => None,
+        };
+        Ok((permit.map(rate::GatePermit::start), meter))
     }
 
     /// Attaches a shared [`RouterBudget`]. Every subsequent call projects its
@@ -705,38 +824,16 @@ impl RouterLLM {
         let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
         for &idx in &order {
             let slot = &self.slots[idx];
-
-            // Budget circuit breaker: a projected overrun skips the slot
-            // instead of spending on it; free slots project zero and stay.
-            if let Err(exceeded) = self.precheck_budget(slot, estimated_tokens) {
-                last_err = Some(Box::new(RouterError::BudgetExceeded(exceeded)));
-                continue;
-            }
-
-            // Rate gate: queue FIFO; a saturated slot is skipped like a
-            // failed model so the fallback chain keeps moving.
-            let permit = match &slot.gate {
-                Some(gate) => match gate.acquire(slot.model.name()).await {
-                    Ok(permit) => Some(permit),
-                    Err(e) => {
-                        last_err = Some(Box::new(e));
-                        continue;
-                    }
-                },
-                None => None,
+            let (permit, meter) = match self
+                .admit_route(slot, &messages, config.as_ref(), estimated_tokens, false)
+                .await
+            {
+                Ok(admission) => admission,
+                Err(error) => {
+                    last_err = Some(Box::new(error));
+                    continue;
+                }
             };
-
-            // The budget may have been spent by another request while this one
-            // waited in the rate/concurrency queue; re-check after admission so
-            // a queued call cannot overrun a tripped breaker.
-            if let Err(exceeded) = self.precheck_budget(slot, estimated_tokens) {
-                last_err = Some(Box::new(RouterError::BudgetExceeded(exceeded)));
-                drop(permit);
-                continue;
-            }
-
-            // Timing starts after admission: queued wait is contention, not
-            // model latency, and must not distort latency-driven routing.
             let start = Instant::now();
             let res = slot.model.chat(messages.clone(), config.clone()).await;
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -745,6 +842,9 @@ impl RouterLLM {
                 Ok(result) => {
                     if let Some(usage) = result.token_usage.as_ref() {
                         self.record_usage(slot, usage);
+                    }
+                    if let Some(meter) = meter {
+                        meter.complete(result.token_usage.clone())?;
                     }
                     drop(permit);
                     return Ok(result);
@@ -777,34 +877,16 @@ impl RouterLLM {
         let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
         for &idx in &order {
             let slot = &self.slots[idx];
-
-            if let Err(exceeded) = self.precheck_budget(slot, estimated_tokens) {
-                last_err = Some(Box::new(RouterError::BudgetExceeded(exceeded)));
-                continue;
-            }
-
-            // The permit must stay alive until the *body* finishes streaming,
-            // not just until headers arrive; it is moved into the wrapped
-            // stream below and released when the stream is dropped/done.
-            let permit = match &slot.gate {
-                Some(gate) => match gate.acquire(slot.model.name()).await {
-                    Ok(permit) => Some(permit),
-                    Err(e) => {
-                        last_err = Some(Box::new(e));
-                        continue;
-                    }
-                },
-                None => None,
+            let (permit, mut meter) = match self
+                .admit_route(slot, &messages, config.as_ref(), estimated_tokens, true)
+                .await
+            {
+                Ok(admission) => admission,
+                Err(error) => {
+                    last_err = Some(Box::new(error));
+                    continue;
+                }
             };
-
-            // Re-check after queueing: another admitted request may have spent
-            // the budget while this one waited.
-            if let Err(exceeded) = self.precheck_budget(slot, estimated_tokens) {
-                last_err = Some(Box::new(RouterError::BudgetExceeded(exceeded)));
-                drop(permit);
-                continue;
-            }
-
             let start = Instant::now();
             match slot
                 .model
@@ -824,6 +906,9 @@ impl RouterLLM {
                     // errors after the first chunk stay on the returned stream.
                     let first_chunk = match stream.next().await {
                         Some(Ok(chunk)) => {
+                            if let Some(active) = &mut meter {
+                                active.observe(&chunk);
+                            }
                             record_stream_chunk_usage(&budget, price, &mut usage_tracker, &chunk);
                             Some(chunk)
                         }
@@ -837,16 +922,32 @@ impl RouterLLM {
                     };
 
                     let guarded = async_stream::stream! {
-                        let _permit = permit;
+                        let stream_permit = permit;
                         if let Some(chunk) = first_chunk {
                             yield Ok(chunk);
                         }
                         let mut inner = stream;
                         while let Some(item) = inner.next().await {
                             if let Ok(chunk) = &item {
+                                if let Some(active)=&mut meter {active.observe(chunk);}
                                 record_stream_chunk_usage(&budget, price, &mut usage_tracker, chunk);
+                            } else if meter.is_some() {
+                                // A consumer may retain the stream after seeing the
+                                // error. Publish the uncertain spend and release the
+                                // provider and concurrency slot before yielding it.
+                                drop(meter.take());
+                                drop(inner);
+                                drop(stream_permit);
+                                yield item;
+                                return;
                             }
                             yield item;
+                        }
+                        drop(inner);
+                        let settlement = meter.map(run_budget::Meter::finish).transpose();
+                        drop(stream_permit);
+                        if let Err(error) = settlement {
+                            yield Err(error);
                         }
                     };
                     return Ok(Box::pin(guarded));

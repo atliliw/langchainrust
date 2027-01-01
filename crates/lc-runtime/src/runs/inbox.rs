@@ -70,11 +70,13 @@ impl RunService {
     ) -> Result<Option<(TaskProgress, bool, bool)>, RunError> {
         #[cfg(feature = "managed")]
         if self.managed.is_some() {
-            let (progress, view) = self.managed_client_snapshot(id, principal).await?;
+            let (progress, view) = self.read_control_snapshot(id, principal, true).await?;
             return Ok(Some((
                 progress,
                 view.awaiting_answer,
-                view.verifying || !view.unresolved_operations.is_empty(),
+                // An operation reserved by a running or queued worker is not
+                // actionable by an operator until the worker stops.
+                view.recovery_action() == crate::managed::RecoveryAction::VerifyOperations,
             )));
         }
         Ok(self

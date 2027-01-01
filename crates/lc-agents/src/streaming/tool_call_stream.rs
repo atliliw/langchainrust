@@ -66,7 +66,14 @@ impl StreamingFunctionCallingAgent {
         let config = config.cloned();
 
         tokio::spawn(async move {
-            let mut stream = match llm.stream_chat(messages, config).await {
+            // A disconnected client may never receive another token. Wake
+            // on receiver closure both before and after the first response.
+            let response = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                response = llm.stream_chat(messages, config) => response,
+            };
+            let mut stream = match response {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = tx
@@ -85,7 +92,14 @@ impl StreamingFunctionCallingAgent {
             // present a failed call as a successful answer.
             let mut failed = false;
 
-            'stream: while let Some(chunk) = stream.next().await {
+            'stream: loop {
+                let Some(chunk) = (tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    chunk = stream.next() => chunk,
+                }) else {
+                    break;
+                };
                 match chunk {
                     Ok(chunk) => {
                         // Preserve the text delta, even when the same chunk also
@@ -198,11 +212,12 @@ mod tests {
     #[derive(Clone)]
     struct ScriptedModel {
         items: Vec<ScriptItem>,
+        stall: Option<(bool, mpsc::Sender<()>)>,
     }
 
     impl ScriptedModel {
         fn new(items: Vec<ScriptItem>) -> Self {
-            Self { items }
+            Self { items, stall: None }
         }
     }
 
@@ -260,6 +275,17 @@ mod tests {
             _config: Option<RunnableConfig>,
         ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamChunk, Self::Error>> + Send>>, Self::Error>
         {
+            if let Some((before_response, probe)) = &self.stall {
+                if *before_response {
+                    probe.send(()).await.unwrap();
+                    return std::future::pending().await;
+                }
+                let probe = probe.clone();
+                return Ok(Box::pin(stream::once(async move {
+                    probe.send(()).await.unwrap();
+                    std::future::pending().await
+                })));
+            }
             let items = self.items.clone();
             Ok(Box::pin(stream::iter(items.into_iter().map(
                 |item| match item {
@@ -272,6 +298,26 @@ mod tests {
                     ScriptItem::Error(message) => Err(ProviderError::Config(message)),
                 },
             ))))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_releases_pending_model_and_pending_chunk() {
+        for before_response in [true, false] {
+            let (tx, mut probe) = mpsc::channel(1);
+            let agent = StreamingFunctionCallingAgent::from_arc(Arc::new(ScriptedModel {
+                items: vec![],
+                stall: Some((before_response, tx)),
+            }));
+            let events = agent.invoke_stream("hi".into()).await;
+            drop(agent);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                assert_eq!(probe.recv().await, Some(()));
+                drop(events);
+                assert_eq!(probe.recv().await, None);
+            })
+            .await
+            .expect("dropping events must release the pending model");
         }
     }
 

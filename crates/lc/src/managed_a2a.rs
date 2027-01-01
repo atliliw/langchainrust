@@ -136,3 +136,83 @@ fn recover_receipt(value: Value, profile: &str, branch: &Branch) -> Result<Deleg
     }
     Ok(receipt.binding)
 }
+
+impl ManagedA2aChild<'_> {
+    /// Submit an A2A branch with a durable parent association and cancellation intent.
+    pub async fn start_for_plan(
+        &self,
+        ctx: &crate::managed_plan::PlanBranch,
+        message: A2AMessage,
+    ) -> Result<(Branch, Delegation), String> {
+        ctx.current().await?;
+        let branch = Branch {
+            tenant: ctx
+                .parent
+                .tenant
+                .clone()
+                .ok_or("A2A plan requires a managed tenant")?,
+            parent: ctx.parent.run_id.clone(),
+            goal: ctx.parent.version,
+            attempt: ctx.branch.attempt as u64,
+            branch: ctx.branch.step.id.clone(),
+        };
+        if message.task_id.is_some() {
+            return Err("new A2A plan submission requires an unbound message".into());
+        }
+        ctx.ledger
+            .track_child(&ctx.branch, self.profile)
+            .map_err(|e| e.to_string())?;
+        let binding = self
+            .start_or_recover(&ctx.parent, branch.clone(), message)
+            .await?;
+        ctx.ledger
+            .record_child(
+                &ctx.branch,
+                json!({"profile":self.profile,"branch":branch,"binding":binding}),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((branch, binding))
+    }
+
+    /// Handle a retirement from PlanWorker::retire, reading the bound destination
+    /// to resolve a cancellation whose result was not recorded.
+    pub async fn retire_for_plan(
+        &self,
+        parent: &str,
+        tenant: Option<&str>,
+        link: &lc_agents::adaptive_run::ManagedLink,
+        send: bool,
+    ) -> Result<bool, String> {
+        if self.profile != link.profile {
+            return Err("A2A plan profile mismatch".into());
+        }
+        let Some(value) = &link.receipt else {
+            return Ok(false);
+        };
+        let branch = Branch {
+            tenant: tenant
+                .ok_or("A2A plan requires a managed tenant")?
+                .to_string(),
+            parent: parent.into(),
+            goal: link.control,
+            attempt: link.branch.attempt as u64,
+            branch: link.branch.step.id.clone(),
+        };
+        let mut binding = recover_receipt(value.clone(), self.profile, &branch)?;
+        let observed = binding
+            .reconcile(self.client, &branch)
+            .await
+            .map_err(|e| e.to_string())?;
+        if observed.snapshot.status.is_terminal() {
+            return Ok(true);
+        }
+        if !send {
+            return Ok(false);
+        }
+        let (result, _) = binding
+            .cancel(self.client, &branch)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.snapshot.status.is_terminal())
+    }
+}

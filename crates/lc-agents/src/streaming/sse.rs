@@ -275,6 +275,7 @@ where
         loop {
             let next = if let Some(ticker) = ticker.as_mut() {
                 tokio::select! {
+                    _ = tx.closed() => return,
                     event = events.next() => event,
                     _ = ticker.tick() => {
                         if tx
@@ -288,7 +289,11 @@ where
                     }
                 }
             } else {
-                events.next().await
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    event = events.next() => event,
+                }
             };
 
             let Some(event) = next else { break };
@@ -863,6 +868,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn dropping_idle_frames_releases_upstream_without_another_event() {
+        for heartbeat in [None, Some(Duration::from_secs(120))] {
+            let (tx, rx) = mpsc::channel(1);
+            let mut frames = agent_sse_frames(
+                ReceiverStream::new(rx),
+                SseOptions {
+                    heartbeat,
+                    ..Default::default()
+                },
+            );
+            tx.send(AgentStreamEvent::Text {
+                content: "start".into(),
+            })
+            .await
+            .unwrap();
+            frames.next().await.unwrap();
+            drop(frames);
+            tokio::time::timeout(Duration::from_secs(2), tx.closed())
+                .await
+                .expect("disconnect should not wait for the next heartbeat or token");
+        }
     }
 
     #[tokio::test]

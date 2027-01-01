@@ -21,6 +21,8 @@ pub use crate::providers::gemini::GeminiError;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProviderError {
+    /// Routing, capability or shared admission failure.
+    Router(lc_core::router_llm::RouterError),
     /// OpenAI API error.
     OpenAI(OpenAIError),
     /// Anthropic API error.
@@ -62,6 +64,12 @@ pub enum ProviderError {
     Testkit(String),
 }
 
+impl From<lc_core::router_llm::RouterError> for ProviderError {
+    fn from(error: lc_core::router_llm::RouterError) -> Self {
+        Self::Router(error)
+    }
+}
+
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -81,6 +89,7 @@ impl std::fmt::Display for ProviderError {
             ProviderError::OpenAICompatible { provider, source } => {
                 write!(f, "{provider} (OpenAI-compatible) error: {source}")
             }
+            ProviderError::Router(error) => write!(f, "Router error: {error}"),
             ProviderError::Config(msg) => write!(f, "Configuration error: {msg}"),
             ProviderError::Testkit(msg) => write!(f, "Testkit error: {msg}"),
         }
@@ -104,6 +113,7 @@ impl std::error::Error for ProviderError {
             ProviderError::Zhipu(e) => Some(e),
             ProviderError::Mistral(e) => Some(e),
             ProviderError::OpenAICompatible { source, .. } => Some(source),
+            ProviderError::Router(error) => Some(error),
             ProviderError::Config(_) => None,
             ProviderError::Testkit(_) => None,
         }

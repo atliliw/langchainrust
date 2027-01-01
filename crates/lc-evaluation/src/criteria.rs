@@ -271,6 +271,16 @@ pub trait Predictor: Send + Sync {
     /// Predicts on a single input, returning the text result.
     async fn predict(&self, input: &str) -> Result<String, EvalError>;
 
+    /// Return usage with its prediction, including billed failures. Implementors
+    /// that support concurrent runs can avoid mutable last-call state here.
+    async fn predict_with_usage(
+        &self,
+        input: &str,
+    ) -> (Result<String, EvalError>, Option<crate::TokenUsage>) {
+        let result = self.predict(input).await;
+        (result, self.report_token_usage().await)
+    }
+
     /// Reports the token usage of the most recent [`predict`](Self::predict) call, if the
     /// predictor meters it (E1). Defaults to `None` — evaluators with no token metering keep
     /// the report's cost ledger at zero (zero behavior change).

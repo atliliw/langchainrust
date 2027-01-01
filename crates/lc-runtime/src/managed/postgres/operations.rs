@@ -1,6 +1,27 @@
 use super::*;
 
 impl PgStore {
+    pub(super) async fn expire_answer(&self, tx: &mut Tx<'_>, run: &mut Run) -> Result<()> {
+        run.state.answer = None;
+        run.state.answer_key = None;
+        if let Some(id) = run.state.answer_id.take() {
+            sqlx::query(
+                "UPDATE lc_managed_commands
+                 SET receipt=(receipt::jsonb || '{\"status\":\"expired\"}'::jsonb)::text
+                 WHERE namespace=$1 AND family=$2 AND run_id=$3 AND id=$4
+                 AND (receipt::jsonb ->> 'version')::bigint > $5",
+            )
+            .bind(&self.namespace)
+            .bind(&self.family)
+            .bind(&run.id)
+            .bind(id)
+            .bind(number(run.state.applied)?)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn begin_step(&self, id: &str, fence: u64, revision: u64) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let mut run = self.lock(&mut tx, id).await?;
@@ -15,8 +36,7 @@ impl PgStore {
         }
         run.state.expired |= wait_deadline(&run.state, at as u64);
         if run.state.expired {
-            run.state.answer = None;
-            run.state.answer_key = None;
+            self.expire_answer(&mut tx, &mut run).await?;
         }
         if run.state.applied != revision {
             run.state.applied = revision;
@@ -188,11 +208,8 @@ impl PgStore {
         id: &str,
         key: &str,
         receipt: Value,
-    ) -> Result<()> {
-        let encoded = serde_json::to_string(&receipt)?;
-        if encoded.len() > super::super::COMMAND_BYTES || !valid(key) {
-            return Err(PostgresError::Input("invalid operation receipt"));
-        }
+    ) -> Result<bool> {
+        let encoded = super::super::encode_receipt(key, &receipt).map_err(PostgresError::Input)?;
         let existing: Option<String> = sqlx::query_scalar(
             "SELECT receipt FROM lc_managed_operations
             WHERE namespace=$1 AND family=$2 AND run_id=$3 AND key=$4",
@@ -210,7 +227,7 @@ impl PgStore {
                     "operation receipt was already committed",
                 ));
             }
-            return Ok(());
+            return Ok(false);
         }
         sqlx::query(
             "UPDATE lc_managed_operations SET receipt=$5
@@ -223,7 +240,7 @@ impl PgStore {
         .bind(encoded)
         .execute(&mut **tx)
         .await?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -246,17 +263,24 @@ impl PostgresService {
                 "operation verification requires a stopped worker",
             ));
         }
-        store.record_receipt(&mut tx, id, key, receipt).await?;
+        if !store.record_receipt(&mut tx, id, key, receipt).await? {
+            tx.commit().await?;
+            return Ok(());
+        }
         if run.state.verifying && store.unresolved(&mut tx, id).await?.is_empty() {
             run.state.verifying = false;
         }
         let at = db_now(&mut tx).await?;
+        let version = run.state.version;
         store
             .event(
                 &mut tx,
                 &mut run,
                 at,
-                diagnostic("managed_operation_verified", json!({})),
+                diagnostic(
+                    "managed_operation_verified",
+                    json!({"version":version,"key":key}),
+                ),
                 false,
             )
             .await?;

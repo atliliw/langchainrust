@@ -6,6 +6,7 @@ use crate::layered::{
 };
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
@@ -43,8 +44,8 @@ pub enum LayeredFileError {
     /// The store reached its configured bounds.
     #[error("layered memory capacity reached")]
     Capacity,
-    /// The batch id is already pending with different records.
-    #[error("layered memory batch id conflicts with pending data")]
+    /// The batch id has already been used with different records.
+    #[error("layered memory batch id conflicts with existing data")]
     Conflict,
     /// The persisted schema version is not supported.
     #[error("unsupported layered memory file format")]
@@ -64,6 +65,16 @@ struct State {
     memory: LayeredMemory,
     pending: VecDeque<Batch>,
     completed: BTreeMap<String, ConsolidationSummary>,
+    // A legacy completion has no digest and retains its ID-only semantics.
+    #[serde(default)]
+    completed_digests: BTreeMap<String, String>,
+}
+
+fn batch_digest(records: &[RunRecord]) -> Result<String, LayeredFileError> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(records)?)
+    ))
 }
 
 /// Persistent queue plus layered recall for exactly one host-authorized scope.
@@ -98,7 +109,7 @@ impl FileLayeredMemory {
         })
         .await??;
         let store = Self { root, scope };
-        store.transaction(|_| Ok(((), true))).await?;
+        store.access(true, |_| Ok(((), false))).await?;
         Ok(store)
     }
 
@@ -109,9 +120,9 @@ impl FileLayeredMemory {
 
     /// Durably queue an authorized consolidation batch.
     ///
-    /// The host supplies the stable batch identifier. A completed identifier is
-    /// an idempotent acknowledgement. Pending submissions must also match the
-    /// exact prior batch. Choose a new identifier when the data changes.
+    /// The host supplies the stable batch identifier. Pending and completed
+    /// submissions must match the exact prior batch. Legacy completed batches
+    /// without a digest still deduplicate by ID alone.
     pub async fn enqueue(
         &self,
         id: String,
@@ -138,6 +149,11 @@ impl FileLayeredMemory {
         }
         self.transaction(move |state| {
             if state.completed.contains_key(&id) {
+                if let Some(expected) = state.completed_digests.get(&id) {
+                    if batch_digest(&records)? != *expected {
+                        return Err(LayeredFileError::Conflict);
+                    }
+                }
                 return Ok(((), false));
             }
             if let Some(batch) = state.pending.iter().find(|b| b.id == id) {
@@ -162,7 +178,11 @@ impl FileLayeredMemory {
             let Some(batch) = state.pending.pop_front() else {
                 return Ok((None, false));
             };
+            let digest = batch_digest(&batch.records)?;
             let summary = state.memory.consolidate(batch.id, &batch.records);
+            state
+                .completed_digests
+                .insert(summary.batch_id.clone(), digest);
             state
                 .completed
                 .insert(summary.batch_id.clone(), summary.clone());
@@ -266,6 +286,14 @@ impl FileLayeredMemory {
         &self,
         update: impl FnOnce(&mut State) -> Result<(T, bool), LayeredFileError> + Send + 'static,
     ) -> Result<T, LayeredFileError> {
+        self.access(false, update).await
+    }
+
+    async fn access<T: Send + 'static>(
+        &self,
+        initialize: bool,
+        update: impl FnOnce(&mut State) -> Result<(T, bool), LayeredFileError> + Send + 'static,
+    ) -> Result<T, LayeredFileError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let lock = OpenOptions::new()
@@ -276,6 +304,7 @@ impl FileLayeredMemory {
                 .open(store.root.join("layered.lock"))?;
             FileExt::lock(&lock)?;
             let path = store.root.join("layered.json");
+            let mut created = false;
             let mut state = match File::open(&path) {
                 Ok(file) => {
                     let mut data = Vec::new();
@@ -285,13 +314,17 @@ impl FileLayeredMemory {
                     }
                     serde_json::from_slice::<State>(&data)?
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => State {
-                    version: 1,
-                    scope: store.scope.clone(),
-                    memory: LayeredMemory::new(),
-                    pending: VecDeque::new(),
-                    completed: BTreeMap::new(),
-                },
+                Err(error) if initialize && error.kind() == std::io::ErrorKind::NotFound => {
+                    created = true;
+                    State {
+                        version: 1,
+                        scope: store.scope.clone(),
+                        memory: LayeredMemory::new(),
+                        pending: VecDeque::new(),
+                        completed: BTreeMap::new(),
+                        completed_digests: BTreeMap::new(),
+                    }
+                }
                 Err(error) => return Err(error.into()),
             };
             if state.version != 1 {
@@ -301,7 +334,7 @@ impl FileLayeredMemory {
                 return Err(LayeredFileError::Scope);
             }
             let (value, changed) = update(&mut state)?;
-            if changed {
+            if created || changed {
                 let bytes = serde_json::to_vec(&state)?;
                 if bytes.len() as u64 > MAX_STATE_BYTES {
                     return Err(LayeredFileError::Capacity);
@@ -336,6 +369,62 @@ impl FileLayeredMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn completed_batch_binds_payload_and_legacy_receipts_still_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let scope = MemoryScope::tenant("t");
+        let store = FileLayeredMemory::open(directory.path(), scope.clone())
+            .await
+            .unwrap();
+        let mut record = RunRecord {
+            run_id: "r".into(),
+            scope: scope.clone(),
+            topic: None,
+            version: 1,
+            content: "first".into(),
+            authorized: true,
+            updated_at_ms: 1,
+        };
+        store
+            .enqueue("id".into(), vec![record.clone()])
+            .await
+            .unwrap();
+        store.drain_one().await.unwrap();
+        let store = FileLayeredMemory::open(directory.path(), scope.clone())
+            .await
+            .unwrap();
+        store
+            .enqueue("id".into(), vec![record.clone()])
+            .await
+            .unwrap();
+        record.content = "different".into();
+        assert!(matches!(
+            store.enqueue("id".into(), vec![record.clone()]).await,
+            Err(LayeredFileError::Conflict)
+        ));
+        let path = directory.path().join("layered.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("completed_digests")
+            .unwrap();
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let store = FileLayeredMemory::open(directory.path(), scope)
+            .await
+            .unwrap();
+        store.enqueue("id".into(), vec![record]).await.unwrap();
+        assert!(store.drain_one().await.unwrap().is_none());
+        assert_eq!(store.entries(1).await.unwrap()[0].body, "first");
+        fs::rename(&path, directory.path().join("missing.json")).unwrap();
+        assert!(matches!(
+            store.recall("first".into(), 1024).await,
+            Err(LayeredFileError::Io(_))
+        ));
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn pending_batch_survives_a_reopen_and_drains_once_across_workers() {

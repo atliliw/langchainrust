@@ -3621,6 +3621,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "bytes",
+ "fs4",
  "futures-executor",
  "futures-util",
  "httpdate",
@@ -3772,6 +3773,7 @@ dependencies = [
  "mongodb",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -3927,6 +3929,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "uuid",
 ]

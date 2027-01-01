@@ -1,7 +1,6 @@
 //! Opt-in dispatch through existing chat models and host-controlled workers.
 use super::*;
 use crate::subagent::SubagentConfig;
-use futures_util::FutureExt;
 use lc_core::language_models::{BaseChatModel, LLMResult};
 use lc_providers::ProviderError;
 use std::future::Future;
@@ -51,44 +50,31 @@ enum WaveReport {
 }
 
 impl AdaptiveRun {
-    // Clones share a token, but a separately opened file handle or another
-    // process can only observe cancellation through the durable state. One
-    // watcher is shared by a wave, with no lock held while awaiting a worker.
-    async fn wait_for_stop(&self) {
-        let local = self.cancellation.cancelled();
-        tokio::pin!(local);
-        if matches!(self.backend.as_ref(), Backend::Memory(_)) {
-            local.await;
-            return;
-        }
-        loop {
-            tokio::select! {
-                _ = &mut local => return,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
-            }
-            let handle = self.clone();
-            let stopped =
-                tokio::task::spawn_blocking(move || handle.read(|s| Ok(s.cancelled || s.frozen)))
-                    .await;
-            if !matches!(stopped, Ok(Ok(false))) {
-                // An unreadable store cannot authorize continued dispatch.
-                return;
-            }
-        }
-    }
-
     /// Wait for a branch to lose its authority to dispatch or publish.
     ///
     /// This observes revisions in the shared ledger. A host that stops a
     /// worker in response must still reconcile already-issued writes.
     async fn wait_for_branch_invalidation(&self, branch: &Branch) -> Error {
+        let branch = branch.clone();
+        self.wait_for_invalidation(move |s| s.check_lease(&branch))
+            .await
+    }
+
+    // Check the same authority used at dispatch, including durable revisions,
+    // invalidated resources, freezes and deadlines. A worker may never wake
+    // on its own, so checking only when a result arrives is insufficient.
+    async fn wait_for_invalidation(
+        &self,
+        check: impl Fn(&State) -> Result<()> + Send + Sync + 'static,
+    ) -> Error {
+        let check = Arc::new(check);
         loop {
             let status = if matches!(self.backend.as_ref(), Backend::Memory(_)) {
-                self.check_branch(branch)
+                self.read(check.as_ref())
             } else {
                 let handle = self.clone();
-                let branch = branch.clone();
-                match tokio::task::spawn_blocking(move || handle.check_branch(&branch)).await {
+                let check = check.clone();
+                match tokio::task::spawn_blocking(move || handle.read(check.as_ref())).await {
                     Ok(status) => status,
                     Err(_) => return Error::Unconfirmed,
                 }
@@ -96,7 +82,10 @@ impl AdaptiveRun {
             if let Err(err) = status {
                 return err;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::select! {
+                _ = self.cancellation.cancelled() => return Error::Blocked,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
         }
     }
 
@@ -120,6 +109,7 @@ impl AdaptiveRun {
             .models
             .iter()
             .find(|m| m.id == route.model)
+            .cloned()
             .ok_or(Error::NoModel)?;
         let model = &endpoints[&route.model];
         let config = lc_core::RunnableConfig::new().with_max_tokens(limit);
@@ -171,7 +161,10 @@ impl AdaptiveRun {
         let result = tokio::select! {
             biased;
             answer = model.chat(messages, Some(config)) => answer.map_err(|_| Error::Unconfirmed)?,
-            _ = self.wait_for_stop() => return Err(Error::Unconfirmed),
+            _ = self.wait_for_invalidation(move |s| {
+                s.check_call_revision(revision, &request)?;
+                s.validate_call(&request)
+            }) => return Err(Error::Unconfirmed),
         };
         if let Some(usage) = &result.token_usage {
             let tokens = usage
@@ -220,9 +213,7 @@ impl AdaptiveRun {
             slots,
             Some(policy.max_tokens.map_or(u64::MAX, |n| n as u64)),
         )?;
-        let stop = self.wait_for_stop().shared();
         let tasks = branches.iter().map(|branch| {
-            let stop = stop.clone();
             let worker = &worker;
             async move {
                 if self.check_branch(branch).is_err() {
@@ -238,7 +229,6 @@ impl AdaptiveRun {
                     };
                     tokio::select! {
                         biased;
-                        _ = stop => WaveReport::Complete(Report::Unknown),
                         _ = host_cancel => WaveReport::Complete(Report::Unknown),
                         reason = self.wait_for_branch_invalidation(branch) => {
                             if matches!(reason, Error::Conflict) {
@@ -271,7 +261,7 @@ impl AdaptiveRun {
             let report = match reports.next().await.ok_or(Error::Conflict)? {
                 Some(WaveReport::Complete(report)) => Some(report),
                 Some(WaveReport::Revoked) => {
-                    results.insert(branch.step.id.clone(), self.reject_artifact(branch)?);
+                    results.insert(branch.step.id.clone(), self.reject_artifact(branch, None)?);
                     continue;
                 }
                 None => None,
@@ -289,6 +279,17 @@ impl AdaptiveRun {
                     }
                     Ok(())
                 })?;
+            }
+            // The worker may have timed out or failed after submitting a child.
+            // Even an optional branch must reconcile before it can be skipped.
+            if self.read(|s| Ok(s.pending_child(branch)))? {
+                let digest = match &report {
+                    Some(Report::Artifact { digest, .. }) => Some(digest.as_str()),
+                    _ => None,
+                };
+                self.release_with_proposal(branch, true, digest)?;
+                results.insert(branch.step.id.clone(), BranchResult::Reconcile);
+                continue;
             }
             if report.is_none() && branch.step.optional {
                 let missing = self.edit(|s| {
@@ -326,11 +327,13 @@ impl AdaptiveRun {
                     match self.merge_outcome(branch, &digest) {
                         Ok(true) => BranchResult::Merged,
                         Ok(false) => BranchResult::Reconcile,
-                        Err(Error::Conflict | Error::Blocked) => self.reject_artifact(branch)?,
+                        Err(Error::Conflict | Error::Blocked) => {
+                            self.reject_artifact(branch, Some(&digest))?
+                        }
                         Err(err) => return Err(err),
                     }
                 }
-                Report::Artifact { .. } => self.reject_artifact(branch)?,
+                Report::Artifact { digest, .. } => self.reject_artifact(branch, Some(&digest))?,
                 Report::Unknown => {
                     self.release(branch, true)?;
                     BranchResult::Reconcile
@@ -345,9 +348,10 @@ impl AdaptiveRun {
         Ok(results)
     }
     // Rejecting an artifact does not prove its external effect never occurred.
-    fn reject_artifact(&self, branch: &Branch) -> Result<BranchResult> {
-        let possible_write = !branch.step.writes.is_empty();
-        self.release(branch, possible_write)?;
+    fn reject_artifact(&self, branch: &Branch, digest: Option<&str>) -> Result<BranchResult> {
+        let possible_write =
+            !branch.step.writes.is_empty() || self.read(|s| Ok(s.pending_child(branch)))?;
+        self.release_with_proposal(branch, possible_write, digest)?;
         Ok(if possible_write {
             BranchResult::Reconcile
         } else {
@@ -505,7 +509,17 @@ impl AdaptiveRun {
             let observed = tokio::select! {
                 biased;
                 result = worker(branch.clone()) => result,
-                _ = self.wait_for_stop() => Err(Error::Unconfirmed),
+                reason = self.wait_for_branch_invalidation(&branch) => {
+                    // A superseded read can be discarded. Never infer that
+                    // an interrupted write did not reach its destination.
+                    if matches!(reason, Error::Conflict) && !branch.step.reads.is_empty()
+                        && branch.step.writes.is_empty()
+                    {
+                        Err(Error::Conflict)
+                    } else {
+                        Err(Error::Unconfirmed)
+                    }
+                },
             };
             let assessment = match observed {
                 Ok(assessment) => assessment,

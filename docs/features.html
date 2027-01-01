@@ -667,6 +667,44 @@
                     <span class="module-icon">🚀</span>
                     <h2>1.0 Quickstart 快速上手</h2>
                 </div>
+<h3>0.38.0 离线上手</h3>
+<p>在 0.38.0 仓库根目录运行下面的命令。示例无需模型密钥，输出应为 42。首次构建仍需下载缺失的依赖。</p>
+<pre><code>cargo run -p langchainrust --example first_agent</code></pre>
+<p>在独立项目中使用时，调整下面的本地依赖路径，再将 Rust 示例保存为 src/main.rs。</p>
+<p>下面是新建独立项目的完整清单。Rust 1.85 下使用解析器 3，避免首次解析选中要求更高 Rust 版本的依赖。已有项目保留原包名和锁文件，在工作区根配置解析器，成员包不要重复添加 [workspace]。</p>
+<pre><code>[package]
+name = "consumer"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+langchainrust = { path = "../langchainrust/crates/lc" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }</code></pre>
+<pre><code>use langchainrust::{prelude::*, testing::ScriptedChat};
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let model = ScriptedChat::new([
+        r#"{"tool":"calculator","input":{"expression":"6 * 7"}}"#,
+        r#"{"final":42}"#,
+    ]);
+    let app = AgentApplication::build(
+        AgentBuilder::new()
+            .llm(model)
+            .tool(Calculator::new())
+            .tool_mode(ToolCallingMode::Json),
+    )?
+    .json::&lt;u32&gt;();
+
+    let answer = app.invoke("What is 6 * 7?").await?;
+    println!("{answer}");
+    Ok(())
+}</code></pre>
+<p>ScriptedChat 按顺序提供预设回复，克隆共享队列，每次模型调用都会消耗一条，包括纠错和重试。计算器会真实执行，最终的 42 来自第二条预设回复。修改问题不会自动改变回复。请只挂载可信工具。tool_mode 选择工具调用协议，json::&lt;u32&gt;() 校验最终答案类型。切换到真实模型时，原生工具模型可省略 tool_mode，显式 JSON 模式请传入未预绑定工具的模型。</p>
 
                 <div class="card">
                     <p><strong>从零搭一个 LLM 应用。</strong>先能<strong>对话</strong>，再能<strong>记住上下文</strong>，然后能<strong>检索文档</strong>，最后能<strong>调用工具</strong>。每一节在前一节的基础上加一块能力，照着往下读就能跑通。</p>
@@ -3664,15 +3702,93 @@ store.add_documents(vec![
 <section class="module" id="managed-038">
 <div class="module-header"><h2>持续执行与动态决策 <span class="badge new">v0.38.0</span></h2></div>
 
+<h3>应用装配与验证</h3>
+<p>组合会话与纠错时，with_session 和 with_correction 的顺序不影响新任务的定义标识。使用旧预览版按先会话后纠错顺序创建的库，升级前请备份并用原版本完成存量任务，再用新定义和新库接收新任务。记忆、经验与会话的租户必须一致。with_context_bytes 对当前消息和其中的输出格式要求只计一次，之前的历史仍计入。</p>
+
+<p>用 0.38.0 源码时，将 langchainrust 依赖指向仓库中的 crates/lc，开启 managed-agent，并启用 Tokio 的 macros 和 rt-multi-thread。设置 OPENAI_API_KEY。下面的单租户示例使用独立的 SQLite 文件，会发起真实模型请求。</p>
+
+<pre><code>use langchainrust::prelude::*;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let model = OpenAIChat::new(OpenAIConfig::from_env_result()?);
+    let app = Arc::new(AgentApplication::build(AgentBuilder::new().llm(model))?);
+    let service = app.open_managed("example.db", "summary-v1")?;
+    let id = service.submit("Summarize the benefits of Rust.".into()).await?;
+    service.process_one().await?;
+    match app.managed_output(&amp;service, &amp;id, None).await? {
+        Some(answer) =&gt; println!("{answer}"),
+        None =&gt; println!("Run {id} is pending"),
+    }
+    Ok(())
+}</code></pre>
+
+<p>process_one 每次只处理队列中的一个工作项。已有积压或等待人工输入时，当前任务可能仍未完成。生产环境应独立运行 worker。managed_output 按运行 ID 读取已保存的结果，未完成返回 Ok(None)。多租户调用传入 Some(&amp;principal)。PostgreSQL 使用 postgres_output 并传入 &amp;principal。失败、取消、无权读取和解码失败可通过 ManagedOutputError 区分。日志脱敏或截断可能影响解码。</p>
+
+<p>通过 managed-postgres 启用 PostgreSQL，managed-postgres-tls 额外启用 rustls。两种存储都支持 view.command(id, action) 和 view.answer(id, key, value)，自动绑定当前版本和答复代次。重试同一请求时复用原命令。直接构造 PostgreSQL RunView 时要提供 alternate_keys，旧 JSON 缺少该字段时默认为空列表。</p>
+
+<p>langchainrust::managed 提供 RunService 和自定义后端所需的 WaitEvent 等类型。langchainrust::runtime 提供诊断和治理模块。invoke_session 保留模型、解码和验收错误类型。重名工具按第一个注册项声明和执行，strict_tools 可在构建时报错。执行器与 FanOutFanIn 都将并发值限制在 1 到 Tokio 信号量上限之间。</p>
+
+<p>通过 AgentApplication::build 定义一次模型和工具，使用 json 指定输出，with_verifier 配置验证器和修正次数。invoke、stream 和 invoke_session 在发布最终结果前检查候选。流式中间内容可能被替换。私有托管任务在工具派发前和验收后复核授权。重复配置验收器会报错。本地纠错保留宿主提供的执行账本，每个独立任务应使用独立账本。with_context_bytes 限制应用层输入和轨迹字节，规划前重新检索引用。模型的 token 限制由模型层处理。</p>
+
+<p>启用 managed-agent 后，Arc 包装的应用通过 managed_task 生成公开任务，可继续配置 with_session 或 with_correction。私有会话使用 managed_task_for、ApplicationScope 和宿主 ScopeResolver。SQLite 的 ManagedSession::process_and_project 在完成后投影，with_archive 可送入授权整理队列，失败后按运行 ID 重试 project_completed。PostgreSQL 使用 process_and_project_postgres 优先投递当前用户的待归档记录，显式恢复可用 project_postgres_pending。每个服务使用独立来源标识，变更归档策略需升级定义版本。</p>
+
+<h3>托管存储与协作</h3>
+
+<p>使用 managed::open 连接 SQLite，或启用 managed-postgres 使用 PostgresService::open。自定义存储实现 managed::backend::ManagedBackend 和 Attempt，由 BackendWorker 驱动。宿主负责在事务内核对租约、身份、修订及证据，并原子提交。可选能力在 bind 时协商。</p>
+
+<p><strong>写入恢复</strong> 为已注册的工具配置 AgentExecutor::with_business_operation_field("refund", "refund_id")。宿主校验审批后顶层字符串 ID，并让目标系统使用这个幂等键。同一逻辑任务中，相同 ID 和载荷复用回执，载荷变化会报冲突。使用任务级操作账本或可靠操作存储，进程内回执无法跨崩溃保留。</p>
+
+<p><strong>核实未知操作</strong> 调用 RunService::managed_view(id, Some(&amp;owner)) 或 PostgresService::managed_view(&amp;owner, id)。PostgreSQL 也提供 GET /v1/runs/{id}/control。查看 View::recovery_action()、unresolved_operations 和最近 64 条回执。操作键中不要放敏感信息。只有可信宿主独立核实后，才可在暂停或取消状态确认回执。未知结果禁止盲目重发。核实后按最新版本继续暂停任务，队列终止不代表成功，请读取实际结果。</p>
+<p>重复取消会复用已提交的结果。工作进程停止后再核实未决操作。PostgreSQL 在写事务外调用宿主策略，提交前重新检查归属、重复命令和修订号。</p>
+<p><strong>修改目标</strong> 重放指令需沿用原始 ID 和内容。新目标可以替代尚未被观察的编辑。旧 PostgreSQL 回执可能缺少历史替代状态。在 PlanWorker::affected 中使用 ManagedPlan::affected_by_resources，依据可信资源声明选出受影响根节点。影响范围未知时保守失效，已完成的无关成果可以复用，旧任务的在途写入仍要核实。</p>
+<p><strong>验收交付</strong> 可变证据应实现 CandidateVerifier::evidence_current，默认假定证据不可变。目标系统在提交写入时仍要检查资源版本。同一验收器下连续两次候选和诊断相同会停止修复。证据变化时请在安全诊断中包含稳定的证据版本。类型化或需验收的应用流隐藏文本草稿，成功时才发出 Finished。上述场景请使用 invoke_session 或 ManagedSession 代替执行器自动写回记忆。</p>
+<p>会话只保留一个写入者。即使纯文本任务，使用 invoke_session 或 ManagedSession 时也不要同时启用执行器自动写回。只读分层记忆仍可用。暂停再继续会保留纠错记录，指令变化会作废旧建议，已消耗的次数仍计入预算。缺少目标摘要的旧检查点仍按原修订号匹配。</p>
+<p><strong>升级工作进程</strong> 托管定义现在包含静态工具的参数结构、描述、风险、可靠性和业务 ID 绑定。切换前先在旧定义下完成受影响的预览任务，或显式迁移兼容的等待检查点。提示词、模型选择、工具实现和授权逻辑变化时，宿主应更新定义 ID。</p>
+<p>工具的幂等时限属于执行契约。切换配置前，用原配置处理没有业务绑定标记的旧本地检查点。无法区分的操作记录需要核实。旧分支取消回执丢失时，通过 plan-review 唤醒并只读核实，不重复发送取消。</p>
+<p><strong>评测计量</strong> RegressionCase::evaluate_metered 分别给出两侧的 plans、unmetered、pending 和 settled_micros。规划用量不完整时不会将已知部分当成总量。请勿将同一请求的估算和实际结算相加。共用费用上限需要共享 RunBudget，独立进程及外部验收器须提供各自的回执。</p>
+<p>预留费用归属发起时的计量范围，交给其他任务结算也不会转移。采样结束时尚未结算的预留计入 pending，后续结果请查账本。JSON 修复缺失用量时不将已知部分当作总量。导出回归用例期间若日志版本变化，请重新导出。</p>
+<p><strong>离线验证</strong> 在仓库根目录运行 cargo run -p langchainrust --features managed-agent,experience --example refund_recovery。将示例名换为 revised_project 或 experience_review 可验证文件复用及经验对照。示例使用本地模拟环境。运行 cargo run -p lc-runtime --features managed --example active_capacity -- 3 4 2 测活动任务，或将示例及参数换为 managed_capacity -- 20 10 1 live 测等待任务。仅比较相同工作负载。</p>
+<p><strong>托管任务</strong> 显式提交的 JSON null 在暂停和重启后仍算已回答。修改目标后，旧目标已收到的提前通知不能唤醒新目标。重试暂停请沿用原命令 ID，暂停期间换新 ID 再次暂停会返回冲突。</p>
+<p><strong>记忆恢复</strong> 笔记及其所有引用必须属于同一租户和项目。撤销来源后，重新激活前要核对剩余证据和更新后的正文。归档批次完成后只能重投原始内容。没有摘要的旧回执仍按批次 ID 去重。</p>
+<p><strong>费用核对</strong> 流式调用报错后会立即释放并发名额。重试前请核对待结算费用。共享预算会拒绝不一致的预留记录。Claude Code 执行失败时仍会记录有效的最终费用，没有最终回执时保留待核实状态。命令超时会终止直接子进程，重试前仍需确认外部操作结果。</p>
+<p><strong>会话恢复</strong> FileEventStore 拒绝空会话 ID。新回执会校验输入和回答，压缩历史后仍有效。投递中断后请用原内容重试。旧回执若已丢失原消息，只能按 ID 去重。没有游标的旧记忆写入标记仍需用原输入重试。</p>
+<p><strong>定时任务</strong> 起点、周期和日历不变时，修改输入或错过执行时的处理策略会保留下次执行时间。PostgreSQL 拒绝含空字节的新输入。遇到此类旧计划时，调度器会暂停该计划并保留原到期时间，修改输入后即可恢复。</p>
+<p><strong>任务中断</strong> 目标改变或到达截止时间时，顺序任务和等待模型响应的调用可以退出。重试前请先核实结果未知的写入并结算模型预留额度。一个子任务取消报错后，框架仍会尝试取消其他子任务。对已经领取取消请求的任务，恢复时只查询远端状态。</p>
+<p>从 0.37 升级时，工具目录、记忆和经验中显式指定的租户、项目和用户必须一致。应用会在读取会话或调用模型前拒绝冲突，流式调用在首项返回错误。宿主仍需校验会话归属。恢复可靠工具时会检查当前 ToolPolicy 和 Rule of Two，嵌套调用继承当前身份和治理。兼容旧 MCP 服务时，使用 with_legacy_wire() 刷新已有绑定，空错误字段不会覆盖成功结果。同一批次的工具调用 ID 必须唯一。恢复时会保留原计划中的审批位置。仅含操作记录的旧检查点无法还原该位置。</p>
+<p>配置租户记忆或经验后，open_managed 和 open_managed_versioned 要求经过认证的身份。使用 submit_as 提交，读取结果时也要传入所有者身份。私有任务在检索后和记录经验开始使用前后复核授权。</p>
+<p>BackendWorker 恢复上下文前先检查租约，在核对未完成操作和证据时继续续租。Attempt::finish 必须在同一事务内检查归属并提交。</p>
+<p>关闭流会释放等待中的规划和模型读取。已派发的工具仍可执行完毕。记忆加载失败时，流会返回错误且不会保存该轮对话。</p>
+<p>RouterLLM 在扣除限频额度前检查模型能力和预算。严格路由下，工具结果消息需要模型支持工具调用，单独传入空工具列表不作此要求。</p>
+
+<p>ManagedPlan 在共享可信目录中按依赖并行调度。PlanWorker 负责授权、受影响分支选择和外部核实。子任务通过 start_for_plan 和 retire_for_plan 接入，冲突由 select_proposal 按版本裁决。子任务未确认结束时，先核实结果再合并或重试。ManagedGraph::with_correction 分别保存图中断和纠错状态。</p>
+
+<h3>工具、策略和预算</h3>
+
+<p>应用纠错和托管步骤按本地工具名与审批后的最终参数去重，适用于声明 state_changing 的写工具和可靠工具。有意重复的动作需要不同的业务操作标识。供应商侧执行的操作由供应商提供幂等保障。AgentBuilder::catalog 固定步骤的授权工具集合，strict_tools 拒绝重名。目录指纹包含风险与可靠性声明。旧快照校验失败时需按新目录重建。SkillReader 按需加载技能说明。AgentExecutor::with_middleware 按注册顺序进入、逆序释放。ClaudeCodeTask::with_tool_governor 将最终操作提交给宿主版本化策略。</p>
+
+<p>RouterLLM 用 with_model_as 注册准确的模型标识，require_capabilities 声明必需能力。路由器和 ClaudeCodeTask 通过 with_run_budget 共享额度。单进程用 RunBudget::new，同机多进程用 RunBudget::open_shared(directory, limit_usd)，每份预算使用独立可信目录，放在工具工作区之外，要求文件锁和原子替换。重开时限额须一致，进程中断后按供应商回执核实未决预留。路由按声明的窗口和输出上限预留费用。用量全部为零时仍保留预留。未确认用量通过 pending 查看，核实后使用 reconcile 结算。通过 try_pending、try_spent_usd 获取存储错误，价格和输出上限依赖供应商配置。</p>
+
+<h3>回归与比较</h3>
+
+<p>RegressionCase::capture 在授权后由宿主显式选取脱敏输入和断言。compare_recordings 只评估录制答案。即使指定运行 ID，run_pair 也会为两侧分配不同标识。evaluate 允许显式传入 EvalRunner 与 Predictor，实时调用的隔离环境、凭据和外部权限由宿主提供。</p>
+
+<h3>运行接口</h3>
+
 <p>使用 GET /v1/runs 分页查询授权范围内的任务，可选 all、pending、active 和 finished。响应有 next_cursor 时，将其中的 started_at_ms 与 run_id 分别作为 after_started_at_ms 和 after_run_id。每页按当前运行状态筛选。</p>
 <p>使用 GET /v1/runs/{id}/events/stream?snapshot=true 获取初始快照。旧游标已不可用时，服务发送新快照。重连可用 Last-Event-ID。format=ag_ui 可投影已记录的生命周期、状态快照和自定义工具、审批、控制事件。控制命令仍通过运行控制端点提交，accepted 表示已落盘，observed 表示 worker 已应用对应版本。</p>
 <p>使用 GET /v1/runs/{id}/diagnostics 获取仅含元数据的时间线，可用于离线对照。返回事件类别和时间，省略已记录的提示、回复、工具参数和产物引用。运行 ID 仍保留。</p>
 
 <p>托管任务可等待 Step::wait_until_invalidated，在控制修订或租约失效后停止接收旧生成的输出。已发出的外部操作仍需核实。工作进程在提交结果时仍会检查修订版本。</p>
 
+<p>启用 managed 后，可将 lc_runtime::managed::claude_code::ClaudeCodeTask 交给 managed::open，并传入可信的 Claude Code 可执行文件。目标修订会停止旧 Claude 进程，在同一个框架运行 ID 下用最新要求开始替换生成。适配器禁用 CLI 工具、MCP 和会话持久化。在可信工作区通过 with_operation 预授权 ClaudeOperation::Append、Replace 修改已有文件，或通过 Command 固定可执行文件及参数。Claude 选择操作名称，框架执行。同一运行内，修订前后参数相同的操作复用回执。已启动的命令可执行到结束，结果未知时暂停等待核实。也可单独使用 ClaudeCodeTask::with_approval 接入 lc_agents::ApprovalHandler，由模型提出文件、内容、可执行文件和参数。审批时核对 arguments 中的 operation、workspace、run_id、tenant 和 revision。Modify 改写 operation 后再次送审，Deny 停止计划。命令使用工作进程权限，请在可信工作区逐项核对。重复提案可能再次请求审批，同一运行内规范化参数相同的操作复用执行结果。每次生成的超时为 120 秒，Claude Code 预算为 0.25 美元，旧生成已产生的 token 仍可能计费。</p>
+
+<p>通过 ClaudeCodeTask::with_correction(CorrectionLoop::new(version, max_repairs, verifier)?) 启用有上限的自动纠错。宿主实现 managed::correction::Verifier，对实际产物执行可重复的检查。发现缺陷返回 Verdict::Repair，诊断应适合持久化和发送给模型，最多 8192 字节。通过时返回 Verdict::Passed 并提供产物版本和证据引用，基础设施故障返回 Err。持续运行 worker 直到任务终止。检查失败后，框架在同一运行下保存检查点并调度下一次尝试，复用操作回执并继续审批。目标修订后丢弃过期诊断，保留已用次数。单次检查限时 120 秒，模型费用按每次生成单独计算。</p>
+
 <p>可选 managed-agent 功能提供统一的类型化 Agent 定义。托管 SQLite 支持版本绑定和固定间隔调度。本地 Docker 隔离需要可信 daemon 和预载的固定镜像。</p>
 
-<p>托管 SQLite 支持一次性、固定间隔和每日 IANA 时区计划。用 RunService::put_iana_daily_schedule 按当地时间调度。春季跳过不存在的时刻，秋季重复时刻只提交较早的一次。可选 managed-postgres 特性通过独立的、需要身份认证的 managed::postgres::router 提供 PostgreSQL 托管运行。</p>
+<p>托管 SQLite 和可选的 PostgreSQL 均支持一次性、固定间隔和每日 IANA 时区计划。使用 RunService 或 PostgresService 的 put_iana_daily_schedule 按当地时间调度。PostgresService::process_one 在领取任务前通过事务提交到期任务。春季跳过不存在的时刻，秋季重复时刻只提交较早的一次。可选 managed-postgres 特性通过独立的、需要身份认证的 managed::postgres::router 提供 PostgreSQL 托管运行。</p>
 
 <p>Docker 工作区支持按版本保存普通文件快照、恢复到新工作区，并按基线在独立工作区生成三方合并结果。启用 artifacts 特性，并通过 RunService::with_workspace_artifacts 接入 WorkspaceArtifactStore，即可在 GET /v1/runs/{id}/artifacts/{version} 提供经过授权的下载。</p>
 

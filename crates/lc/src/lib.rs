@@ -71,6 +71,9 @@ pub mod schema;
 /// LLM integrations: OpenAI, Ollama, DeepSeek, Qwen, Anthropic, etc.
 pub mod language_models;
 
+/// Offline models for examples and deterministic integration tests.
+pub mod testing;
+
 /// Built-in tools: Calculator, DateTime, Math, URLFetch.
 pub mod tools;
 
@@ -90,6 +93,19 @@ pub mod managed_child;
 /// Compare paired, authorized managed-run diagnostics offline.
 #[cfg(feature = "managed-agent")]
 pub mod managed_experiment;
+/// Durable parallel plans and selective replanning.
+#[cfg(feature = "managed-agent")]
+pub mod managed_plan;
+/// Public managed services and task contracts.
+#[cfg(feature = "managed-agent")]
+pub use lc_runtime::managed;
+/// Runtime contracts used by managed workers, diagnostics, and MCP delegation.
+#[cfg(feature = "managed-agent")]
+pub mod runtime {
+    pub use lc_runtime::{
+        governance, governance_dispatch, managed, managed_mcp, mcp_tasks, progress, quality, runs,
+    };
+}
 /// Resume checkpointed graphs through managed human input.
 #[cfg(all(feature = "managed-agent", feature = "graph"))]
 pub mod managed_graph;
@@ -387,7 +403,7 @@ pub use core::decision::{
 pub use core::router_llm::BudgetExceeded as RouterBudgetExceeded;
 pub use core::router_llm::{
     BudgetKind, ModelRateLimit, RateLimitReason, RouterBudget, RouterError, RouterLLM,
-    RoutingStrategy,
+    RoutingStrategy, RunBudget,
 };
 pub use core::token_counter::{ModelPricing, TiktokenCounter, TokenCounter, TokenTrackingLLM};
 pub use core::tools::to_tool_definition;

@@ -70,7 +70,18 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 type SessionBranch = (String, String);
-type SessionLocks = StdMutex<HashMap<SessionBranch, Arc<Mutex<()>>>>;
+
+// Keep the public marker and existing JSON readable. A cursor distinguishes a
+// committed batch from an identical question and answer in an earlier turn.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FilePendingTurn {
+    #[serde(flatten)]
+    turn: PendingMemoryTurn,
+    #[serde(default)]
+    after_id: Option<u64>,
+}
+
+type SessionLocks = StdMutex<HashMap<SessionBranch, Weak<Mutex<()>>>>;
 
 type SharedLocks = StdMutex<HashMap<(PathBuf, String, Option<String>), Weak<Mutex<()>>>>;
 static SHARED_SESSION_LOCKS: OnceLock<SharedLocks> = OnceLock::new();
@@ -173,10 +184,18 @@ impl FileEventStore {
 
     fn io_lock_for(&self, session_id: &str, branch: &str) -> Arc<Mutex<()>> {
         let mut locks = self.io_locks.lock().unwrap_or_else(|e| e.into_inner());
-        locks
-            .entry((session_id.to_string(), branch.to_string()))
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        // A long-running host may archive sessions without deleting them.
+        // Keep active locks shared, but periodically release idle keys.
+        if locks.len() > 2048 {
+            locks.retain(|_, lock| lock.strong_count() > 0);
+        }
+        let key = (session_id.to_owned(), branch.to_owned());
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     async fn read_all(
@@ -564,6 +583,8 @@ impl EventStore for FileEventStore {
         &self,
         session_id: &str,
     ) -> Result<Box<dyn Send>, SessionError> {
+        // Reject before a manager can modify checkpoints or create lock files.
+        validate_session_id(session_id)?;
         let local = self.session_wide_lock(session_id).lock_owned().await;
         // This lock is outside the removable session directory and is never
         // unlinked, so all processes continue locking the same file.
@@ -586,6 +607,7 @@ impl EventStore for FileEventStore {
         Ok(Box::new((local, file)))
     }
     async fn append(&self, event: &SessionEvent) -> Result<(), SessionError> {
+        validate_session_id(&event.session_id)?;
         let key = (event.session_id.clone(), event.branch.clone());
         self.append_group(&key, vec![event.clone()]).await
     }
@@ -595,6 +617,7 @@ impl EventStore for FileEventStore {
         // pair takes the branch lock once, not twice.
         let mut groups: Vec<(SessionBranch, Vec<SessionEvent>)> = Vec::new();
         for event in batch {
+            validate_session_id(&event.session_id)?;
             match groups
                 .iter()
                 .position(|((s, b), _)| s == &event.session_id && b == &event.branch)
@@ -616,19 +639,45 @@ impl EventStore for FileEventStore {
         &self,
         session_id: &str,
     ) -> Result<Option<PendingMemoryTurn>, SessionError> {
+        validate_session_id(session_id)?;
         let path = self.pending_memory_turn_path(session_id);
-        tokio::task::spawn_blocking(move || match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
-                SessionError::StoreError(format!("parse {}: {error}", path.display()))
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(SessionError::StoreError(format!(
-                "read {}: {error}",
-                path.display()
-            ))),
-        })
-        .await
-        .map_err(|error| SessionError::StoreError(format!("pending-memory read task: {error}")))?
+        let marker: Option<FilePendingTurn> =
+            tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+                    SessionError::StoreError(format!("parse {}: {error}", path.display()))
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(SessionError::StoreError(format!(
+                    "read {}: {error}",
+                    path.display()
+                ))),
+            })
+            .await
+            .map_err(|error| {
+                SessionError::StoreError(format!("pending-memory read task: {error}"))
+            })??;
+        let Some(marker) = marker else {
+            return Ok(None);
+        };
+        if let Some(cursor) = marker.after_id {
+            use super::model::EventPayload;
+            let events = self
+                .read(session_id, &marker.turn.branch, Some(cursor))
+                .await?;
+            // The batch can be durable even if the process died before clearing
+            // its marker. Treat the log as authoritative. Do not unlink a marker
+            // from a read path that may run outside a manager's session lock.
+            if events.windows(2).any(|pair| {
+                pair[0].turn_index == pair[1].turn_index
+                    && matches!((&pair[0].payload, &pair[1].payload),
+                        (EventPayload::UserMessage { content: input },
+                         EventPayload::AssistantMessage { content: output })
+                            if input == &marker.turn.input && output == &marker.turn.output)
+            }) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(marker.turn))
     }
 
     async fn save_pending_memory_turn(
@@ -636,11 +685,19 @@ impl EventStore for FileEventStore {
         session_id: &str,
         turn: &PendingMemoryTurn,
     ) -> Result<(), SessionError> {
+        validate_session_id(session_id)?;
         let path = self.pending_memory_turn_path(session_id);
-        let bytes = serde_json::to_vec(turn).map_err(|error| {
-            SessionError::StoreError(format!("serialize pending turn: {error}"))
-        })?;
+        let log = self.path(session_id, &turn.branch);
+        let turn = turn.clone();
         tokio::task::spawn_blocking(move || {
+            let cursor = read_events_file(&log)?.last().map_or(0, |event| event.id);
+            let marker = FilePendingTurn {
+                turn,
+                after_id: Some(cursor),
+            };
+            let bytes = serde_json::to_vec(&marker).map_err(|error| {
+                SessionError::StoreError(format!("serialize pending turn: {error}"))
+            })?;
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| {
                     SessionError::StoreError(format!("create {}: {error}", parent.display()))
@@ -659,6 +716,7 @@ impl EventStore for FileEventStore {
     }
 
     async fn clear_pending_memory_turn(&self, session_id: &str) -> Result<(), SessionError> {
+        validate_session_id(session_id)?;
         let path = self.pending_memory_turn_path(session_id);
         tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -678,6 +736,7 @@ impl EventStore for FileEventStore {
         branch: &str,
         after: Option<u64>,
     ) -> Result<Vec<SessionEvent>, SessionError> {
+        validate_session_id(session_id)?;
         let after = after.unwrap_or(0);
         Ok(self
             .read_all(session_id, branch)
@@ -694,6 +753,7 @@ impl EventStore for FileEventStore {
         from_turn: u64,
         to_turn: u64,
     ) -> Result<Vec<SessionEvent>, SessionError> {
+        validate_session_id(session_id)?;
         Ok(self
             .read_all(session_id, branch)
             .await?
@@ -709,6 +769,7 @@ impl EventStore for FileEventStore {
         dst_branch: &str,
         until_id: Option<u64>,
     ) -> Result<usize, SessionError> {
+        validate_session_id(session_id)?;
         let io_lock = self.io_lock_for(session_id, dst_branch);
         let _guard = io_lock.lock().await;
         let src_path = self.path(session_id, src_branch);
@@ -723,6 +784,7 @@ impl EventStore for FileEventStore {
     }
 
     async fn latest_id(&self, session_id: &str, branch: &str) -> Result<u64, SessionError> {
+        validate_session_id(session_id)?;
         // Read-only and lock-free: a snapshot of the highest present id. The
         // append path re-reads this under the branch lock, so a stale value
         // here can never corrupt the log.
@@ -735,6 +797,9 @@ impl EventStore for FileEventStore {
     }
 
     async fn clear_session(&self, session_id: &str) -> Result<(), SessionError> {
+        // The empty string hex-encodes to an empty path component. Joining it
+        // would otherwise target the store root, including unrelated sessions.
+        validate_session_id(session_id)?;
         let path = self.root.join(Self::component(session_id));
         match tokio::fs::remove_dir_all(&path).await {
             Ok(()) => {}
@@ -750,7 +815,9 @@ impl EventStore for FileEventStore {
         // one entry per session for the lifetime of the process.
         {
             let mut locks = self.io_locks.lock().unwrap_or_else(|e| e.into_inner());
-            locks.retain(|(session, _), _| session.as_str() != session_id);
+            locks.retain(|(session, _), lock| {
+                session.as_str() != session_id || lock.strong_count() > 0
+            });
         }
         Ok(())
     }
@@ -761,6 +828,7 @@ impl EventStore for FileEventStore {
         branch: &str,
         before_id: u64,
     ) -> Result<(), SessionError> {
+        validate_session_id(session_id)?;
         if before_id == 0 {
             return Ok(());
         }
@@ -784,6 +852,13 @@ impl EventStore for FileEventStore {
     }
 }
 
+fn validate_session_id(id: &str) -> Result<(), SessionError> {
+    if id.is_empty() {
+        return Err(SessionError::StoreError("empty session ID".into()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,6 +880,34 @@ mod tests {
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!("lc-events-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn session_delivery_prunes_idle_locks_without_splitting_active_writers() {
+        let store = FileEventStore::new(temp_root());
+        let active = store.io_lock_for("active", "main");
+        for index in 0..4096 {
+            drop(store.io_lock_for(&index.to_string(), "main"));
+        }
+        assert!(Arc::ptr_eq(&active, &store.io_lock_for("active", "main")));
+        assert!(store.io_locks.lock().unwrap().len() <= 2048);
+    }
+
+    #[tokio::test]
+    async fn session_delivery_empty_session_id_preserves_other_sessions() {
+        let root = temp_root();
+        let store = Arc::new(FileEventStore::new(&root));
+        let manager = crate::EventSessionManager::new(store.clone());
+        let first = manager.create_session().await.unwrap();
+        let second = manager.create_session().await.unwrap();
+        assert!(manager.delete_session("").await.is_err());
+        assert!(store.clear_session("").await.is_err());
+        assert!(store.append(&event(1, "", "main", 0)).await.is_err());
+        assert!(manager.history(&first).await.is_ok());
+        assert!(manager.history(&second).await.is_ok());
+        manager.delete_session(&first).await.unwrap();
+        assert!(manager.history(&second).await.is_ok());
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]
@@ -1004,6 +1107,87 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 3]);
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn session_delivery_recovers_committed_memory_batch_after_reopen() {
+        let root = temp_root();
+        let store = FileEventStore::new(&root);
+        let turn = PendingMemoryTurn {
+            branch: "main".into(),
+            input: "question".into(),
+            output: "answer".into(),
+        };
+        let pair = |id: u64| {
+            [
+                SessionEvent::now(
+                    id,
+                    "s",
+                    id,
+                    "main",
+                    EventPayload::UserMessage {
+                        content: turn.input.clone(),
+                    },
+                ),
+                SessionEvent::now(
+                    id + 1,
+                    "s",
+                    id,
+                    "main",
+                    EventPayload::AssistantMessage {
+                        content: turn.output.clone(),
+                    },
+                ),
+            ]
+        };
+        store.append_batch(&pair(1)).await.unwrap();
+        store.save_pending_memory_turn("s", &turn).await.unwrap();
+        // The previous identical pair must not satisfy the new pending turn.
+        assert_eq!(
+            store.load_pending_memory_turn("s").await.unwrap().as_ref(),
+            Some(&turn)
+        );
+        store.append_batch(&pair(3)).await.unwrap();
+        // Simulate a crash before clearing the marker.
+        let reopened = Arc::new(FileEventStore::new(&root));
+        let manager = crate::EventSessionManager::new(reopened.clone());
+        assert!(reopened
+            .load_pending_memory_turn("s")
+            .await
+            .unwrap()
+            .is_none());
+        // A managed projection can compact the log before the next chat.
+        // Pruning the committed pair must not resurrect its old marker.
+        crate::EventSessionManager::new(reopened.clone())
+            .with_auto_compaction(crate::AutoCompaction::new(1).unwrap())
+            .record_confirmed_turn("s", "delivery", "managed".into(), "done".into())
+            .await
+            .unwrap();
+        assert!(!reopened.pending_memory_turn_path("s").exists());
+        assert!(reopened
+            .load_pending_memory_turn("s")
+            .await
+            .unwrap()
+            .is_none());
+        manager
+            .run_turn("s", "new".into(), |_| async { Ok("reply".into()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.history("s").await.unwrap().last().unwrap().content,
+            "reply"
+        );
+        // Old markers have no cursor and must remain pending until retried.
+        std::fs::write(
+            reopened.pending_memory_turn_path("s"),
+            serde_json::to_vec(&turn).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.load_pending_memory_turn("s").await.unwrap(),
+            Some(turn)
+        );
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     /// FA-06: the pending-memory marker is persisted, so it is visible to a

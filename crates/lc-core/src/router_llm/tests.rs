@@ -55,6 +55,8 @@ fn router_with(slots: Vec<ModelSlot>, strategy: RoutingStrategy) -> RouterLLM {
         rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
         registry: None,
         budget: None,
+        run_budget: None,
+        required: Vec::new(),
     }
 }
 
@@ -67,6 +69,8 @@ fn router_with_registry(slots: Vec<ModelSlot>, registry: Arc<ModelRegistry>) -> 
         rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15),
         registry: Some(registry),
         budget: None,
+        run_budget: None,
+        required: Vec::new(),
     }
 }
 
@@ -94,6 +98,7 @@ struct ScriptedModel {
     /// Returns a successful stream whose FIRST item is an error, modelling a
     /// provider that fails before producing any output.
     fail_first_chunk: bool,
+    fail_after_text: bool,
     usage: Option<TokenUsage>,
 }
 
@@ -105,6 +110,7 @@ impl ScriptedModel {
             delay: Duration::from_millis(delay_ms),
             fail: false,
             fail_first_chunk: false,
+            fail_after_text: false,
             usage: None,
         }
     }
@@ -213,9 +219,14 @@ impl BaseChatModel for ScriptedModel {
                 yield Err(ScriptError(name));
             }));
         }
+        let fail_after_text = self.fail_after_text;
         Ok(Box::pin(async_stream::stream! {
             tokio::time::sleep(delay).await;
             yield Ok(StreamChunk::new("hello "));
+            if fail_after_text {
+                yield Err(ScriptError(name));
+                return;
+            }
             yield Ok(StreamChunk {
                 thinking_content: None,
                 text: "world".to_string(),
@@ -842,4 +853,226 @@ fn decreasing_usage_report_latches_delta() {
     assert_eq!(tracker.observe((1, 2, 3)), (1, 2, 3));
     assert_eq!(tracker.mode, UsageMode::Delta);
     assert_eq!(tracker.observe((1, 2, 3)), (1, 2, 3));
+}
+
+#[tokio::test]
+async fn run_budget_rechecks_candidates_and_retains_unknown_spend() {
+    let unsupported = ScriptedModel::new("plain", 0);
+    let supported = ScriptedModel::new("tools", 0);
+    let mut caps = crate::model_registry::ModelCapabilities::default();
+    caps.tools = true;
+    let price = ModelPrice::new(0.01, 0.02);
+    let registry = ModelRegistry::new()
+        .with(ModelInfo::new("test", "plain", 1024, price).with_max_output(20))
+        .with(
+            ModelInfo::new("test", "tools", 1024, price)
+                .with_max_output(20)
+                .with_capabilities(caps),
+        );
+    let budget = Arc::new(RunBudget::new(0.1).unwrap());
+    let router = RouterLLM::new(RoutingStrategy::Fallback)
+        .with_registry(Arc::new(registry))
+        .with_model_as(unsupported.clone(), "test/plain")
+        .with_model_as(supported.clone(), "test/tools")
+        .require_capabilities(vec![Capability::Tools])
+        .with_run_budget(budget.clone());
+    invoke(&router).await.unwrap();
+    assert_eq!(unsupported.call_count(), 0);
+    assert!(invoke(&router).await.is_err());
+    assert_eq!(supported.call_count(), 1);
+    let id = budget.pending()[0].0;
+    budget.reconcile(id, 0.005).unwrap();
+    assert!(budget.reconcile(id, 0.005).is_err());
+    let stream = router
+        .stream_chat(vec![Message::human("test")], None)
+        .await
+        .unwrap();
+    drop(stream);
+    assert_eq!(budget.pending().len(), 1);
+}
+
+#[test]
+fn run_budget_admits_one_shared_reservation() {
+    let budget = Arc::new(RunBudget::new(0.25).unwrap());
+    let first = budget.reserve_cost(0.25).unwrap();
+    assert!(budget.clone().reserve_cost(0.25).is_err());
+    first.settle(0.1).unwrap();
+    assert!(budget.reserve_cost(0.16).is_err());
+    budget.reserve_cost(0.15).unwrap().settle(0.15).unwrap();
+    assert_eq!(budget.spent_usd(), 0.25);
+}
+
+#[test]
+fn run_budget_cross_process_recovery() {
+    const CHILD: &str = "LC_TEST_BUDGET_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let budget = Arc::new(RunBudget::open_shared(path, 1.0).unwrap());
+        if let Ok(hold) = budget.reserve_cost(0.8) {
+            // Simulate a process exiting before it can report any usage.
+            std::mem::forget(hold);
+            std::process::exit(12);
+        }
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("lc-budget-{}", uuid::Uuid::new_v4()));
+    let open = || Arc::new(RunBudget::open_shared(&dir, 1.0).unwrap());
+    let first = open();
+    let hold = first.reserve_cost(0.3).unwrap();
+    let second = open();
+    assert!(second.pending().is_empty());
+    assert!(second.reserve_cost(0.8).is_err());
+    hold.settle(0.15).unwrap();
+    assert_eq!(second.spent_usd(), 0.15);
+    let spawn = || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "router_llm::tests::run_budget_cross_process_recovery",
+            ])
+            .env(CHILD, &dir)
+            .spawn()
+            .unwrap()
+    };
+    let mut a = spawn();
+    let mut b = spawn();
+    let mut results = [a.wait().unwrap().code(), b.wait().unwrap().code()];
+    results.sort();
+    assert_eq!(results, [Some(0), Some(12)]);
+    let restored = open();
+    let pending = restored.try_pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(restored.reserve_cost(0.01).is_err());
+    restored.reconcile(pending[0].0, 0.5).unwrap();
+    assert!(second.reconcile(pending[0].0, 0.0).is_err());
+    assert_eq!(first.spent_usd(), 0.65);
+    assert!(RunBudget::open_shared(&dir, 2.0).is_err());
+    assert!(first.reserve_cost(0.36).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn run_budget_rejects_inconsistent_ledgers_without_rewriting_them() {
+    let dir = std::env::temp_dir().join(format!("lc-budget-{}", uuid::Uuid::new_v4()));
+    let budget = Arc::new(RunBudget::open_shared(&dir, 1.0).unwrap());
+    let path = dir.join("budget.json");
+    let lease = dir.join("budget-1.lease");
+    std::fs::write(&lease, b"evidence").unwrap();
+    for ledger in [
+        r#"{"sequence":0,"spent":0,"holds":{"1":500000},"unknown":{}}"#,
+        r#"{"sequence":1,"spent":0,"holds":{"1":500000},"unknown":{"1":1}}"#,
+        r#"{"sequence":1,"spent":0,"holds":{},"unknown":{"1":500000,"1":1}}"#,
+        r#"{"sequence":1,"spent":0,"holds":{},"unknown":{"1":1000001}}"#,
+    ] {
+        let original = format!("[1,1000000,{ledger}]");
+        std::fs::write(&path, &original).unwrap();
+        assert!(RunBudget::open_shared(&dir, 1.0).is_err());
+        assert!(budget.try_pending().is_err());
+        assert!(budget.reserve_cost(0.01).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&lease).unwrap(), b"evidence");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_budget_stream_error_releases_slot_before_consumer_drops_stream() {
+    let mut model = ScriptedModel::new("plain", 0).with_usage(1, 1);
+    model.fail_after_text = true;
+    let registry = ModelRegistry::new().with(
+        ModelInfo::new("test", "plain", 1024, ModelPrice::new(0.01, 0.02)).with_max_output(20),
+    );
+    let budget = Arc::new(RunBudget::new(1.0).unwrap());
+    let router = RouterLLM::new(RoutingStrategy::Fallback)
+        .with_registry(Arc::new(registry))
+        .with_model_as(model, "test/plain")
+        .with_last_rate_limit(
+            ModelRateLimit::per_minute(0)
+                .with_max_concurrent(1)
+                .with_wait_timeout(Duration::from_millis(5)),
+        )
+        .with_run_budget(budget.clone());
+    let mut stream = router
+        .stream_chat(vec![Message::human("go")], None)
+        .await
+        .unwrap();
+    assert!(stream.next().await.unwrap().is_ok());
+    assert!(stream.next().await.unwrap().is_err());
+    let pending = budget.try_pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(budget.reserve_cost(0.1).is_err());
+    budget.reconcile(pending[0].0, 0.01).unwrap();
+    invoke(&router).await.unwrap();
+    assert!(stream.next().await.is_none());
+}
+
+#[test]
+fn run_budget_empty_provider_usage_keeps_reservation() {
+    for stream in [false, true] {
+        let budget = Arc::new(RunBudget::new(1.0).unwrap());
+        let hold = budget.reserve_cost(0.5).unwrap();
+        let mut meter = run_budget::Meter::new(hold, ModelPrice::new(0.1, 0.2));
+        if stream {
+            meter.observe(&StreamChunk {
+                finish_reason: Some("stop".into()),
+                token_usage: Some(TokenUsage::default()),
+                ..Default::default()
+            });
+            meter.finish().unwrap();
+        } else {
+            meter.complete(Some(TokenUsage::default())).unwrap();
+        }
+        assert_eq!(budget.pending(), vec![(1, 0.5)]);
+        assert!(budget.reserve_cost(0.1).is_err());
+    }
+}
+
+#[tokio::test]
+async fn strict_route_skips_tool_results_but_accepts_empty_tool_lists() {
+    let model = ScriptedModel::new("plain", 0);
+    let registry = ModelRegistry::new().with(
+        ModelInfo::new("test", "plain", 1024, ModelPrice::new(0.01, 0.02)).with_max_output(20),
+    );
+    let router = RouterLLM::new(RoutingStrategy::Fallback)
+        .with_registry(Arc::new(registry))
+        .with_model_as(model.clone(), "test/plain")
+        .with_last_rate_limit(
+            ModelRateLimit::per_minute(1).with_wait_timeout(Duration::from_millis(5)),
+        )
+        .require_capabilities(vec![Capability::Streaming]);
+    assert!(router
+        .invoke(vec![Message::tool("id", "42")], None)
+        .await
+        .is_err());
+    assert_eq!(model.call_count(), 0);
+    let mut ai = Message::ai("hi");
+    ai.tool_calls = Some(Vec::new());
+    let config = RunnableConfig::new().with_configurable("tools", serde_json::json!([]));
+    let stream = router.stream_chat(vec![ai], Some(config)).await.unwrap();
+    drop(stream);
+    assert_eq!(model.call_count(), 1);
+}
+
+#[tokio::test]
+async fn run_budget_rejected_stream_does_not_consume_rate_window() {
+    let model = ScriptedModel::new("plain", 0);
+    let registry = ModelRegistry::new().with(
+        ModelInfo::new("test", "plain", 1024, ModelPrice::new(0.01, 0.02)).with_max_output(20),
+    );
+    let budget = Arc::new(RunBudget::new(1.0).unwrap());
+    let hold = budget.reserve_cost(1.0).unwrap();
+    let router = RouterLLM::new(RoutingStrategy::Fallback)
+        .with_registry(Arc::new(registry))
+        .with_model_as(model.clone(), "test/plain")
+        .with_last_rate_limit(
+            ModelRateLimit::per_minute(1).with_wait_timeout(Duration::from_millis(5)),
+        )
+        .with_run_budget(budget);
+    assert!(router
+        .stream_chat(vec![Message::human("hi")], None)
+        .await
+        .is_err());
+    assert_eq!(model.call_count(), 0);
+    hold.settle(0.0).unwrap();
+    invoke(&router).await.unwrap();
+    assert_eq!(model.call_count(), 1);
 }

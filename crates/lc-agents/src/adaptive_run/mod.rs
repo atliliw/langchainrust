@@ -138,6 +138,8 @@ struct State {
     extended_leases: BTreeSet<usize>,
     active: BTreeMap<String, Branch>,
     resources: BTreeMap<String, u64>,
+    #[serde(default)]
+    managed: ManagedBinding,
 }
 
 enum Backend {
@@ -197,6 +199,7 @@ impl State {
             extended_leases: BTreeSet::new(),
             active: BTreeMap::new(),
             resources: BTreeMap::new(),
+            managed: ManagedBinding::default(),
         })
     }
     fn check(&self, revision: Revision) -> Result<()> {
@@ -274,6 +277,12 @@ impl AdaptiveRun {
         })
     }
     fn read<T>(&self, f: impl FnOnce(&State) -> Result<T>) -> Result<T> {
+        // Watchers inspect the ledger frequently. Only write transactions
+        // need the full rollback copy of the in-memory history.
+        if let Backend::Memory(state) = self.backend.as_ref() {
+            let guard = state.lock().map_err(|_| Error::Blocked)?;
+            return f(&guard);
+        }
         self.transaction(false, |s| f(s))
     }
     fn edit<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {

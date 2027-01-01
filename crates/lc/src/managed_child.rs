@@ -189,3 +189,91 @@ impl<'a> ManagedChildService<'a> {
         Ok(progress.phase)
     }
 }
+
+impl ManagedChildService<'_> {
+    /// Register this attempt with the parent plan before local submission.
+    /// After authoritative completion call finish_child on the plan ledger.
+    pub async fn start_for_plan(
+        &self,
+        ctx: &crate::managed_plan::PlanBranch,
+        input: String,
+    ) -> Result<ManagedChildRun, String> {
+        ctx.current().await?;
+        self.tenant(&ctx.parent)?;
+        ctx.ledger
+            .track_child(&ctx.branch, self.profile)
+            .map_err(|e| e.to_string())?;
+        let child = self
+            .start_or_recover(
+                &ctx.parent,
+                &ctx.branch.step.id,
+                ctx.branch.attempt as u64,
+                input,
+            )
+            .await?;
+        ctx.ledger
+            .record_child(
+                &ctx.branch,
+                serde_json::to_value(&child).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(child)
+    }
+
+    /// Handle a retirement from PlanWorker::retire. Send only on the first claim.
+    pub async fn retire_for_plan(
+        &self,
+        parent: &str,
+        tenant: Option<&str>,
+        link: &lc_agents::adaptive_run::ManagedLink,
+        send: bool,
+    ) -> Result<bool, String> {
+        use lc_runtime::progress::TaskPhase;
+        let Some(value) = &link.receipt else {
+            return Ok(false);
+        };
+        let child: ManagedChildRun =
+            serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        let key = json!([
+            tenant,
+            parent,
+            link.control,
+            link.branch.step.id,
+            link.branch.attempt
+        ]);
+        let expected = format!("child-{:x}", Sha256::digest(key.to_string()));
+        if Some(child.tenant.as_str()) != tenant
+            || self.principal.tenant_id != child.tenant
+            || self.profile != link.profile
+            || child.profile != self.profile
+            || child.parent != parent
+            || child.goal != link.control
+            || child.run_id != expected
+        {
+            return Err("local plan child identity mismatch".into());
+        }
+        let terminal = || async {
+            let view = self
+                .service
+                .progress_as(&child.run_id, Some(self.principal))
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("plan child missing")?;
+            Ok::<_, String>(matches!(
+                view.phase,
+                TaskPhase::Succeeded | TaskPhase::Failed | TaskPhase::Cancelled
+            ))
+        };
+        if terminal().await? {
+            return Ok(true);
+        }
+        if !send {
+            return Ok(false);
+        }
+        self.service
+            .cancel_as(&child.run_id, Some(self.principal))
+            .await
+            .map_err(|e| e.to_string())?;
+        terminal().await
+    }
+}

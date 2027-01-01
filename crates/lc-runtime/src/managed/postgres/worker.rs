@@ -4,6 +4,7 @@ impl PostgresService {
     /// Consume one runnable item. Waiting runs release their worker slot and
     /// can resume under another process using the same definition.
     pub async fn process_one(&self) -> Result<Option<(String, RunOutcome)>> {
+        self.admit_due_schedules().await?;
         let Some((mut step, continuation)) = self.claim().await? else {
             return Ok(None);
         };
@@ -25,28 +26,46 @@ impl PostgresService {
                 step.answer_key = None;
             }
             let next = task.step(step.clone()).await?;
-            let evidence = if let Next::Done(output) = &next {
-                task.completion_evidence(&step, output).await?
-            } else {
-                None
-            };
-            Ok((next, evidence))
-        };
-        tokio::pin!(work);
-        let mut pulse = tokio::time::interval(self.lease / 3);
-        pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        pulse.tick().await;
-        let outcome = loop {
-            tokio::select! {
-                result = &mut work => break self.finish(&id, fence, revision, result).await?,
-                _ = pulse.tick() => {
-                    match self.renew(&id, fence).await? {
-                        Phase::Cancelled => break RunOutcome::Cancelled { reason: "cancelled by owner".into() },
-                        Phase::Leased => {}
-                        _ => return Err(PostgresError::LostLease),
+            match next {
+                Next::Done(output) => {
+                    // A verifier can itself call a model or external service.
+                    // Match SQLite's revision check before starting that work.
+                    // Deadline handling belongs to the task's expiry path.
+                    if !store
+                        .current_for_dispatch(&id, fence, revision, false)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Err("control changed before verification".into());
                     }
+                    task.assess_candidate(&step, output).await
+                }
+                wait => Ok((wait, None)),
+            }
+        };
+        // Keep polling work while renewal waits for its connection or row lock.
+        // The task may itself own that resource across an await. Drop the losing
+        // future (including any open transaction) before entering finish.
+        let heartbeat = async {
+            let mut pulse = tokio::time::interval(self.lease / 3);
+            pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            pulse.tick().await;
+            loop {
+                pulse.tick().await;
+                match self.renew(&id, fence).await? {
+                    Phase::Cancelled => {
+                        return Ok(RunOutcome::Cancelled {
+                            reason: "cancelled by owner".into(),
+                        })
+                    }
+                    Phase::Leased => {}
+                    _ => return Err(PostgresError::LostLease),
                 }
             }
+        };
+        let outcome = tokio::select! {
+            result = work => self.finish(&id, fence, revision, result).await?,
+            stopped = heartbeat => stopped?,
         };
         Ok(Some((id.clone(), outcome)))
     }
@@ -97,8 +116,7 @@ impl PostgresService {
         run.state.signalled = false;
         run.state.expired = wait_deadline(&run.state, at as u64);
         if run.state.expired {
-            run.state.answer = None;
-            run.state.answer_key = None;
+            store.expire_answer(&mut tx, &mut run).await?;
         }
         let started: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM lc_managed_events
@@ -339,6 +357,7 @@ impl PostgresService {
                         run.outcome = Some(output.clone());
                         let answer = output.clone();
                         run.phase = Phase::Succeeded;
+                        self.stage_projection(&mut tx, &run, at).await?;
                         store.event(&mut tx, &mut run, at, kind, false).await?;
                         RunOutcome::Succeeded { output: answer }
                     }
